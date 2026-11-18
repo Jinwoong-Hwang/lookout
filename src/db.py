@@ -170,11 +170,12 @@ def connect():
     # autocommit (isolation_level=None): 각 write가 즉시 커밋 → 긴 LLM 호출 동안
     # write 잠금을 안 쥐어서 다른 프로세스(대시보드/다른 tick)가 'database is locked' 안 남.
     conn = sqlite3.connect(config.path(config.CFG["db_path"]), timeout=30, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA foreign_keys=ON")
     try:
+        # PRAGMA 도 try 안: 디스크 풀/IO 에러로 여기서 터지면 conn 이 안 닫혀 fd 가 샌다
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
         yield conn
     finally:
         conn.close()
