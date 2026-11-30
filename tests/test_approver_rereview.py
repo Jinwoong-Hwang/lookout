@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from unittest import mock
 
 from src import approver, db, ghclient
 
@@ -28,6 +29,10 @@ class ApproverRereviewTest(unittest.TestCase):
             "state": "OPEN", "headRefOid": "head", "author": {"login": "other"},
         }
         ghclient.my_login = lambda: "me"
+        # 게이트가 열리면 실제 macOS 알림을 띄우므로 테스트에선 막는다
+        patcher = mock.patch.object(approver.notify, "send")
+        self.send = patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         ghclient.pr_view, ghclient.my_login = self.old_view, self.old_login

@@ -89,6 +89,7 @@ Lookout.app(메뉴바+창) ─────────────────�
 - 엔진: Claude `claude-opus-5`(effort 조절) / Codex(기본 `~/.codex/config.toml`, 현재 `gpt-6-astra`) — 카드별 선택
 - tick은 프로세스 flock 하나로 직렬화되고, 리뷰는 `max_concurrent_reviews`까지 병렬
 - 엔진 토큰이 소진되면 카드를 대기열로 되돌리고 macOS 알림을 띄웁니다(같은 엔진은 15분에 한 번만)
+- 리뷰가 LGTM 으로 **🔒 승인 대기**에 들어가면 macOS 알림을 띄웁니다(PR 마다 한 번, 새 커밋이 오면 그 PR 알림을 덮어씀). 누르면 대시보드가 열립니다
 - 세션 요약은 tick 과 따로 도는 launchd 잡(`io.hermes.recap`, 1분 주기)이 슬롯 차례일 때만 codex 를 부릅니다 — tick 은 리뷰로 30분씩 붙잡혀 있을 수 있어서
 
 ## 안전성
@@ -141,7 +142,7 @@ Lookout.app(메뉴바+창) ─────────────────�
 | `dashboard_write_networks` | 쓰기 API 허용 CIDR — 내부망에 열 때만 넓힘 |
 | `env_file` | launchd에서 `gh` 인증이 안 될 때 `GH_TOKEN`을 읽을 private 파일 |
 | `poller_interval_minutes` / `purge_days` | 폴링 주기 · archived 카드 보관일 |
-| `notify_enabled` | 토큰 소진 등으로 멈출 때 macOS 알림 |
+| `notify_enabled` | 토큰 소진 등으로 멈출 때·승인 대기가 생길 때 macOS 알림 |
 
 ## 업데이트
 릴리스에는 **태그**가 붙습니다(`v1.2.0`). 자기 인스턴스 버전은 `./update.sh --check`

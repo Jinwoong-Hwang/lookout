@@ -4,7 +4,7 @@ An approve card is created BLOCKED. It does nothing until the operator unblocks
 it (`hermes unblock <id>`), which flips it to 'approving'. Even then, approval
 only fires after re-resolving head + checks. Approval is NEVER automatic.
 """
-from . import db, ghclient, keys, profiles, router
+from . import db, ghclient, keys, notify, profiles, router
 from .config import CFG
 
 
@@ -38,16 +38,38 @@ def create_gate(c, review_card):
     meta = json.loads(review_card["payload"]) if review_card["payload"] else None
     akey = keys.approve_key(repo, pr, head)
     gate = db.get_card(c, akey)
+    opened = False
     if gate is None:
         db.upsert_card(c, akey, "approve", repo, pr, status="approve_blocked",
                        head_sha=head, blocked=1, payload=meta)
         db.log_event(c, "approve_gate_created", akey, {"head": head})
+        opened = True
     elif gate["status"] == "archived":
         c.execute("UPDATE cards SET payload=? WHERE id=?",
                   (json.dumps(meta, ensure_ascii=False), gate["id"]))
         db.set_status(c, gate["id"], "approve_blocked", blocked=1)
         db.log_event(c, "approve_gate_reactivated", akey, {"head": head})
+        opened = True
     db.set_status(c, review_card["id"], "archived")
+    if opened:
+        _notify_gate(repo, pr, meta)
+
+
+def _notify_gate(repo, pr, meta):
+    """승인 대기로 들어오면 macOS 알림 — 사람이 눌러야 승인이 나가는 유일한 단계라서.
+    같은 PR 은 group 이 같아 새 head 의 알림이 옛 알림을 대체한다. 누르면 대시보드가 열린다.
+    notify.send 는 예외를 삼키므로 알림 실패가 게이트 생성을 되돌리지 않는다."""
+    meta = meta if isinstance(meta, dict) else {}
+    title = str(meta.get("title") or "").strip()
+    author = str(meta.get("author") or "").strip()
+    port = int(CFG.get("dashboard_port", 8788))
+    notify.send(
+        "Lookout — 승인 대기",
+        f"{repo}#{pr} {title}".strip()[:200],
+        subtitle=(f"{author} · " if author else "") + "LGTM — 대시보드에서 승인",
+        group=f"lookout-approve-{repo}#{pr}",
+        open_url=f"http://127.0.0.1:{port}/",
+    )
 
 
 def _checks_ok(info) -> bool:

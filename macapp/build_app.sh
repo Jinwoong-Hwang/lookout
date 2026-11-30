@@ -14,7 +14,8 @@ iconutil -c icns Lookout.iconset -o "$APP/Contents/Resources/Lookout.icns"
 rm -rf gen_icon Lookout.iconset
 
 echo "→ swiftc 컴파일…"
-swiftc -O main.swift -o "$APP/Contents/MacOS/Lookout" -framework Cocoa -framework WebKit
+swiftc -O main.swift -o "$APP/Contents/MacOS/Lookout" -framework Cocoa -framework WebKit \
+  -framework UserNotifications
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -28,6 +29,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <!-- 백엔드 알림을 이 앱 이름·아이콘으로 띄운다(src/notify.py 가 이 키를 보고 앱에 맡긴다) -->
+  <key>LookoutNotify</key><true/>
 </dict></plist>
 PLIST
 

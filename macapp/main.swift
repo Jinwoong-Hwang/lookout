@@ -2,6 +2,7 @@
 // 실행하면 대시보드 창이 바로 열리고, 상단 메뉴바에도 triage 개수가 뜬다.
 // 백엔드(파이썬)는 launchd가 별개로 돌리며, 실행 시 죽어있으면 살린다.
 import Cocoa
+import UserNotifications
 import WebKit
 
 // dashboard_port는 config.json에서 바꿀 수 있다. 앱은 항상 같은 머신에서 도니
@@ -26,7 +27,8 @@ let DASH_URL = "http://127.0.0.1:\(DASH_PORT)"
 let API_URL = "\(DASH_URL)/api/board"
 let AGENTS = ["io.hermes.receiver", "io.hermes.dashboard", "io.hermes.tick"]
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate,
+                         UNUserNotificationCenterDelegate {
     var statusItem: NSStatusItem!
     var headerItem: NSMenuItem!
     var window: NSWindow?
@@ -41,11 +43,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             ?? "?"
     }
 
+    // 알림을 눌러 앱이 뜨는 경우에도 클릭을 받으려면 실행이 끝나기 전에 delegate 를 걸어야 한다
+    func applicationWillFinishLaunching(_ note: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
         ensureBackend()
         buildMainMenu()
         buildStatusItem()
-        openDashboard()                 // 일반 앱처럼 실행 시 창을 바로 띄움
+        // 처음 한 번 macOS 가 알림 허용을 묻는다(이후엔 묻지 않음)
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        // 알림을 띄우거나 누른 것 때문에 깨어난 경우엔 창을 띄우지 않는다 — 메뉴바만 조용히
+        let defaultLaunch = (note.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool) ?? true
+        if defaultLaunch { openDashboard() }  // 일반 앱처럼 실행 시 창을 바로 띄움
         refreshCount()
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.refreshCount()
@@ -114,7 +125,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     // MARK: - Window
-    @objc func openDashboard() {
+    @objc func openDashboard() { showDashboard(at: nil) }
+
+    /// target 이 있으면(알림 클릭) 그 대시보드 주소(#recap/날짜 등)를 연다.
+    func showDashboard(at target: URL?) {
+        let url = target ?? URL(string: DASH_URL)!
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 820),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -128,9 +143,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             wv.navigationDelegate = self
             wv.uiDelegate = self
             w.contentView?.addSubview(wv)
-            wv.load(URLRequest(url: URL(string: DASH_URL)!))
+            wv.load(URLRequest(url: url))
             self.webView = wv
             self.window = w
+        } else if target != nil {
+            webView?.load(URLRequest(url: url))
         } else {
             webView?.reload()
         }
@@ -140,6 +157,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     @objc func restartBackend() {
         AGENTS.forEach { kickstart($0, force: true) }
+    }
+
+    // MARK: - Notifications
+    // 백엔드(src/notify.py)가 `open -g -a Lookout.app "lookout://notify?title=…"` 로 알림을 맡긴다.
+    // terminal-notifier 로 보내면 터미널 아이콘으로 뜨고, -sender 로 이름만 빌리면 macOS 가 버린다.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme == "lookout" && url.host == "notify" {
+            var q: [String: String] = [:]
+            for item in URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
+                q[item.name] = item.value ?? ""
+            }
+            postNotification(q)
+        }
+    }
+
+    func postNotification(_ q: [String: String]) {
+        let content = UNMutableNotificationContent()
+        content.title = q["title"].flatMap { $0.isEmpty ? nil : $0 } ?? "Lookout"
+        content.subtitle = q["subtitle"] ?? ""
+        content.body = q["message"] ?? ""
+        // 누르면 열 곳은 로컬 대시보드만 받는다 — 바깥 주소를 열게 하는 통로가 되지 않도록
+        if let open = q["open"], open.hasPrefix(DASH_URL + "/") || open == DASH_URL {
+            content.userInfo = ["open": open]
+        }
+        // 같은 group 은 같은 identifier → 새 알림이 옛 알림을 덮는다(terminal-notifier -group 과 같다)
+        let id = q["group"].flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, err in
+            guard granted else {
+                NSLog("Lookout notify: 알림 권한 없음 \(err.map { "\($0)" } ?? "")")
+                return
+            }
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { err in
+                if let err = err { NSLog("Lookout notify: 전송 실패 \(err)") }
+            }
+        }
+    }
+
+    // 앱이 앞에 떠 있을 때도 배너를 보여 준다(기본은 앞에 있는 앱의 알림을 숨김)
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let open = response.notification.request.content.userInfo["open"] as? String
+        DispatchQueue.main.async {
+            self.showDashboard(at: open.flatMap { URL(string: $0) })
+            completionHandler()
+        }
     }
 
     // MARK: - Backend

@@ -1433,8 +1433,10 @@ async function refresh(){
   }catch(e){b.textContent='실패';}
   setTimeout(()=>{b.textContent=old;b.disabled=false;},1800);
 }
-// 알림을 누르면 #recap(/YYYY-MM-DD) 으로 열린다 — 날짜가 있으면 그날을 연다
-{const m=location.hash.match(/^#recap(?:\/(\d{4}-\d{2}-\d{2}))?$/);if(m){if(m[1])RC_WANT=m[1];setView('recap');}}
+// 알림을 누르면 #recap(/YYYY-MM-DD) 으로 열린다 — 날짜가 있으면 그날을 연다.
+// Lookout.app 창이 이미 떠 있으면 페이지를 다시 읽지 않고 hash 만 바뀌므로 hashchange 도 본다.
+function openFromHash(){const m=location.hash.match(/^#recap(?:\/(\d{4}-\d{2}-\d{2}))?$/);if(m){if(m[1])RC_WANT=m[1];setView('recap');}}
+openFromHash();addEventListener('hashchange',openFromHash);
 load();setInterval(load,5000);
 </script></body></html>"""
 
