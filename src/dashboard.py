@@ -517,16 +517,28 @@ def build_recap():
     """🗂 세션 요약 뷰 — 최근 7일. 날마다 묶음 · 잡무 · 복사용 텍스트."""
     with db.connect() as c:
         rows = recap.recent(c, days=7)
+        settings = recap.settings(c)
+        label = recap.engine_label(c)
     days = []
     for r in rows:
         v = recap.view(r)
         v["text"] = recap.recap_text(v)
         days.append(v)
-    return {"enabled": recap.enabled(), "slots": recap.slots(), "lead": recap.lead_minutes(),
-            "engine": recap.engine_label(), "today": datetime.date.today().isoformat(), "days": days}
+    return {"enabled": settings["enabled"], "settings": settings, "slots": recap.slots(),
+            "lead": recap.lead_minutes(), "weekdays_only": recap.weekdays_only(),
+            "engine": label, "today": datetime.date.today().isoformat(), "days": days}
 
 
 def do_recap(data):
+    if data.get("action") == "settings":
+        # ⚙ 저장 — 켜기는 다음 분의 launchd 잡부터, 모델은 다음에 만드는 요약부터 적용된다
+        with db.connect() as c:
+            before = recap.settings(c)
+            saved = recap.save_settings(c, {k: data.get(k) for k in ("enabled", "model", "effort")})
+            if saved is None:
+                return False
+            db.log_event(c, "operator_recap_settings", None, {"from": before, "to": saved})
+        return True
     if data.get("action") != "generate":
         return False
     day = str(data.get("day") or datetime.date.today().isoformat())
@@ -781,9 +793,21 @@ a.ehead:hover .etitle{color:var(--accent)}
 .rcday b i{font-style:normal;color:var(--accent);font-size:11px;margin-left:4px}
 .rcday span{font-size:11px}
 .rcday.on{background:var(--panel2);border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
-.rcnav .grow{flex:1 1 auto}
-.rcinfo{font-size:11.5px;color:var(--dim);text-align:right;line-height:1.55}
-.rcoff{color:var(--warn);cursor:help;border-bottom:1px dotted var(--warn)}
+.rcbar{display:flex;align-items:center;gap:10px 12px;flex-wrap:wrap;margin:0 0 14px;padding:10px 12px 10px 10px;
+  border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.rcbar .rcdesc{font-size:12.5px;color:var(--muted);line-height:1.5}
+.rcbar .rcdesc b{color:var(--ink);font-weight:650}
+.rcbar .grow{flex:1 1 auto}
+.rcbar .rcmodel{font-size:11.5px;color:var(--dim);white-space:nowrap}
+.rcsw{display:inline-flex;align-items:center;gap:8px;padding:5px 12px 5px 7px;border-radius:999px;white-space:nowrap;color:var(--muted)}
+.rcsw .track{position:relative;width:30px;height:17px;border-radius:999px;background:var(--line);flex:0 0 auto;transition:background .15s}
+.rcsw .knob{position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;
+  box-shadow:0 1px 2px rgba(0,0,0,.35);transition:left .15s}
+.rcsw.on{color:var(--ink);border-color:var(--accent)}
+.rcsw.on .track{background:var(--accent)}
+.rcsw.on .knob{left:15px}
+.rcsw:disabled{opacity:.6;cursor:wait}
+.rcmodelbtn{white-space:nowrap}
 .rchead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .rchead h2{font-size:21px;margin:0;font-weight:750;letter-spacing:-.02em}
 .rchead .acts{margin-left:auto;display:flex;gap:6px}
@@ -813,7 +837,7 @@ a.ehead:hover .etitle{color:var(--accent)}
 .rcnote{padding:12px 16px;border:1px dashed var(--line);border-radius:10px;color:var(--muted);font-size:13px;margin:0 0 18px}
 .serr{color:var(--bad);font-size:12.5px;white-space:pre-wrap;word-break:break-word;margin:0 0 18px;padding:10px 14px;
   border:1px solid var(--bad);border-radius:10px}
-@media (max-width:700px){.srow{grid-template-columns:78px minmax(0,1fr)}.srow .srepo{display:none}.rcinfo{text-align:left}}
+@media (max-width:700px){.srow{grid-template-columns:78px minmax(0,1fr)}.srow .srepo{display:none}.rcbar .grow{display:none}}
 </style></head><body>
 <header><h1>👁 Lookout</h1>
 <button id="refreshBtn" onclick="refresh()">🔄 PR 가져오기</button>
@@ -1153,12 +1177,67 @@ function renderRecap(){
   if(R.today&&RC_WANT){if(days.some(d=>d.day===RC_WANT))RC_DAY=RC_WANT;RC_WANT='';}
   if(!days.some(d=>d.day===RC_DAY))RC_DAY=(days[0]||{}).day||'';
   const d=days.find(x=>x.day===RC_DAY);
-  const off=R.enabled?'':`<br><span class="rcoff" title="config.json 의 recap_enabled 를 true 로 두면 슬롯마다 만들어 알림을 띄웁니다. 버튼은 꺼져 있어도 동작합니다.">자동 생성 꺼짐</span>`;
-  let h=`<div class="rc"><div class="rcnav">${days.map(x=>rcChip(x,R.today)).join('')}<span class="grow"></span>`
-    +`<span class="rcinfo" title="슬롯 ${R.lead||0}분 전에 오늘 것을 갱신하고, 다음 날 첫 슬롯에 지난 날을 하루 전체로 확정한다">${esc((R.slots||[]).join(' · '))} 갱신 · ${esc(R.engine||'')}${off}</span></div>`;
+  const on=!!R.enabled;
+  // 자동 요약 설정 줄은 날짜 탭과 따로, 그 위에 — 스위치를 맨 앞에 두고 그 뜻을 바로 옆에 쓴다.
+  // (날짜 탭 줄 오른쪽 끝에 붙이면 탭이 많을 때 밀려 내려가고, 탭과 설정이 한 덩어리로 읽혔다)
+  const desc=on?`<b>${esc(rcWhen(R))}</b> 에 자동으로 만들고 알림을 띄웁니다`
+    :`<b>자동으로 만들지 않습니다</b> — 필요할 때 ✨ 지금 만들기로 만드세요`;
+  let h=`<div class="rc"><div class="rcbar">`
+    +`<button class="rcsw${on?' on':''}" id="rcsw" role="switch" aria-checked="${on}" onclick="recapToggle()"`
+    +` title="${on?'누르면 자동 요약을 끕니다 — 만든 요약은 그대로 남습니다':'누르면 자동 요약을 켭니다'}">`
+    +`<span class="track"><span class="knob"></span></span>자동 요약 ${on?'켜짐':'꺼짐'}</button>`
+    +`<span class="rcdesc" title="${on?`슬롯 ${R.lead||0}분 전에 오늘 것을 갱신하고, 다음 날 첫 슬롯에 지난 날을 하루 전체로 확정합니다`:'꺼져 있어도 ✨ 지금 만들기 · ↻ 다시 만들기는 동작합니다'}">${desc}</span>`
+    +`<span class="grow"></span><span class="rcmodel">${esc(R.engine||'')}</span>`
+    +`<button class="rcmodelbtn" onclick="openRecapSettings()" title="요약에 쓸 Codex 모델 · effort">⚙ 모델</button></div>`
+    +`<div class="rcnav">${days.map(x=>rcChip(x,R.today)).join('')}</div>`;
   if(d)h+=rcDayBody(d,R.today);
   board.innerHTML=h+`</div>`;board.scrollTop=top;
 }
+function rcWhen(R){return (R.slots||[]).join(' · ')+(R.weekdays_only?' (평일)':'');}
+// 자동 요약 스위치 — 누르는 즉시 저장. 모델 · effort 는 그대로 둔다
+async function recapToggle(){
+  const s=(RECAP&&RECAP.settings)||null;if(!s){showToast('설정을 불러오는 중입니다 — 잠시 뒤 다시 눌러 주세요',false);return;}
+  const want=!s.enabled,b=document.getElementById('rcsw');if(b)b.disabled=true;
+  let j={};
+  try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action:'settings',enabled:want,model:s.model,effort:s.effort})});j=await r.json();}catch(err){}
+  if(!j.ok){if(b)b.disabled=false;showToast('바꾸지 못했습니다',false);return;}
+  try{RECAP=await (await fetch('/api/recap')).json();}catch(err){}
+  if(VIEW==='recap')renderRecap();
+  showToast(want?`자동 요약을 켰어요 — ${esc(rcWhen(RECAP))} 에 만들고 알림을 띄웁니다`
+    :'자동 요약을 껐어요 — 지금까지 만든 요약은 그대로 남아 있어요',false);}
+// ⚙ 모델 — 요약에 쓸 codex 모델 · effort. 목록 · 고르는 방식은 자동 리뷰 창의 codex 칸과 같다
+let RCS_DRAFT=null;
+function rcsSaved(){const s=(RECAP&&RECAP.settings)||{};return {enabled:!!s.enabled,model:s.model||'',effort:s.effort||''};}
+function rcsDirty(){return JSON.stringify(RCS_DRAFT)!==JSON.stringify(rcsSaved());}
+function openRecapSettings(){
+  if(!RECAP||!RECAP.settings||!RD||!RD.options){showToast('설정을 불러오는 중입니다 — 잠시 뒤 다시 눌러 주세요',false);return;}
+  RCS_DRAFT=rcsSaved();renderRcs();document.getElementById('ov').classList.add('show');}
+function renderRcs(){
+  const m=document.getElementById('modal');m.className='modal rdmodal';
+  const d=RCS_DRAFT;
+  const sel=(k,opts,v)=>`<select onchange="rcsSet('${k}',this.value)">`
+    +opts.map(([val,t])=>`<option value="${escA(val)}"${val===v?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
+  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🗂 세션 요약 모델</h3>
+    <div class="rdlead">세션 요약은 Codex 로 만듭니다. 자동으로 만들 때도, ✨ 지금 만들기 · ↻ 다시 만들기를 누를 때도 이 모델을 씁니다.
+      자동 요약을 켜고 끄는 건 바깥의 <b>자동 요약</b> 스위치에서 합니다.</div>
+    <div class="rdeng">
+      <div class="rdfields" style="margin-left:0;margin-top:0">
+        <label>모델 (Codex)${sel('model',rdModelOpts('codex',d.model),d.model)}</label>
+        <label>effort${sel('effort',rdEffortOpts('codex',d.model),d.effort)}</label>
+      </div></div>
+    <div class="rdfoot"><span class="rdhint">저장하면 다음에 만드는 요약부터 적용됩니다.</span>
+      <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rcsSave"${rcsDirty()?'':' disabled'} onclick="saveRcs(event)">저장</button></span></div>`;}
+function rcsSet(k,v){RCS_DRAFT[k]=v;
+  if(k==='model'&&RCS_DRAFT.effort&&!rdCodexEfforts(v).includes(RCS_DRAFT.effort))
+    RCS_DRAFT.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
+  renderRcs();}
+async function saveRcs(e){e.stopPropagation();
+  let j={};
+  try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action:'settings',...RCS_DRAFT})});j=await r.json();}catch(err){}
+  if(!j.ok){showToast('저장하지 못했습니다 — 모델 이름을 확인하세요',false);return;}
+  try{RECAP=await (await fetch('/api/recap')).json();}catch(err){}
+  closeM();if(VIEW==='recap')renderRecap();
+  showToast('저장됨 — 다음 요약부터 '+esc(RECAP.engine||''),false);}
 async function recapGenerate(day){
   const d=(RECAP.days||[]).find(x=>x.day===day);
   if(d&&d.status==='running'){showToast('이미 만드는 중입니다',false);return;}

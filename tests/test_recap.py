@@ -56,23 +56,87 @@ class SlotTest(unittest.TestCase):
         self.assertEqual(recap.prev_workday(monday, False), datetime.date(2026, 11, 8))
 
 
-class LatestModelTest(unittest.TestCase):
-    def test_lowest_priority_listed_model(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump({"models": [
-                {"slug": "hidden-best", "priority": 0, "visibility": "hide"},
-                {"slug": "gpt-b", "priority": 2, "visibility": "list"},
-                {"slug": "gpt-a", "priority": 1, "visibility": "list"},
-            ]}, f)
-        self.addCleanup(os.remove, f.name)
-        self.assertEqual(recap.latest_codex_model(f.name), "gpt-a")
-        self.assertEqual(recap.latest_codex_model(f.name + ".missing"), "")
+class RecapSettingsTest(unittest.TestCase):
+    """켜기 · 모델 · effort 는 대시보드 ⚙ 자동 요약(DB meta)이 정한다. config 는 한 번만 옮긴다."""
+    LISTED = [{"slug": "gpt-a", "efforts": ["low", "medium", "high"]},
+              {"slug": "gpt-b", "efforts": ["low", "xhigh"]}]
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.cfg = mock.patch.dict(config.CFG, {"db_path": os.path.join(self.dir, "t.sqlite"),
+                                                "recap_enabled": False, "recap_model": "",
+                                                "recap_effort": ""})
+        self.cfg.start()
+        self.addCleanup(self.cfg.stop)
+        p = mock.patch.object(recap.engines, "codex_models", return_value=self.LISTED)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(recap.engines, "codex_config_default",
+                              return_value={"model": "gpt-toml", "effort": "medium"})
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_empty_config_means_latest_and_high(self):
-        # update.sh 는 새 문자열 키를 "" 로 넣는다 — 빈 값이 기본값이어야 한다
-        with mock.patch.dict(config.CFG, {"recap_model": "", "recap_effort": ""}), \
-                mock.patch.object(recap, "latest_codex_model", return_value="gpt-a"):
-            self.assertEqual(recap.engine_opts(), ("gpt-a", "high"))
+        # update.sh 는 새 문자열 키를 "" 로 넣었다 — 빈 값이 config 시절 기본값(최신 · high)으로 옮겨져야 한다
+        db.init()
+        self.assertEqual(recap.settings(), {"enabled": False, "model": "latest", "effort": "high"})
+        self.assertEqual(recap.engine_opts(), ("gpt-a", "high"))
+        self.assertEqual(recap.engine_label(), "gpt-a · high")
+
+    def test_config_is_moved_once_and_then_ignored(self):
+        config.CFG.update({"recap_enabled": True, "recap_model": "gpt-b", "recap_effort": "xhigh"})
+        db.init()
+        self.assertTrue(recap.enabled())
+        config.CFG.update({"recap_enabled": False, "recap_model": "gpt-a"})
+        db.init()                                     # 재기동해도 다시 옮기지 않는다
+        self.assertEqual(recap.settings(), {"enabled": True, "model": "gpt-b", "effort": "xhigh"})
+
+    def test_before_init_reads_config_without_error(self):
+        # launchd 잡이 db.init 보다 먼저 돌 수 있다 — meta 테이블이 없어도 죽지 않는다
+        config.CFG["recap_enabled"] = True
+        self.assertTrue(recap.enabled())
+
+    def test_bad_values_are_refused_and_nothing_changes(self):
+        db.init()
+        with db.connect() as c:
+            for bad in ({"enabled": "yes", "model": "latest", "effort": "high"},
+                        {"enabled": True, "model": "-c x", "effort": "high"},
+                        {"enabled": True, "model": "latest", "effort": "turbo"}):
+                self.assertIsNone(recap.save_settings(c, bad))
+            self.assertEqual(recap.settings(c)["enabled"], False)
+            self.assertEqual(recap.save_settings(c, {"enabled": True, "model": "gpt-b", "effort": "xhigh"}),
+                             {"enabled": True, "model": "gpt-b", "effort": "xhigh"})
+
+    def test_codex_default_and_unsupported_effort(self):
+        db.init()
+        with db.connect() as c:
+            recap.save_settings(c, {"enabled": True, "model": "", "effort": ""})
+            self.assertEqual(recap.engine_opts(c), ("gpt-toml", "medium"))     # config.toml 기본
+            recap.save_settings(c, {"enabled": True, "model": "gpt-b", "effort": "high"})
+            self.assertEqual(recap.engine_opts(c), ("gpt-b", ""))              # 지원 안 하면 codex 에 맡긴다
+
+    def test_disabled_in_dashboard_wins_over_config(self):
+        db.init()
+        config.CFG["recap_enabled"] = True            # 옮긴 뒤에 config 를 고쳐도
+        with mock.patch.object(recap, "generate") as gen:
+            self.assertEqual(recap.run_scheduled(datetime.datetime(2026, 11, 4, 9, 40)), "disabled")
+        gen.assert_not_called()
+
+    def test_dashboard_saves_and_logs(self):
+        from src import dashboard
+        db.init()
+        self.assertTrue(dashboard.do_recap({"action": "settings", "enabled": True,
+                                            "model": "gpt-a", "effort": "low"}))
+        got = dashboard.build_recap()
+        self.assertTrue(got["enabled"])
+        self.assertEqual(got["settings"], {"enabled": True, "model": "gpt-a", "effort": "low"})
+        self.assertEqual(got["engine"], "gpt-a · low")
+        self.assertFalse(dashboard.do_recap({"action": "settings", "enabled": True, "model": "-x"}))
+        with db.connect() as c:
+            ev = c.execute("SELECT detail FROM events WHERE type='operator_recap_settings'").fetchall()
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(json.loads(ev[0]["detail"])["to"]["effort"], "low")
 
 
 class CodexArgsTest(unittest.TestCase):
@@ -149,6 +213,10 @@ class GenerateTest(unittest.TestCase):
     def _row(self, day=DAY):
         with db.connect() as c:
             return recap.get(c, day)
+
+    def _enable(self):
+        with db.connect() as c:
+            recap.save_settings(c, {**recap.settings(c), "enabled": True})
 
     def test_ready_groups_sessions_and_chores(self):
         self.assertEqual(self._gen(), "ready")
@@ -251,8 +319,8 @@ class GenerateTest(unittest.TestCase):
 
     def test_morning_slot_finalizes_yesterday_then_today(self):
         calls = []
-        with mock.patch.dict(config.CFG, {"recap_enabled": True}), \
-                mock.patch.object(recap, "generate", side_effect=lambda d, t, n: calls.append((d, t)) or "ready"), \
+        self._enable()
+        with mock.patch.object(recap, "generate", side_effect=lambda d, t, n: calls.append((d, t)) or "ready"), \
                 mock.patch.object(recap, "_notify"):
             recap.run_scheduled(datetime.datetime(2026, 11, 5, 9, 35))
             recap.run_scheduled(datetime.datetime(2026, 11, 5, 14, 0))
@@ -263,8 +331,8 @@ class GenerateTest(unittest.TestCase):
         with db.connect() as c:
             recap._start_row(c, self.DAY, "18:10")
             c.execute("UPDATE session_recaps SET attempts=3, updated_at=0")
-        with mock.patch.dict(config.CFG, {"recap_enabled": True}), \
-                mock.patch.object(recap, "_notify"), mock.patch.object(recap, "generate") as gen:
+        self._enable()
+        with mock.patch.object(recap, "_notify"), mock.patch.object(recap, "generate") as gen:
             self.assertEqual(recap.run_scheduled(datetime.datetime(2026, 11, 4, 18, 30)), "done")
         gen.assert_not_called()
         self.assertEqual(self._row()["status"], "failed")

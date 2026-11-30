@@ -77,7 +77,7 @@ git clone https://github.com/Jinwoong-Hwang/lookout ~/lookout && cd ~/lookout &&
 - **언제:** 슬롯(기본 09:40 · 14:05 · 18:10) 5분 전에 오늘 것을 그때까지로 다시 만들고, 다음 날 첫 슬롯에 지난 날(월요일이면 금·토·일)을 **하루 전체로 확정**합니다. 세션 목록이 지난번과 같으면 엔진을 다시 부르지 않습니다.
 - **입력은 그날의 세션 기록뿐**입니다 — 전에 올린 글이나 전날 요약을 넘기지 않습니다.
 - 빼는 세션: Lookout 자신의 리뷰 세션, 다른 도구가 띄운 headless 하위 세션(red-team 리뷰어 등 — `entrypoint: sdk-*`, `codex exec`). 질문·조회처럼 산출물 없는 짧은 세션은 묶지 않고 **잡무**로 따로 보입니다.
-- 켜기: `config.json` 에 `"recap_enabled": true`. 꺼져 있어도 뷰에서 날마다 **↻ 다시 만들기**(오늘 것이 아직 없으면 **✨ 지금 만들기**), `./hermes recap [YYYY-MM-DD]` 로 수동 생성은 됩니다.
+- 켜기: 🗂 세션 요약 뷰 오른쪽 위 **⚙ 자동 요약** 에서 켜고, 쓸 Codex 모델 · effort 를 고릅니다(기본 최신 모델 · `high`). 꺼져 있어도 뷰에서 날마다 **↻ 다시 만들기**(오늘 것이 아직 없으면 **✨ 지금 만들기**), `./hermes recap [YYYY-MM-DD]` 로 수동 생성은 됩니다 — 같은 모델로 만듭니다.
 
 ## 구조 (요약)
 ```
@@ -123,14 +123,12 @@ Lookout.app(메뉴바+창) ─────────────────�
 | `issue_repos` / `issue_assignee` | 이슈를 가져올 repo · `@me` 등 담당자 필터 |
 | `issue_title_prefixes` / `issue_display_prefix` | 제목 태그 필터 · 표시 별칭(`PH-1767`) |
 
-**세션 요약** (`recap_enabled` 가 false 면 자동 생성 꺼짐)
+**세션 요약** (켜기 · 모델 · effort 는 대시보드 ⚙ 자동 요약. 예전 `recap_enabled` · `recap_model` · `recap_effort` 는 처음 한 번만 옮겨지고 이후 읽지 않음)
 
 | 키 | 설명 |
 |---|---|
-| `recap_enabled` | 슬롯마다 자동 생성 + 알림 |
 | `recap_slots` / `recap_lead_minutes` | 오늘 요약을 갱신할 시각(`HH:MM`) · 몇 분 전에 만들지. 첫 슬롯에 지난 날을 확정 |
 | `recap_weekdays_only` | 주말엔 만들지 않음(주말 세션은 월요일 아침에 확정) |
-| `recap_model` / `recap_effort` | 비우면 codex 모델 목록 1순위 · `high` |
 | `recap_timeout` | codex 1회 상한(초) |
 
 **공통**

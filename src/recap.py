@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 
@@ -43,8 +44,50 @@ DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 # ── 설정 ────────────────────────────────────────────────────────────────────
-def enabled() -> bool:
-    return bool(CFG.get("recap_enabled", False))
+# 켜기 · 모델 · effort 는 대시보드 🗂 세션 요약의 ⚙ 설정이 유일한 출처다(DB meta recap_settings).
+# config 의 recap_enabled · recap_model · recap_effort 는 db.init 이 한 번만 옮긴다.
+# 엔진은 codex 고정 — 모델 고르기와 '최신'(목록 1순위) 풀이는 자동 리뷰의 codex 칸과 같다.
+def normalize_settings(data, strict: bool = False):
+    """{enabled, model, effort} 로 다듬는다. 모델 · effort 검증은 engines.normalize_defaults 의
+    codex 칸을 그대로 쓴다('latest' · 빈 값 = config.toml 기본 · 목록에 없는 이름도 형식만 맞으면).
+    strict 면 틀린 값이 하나라도 있을 때 None(대시보드 저장), 아니면 틀린 칸만 기본값으로(읽기)."""
+    data = data if isinstance(data, dict) else {}
+    on = data.get("enabled")
+    codex = engines.normalize_defaults(
+        {"engine": "codex", "codex": {"model": data.get("model"), "effort": data.get("effort")}},
+        strict=strict)
+    if codex is None or (strict and not isinstance(on, bool)):
+        return None
+    return {"enabled": on is True, **codex["codex"]}
+
+
+def settings(c=None) -> dict:
+    """지금 세션 요약 설정. 저장된 게 없으면(아직 db.init 전) config 에서 만든 값."""
+    if c is None:
+        try:
+            with db.connect() as conn:
+                return settings(conn)
+        except sqlite3.Error:
+            return normalize_settings(db.recap_settings_from_config())
+    try:
+        raw = db.get_meta(c, db.RECAP_SETTINGS)
+        data = json.loads(raw) if raw else None
+    except (sqlite3.Error, ValueError):   # meta 테이블이 아직 없거나 값이 깨졌다
+        data = None
+    return normalize_settings(data if isinstance(data, dict) else db.recap_settings_from_config())
+
+
+def save_settings(c, data):
+    """대시보드 저장. 틀린 값이 있으면 아무것도 바꾸지 않고 None."""
+    clean = normalize_settings(data, strict=True)
+    if clean is None:
+        return None
+    db.set_meta(c, db.RECAP_SETTINGS, json.dumps(clean, ensure_ascii=False))
+    return clean
+
+
+def enabled(c=None) -> bool:
+    return settings(c)["enabled"]
 
 
 def slots() -> list:
@@ -68,21 +111,16 @@ def weekdays_only() -> bool:
     return bool(CFG.get("recap_weekdays_only", True))
 
 
-def latest_codex_model(path: str = None) -> str:
-    """codex 모델 목록의 1순위(engines.codex_models). 목록이 없으면 '' → codex 기본 모델."""
-    listed = engines.codex_models(path)
-    return listed[0]["slug"] if listed else ""
+def engine_opts(c=None) -> tuple:
+    """실제로 codex 에 넘길 (model, effort). 'latest' 는 목록 1순위, 빈 값은 ~/.codex/config.toml,
+    그 모델이 지원하지 않는 effort 는 빼서 codex 가 고르게 한다(engines.resolve)."""
+    s = settings(c)
+    opts = engines.resolve({"codex": {"model": s["model"], "effort": s["effort"]}}, "codex")
+    return opts["model"], opts["effort"]
 
 
-def engine_opts() -> tuple:
-    """(model, effort). config 가 비어 있으면 codex 최신 모델 · high."""
-    model = (CFG.get("recap_model") or "").strip() or latest_codex_model()
-    effort = (CFG.get("recap_effort") or "").strip() or "high"
-    return model, effort
-
-
-def engine_label() -> str:
-    model, effort = engine_opts()
+def engine_label(c=None, opts: tuple = None) -> str:
+    model, effort = opts or engine_opts(c)
     return " · ".join(x for x in (model or "codex 기본", effort) if x)
 
 
@@ -292,7 +330,7 @@ def generate(day: str, tag: str, now: datetime.datetime = None, force: bool = Fa
                 _finish_row(c, day, "ready", until, fp, prev["groups"], prev["sessions"], prev["model"] or "")
             return "unchanged"
         labeled, body = sessions.digest_all(found, int(CFG.get("recap_input_chars", 60000)))
-        model, effort = engine_opts()
+        model, effort = opts = engine_opts()
         with tempfile.TemporaryDirectory(prefix="lookout-recap-") as scratch:
             # 빈 디렉토리에서 돌린다 — 프롬프트에 다 들어 있으니 엔진이 레포를 뒤질 이유가 없다.
             raw = codex_runner.run(build_prompt(day, since, until, body), cwd=scratch,
@@ -305,7 +343,7 @@ def generate(day: str, tag: str, now: datetime.datetime = None, force: bool = Fa
             raise ValueError(f"요약이 비었다: {str(raw)[:160]!r}")
         with db.connect() as c:
             _finish_row(c, day, "ready", until, fp, json.dumps(groups, ensure_ascii=False),
-                        json.dumps(rows, ensure_ascii=False), engine_label())
+                        json.dumps(rows, ensure_ascii=False), engine_label(opts=opts))
         return "ready"
     except Exception as ex:  # noqa: BLE001 - 실패는 행에 남기고 다음 분에 재시도
         msg = str(ex)[-500:]
@@ -417,7 +455,7 @@ def _unlock(fd):
 
 
 def run_scheduled(now: datetime.datetime = None) -> str:
-    """launchd 가 1분마다 부른다. 할 일이 없으면 DB 도 안 열고 끝난다."""
+    """launchd 가 1분마다 부른다. 꺼져 있으면 설정 한 줄만 읽고 끝난다(엔진도 lock 도 안 건드린다)."""
     if not enabled():
         return "disabled"
     now = now or datetime.datetime.now()

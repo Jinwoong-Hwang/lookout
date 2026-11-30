@@ -201,6 +201,7 @@ def init():
         _drop_line_from_fps(c)
         _migrate_auto_review_from_config(c)
         _migrate_review_defaults_from_config(c)
+        _migrate_recap_settings_from_config(c)
 
 
 AUTO_REVIEW_MIGRATED = "auto_review_authors_migrated"
@@ -273,6 +274,33 @@ def _migrate_review_defaults_from_config(c):
     data = review_defaults_from_config()
     set_meta(c, REVIEW_DEFAULTS, json.dumps(data, ensure_ascii=False))
     log_event(c, "review_defaults_migrated", detail=data)
+
+
+RECAP_SETTINGS = "recap_settings"
+
+
+def recap_settings_from_config(cfg=None) -> dict:
+    """옛 config 의 세션 요약 설정(recap_enabled · recap_model · recap_effort).
+    빈 모델은 'latest'(codex 모델 목록 1순위 — engines.LATEST, 순환 import 라 글자로 둔다),
+    빈 effort 는 high — config 시절의 기본값 그대로. 검증은 recap.normalize_settings 가 한다."""
+    cfg = config.CFG if cfg is None else cfg
+    return {
+        "enabled": bool(cfg.get("recap_enabled", False)),
+        "model": str(cfg.get("recap_model") or "").strip() or "latest",
+        "effort": str(cfg.get("recap_effort") or "").strip() or "high",
+    }
+
+
+def _migrate_recap_settings_from_config(c):
+    """세션 요약 켜기 · 모델 · effort 를 config 에서 **한 번만** 옮긴다.
+
+    이제 대시보드 🗂 세션 요약의 ⚙ 설정이 유일한 출처다. config 에 recap_enabled: true 를 적어 둔
+    인스턴스가 업데이트 순간 조용히 꺼지지 않게 옮기고, 이후 config 를 고쳐도 읽지 않는다."""
+    if get_meta(c, RECAP_SETTINGS):
+        return
+    data = recap_settings_from_config()
+    set_meta(c, RECAP_SETTINGS, json.dumps(data, ensure_ascii=False))
+    log_event(c, "recap_settings_migrated", detail=data)
 
 
 def _fp_without_line(fp: str):
