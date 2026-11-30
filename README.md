@@ -62,7 +62,7 @@ git clone https://github.com/Jinwoong-Hwang/lookout ~/lookout && cd ~/lookout &&
 이 맥에서 내가 Claude Code·Codex 와 한 세션이 하루 동안 무슨 일을 했는지 날마다 한 장으로 정리합니다. 팀 스레드에 올릴 글이나 다음 날 이어받을 일을 떠올릴 때 봅니다.
 
 1. 그날 00:00 부터의 **대화형** Claude Code 세션(`~/.claude/projects`)과 Codex 세션(`~/.codex/sessions`)을 압축 — 세션 제목·요청·연결된 PR·커밋·스킬·마지막 응답 (LLM 없음)
-2. **codex**(모델 목록 1순위, effort `high`)가 세션마다 한 줄 요약을 쓰고, 같은 일(티켓·PR·브랜치·주제)을 다룬 세션끼리 시간순으로 묶어 한 일과 멈춘 지점을 1~2문장으로 씀. 완료·진행 같은 판정은 하지 않고, 기록에 있는 사실(PR·생성·머지·커밋 수)만 붙인다 — 세션 기록만으로는 세션 밖에서 머지된 PR 을 알 수 없다
+2. 고른 엔진(기본 **Codex** 모델 목록 1순위 · effort `high` — Claude · Agy 도 고를 수 있음)이 세션마다 한 줄 요약을 쓰고, 같은 일(티켓·PR·브랜치·주제)을 다룬 세션끼리 시간순으로 묶어 한 일과 멈춘 지점을 1~2문장으로 씀. 완료·진행 같은 판정은 하지 않고, 기록에 있는 사실(PR·생성·머지·커밋 수)만 붙인다 — 세션 기록만으로는 세션 밖에서 머지된 PR 을 알 수 없다
    ```
    PH-1234 짧은 제목 — repo#123
      원인을 찾아 고치고 리뷰 반영 후 머지
@@ -77,7 +77,7 @@ git clone https://github.com/Jinwoong-Hwang/lookout ~/lookout && cd ~/lookout &&
 - **언제:** 슬롯(기본 09:40 · 14:05 · 18:10) 5분 전에 오늘 것을 그때까지로 다시 만들고, 다음 날 첫 슬롯에 지난 날(월요일이면 금·토·일)을 **하루 전체로 확정**합니다. 세션 목록이 지난번과 같으면 엔진을 다시 부르지 않습니다.
 - **입력은 그날의 세션 기록뿐**입니다 — 전에 올린 글이나 전날 요약을 넘기지 않습니다.
 - 빼는 세션: Lookout 자신의 리뷰 세션, 다른 도구가 띄운 headless 하위 세션(red-team 리뷰어 등 — `entrypoint: sdk-*`, `codex exec`). 질문·조회처럼 산출물 없는 짧은 세션은 묶지 않고 **잡무**로 따로 보입니다.
-- 켜기: 🗂 세션 요약 뷰 오른쪽 위 **⚙ 자동 요약** 에서 켜고, 쓸 Codex 모델 · effort 를 고릅니다(기본 최신 모델 · `high`). 꺼져 있어도 뷰에서 날마다 **↻ 다시 만들기**(오늘 것이 아직 없으면 **✨ 지금 만들기**), `./hermes recap [YYYY-MM-DD]` 로 수동 생성은 됩니다 — 같은 모델로 만듭니다.
+- 켜기: 🗂 세션 요약 뷰 위 설정 줄의 **자동 요약** 스위치(누르면 바로 저장). **⚙ 엔진 · 모델** 에서 엔진(Codex · Claude · Agy)과 엔진마다의 모델 · effort 를 고릅니다(기본 Codex 최신 모델 · `high`). 고른 엔진을 쓸 수 없으면(설치 · 로그인 안 됨) 쓸 수 있는 엔진으로 만듭니다. 꺼져 있어도 뷰에서 날마다 **↻ 다시 만들기**(오늘 것이 아직 없으면 **✨ 지금 만들기**), `./hermes recap [YYYY-MM-DD]` 로 수동 생성은 됩니다 — 같은 엔진 · 모델로 만듭니다.
 
 ## 구조 (요약)
 ```
@@ -93,7 +93,7 @@ Lookout.app(메뉴바+창) ─────────────────�
 - tick은 프로세스 flock 하나로 직렬화되고, 리뷰는 `max_concurrent_reviews`까지 병렬
 - 엔진 토큰이 소진되면 카드를 대기열로 되돌리고 macOS 알림을 띄웁니다(같은 엔진은 15분에 한 번만)
 - 리뷰가 LGTM 으로 **🔒 승인 대기**에 들어가면 macOS 알림을 띄웁니다(PR 마다 한 번, 새 커밋이 오면 그 PR 알림을 덮어씀). 누르면 대시보드가 열립니다
-- 세션 요약은 tick 과 따로 도는 launchd 잡(`io.hermes.recap`, 1분 주기)이 슬롯 차례일 때만 codex 를 부릅니다 — tick 은 리뷰로 30분씩 붙잡혀 있을 수 있어서
+- 세션 요약은 tick 과 따로 도는 launchd 잡(`io.hermes.recap`, 1분 주기)이 슬롯 차례일 때만 엔진을 부릅니다 — tick 은 리뷰로 30분씩 붙잡혀 있을 수 있어서
 
 ## 안전성
 - **리뷰·검증은 read-only** — detached worktree에서 `Read/Grep/Glob`만 허용하고 `Write/Edit/Bash`·push는 차단.
@@ -123,13 +123,13 @@ Lookout.app(메뉴바+창) ─────────────────�
 | `issue_repos` / `issue_assignee` | 이슈를 가져올 repo · `@me` 등 담당자 필터 |
 | `issue_title_prefixes` / `issue_display_prefix` | 제목 태그 필터 · 표시 별칭(`PH-1767`) |
 
-**세션 요약** (켜기 · 모델 · effort 는 대시보드 ⚙ 자동 요약. 예전 `recap_enabled` · `recap_model` · `recap_effort` 는 처음 한 번만 옮겨지고 이후 읽지 않음)
+**세션 요약** (켜기는 대시보드 자동 요약 스위치, 엔진 · 모델 · effort 는 ⚙ 엔진 · 모델. 예전 `recap_enabled` · `recap_model` · `recap_effort` 는 처음 한 번만 옮겨지고 이후 읽지 않음)
 
 | 키 | 설명 |
 |---|---|
 | `recap_slots` / `recap_lead_minutes` | 오늘 요약을 갱신할 시각(`HH:MM`) · 몇 분 전에 만들지. 첫 슬롯에 지난 날을 확정 |
 | `recap_weekdays_only` | 주말엔 만들지 않음(주말 세션은 월요일 아침에 확정) |
-| `recap_timeout` | codex 1회 상한(초) |
+| `recap_timeout` | 엔진 1회 상한(초) |
 
 **공통**
 

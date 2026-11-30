@@ -57,7 +57,7 @@ class SlotTest(unittest.TestCase):
 
 
 class RecapSettingsTest(unittest.TestCase):
-    """켜기 · 모델 · effort 는 대시보드 ⚙ 자동 요약(DB meta)이 정한다. config 는 한 번만 옮긴다."""
+    """켜기 · 엔진 · 모델 · effort 는 대시보드(DB meta)가 정한다. config 는 한 번만 옮긴다."""
     LISTED = [{"slug": "gpt-a", "efforts": ["low", "medium", "high"]},
               {"slug": "gpt-b", "efforts": ["low", "xhigh"]}]
 
@@ -66,23 +66,29 @@ class RecapSettingsTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir)
         self.cfg = mock.patch.dict(config.CFG, {"db_path": os.path.join(self.dir, "t.sqlite"),
                                                 "recap_enabled": False, "recap_model": "",
-                                                "recap_effort": ""})
+                                                "recap_effort": "", "claude_model": "claude-x"})
         self.cfg.start()
         self.addCleanup(self.cfg.stop)
-        p = mock.patch.object(recap.engines, "codex_models", return_value=self.LISTED)
-        p.start()
-        self.addCleanup(p.stop)
-        p = mock.patch.object(recap.engines, "codex_config_default",
-                              return_value={"model": "gpt-toml", "effort": "medium"})
-        p.start()
-        self.addCleanup(p.stop)
+        self.ready = {"codex", "claude", "agy"}
+        for name, kw in (("codex_models", {"return_value": self.LISTED}),
+                         ("codex_config_default", {"return_value": {"model": "gpt-toml", "effort": "medium"}}),
+                         ("is_ready", {"side_effect": lambda e: e in self.ready})):
+            p = mock.patch.object(recap.engines, name, **kw)
+            p.start()
+            self.addCleanup(p.stop)
 
-    def test_empty_config_means_latest_and_high(self):
-        # update.sh 는 새 문자열 키를 "" 로 넣었다 — 빈 값이 config 시절 기본값(최신 · high)으로 옮겨져야 한다
+    def _save(self, c, **kw):
+        return recap.save_settings(c, {**recap.settings(c), **kw})
+
+    def test_empty_config_means_codex_latest_and_high(self):
+        # update.sh 는 새 문자열 키를 "" 로 넣었다 — 빈 값이 config 시절 기본값(Codex 최신 · high)으로 옮겨져야 한다
         db.init()
-        self.assertEqual(recap.settings(), {"enabled": False, "model": "latest", "effort": "high"})
-        self.assertEqual(recap.engine_opts(), ("gpt-a", "high"))
-        self.assertEqual(recap.engine_label(), "gpt-a · high")
+        s = recap.settings()
+        self.assertEqual((s["enabled"], s["engine"], s["codex"]), (False, "codex", {"model": "latest", "effort": "high"}))
+        self.assertEqual(s["claude"], {"model": "claude-x", "effort": "high"})   # 빈 Claude 모델 = config 모델
+        self.assertEqual(s["agy"], {"model": "", "effort": "high"})              # 빈 Agy 모델 = agy 기본
+        self.assertEqual(recap.engine_opts(), ("codex", "gpt-a", "high"))
+        self.assertEqual(recap.engine_label(), "Codex · gpt-a · high")
 
     def test_config_is_moved_once_and_then_ignored(self):
         config.CFG.update({"recap_enabled": True, "recap_model": "gpt-b", "recap_effort": "xhigh"})
@@ -90,7 +96,16 @@ class RecapSettingsTest(unittest.TestCase):
         self.assertTrue(recap.enabled())
         config.CFG.update({"recap_enabled": False, "recap_model": "gpt-a"})
         db.init()                                     # 재기동해도 다시 옮기지 않는다
-        self.assertEqual(recap.settings(), {"enabled": True, "model": "gpt-b", "effort": "xhigh"})
+        s = recap.settings()
+        self.assertEqual((s["enabled"], s["engine"], s["codex"]), (True, "codex", {"model": "gpt-b", "effort": "xhigh"}))
+
+    def test_v131_flat_value_reads_as_codex(self):
+        # v1.3.1 은 {enabled, model, effort} 로 저장했다 — 올려도 그대로 Codex 칸으로 읽힌다
+        db.init()
+        with db.connect() as c:
+            db.set_meta(c, db.RECAP_SETTINGS, json.dumps({"enabled": True, "model": "gpt-b", "effort": "xhigh"}))
+            s = recap.settings(c)
+        self.assertEqual((s["enabled"], s["engine"], s["codex"]), (True, "codex", {"model": "gpt-b", "effort": "xhigh"}))
 
     def test_before_init_reads_config_without_error(self):
         # launchd 잡이 db.init 보다 먼저 돌 수 있다 — meta 테이블이 없어도 죽지 않는다
@@ -100,21 +115,38 @@ class RecapSettingsTest(unittest.TestCase):
     def test_bad_values_are_refused_and_nothing_changes(self):
         db.init()
         with db.connect() as c:
-            for bad in ({"enabled": "yes", "model": "latest", "effort": "high"},
-                        {"enabled": True, "model": "-c x", "effort": "high"},
-                        {"enabled": True, "model": "latest", "effort": "turbo"}):
-                self.assertIsNone(recap.save_settings(c, bad))
-            self.assertEqual(recap.settings(c)["enabled"], False)
-            self.assertEqual(recap.save_settings(c, {"enabled": True, "model": "gpt-b", "effort": "xhigh"}),
-                             {"enabled": True, "model": "gpt-b", "effort": "xhigh"})
+            for bad in ({"enabled": "yes"}, {"engine": "gemini"},
+                        {"codex": {"model": "-c x", "effort": "high"}},
+                        {"codex": {"model": "latest", "effort": "turbo"}},
+                        {"claude": {"model": "latest", "effort": "high"}},   # '최신' 은 codex 만
+                        {"agy": {"model": "", "effort": "ultra"}}):
+                self.assertIsNone(self._save(c, **bad), bad)
+            self.assertEqual(recap.settings(c)["engine"], "codex")
+            got = self._save(c, enabled=True, engine="claude", claude={"model": "claude-sonnet-5-5", "effort": "medium"})
+            self.assertEqual((got["engine"], got["claude"]), ("claude", {"model": "claude-sonnet-5-5", "effort": "medium"}))
 
-    def test_codex_default_and_unsupported_effort(self):
+    def test_each_engine_runs_with_its_own_model(self):
         db.init()
         with db.connect() as c:
-            recap.save_settings(c, {"enabled": True, "model": "", "effort": ""})
-            self.assertEqual(recap.engine_opts(c), ("gpt-toml", "medium"))     # config.toml 기본
-            recap.save_settings(c, {"enabled": True, "model": "gpt-b", "effort": "high"})
-            self.assertEqual(recap.engine_opts(c), ("gpt-b", ""))              # 지원 안 하면 codex 에 맡긴다
+            self._save(c, engine="codex", codex={"model": "", "effort": ""})
+            self.assertEqual(recap.engine_opts(c), ("codex", "gpt-toml", "medium"))    # config.toml 기본
+            self._save(c, codex={"model": "gpt-b", "effort": "high"})
+            self.assertEqual(recap.engine_opts(c), ("codex", "gpt-b", ""))             # 지원 안 하면 codex 에 맡긴다
+            self._save(c, engine="claude", claude={"model": "claude-sonnet-5-5", "effort": "low"})
+            self.assertEqual(recap.engine_opts(c), ("claude", "claude-sonnet-5-5", "low"))
+            self._save(c, engine="agy", agy={"model": "", "effort": ""})
+            self.assertEqual(recap.engine_opts(c), ("agy", "", ""))                     # agy 기본
+            self.assertEqual(recap.engine_label(c), "Agy · 기본 모델")
+
+    def test_unavailable_engine_falls_back_to_a_ready_one(self):
+        # codex 가 없는 맥에서도 요약이 돈다 — 고른 값은 그대로 두고 도는 엔진만 바뀐다
+        db.init()
+        self.ready = {"claude"}
+        with db.connect() as c:
+            self.assertEqual(recap.engine_opts(c), ("claude", "claude-x", "high"))
+            self.assertEqual(recap.settings(c)["engine"], "codex")
+        self.ready = set()
+        self.assertEqual(recap.engine_opts()[0], "codex")   # 하나도 못 쓰면 고른 엔진 이름으로 실패가 남게
 
     def test_disabled_in_dashboard_wins_over_config(self):
         db.init()
@@ -126,17 +158,19 @@ class RecapSettingsTest(unittest.TestCase):
     def test_dashboard_saves_and_logs(self):
         from src import dashboard
         db.init()
-        self.assertTrue(dashboard.do_recap({"action": "settings", "enabled": True,
-                                            "model": "gpt-a", "effort": "low"}))
+        base = recap.settings()
+        self.assertTrue(dashboard.do_recap({**base, "action": "settings", "enabled": True, "engine": "claude",
+                                            "claude": {"model": "claude-sonnet-5-5", "effort": "low"}}))
         got = dashboard.build_recap()
         self.assertTrue(got["enabled"])
-        self.assertEqual(got["settings"], {"enabled": True, "model": "gpt-a", "effort": "low"})
-        self.assertEqual(got["engine"], "gpt-a · low")
-        self.assertFalse(dashboard.do_recap({"action": "settings", "enabled": True, "model": "-x"}))
+        self.assertEqual((got["settings"]["engine"], got["engine_used"]), ("claude", "claude"))
+        self.assertEqual(got["engine"], "Claude · claude-sonnet-5-5 · low")
+        self.assertFalse(dashboard.do_recap({**base, "action": "settings", "engine": "codex",
+                                             "codex": {"model": "-x", "effort": ""}}))
         with db.connect() as c:
             ev = c.execute("SELECT detail FROM events WHERE type='operator_recap_settings'").fetchall()
         self.assertEqual(len(ev), 1)
-        self.assertEqual(json.loads(ev[0]["detail"])["to"]["effort"], "low")
+        self.assertEqual(json.loads(ev[0]["detail"])["to"]["claude"]["effort"], "low")
 
 
 class CodexArgsTest(unittest.TestCase):
@@ -188,6 +222,9 @@ class GenerateTest(unittest.TestCase):
                                          "recap_weekdays_only": True})
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(recap.engines, "is_ready", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
         db.init()
         self.prompts = []
         self.found = [_session("s1", 10, "fix/PH-1", 11), _session("s2", 13, "fix/PH-1", 14),
@@ -209,6 +246,19 @@ class GenerateTest(unittest.TestCase):
             st = recap.generate(day, tag, now, force)
         self.window = col.call_args[0]
         return st
+
+    def test_claude_engine_runs_claude(self):
+        with db.connect() as c:
+            recap.save_settings(c, {**recap.settings(c), "engine": "claude",
+                                    "claude": {"model": "claude-sonnet-5-5", "effort": "medium"}})
+        calls = []
+        with mock.patch.object(sessions, "collect", return_value=self.found), \
+                mock.patch.object(recap.claude_runner, "run",
+                                  lambda prompt, **kw: calls.append(kw) or self.reply), \
+                mock.patch.object(codex_runner, "run", side_effect=AssertionError("codex 를 부르면 안 된다")):
+            self.assertEqual(recap.generate(self.DAY, "14:05", datetime.datetime(2026, 11, 4, 14, 0)), "ready")
+        self.assertEqual((calls[0]["model"], calls[0]["effort"]), ("claude-sonnet-5-5", "medium"))
+        self.assertEqual(self._row()["model"], "Claude · claude-sonnet-5-5 · medium")
 
     def _row(self, day=DAY):
         with db.connect() as c:

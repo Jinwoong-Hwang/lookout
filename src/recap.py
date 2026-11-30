@@ -1,4 +1,5 @@
-"""세션 요약 — 하루 동안 내 에이전트 세션(Claude Code · Codex)이 무슨 일을 했는지 codex 로 요약한다.
+"""세션 요약 — 하루 동안 내 에이전트 세션(Claude Code · Codex)이 무슨 일을 했는지 요약한다.
+엔진(Codex · Claude · Agy)과 모델은 대시보드 ⚙ 엔진 · 모델에서 고른다.
 
 같은 일(티켓 · PR · 주제)을 다룬 세션끼리 시간순으로 묶고, 묶음마다 한 일과 멈춘 지점을,
 세션마다 한 줄 요약을 남긴다. 완료 · 진행 같은 판정은 하지 않는다 — 세션 기록만 보고는 맞히지 못한다
@@ -28,7 +29,7 @@ import sqlite3
 import sys
 import tempfile
 
-from . import claude_runner, codex_runner, config, db, engines, notify, prompt_tpl, sessions
+from . import claude_runner, config, db, engines, notify, prompt_tpl, sessions
 
 CFG = config.CFG
 LOCK_PATH = config.path("logs/recap.lock")
@@ -44,21 +45,32 @@ DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 # ── 설정 ────────────────────────────────────────────────────────────────────
-# 켜기 · 모델 · effort 는 대시보드 🗂 세션 요약의 ⚙ 설정이 유일한 출처다(DB meta recap_settings).
-# config 의 recap_enabled · recap_model · recap_effort 는 db.init 이 한 번만 옮긴다.
-# 엔진은 codex 고정 — 모델 고르기와 '최신'(목록 1순위) 풀이는 자동 리뷰의 codex 칸과 같다.
+# 켜기 · 엔진 · 모델 · effort 는 대시보드 🗂 세션 요약의 설정 줄이 유일한 출처다(DB meta recap_settings).
+# config 의 recap_enabled · recap_model · recap_effort 는 db.init 이 한 번만 옮긴다(codex 칸으로).
+# 엔진마다 모델 · effort 를 따로 두고, 고르는 방식 · 풀이는 자동 리뷰 창과 같다(engines.normalize_defaults
+# · resolve) — codex 'latest' = 목록 1순위 · 빈 값 = config.toml, claude 빈 값 = config 모델, agy 빈 값 = agy 기본.
+DEFAULT_ENGINE = "codex"
+DEFAULT_EFFORT = "high"     # config 시절 요약 기본 effort — 엔진 칸이 처음 생길 때 이 값으로 시작한다
+
+
 def normalize_settings(data, strict: bool = False):
-    """{enabled, model, effort} 로 다듬는다. 모델 · effort 검증은 engines.normalize_defaults 의
-    codex 칸을 그대로 쓴다('latest' · 빈 값 = config.toml 기본 · 목록에 없는 이름도 형식만 맞으면).
+    """{enabled, engine, codex · claude · agy: {model, effort}} 로 다듬는다.
+    v1.3.1 의 납작한 {enabled, model, effort} 는 codex 칸으로 읽는다.
     strict 면 틀린 값이 하나라도 있을 때 None(대시보드 저장), 아니면 틀린 칸만 기본값으로(읽기)."""
     data = data if isinstance(data, dict) else {}
-    on = data.get("enabled")
-    codex = engines.normalize_defaults(
-        {"engine": "codex", "codex": {"model": data.get("model"), "effort": data.get("effort")}},
-        strict=strict)
-    if codex is None or (strict and not isinstance(on, bool)):
+    if not isinstance(data.get("codex"), dict) and ("model" in data or "effort" in data):
+        data = {**data, "codex": {"model": data.get("model"), "effort": data.get("effort")}}
+    on, engine = data.get("enabled"), data.get("engine", DEFAULT_ENGINE)
+    bad = not isinstance(on, bool) or engine not in engines.ENGINES
+    parts = {}
+    for eng in engines.ENGINES:
+        part = data.get(eng) if isinstance(data.get(eng), dict) else {}
+        parts[eng] = {"model": part.get("model"), "effort": part.get("effort", DEFAULT_EFFORT)}
+    norm = engines.normalize_defaults({"engine": DEFAULT_ENGINE, **parts}, strict=strict)
+    if norm is None or (strict and bad):
         return None
-    return {"enabled": on is True, **codex["codex"]}
+    return {"enabled": on is True, "engine": engine if engine in engines.ENGINES else DEFAULT_ENGINE,
+            **{eng: norm[eng] for eng in engines.ENGINES}}
 
 
 def settings(c=None) -> dict:
@@ -111,17 +123,27 @@ def weekdays_only() -> bool:
     return bool(CFG.get("recap_weekdays_only", True))
 
 
+def pick_engine(chosen: str) -> str:
+    """고른 엔진을 지금 못 쓰면(설치 · 로그인 안 됨) 쓸 수 있는 엔진으로 — codex 가 없는 맥에서도
+    요약이 돈다. 하나도 못 쓰면 고른 그대로 둬서 실패 사유가 그 엔진 이름으로 남게 한다."""
+    if engines.is_ready(chosen):
+        return chosen
+    return next((e for e in engines.ENGINES if engines.is_ready(e)), chosen)
+
+
 def engine_opts(c=None) -> tuple:
-    """실제로 codex 에 넘길 (model, effort). 'latest' 는 목록 1순위, 빈 값은 ~/.codex/config.toml,
-    그 모델이 지원하지 않는 effort 는 빼서 codex 가 고르게 한다(engines.resolve)."""
+    """실제로 돌릴 (engine, model, effort). 모델 · effort 풀이는 engines.resolve — codex 'latest' 는
+    목록 1순위, 그 모델이 지원하지 않는 effort 는 빼서 codex 가 고르게 한다."""
     s = settings(c)
-    opts = engines.resolve({"codex": {"model": s["model"], "effort": s["effort"]}}, "codex")
-    return opts["model"], opts["effort"]
+    engine = pick_engine(s["engine"])
+    opts = engines.resolve(s, engine)
+    return engine, opts["model"], opts["effort"]
 
 
 def engine_label(c=None, opts: tuple = None) -> str:
-    model, effort = opts or engine_opts(c)
-    return " · ".join(x for x in (model or "codex 기본", effort) if x)
+    engine, model, effort = opts or engine_opts(c)
+    name = {"codex": "Codex", "claude": "Claude", "agy": "Agy"}.get(engine, engine)
+    return " · ".join(x for x in (name, model or "기본 모델", effort) if x)
 
 
 # ── 날짜 · 슬롯 ─────────────────────────────────────────────────────────────
@@ -330,12 +352,13 @@ def generate(day: str, tag: str, now: datetime.datetime = None, force: bool = Fa
                 _finish_row(c, day, "ready", until, fp, prev["groups"], prev["sessions"], prev["model"] or "")
             return "unchanged"
         labeled, body = sessions.digest_all(found, int(CFG.get("recap_input_chars", 60000)))
-        model, effort = opts = engine_opts()
+        engine, model, effort = opts = engine_opts()
         with tempfile.TemporaryDirectory(prefix="lookout-recap-") as scratch:
             # 빈 디렉토리에서 돌린다 — 프롬프트에 다 들어 있으니 엔진이 레포를 뒤질 이유가 없다.
-            raw = codex_runner.run(build_prompt(day, since, until, body), cwd=scratch,
-                                   model=model or None, effort=effort,
-                                   timeout=int(CFG.get("recap_timeout", 900)))
+            # 엔진이 남기는 세션(claude -p · codex exec)은 sessions.collect 가 빼므로 다음 요약에 섞이지 않는다.
+            raw = engines.run(build_prompt(day, since, until, body), engine=engine, cwd=scratch,
+                              model=model, effort=effort,
+                              timeout=int(CFG.get("recap_timeout", 900)))
         obj = claude_runner.parse_obj(raw)
         groups = clean_groups(obj.get("groups"), [lab for lab, _ in labeled])
         rows = _session_rows(labeled, obj.get("sessions"))

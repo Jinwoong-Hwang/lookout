@@ -88,11 +88,24 @@ if echo "$CHANGED" | grep -qE 'install\.sh|\.plist'; then
 fi
 
 # 상주 데몬 재시작 → Python 코드 변경 반영 (tick은 매 실행 새 프로세스라 자동 반영)
+PORT=$(python3 -c 'import json;print(json.load(open("config.json")).get("dashboard_port",8788))' 2>/dev/null || echo 8788)
+dash_pid() { lsof -ti "tcp:$PORT" -sTCP:LISTEN 2>/dev/null | head -1 || true; }   # 안 듣고 있으면 빈 값(set -e 로 죽지 않게)
+OLD_DASH=$(dash_pid)
 echo "▸ 데몬 재시작…"
 for svc in io.hermes.dashboard io.hermes.receiver; do
   launchctl kickstart -k "gui/$UIDN/$svc" 2>/dev/null \
     && echo "    restarted $svc" || echo "    (skip $svc — 미등록)"
 done
+# 새 대시보드가 포트를 잡을 때까지 기다린다(최대 10초). kickstart 는 띄우라고만 하고 바로 돌아오는데,
+# 앱(⌘U)은 이 스크립트가 끝나자마자 창을 새로 고쳐서 새 서버가 뜨기 전이면 빈 화면이 됐다.
+# 대시보드는 db.init 을 마친 뒤에 포트를 잡으므로, 새 pid 가 듣고 있으면 요청을 받을 수 있다.
+if [ -n "$OLD_DASH" ]; then
+  for _ in $(seq 1 20); do
+    NEW_DASH=$(dash_pid)
+    [ -n "$NEW_DASH" ] && [ "$NEW_DASH" != "$OLD_DASH" ] && break
+    sleep 0.5
+  done
+fi
 
 # 맥 앱 소스가 바뀌었으면 재빌드
 if echo "$CHANGED" | grep -qE '^macapp/'; then

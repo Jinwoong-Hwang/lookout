@@ -10,6 +10,7 @@ import re
 import subprocess
 import csv
 import datetime
+import hashlib
 import io
 import ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -518,23 +519,25 @@ def build_recap():
     with db.connect() as c:
         rows = recap.recent(c, days=7)
         settings = recap.settings(c)
-        label = recap.engine_label(c)
+        used = recap.engine_opts(c)
     days = []
     for r in rows:
         v = recap.view(r)
         v["text"] = recap.recap_text(v)
         days.append(v)
+    # engine: 실제로 돌 엔진 · 모델 라벨(고른 엔진을 못 쓰면 대신 도는 엔진), engine_used: 그 엔진
     return {"enabled": settings["enabled"], "settings": settings, "slots": recap.slots(),
             "lead": recap.lead_minutes(), "weekdays_only": recap.weekdays_only(),
-            "engine": label, "today": datetime.date.today().isoformat(), "days": days}
+            "engine": recap.engine_label(opts=used), "engine_used": used[0],
+            "today": datetime.date.today().isoformat(), "days": days}
 
 
 def do_recap(data):
     if data.get("action") == "settings":
-        # ⚙ 저장 — 켜기는 다음 분의 launchd 잡부터, 모델은 다음에 만드는 요약부터 적용된다
+        # 저장 — 켜기는 다음 분의 launchd 잡부터, 엔진 · 모델은 다음에 만드는 요약부터 적용된다
         with db.connect() as c:
             before = recap.settings(c)
-            saved = recap.save_settings(c, {k: data.get(k) for k in ("enabled", "model", "effort")})
+            saved = recap.save_settings(c, {k: data.get(k) for k in ("enabled", "engine", *engines.ENGINES)})
             if saved is None:
                 return False
             db.log_event(c, "operator_recap_settings", None, {"from": before, "to": saved})
@@ -866,6 +869,7 @@ a.ehead:hover .etitle{color:var(--accent)}
 <div class="ov" id="ov"><div class="modal" id="modal"></div></div>
 <script>
 const LANES=__LANES__;
+const UI_VERSION='__UI_VERSION__';
 // Slack 미연동 — 멘션 섹션 숨김. Slack 연결 시 true 로 바꾸면 부활.
 const SHOW_MENTIONS=false;
 // ── 테마 (시스템/라이트/다크) — 클릭 순환, localStorage 저장 ──
@@ -951,6 +955,9 @@ function renderSideCounts(){
 function forceRender(){render_();}
 async function load(){
   const [rb,re,rf,ri,ra,rs,rr]=await Promise.all([fetch('/api/board'),fetch('/api/engines'),fetch('/api/feedback'),fetch('/api/issues'),fetch('/api/authors'),fetch('/api/recap'),fetch('/api/review-defaults')]);
+  // 서버가 새 화면 코드로 바뀌었으면(업데이트) 다시 불러온다 — 설정 창을 열어 둔 동안은 기다린다
+  const uiv=rb.headers.get('X-Lookout-UI');
+  if(uiv&&uiv!==UI_VERSION&&!document.getElementById('ov').classList.contains('show')){location.reload();return;}
   DATA=await rb.json();
   try{FEEDBACK=await rf.json();}catch(e){FEEDBACK=[];}
   try{ISSUES=await ri.json();}catch(e){ISSUES=[];}
@@ -1187,53 +1194,71 @@ function renderRecap(){
     +` title="${on?'누르면 자동 요약을 끕니다 — 만든 요약은 그대로 남습니다':'누르면 자동 요약을 켭니다'}">`
     +`<span class="track"><span class="knob"></span></span>자동 요약 ${on?'켜짐':'꺼짐'}</button>`
     +`<span class="rcdesc" title="${on?`슬롯 ${R.lead||0}분 전에 오늘 것을 갱신하고, 다음 날 첫 슬롯에 지난 날을 하루 전체로 확정합니다`:'꺼져 있어도 ✨ 지금 만들기 · ↻ 다시 만들기는 동작합니다'}">${desc}</span>`
-    +`<span class="grow"></span><span class="rcmodel">${esc(R.engine||'')}</span>`
-    +`<button class="rcmodelbtn" onclick="openRecapSettings()" title="요약에 쓸 Codex 모델 · effort">⚙ 모델</button></div>`
+    +`<span class="grow"></span><span class="rcmodel"${rcFallback(R)?` title="고른 엔진(${escA(ENG_NAME[R.settings.engine]||'')})을 지금 쓸 수 없어 이 엔진으로 만듭니다"`:''}>`
+    +`${rcFallback(R)?'⚠ ':''}${esc(R.engine||'')}</span>`
+    +`<button class="rcmodelbtn" onclick="openRecapSettings()" title="요약에 쓸 엔진 · 모델 · effort">⚙ 엔진 · 모델</button></div>`
     +`<div class="rcnav">${days.map(x=>rcChip(x,R.today)).join('')}</div>`;
   if(d)h+=rcDayBody(d,R.today);
   board.innerHTML=h+`</div>`;board.scrollTop=top;
 }
+function rcFallback(R){return !!(R.settings&&R.engine_used&&R.settings.engine!==R.engine_used);}
 function rcWhen(R){return (R.slots||[]).join(' · ')+(R.weekdays_only?' (평일)':'');}
-// 자동 요약 스위치 — 누르는 즉시 저장. 모델 · effort 는 그대로 둔다
+// 자동 요약 스위치 — 누르는 즉시 저장. 엔진 · 모델 · effort 는 그대로 둔다
 async function recapToggle(){
   const s=(RECAP&&RECAP.settings)||null;if(!s){showToast('설정을 불러오는 중입니다 — 잠시 뒤 다시 눌러 주세요',false);return;}
   const want=!s.enabled,b=document.getElementById('rcsw');if(b)b.disabled=true;
   let j={};
-  try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action:'settings',enabled:want,model:s.model,effort:s.effort})});j=await r.json();}catch(err){}
+  try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({...s,action:'settings',enabled:want})});j=await r.json();}catch(err){}
   if(!j.ok){if(b)b.disabled=false;showToast('바꾸지 못했습니다',false);return;}
   try{RECAP=await (await fetch('/api/recap')).json();}catch(err){}
   if(VIEW==='recap')renderRecap();
   showToast(want?`자동 요약을 켰어요 — ${esc(rcWhen(RECAP))} 에 만들고 알림을 띄웁니다`
     :'자동 요약을 껐어요 — 지금까지 만든 요약은 그대로 남아 있어요',false);}
-// ⚙ 모델 — 요약에 쓸 codex 모델 · effort. 목록 · 고르는 방식은 자동 리뷰 창의 codex 칸과 같다
-let RCS_DRAFT=null;
-function rcsSaved(){const s=(RECAP&&RECAP.settings)||{};return {enabled:!!s.enabled,model:s.model||'',effort:s.effort||''};}
+// ⚙ 엔진 · 모델 — 요약에 쓸 엔진과 엔진마다의 모델 · effort. 카드 · 목록 · 고르는 방식은 자동 리뷰 창과 같다
+const RC_ENGINES=['codex','claude','agy'];
+let RCS_DRAFT=null,RCS_CUSTOM={};
+function rcsSaved(){const s=(RECAP&&RECAP.settings)||{};
+  return JSON.parse(JSON.stringify({enabled:!!s.enabled,engine:s.engine||'codex',
+    ...Object.fromEntries(RC_ENGINES.map(e=>[e,s[e]||{model:'',effort:''}]))}));}
 function rcsDirty(){return JSON.stringify(RCS_DRAFT)!==JSON.stringify(rcsSaved());}
 function openRecapSettings(){
   if(!RECAP||!RECAP.settings||!RD||!RD.options){showToast('설정을 불러오는 중입니다 — 잠시 뒤 다시 눌러 주세요',false);return;}
-  RCS_DRAFT=rcsSaved();renderRcs();document.getElementById('ov').classList.add('show');}
+  RCS_DRAFT=rcsSaved();RCS_CUSTOM={};renderRcs();document.getElementById('ov').classList.add('show');}
+function rcsCard(e){const d=RCS_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
+  const sel=(k,opts,v)=>`<select onchange="rcsSet('${e}.${k}',this.value)">`
+    +opts.map(([val,t])=>`<option value="${escA(val)}"${val===v?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
+  const tag=on?(ok?'<span class="rdtag">요약에 사용</span>':`<span class="rdstate">${esc(engReason(e))} — 다른 엔진으로 만듭니다</span>`)
+    :(ok?'':`<span class="rdstate">${esc(engReason(e))}</span>`);
+  return `<div class="rdeng${on?' on':''}${ok?'':' off'}">
+    <label class="rdhead"><input type="radio" name="rcseng"${on?' checked':''}${ok?'':' disabled'} onchange="rcsSet('engine','${e}')">
+      <span class="rdname">${ENG_NAME[e]}</span>${tag}</label>
+    <div class="rdfields">
+      <label>모델${sel('model',rdModelOpts(e,cur.model),RCS_CUSTOM[e]?'__custom':cur.model)}${RCS_CUSTOM[e]
+        ?`<input class="rdin" value="${escA(cur.model)}" placeholder="${e==='claude'?'예: claude-sonnet-5-5':'모델 이름'}" spellcheck="false" oninput="rcsTyped('${e}',this.value)">`:''}</label>
+      <label>effort${sel('effort',rdEffortOpts(e,cur.model),cur.effort)}</label>
+    </div></div>`;}
 function renderRcs(){
   const m=document.getElementById('modal');m.className='modal rdmodal';
-  const d=RCS_DRAFT;
-  const sel=(k,opts,v)=>`<select onchange="rcsSet('${k}',this.value)">`
-    +opts.map(([val,t])=>`<option value="${escA(val)}"${val===v?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
-  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🗂 세션 요약 모델</h3>
-    <div class="rdlead">세션 요약은 Codex 로 만듭니다. 자동으로 만들 때도, ✨ 지금 만들기 · ↻ 다시 만들기를 누를 때도 이 모델을 씁니다.
+  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🗂 세션 요약 엔진 · 모델</h3>
+    <div class="rdlead">요약에 쓸 엔진을 하나 고르고, 엔진마다 쓸 모델과 effort 를 정합니다. 자동으로 만들 때도,
+      ✨ 지금 만들기 · ↻ 다시 만들기를 누를 때도 이걸 씁니다. 고른 엔진을 쓸 수 없으면(설치 · 로그인 안 됨) 쓸 수 있는 엔진으로 만듭니다.
       자동 요약을 켜고 끄는 건 바깥의 <b>자동 요약</b> 스위치에서 합니다.</div>
-    <div class="rdeng">
-      <div class="rdfields" style="margin-left:0;margin-top:0">
-        <label>모델 (Codex)${sel('model',rdModelOpts('codex',d.model),d.model)}</label>
-        <label>effort${sel('effort',rdEffortOpts('codex',d.model),d.effort)}</label>
-      </div></div>
+    ${RC_ENGINES.map(rcsCard).join('')}
     <div class="rdfoot"><span class="rdhint">저장하면 다음에 만드는 요약부터 적용됩니다.</span>
       <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rcsSave"${rcsDirty()?'':' disabled'} onclick="saveRcs(event)">저장</button></span></div>`;}
-function rcsSet(k,v){RCS_DRAFT[k]=v;
-  if(k==='model'&&RCS_DRAFT.effort&&!rdCodexEfforts(v).includes(RCS_DRAFT.effort))
-    RCS_DRAFT.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
+function rcsSet(path,v){const d=RCS_DRAFT;
+  if(path==='engine'){d.engine=v;renderRcs();return;}
+  const [e,k]=path.split('.');
+  if(k==='model'&&v==='__custom')RCS_CUSTOM[e]=true;   // 지금 값을 채운 입력 칸을 편다
+  else{if(k==='model')RCS_CUSTOM[e]=false;d[e][k]=v;}
+  if(e==='codex'&&k==='model'&&d.codex.effort&&!rdCodexEfforts(d.codex.model).includes(d.codex.effort))
+    d.codex.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
   renderRcs();}
+// 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 저장 버튼만 고친다
+function rcsTyped(e,v){RCS_DRAFT[e].model=v.trim();const b=document.getElementById('rcsSave');if(b)b.disabled=!rcsDirty();}
 async function saveRcs(e){e.stopPropagation();
   let j={};
-  try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action:'settings',...RCS_DRAFT})});j=await r.json();}catch(err){}
+  try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({...RCS_DRAFT,action:'settings'})});j=await r.json();}catch(err){}
   if(!j.ok){showToast('저장하지 못했습니다 — 모델 이름을 확인하세요',false);return;}
   try{RECAP=await (await fetch('/api/recap')).json();}catch(err){}
   closeM();if(VIEW==='recap')renderRecap();
@@ -1662,6 +1687,9 @@ function openFromHash(){const m=location.hash.match(/^#recap(?:\/(\d{4}-\d{2}-\d
 openFromHash();addEventListener('hashchange',openFromHash);
 load();setInterval(load,5000);
 </script></body></html>"""
+# 화면 코드(HTML/JS) 버전 — 모든 응답 헤더에 싣는다. 열려 있던 창은 5초 폴링 때 자기 버전과 비교해
+# 다르면 스스로 새로 고친다. update.sh 가 데몬을 다시 띄워도 창은 옛 화면을 그대로 쓰고 있었다.
+UI_VERSION = hashlib.sha1(HTML.encode()).hexdigest()[:12]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1671,6 +1699,9 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="application/json"):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        self.send_header("X-Lookout-UI", UI_VERSION)
+        if ctype.startswith("text/html"):
+            self.send_header("Cache-Control", "no-store")   # 새로 고칠 때 옛 화면이 캐시에서 나오지 않게
         self.end_headers()
         self.wfile.write(body.encode() if isinstance(body, str) else body)
 
@@ -1679,7 +1710,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         params = parse_qs(parsed.query)
         if path == "/" or path.startswith("/index"):
-            html = HTML.replace("__LANES__", json.dumps(LANES, ensure_ascii=False))
+            html = (HTML.replace("__LANES__", json.dumps(LANES, ensure_ascii=False))
+                    .replace("__UI_VERSION__", UI_VERSION))
             self._send(200, html, "text/html; charset=utf-8")
         elif path == "/api/board":
             self._send(200, json.dumps(build_board(), ensure_ascii=False))
