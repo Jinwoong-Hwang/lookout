@@ -42,7 +42,6 @@ READONLY_COMMAND_ALLOW = (
     "command(tr)",
     "command(nl)",
     "command(stat)",
-    "command(file)",
     "command(pwd)",
     "command(basename)",
     "command(dirname)",
@@ -54,9 +53,10 @@ READONLY_DENY = (
     "read_url(*)",
     "execute_url(*)",
     "download_url(*)",
-    # 위험 옵션이 있는 탐색·git 명령 (명시적 deny → TOOL_ERROR 후 grep/git ls-files로 폴백)
+    # 위험 옵션이 있는 탐색·유틸·git 명령 (명시적 deny → TOOL_ERROR 후 grep/git ls-files로 폴백)
     "command(rg)",
     "command(find)",
+    "command(file)",
     "command(sort)",
     "command(uniq)",
     "command(tree)",
@@ -126,13 +126,14 @@ READONLY_DENY = (
 
 
 def _readonly_settings(target_dir: str | None) -> str:
-    """Build session-only `--settings` JSON with `read_file` scoped to target_dir."""
+    """Build session-only `--settings` JSON with `read_file` scoped to target_dir.
+
+    Note: `--sandbox` populates its OS Seatbelt read allowlist from `read_file(...)`
+    rules and rejects globs (`/**`), so pass canonical directory paths without globs.
+    """
     if target_dir:
         real = os.path.realpath(target_dir)
-        read_rules = [f"read_file({real}/**)"]
-        norm = os.path.abspath(target_dir)
-        if norm != real:
-            read_rules.append(f"read_file({norm}/**)")
+        read_rules = [f"read_file({real})"]
     else:
         read_rules = ["read_file(*)"]
     return json.dumps(

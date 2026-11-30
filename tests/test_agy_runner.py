@@ -75,14 +75,15 @@ class AgyRunnerTest(unittest.TestCase):
         settings = json.loads(args[args.index("--settings") + 1])
         perms = settings["permissions"]
         real_wt = os.path.realpath("/tmp/wt")
-        self.assertIn(f"read_file({real_wt}/**)", perms["allow"])
+        self.assertIn(f"read_file({real_wt})", perms["allow"])
+        self.assertNotIn(f"read_file({real_wt}/**)", perms["allow"])
         self.assertNotIn("read_file(*)", perms["allow"])
         for allowed in ("command(grep)", "command(ls)", "command(git ls-files)",
                         "command(head)", "command(tail)", "command(wc)", "command(cat)",
                         "command(cut)", "command(tr)", "command(nl)", "command(stat)"):
             self.assertIn(allowed, perms["allow"])
         # 위험 옵션(임의 실행·파일 쓰기) 및 인터프리터·쉘·ask 유발 명령은 allow에 없고 deny에 있어야 한다
-        for unsafe in ("command(rg)", "command(find)", "command(git grep)",
+        for unsafe in ("command(rg)", "command(find)", "command(file)", "command(git grep)",
                        "command(git diff)", "command(git log)", "command(git show)",
                        "command(python3)", "command(sh)", "command(bash)", "command(node)",
                        "command(cd)", "command(jq)", "command(xargs)", "command(echo)"):
