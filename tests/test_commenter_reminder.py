@@ -11,6 +11,23 @@ import unittest
 
 from src import commenter, db, ghclient, reviewer
 
+_GUARD = None
+
+
+def setUpModule():
+    # commenter re-checks the live PR head via gh right before posting; keep it
+    # current in tests so these cases exercise the posting path, not the guard.
+    global _GUARD
+    from unittest import mock
+    from src import monitor
+    _GUARD = mock.patch.object(monitor, "guard_current_head", return_value=True)
+    _GUARD.start()
+
+
+def tearDownModule():
+    _GUARD.stop()
+
+
 MARKER = "<!-- hermes:fp=owner/repo#1:src/app.ts:10:rule -->"
 FP = "owner/repo#1:src/app.ts:10:rule"
 INTRO = "지난 리뷰의 아래 지적이 아직 반영되지 않은 것 같아 다시 확인 부탁드립니다."
