@@ -6,6 +6,7 @@ The worktree is detached and NEVER pushed; target code is read-only.
 """
 import os
 import base64
+import shutil
 import subprocess
 import threading
 
@@ -88,10 +89,22 @@ def make_worktree(repo: str, pr: int, head_sha: str) -> str:
             _git(repo_dir, "worktree", "remove", "--force", wt, check=False)
         _git(repo_dir, "worktree", "add", "--detach", "--force", wt, head_sha)
     # mise.toml이 있으면 codex/claude 실행 시 mise가 'untrusted'로 막음(rc=1).
-    # 일회용 detached 트리라 제거해도 무해(diff는 프롬프트에 그대로 있음).
-    for f in ("mise.toml", ".mise.toml", "mise/config.toml", ".config/mise/config.toml"):
+    # GEMINI.md/AGENTS.md/.agents/.gemini는 PR 작성자가 넣은 지시가 agy의 워크스페이스
+    # 규칙으로 자동 로드되는 프롬프트 인젝션 경로가 되므로 일회용 detached 트리에서 제거한다
+    # (변경 내용 자체는 diff로 프롬프트에 그대로 전달되므로 리뷰 가능).
+    for f in ("mise.toml", ".mise.toml", "mise/config.toml", ".config/mise/config.toml",
+              "GEMINI.md", "AGENTS.md"):
         p = os.path.join(wt, f)
-        if os.path.isfile(p):
+        if os.path.isfile(p) or os.path.islink(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    for d in (".agents", ".gemini"):
+        p = os.path.join(wt, d)
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.islink(p):
             try:
                 os.remove(p)
             except OSError:

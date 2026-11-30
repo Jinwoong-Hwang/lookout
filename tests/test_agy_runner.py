@@ -1,8 +1,10 @@
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from unittest import mock
 
 from src import agy_runner, cli, config, dashboard, db, engines
@@ -55,6 +57,8 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertEqual(json.loads(out), {"lgtm": True, "findings": []})
         args, kw = self.calls[-1]
         self.assertNotIn(BIG, args)
+        self.assertNotIn("--mode", args)
+        self.assertIn("--sandbox", args)
         self.assertIn("--input-format", args)
         self.assertEqual(args[args.index("--input-format") + 1], "stream-json")
         self.assertIn("--output-format", args)
@@ -65,14 +69,15 @@ class AgyRunnerTest(unittest.TestCase):
         sent = json.loads(kw["input"])
         self.assertEqual(sent, {"event": "user", "message": {"content": BIG}})
 
-    def test_readonly_settings_allow_read_and_search_and_deny_mutations(self):
+    def test_readonly_settings_lock_presets_scope_read_and_deny_unsafe(self):
         agy_runner.run("review this", cwd="/tmp/wt")
         args, _ = self.calls[-1]
-        self.assertIn("--mode", args)
-        self.assertEqual(args[args.index("--mode") + 1], "plan")
         self.assertIn("--sandbox", args)
         self.assertIn("--settings", args)
         settings = json.loads(args[args.index("--settings") + 1])
+        self.assertEqual(settings["agentMode"], "plan")
+        self.assertEqual(settings["toolPermission"], "request-review")
+        self.assertIs(settings["allowNonWorkspaceAccess"], False)
         perms = settings["permissions"]
         real_wt = os.path.realpath("/tmp/wt")
         self.assertIn(f"read_file({real_wt})", perms["allow"])
@@ -82,23 +87,59 @@ class AgyRunnerTest(unittest.TestCase):
                         "command(head)", "command(tail)", "command(wc)", "command(cat)",
                         "command(cut)", "command(tr)", "command(nl)", "command(stat)"):
             self.assertIn(allowed, perms["allow"])
-        # 위험 옵션(임의 실행·파일 쓰기) 및 인터프리터·쉘·ask 유발 명령은 allow에 없고 deny에 있어야 한다
         for unsafe in ("command(rg)", "command(find)", "command(file)", "command(git grep)",
                        "command(git diff)", "command(git log)", "command(git show)",
                        "command(python3)", "command(sh)", "command(bash)", "command(node)",
-                       "command(cd)", "command(jq)", "command(xargs)", "command(echo)"):
+                       "command(cd)", "command(jq)", "command(xargs)", "command(echo)",
+                       "command(basename)", "command(dirname)",
+                       "command(tail -f)", "command(tail -F)", "command(tail --follow)"):
             self.assertNotIn(unsafe, perms["allow"])
             self.assertIn(unsafe, perms["deny"])
-        for denied in ("write_file(*)", "unsandboxed(*)", "mcp(*)",
-                       "read_url(*)", "execute_url(*)", "download_url(*)"):
+        for denied in ("write_file(*)", "mcp(*)", "read_url(*)",
+                       "execute_url(*)", "download_url(*)"):
             self.assertIn(denied, perms["deny"])
+        self.assertNotIn("unsandboxed(*)", perms["deny"])
         self.assertFalse(set(perms["allow"]) & set(perms["deny"]))
 
-    def test_empty_response_after_stream_events_fails_closed(self):
-        """Regression: empty response must not fall back to raw NDJSON and turn
-        the first init/step_update event into a zero-finding LGTM reply."""
+    def test_readonly_settings_none_target_fails_closed_and_rejects_globs(self):
+        settings = json.loads(agy_runner._readonly_settings(None))
+        perms = settings["permissions"]
+        self.assertNotIn("read_file(*)", perms["allow"])
+        self.assertIn("read_file(*)", perms["deny"])
+        with self.assertRaises(ValueError):
+            agy_runner._readonly_settings("/tmp/bad*path")
+
+    def test_subprocess_env_strips_github_and_other_secrets(self):
+        fake_env = {
+            "PATH": "/usr/bin",
+            "HOME": "/Users/test",
+            "GH_TOKEN": "ghp_secret",
+            "GITHUB_TOKEN": "ghp_secret",
+            "ANTHROPIC_API_KEY": "sk-ant",
+            "OPENAI_API_KEY": "sk-oai",
+            "SLACK_BOT_TOKEN": "xoxb-secret",
+            "GEMINI_API_KEY": "gem-key",
+            "LC_ALL": "C.UTF-8",
+        }
+        with mock.patch.object(config, "subprocess_env", return_value=fake_env):
+            agy_runner.run("hi", cwd="/tmp/wt")
+        _, kw = self.calls[-1]
+        env = kw["env"]
+        for secret in ("GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY",
+                       "OPENAI_API_KEY", "SLACK_BOT_TOKEN"):
+            self.assertNotIn(secret, env)
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["GEMINI_API_KEY"], "gem-key")
+        self.assertEqual(env["LC_ALL"], "C.UTF-8")
+
+    def test_empty_response_and_stale_deltas_and_finished_reason_fail_closed(self):
+        """Empty result.response must NOT fall back to raw NDJSON or stale mid-turn deltas."""
         self.stdout = (
             json.dumps({"event": "init", "session_id": "s1"}) + "\n"
+            + json.dumps({
+                "event": "step_update",
+                "step_update": {"step_type": "agent_response", "text_delta": 'checking {"port": 8080}'},
+            }) + "\n"
             + json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}}) + "\n"
         )
         self.stderr = "jetski: no output produced — tool permission auto-denied\n"
@@ -107,14 +148,26 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertIn("agy returned no response", str(cm.exception))
         self.assertIn("auto-denied", str(cm.exception))
 
-        # Only non-agent_response step_update events without a result event
+        # Stream without a result event must fail closed even if step_update existed
         self.stdout = (
             json.dumps({"event": "init", "session_id": "s1"}) + "\n"
-            + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "ERROR"}}) + "\n"
+            + json.dumps({
+                "event": "step_update",
+                "step_update": {"step_type": "agent_response", "text_delta": '{"lgtm": true}'},
+            }) + "\n"
         )
         self.stderr = ""
         with self.assertRaises(agy_runner.AgyError):
             agy_runner.run("hi", cwd="/tmp/wt")
+
+        # Early termination via finished_reason must fail closed
+        self.stdout = json.dumps({
+            "event": "result",
+            "result": {"status": "SUCCESS", "finished_reason": "print_timeout", "response": '{"lgtm": true}'},
+        }) + "\n"
+        with self.assertRaises(agy_runner.AgyError) as cm2:
+            agy_runner.run("hi", cwd="/tmp/wt")
+        self.assertIn("print_timeout", str(cm2.exception))
 
         # Non-event plain JSON fallback still works when no stream events were seen
         self.stdout = '{"lgtm": true}'
@@ -126,32 +179,35 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertEqual(args[args.index("--model") + 1], "gemini-4-neon-high")
         self.assertEqual(args[args.index("--effort") + 1], "xhigh")
 
-        # effort='' suppresses --effort even when config sets a default
         with mock.patch.object(agy_runner, "EFFORT", "high"):
             agy_runner.run("hi", cwd="/tmp/wt", effort="")
         args2, _ = self.calls[-1]
         self.assertNotIn("--effort", args2)
 
-    def test_nonzero_exit_raises_agy_error_with_cleaned_stderr(self):
+    def test_nonzero_exit_preserves_wraps_and_stdout_quota_error(self):
         self.returncode = 1
+        self.stdout = json.dumps({"event": "error", "error": "RESOURCE_EXHAUSTED on backend"}) + "\n"
         self.stderr = (
             "I1127 12:00:00.000000 1 server.go:10] Starting language server\n"
             "-- stack trace:\n"
             "| google3/third_party/jetski/foo.go:1\n"
-            "RESOURCE_EXHAUSTED: quota exceeded, try again in 5 minutes\n"
+            "Wraps: (2) rpc error: code = ResourceExhausted desc = quota exceeded\n"
         )
         with self.assertRaises(agy_runner.AgyError) as cm:
             agy_runner.run("hi", cwd="/tmp/wt")
         msg = str(cm.exception)
         self.assertIn("rc=1", msg)
         self.assertIn("RESOURCE_EXHAUSTED", msg)
+        self.assertIn("Wraps:", msg)
         self.assertNotIn("Starting language server", msg)
+        self.assertTrue(engines.is_quota_error(msg))
 
-    def test_failed_result_status_raises_agy_error(self):
+    def test_failed_result_status_raises_agy_error_with_stderr_fallback(self):
         self.stdout = json.dumps({
             "event": "result",
-            "result": {"status": "ERROR", "error": "rate limit exceeded"},
+            "result": {"status": "ERROR"},
         }) + "\n"
+        self.stderr = "rate limit exceeded\n"
         with self.assertRaises(agy_runner.AgyError) as cm:
             agy_runner.run("hi", cwd="/tmp/wt")
         self.assertIn("rate limit exceeded", str(cm.exception))
@@ -169,30 +225,50 @@ class AgyEngineIntegrationTest(unittest.TestCase):
         self.assertTrue(engines.is_quota_error("Resource exhausted on backend"))
         self.assertFalse(engines.is_quota_error("syntax error in json"))
 
-    def test_agy_logged_in_checks_env_state_and_keychain(self):
-        with mock.patch.object(config, "subprocess_env", return_value={"GEMINI_API_KEY": "k"}):
+    def test_empty_bin_config_falls_back_to_engine_name(self):
+        with (mock.patch.dict(config.CFG, {"agy_bin": ""}),
+              mock.patch.object(engines, "_installed", return_value=True) as minst,
+              mock.patch.dict(engines._LOGIN_FN, {"agy": lambda: True})):
+            st = engines._status("agy")
+        minst.assert_called_once_with("agy")
+        self.assertTrue(st["ready"])
+
+    def test_default_engine_picks_ready_engine_with_three_engines(self):
+        avail = {
+            "claude": {"installed": True, "logged_in": True, "ready": True},
+            "codex": {"installed": False, "logged_in": False, "ready": False},
+            "agy": {"installed": True, "logged_in": True, "ready": True},
+        }
+        with (mock.patch.dict(config.CFG, {"default_review_engine": "codex"}),
+              mock.patch.object(engines, "availability", return_value=avail)):
+            self.assertEqual(engines.default_engine(), "claude")
+
+    def test_agy_logged_in_requires_valid_env_or_state_and_keychain(self):
+        # Whitespace-only API key must NOT count as logged in
+        with (mock.patch.object(config, "subprocess_env", return_value={"GEMINI_API_KEY": "   "}),
+              mock.patch("os.path.isfile", return_value=False)):
+            self.assertFalse(engines._agy_logged_in())
+
+        # Valid GOOGLE_API_KEY or AGY_ADC_AUTH counts
+        with mock.patch.object(config, "subprocess_env", return_value={"GOOGLE_API_KEY": "k"}):
+            self.assertTrue(engines._agy_logged_in())
+        with mock.patch.object(config, "subprocess_env", return_value={"AGY_ADC_AUTH": "1"}):
             self.assertTrue(engines._agy_logged_in())
 
-        with tempfile.TemporaryDirectory() as tmp:
-            state = os.path.join(tmp, ".gemini", "antigravity-cli", "jetski_state.pbtxt")
-            os.makedirs(os.path.dirname(state), exist_ok=True)
-            with open(state, "w", encoding="utf-8") as f:
-                f.write("post_onboarding: true\n")
-            with (mock.patch.object(config, "subprocess_env", return_value={}),
-                  mock.patch("os.path.expanduser", return_value=state)):
-                self.assertTrue(engines._agy_logged_in())
-
-        fake_proc = mock.Mock(returncode=0)
+        # State file alone (e.g. after /logout) must return False when keychain is absent
         with (mock.patch.object(config, "subprocess_env", return_value={}),
-              mock.patch("os.path.expanduser", return_value="/nonexistent/jetski_state.pbtxt"),
-              mock.patch("subprocess.run", return_value=fake_proc) as mrun):
+              mock.patch("os.path.isfile", return_value=True),
+              mock.patch("subprocess.run", return_value=mock.Mock(returncode=44))):
+            self.assertFalse(engines._agy_logged_in())
+
+        # Both state file AND keychain present -> True
+        with (mock.patch.object(config, "subprocess_env", return_value={}),
+              mock.patch("os.path.isfile", return_value=True),
+              mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as mrun):
             self.assertTrue(engines._agy_logged_in())
         self.assertEqual(mrun.call_args[0][0], ["security", "find-generic-password", "-s", "gemini"])
 
     def test_dashboard_and_cli_accept_agy_engine(self):
-        import sqlite3
-        from contextlib import contextmanager
-
         self.assertIn("agy", engines.ENGINES)
         conn = sqlite3.connect(":memory:", isolation_level=None)
         conn.row_factory = sqlite3.Row

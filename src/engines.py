@@ -105,18 +105,17 @@ def _codex_logged_in() -> bool:
 
 
 def _agy_logged_in() -> bool:
-    # 1) Gemini API key 모드 (env 또는 env_file)
-    if config.subprocess_env().get("GEMINI_API_KEY"):
-        return True
-    # 2) 온보딩 완료 상태 파일 (~/.gemini/antigravity-cli/jetski_state.pbtxt)
+    # 1) API key / ADC 인증 모드 (env 또는 env_file)
+    env = config.subprocess_env()
+    for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"):
+        if (env.get(key) or "").strip():
+            return True
+    # 2) OAuth 로그인: agy 상태 파일 존재 AND macOS Keychain 자격 증명 존재
+    # (/logout 시 Keychain 항목이 삭제되므로 상태 파일 단독 오탐을 방지하고,
+    # 타 gemini-cli만 설치된 환경에서는 상태 파일 부재로 오탐을 방지한다.)
     state_path = os.path.expanduser("~/.gemini/antigravity-cli/jetski_state.pbtxt")
-    try:
-        with open(state_path, encoding="utf-8", errors="replace") as f:
-            if "post_onboarding" in f.read():
-                return True
-    except OSError:
-        pass
-    # 3) macOS Keychain 항목 존재 — -w 없이 메타만 조회하므로 프롬프트/시크릿 노출 없음
+    if not os.path.isfile(state_path):
+        return False
     try:
         r = subprocess.run(
             ["security", "find-generic-password", "-s", "gemini"],
@@ -132,7 +131,7 @@ _LOGIN_FN = {"claude": _claude_logged_in, "codex": _codex_logged_in, "agy": _agy
 
 
 def _status(engine: str) -> dict:
-    bin_name = config.CFG.get(f"{engine}_bin", engine)
+    bin_name = config.CFG.get(f"{engine}_bin") or engine
     inst = _installed(bin_name)
     li = bool(inst and _LOGIN_FN[engine]())
     return {"installed": inst, "logged_in": li, "ready": bool(inst and li)}
@@ -155,16 +154,15 @@ def is_ready(engine: str) -> bool:
 def default_engine() -> str:
     """Engine for automatic review cards.
 
-    Prefer a ready configured engine. If only one engine is usable, pick it so
-    Codex-only or Claude-only installs do not create cards for the unavailable
-    runner.
+    Prefer a ready configured engine. Otherwise pick the first ready engine so
+    installs where the configured runner is unavailable still schedule reviews.
     """
     configured = config.CFG.get("default_review_engine")
     avail = availability()
     if configured in ENGINES and avail.get(configured, {}).get("ready"):
         return configured
     ready = [e for e in ENGINES if avail.get(e, {}).get("ready")]
-    if len(ready) == 1:
+    if ready:
         return ready[0]
     if configured in ENGINES:
         return configured
