@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS cards (
   blocked    INTEGER NOT NULL DEFAULT 0,
   assignee   TEXT,
   payload    TEXT,                       -- JSON
+  model      TEXT,                       -- 리뷰를 시작할 때 쓴 모델 · effort (engines.stamp)
+  effort     TEXT,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
@@ -187,6 +189,10 @@ def init():
         cols = [r["name"] for r in c.execute("PRAGMA table_info(cards)").fetchall()]
         if "engine" not in cols:
             c.execute("ALTER TABLE cards ADD COLUMN engine TEXT DEFAULT 'claude'")
+        # migration: 리뷰를 시작할 때 쓴 모델 · effort (engines.stamp 가 채운다)
+        for name in ("model", "effort"):
+            if name not in cols:
+                c.execute(f"ALTER TABLE cards ADD COLUMN {name} TEXT")
         finding_cols = {r["name"] for r in c.execute("PRAGMA table_info(findings)").fetchall()}
         for name in ("decision_head", "decision_comment_id", "decision_evidence",
                      "decision_follow_up", "last_judged_head", "last_seen_reply"):
@@ -194,6 +200,7 @@ def init():
                 c.execute(f"ALTER TABLE findings ADD COLUMN {name} TEXT")
         _drop_line_from_fps(c)
         _migrate_auto_review_from_config(c)
+        _migrate_review_defaults_from_config(c)
 
 
 AUTO_REVIEW_MIGRATED = "auto_review_authors_migrated"
@@ -240,6 +247,32 @@ def _migrate_auto_review_from_config(c):
     if listed:
         log_event(c, "auto_review_migrated",
                   detail={"from_config": listed, "seeded_on": sorted(logins)})
+
+
+REVIEW_DEFAULTS = "review_defaults"
+
+
+def review_defaults_from_config(cfg=None) -> dict:
+    """옛 config 의 자동 리뷰 엔진 · 모델 · effort. 검증은 engines.normalize_defaults 가 한다."""
+    cfg = config.CFG if cfg is None else cfg
+    return {
+        "engine": cfg.get("default_review_engine") or "claude",
+        "claude": {"model": cfg.get("claude_model") or "", "effort": cfg.get("claude_effort") or ""},
+        "codex": {"model": cfg.get("codex_model") or "", "effort": cfg.get("codex_effort") or ""},
+        "agy": {"model": cfg.get("agy_model") or "", "effort": cfg.get("agy_effort") or ""},
+    }
+
+
+def _migrate_review_defaults_from_config(c):
+    """자동 리뷰 기본값(엔진 · 모델 · effort)을 config 에서 **한 번만** 옮긴다.
+
+    이제 대시보드 ⚙ 설정이 유일한 출처다. 옮긴 값은 지금까지 돌던 그대로라서 업데이트만으로
+    리뷰 모델이 바뀌지 않는다. 이후 config 를 고쳐도 리뷰는 읽지 않는다."""
+    if get_meta(c, REVIEW_DEFAULTS):
+        return
+    data = review_defaults_from_config()
+    set_meta(c, REVIEW_DEFAULTS, json.dumps(data, ensure_ascii=False))
+    log_event(c, "review_defaults_migrated", detail=data)
 
 
 def _fp_without_line(fp: str):
@@ -414,7 +447,14 @@ def gate(c, card, to_status: str, blocked=None, event: str = None, detail=None) 
 
 
 def set_engine(c, card_id: int, engine: str):
-    c.execute("UPDATE cards SET engine=?, updated_at=? WHERE id=?", (engine, now(), card_id))
+    """엔진을 바꾸면 전에 찍어 둔 모델은 그 엔진 것이라 지운다 — 리뷰를 시작할 때 다시 찍힌다."""
+    c.execute("UPDATE cards SET engine=?, model=NULL, effort=NULL, updated_at=? WHERE id=?",
+              (engine, now(), card_id))
+
+
+def set_run_opts(c, card_id: int, model: str, effort: str):
+    """이 카드의 리뷰 · 검증이 쓰는 모델 · effort."""
+    c.execute("UPDATE cards SET model=?, effort=? WHERE id=?", (model or "", effort or "", card_id))
 
 
 def cards_in(c, statuses, kind=None):

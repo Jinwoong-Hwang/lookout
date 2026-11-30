@@ -86,7 +86,10 @@ poller(5분) ─ PR ──→ SQLite kanban → tick(flock, 5분) ─┬ reviewe
 대시보드 :8788 ── 클릭(start/gate/stop) ────────────────┤ commenter(한국어 묶음댓글)
 Lookout.app(메뉴바+창) ─────────────────────────────────┘ approver(사람 unblock 시 approve)
 ```
-- 엔진: Claude `claude-opus-5`(effort 조절) / Codex(기본 `~/.codex/config.toml`, 현재 `gpt-6-astra`) / Agy(Google Antigravity CLI, 기본 `agy` 설정) — 카드별 선택
+- 엔진: Claude / Codex / Agy(Google Antigravity CLI) — 대시보드 상단 **🤖 자동 리뷰** 에서 기본 엔진과 엔진별 모델·effort 를 고릅니다.
+  Codex 는 `최신(목록 1순위)` · `codex 기본(~/.codex/config.toml)` · 모델 지정, Claude 는 목록 또는 직접 입력, Agy 는 `agy 기본` 또는 직접 입력.
+  다음에 시작하는 리뷰부터 적용되고, 리뷰를 시작할 때 쓴 모델·effort 가 카드에 찍혀 그 카드의 검증까지 같은 값으로 돕니다.
+  Triage 카드는 누른 리뷰 버튼의 엔진을 씁니다
 - tick은 프로세스 flock 하나로 직렬화되고, 리뷰는 `max_concurrent_reviews`까지 병렬
 - 엔진 토큰이 소진되면 카드를 대기열로 되돌리고 macOS 알림을 띄웁니다(같은 엔진은 15분에 한 번만)
 - 리뷰가 LGTM 으로 **🔒 승인 대기**에 들어가면 macOS 알림을 띄웁니다(PR 마다 한 번, 새 커밋이 오면 그 PR 알림을 덮어씀). 누르면 대시보드가 열립니다
@@ -107,7 +110,7 @@ Lookout.app(메뉴바+창) ─────────────────�
 |---|---|
 | `allowlist` | 리뷰 대상 `owner/repo` |
 | `watch_authors` | 추적할 PR 작성자(비우면 전체) |
-| `default_review_engine` | 자동 생성 카드의 기본 엔진 |
+| `default_review_engine` | 자동 생성 카드의 기본 엔진 — 처음 한 번만 🤖 자동 리뷰 설정으로 옮겨지고 이후엔 대시보드에서 |
 | `repo_profiles` | repo별 리뷰 정책(문서 repo는 comment-only·dry-run 등) |
 | `max_findings_per_review` / `min_confidence` | 지적 개수·최소 확신도 |
 | `max_diff_chars` | 프롬프트 diff 예산. 초과분은 파일 목록으로 알려 워크트리에서 직접 열게 함 |
@@ -134,9 +137,9 @@ Lookout.app(메뉴바+창) ─────────────────�
 
 | 키 | 설명 |
 |---|---|
-| `claude_model` / `claude_effort` | Claude 모델·추론강도(low~max) |
-| `codex_model` | Codex 모델(null=codex 기본) |
-| `agy_model` / `agy_effort` | Agy 모델·추론강도(null=agy 기본, effort는 low~max) |
+| `claude_model` / `claude_effort` | Claude 모델·추론강도(low~max) — 처음 한 번만 🤖 자동 리뷰 설정으로 옮겨짐 |
+| `codex_model` | Codex 모델(null=codex 기본) — 처음 한 번만 🤖 자동 리뷰 설정으로 옮겨짐 |
+| `agy_model` / `agy_effort` | Agy 모델·추론강도(null=agy 기본, effort는 low~max) — 처음 한 번만 🤖 자동 리뷰 설정으로 옮겨짐 |
 | `dry_run_comments` / `dry_run_approve` | 실게시·실승인 차단(검증용) |
 | `max_concurrent_reviews` | 동시 리뷰 수 |
 | `dashboard_host` / `dashboard_port` | 대시보드 바인딩(기본 `127.0.0.1:8788`) |

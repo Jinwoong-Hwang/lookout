@@ -68,23 +68,10 @@ def weekdays_only() -> bool:
     return bool(CFG.get("recap_weekdays_only", True))
 
 
-MODELS_CACHE = os.path.expanduser("~/.codex/models_cache.json")
-
-
 def latest_codex_model(path: str = None) -> str:
-    """codex 모델 목록(~/.codex/models_cache.json)의 1순위. 이름을 코드에 박지 않아야
-    codex 가 새 모델을 내도 따라간다. 목록이 없으면 '' → codex 기본 모델."""
-    path = path or MODELS_CACHE
-    try:
-        with open(path, encoding="utf-8") as f:
-            models = json.load(f).get("models") or []
-    except (OSError, ValueError, AttributeError):
-        return ""
-    listed = [m for m in models if isinstance(m, dict) and m.get("slug")
-              and m.get("visibility", "list") == "list"]
-    if not listed:
-        return ""
-    return min(listed, key=lambda m: m.get("priority", 999))["slug"]
+    """codex 모델 목록의 1순위(engines.codex_models). 목록이 없으면 '' → codex 기본 모델."""
+    listed = engines.codex_models(path)
+    return listed[0]["slug"] if listed else ""
 
 
 def engine_opts() -> tuple:

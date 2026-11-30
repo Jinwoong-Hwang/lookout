@@ -127,7 +127,7 @@ def _nothing_changed(card, pf, head, newest_reply, cache) -> bool:
 
 
 def _run_closure(c, card, priors, diff, engine, wt, policy,
-                 author: dict, all_replies: list[dict], plan=None):
+                 author: dict, all_replies: list[dict], plan=None, opts=None):
     """Re-judge previous findings using backend-verified PR-author replies.
 
     회신은 카드당 한 번만 모은다. 예전엔 지적마다 '그 지적의 봇 댓글 뒤 창' 을
@@ -136,6 +136,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
     판정기가 고른다 — 인용 검증과 운영자 게이트가 뒤를 받는다.
     """
     prompt_file = profiles.prompt_name(policy, "closure")
+    opts = opts or engines.run_opts(c, card)
     # diff 는 **자르지 않은 원본**이어야 한다. 리뷰 프롬프트용으로 이미 패킹한 것을
     # 넘기면 아래 prefer 가 무력해진다 — 그 파일이 앞 단계에서 이미 빠졌으면
     # 되살릴 수 없다. #10066 재현 실측: 리뷰 패킹이 57개 파일을 떨궜고 그 안에
@@ -176,7 +177,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
             PLAN_JSON=doc_planner.dumps(plan or {}),
         )
         try:
-            verdict = engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt)
+            verdict = engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt, **opts)
         except Exception as e:  # noqa: BLE001 - closure failure must block LGTM
             db.clear_finding_decision(c, pf["id"], "unresolved")
             # 판정한 것으로 친다 — 실패를 '조용히 넘어간 지적' 으로 두면 LGTM 을
@@ -276,6 +277,7 @@ def process(c, card):
         return
 
     db.set_status(c, card["id"], "reviewing")
+    opts = engines.stamp(c, card)  # 지금 기본값의 모델 · effort — 이 카드의 검증까지 같은 값
     raw_diff = prdiff.fetch(c, card)
     diff, manifest = prdiff.pack_logged(c, card, raw_diff)
     meta = _payload(card)
@@ -316,7 +318,7 @@ def process(c, card):
                 _save_payload(c, card["id"], meta)
                 db.log_event(c, "doc_summary_planned", card["key"], meta["doc_summary"])
             judged = _run_closure(c, card, priors, raw_diff, engine, wt, policy,
-                                  author_identity, author_replies, plan)
+                                  author_identity, author_replies, plan, opts=opts)
             context = doc_planner.build_context(wt, diff, changed_files, plan)
             prompt = prompt_tpl.render(
                 profiles.prompt_name(policy, "review", engine),
@@ -329,7 +331,7 @@ def process(c, card):
             )
         else:
             judged = _run_closure(c, card, priors, raw_diff, engine, wt, policy,
-                                  author_identity, author_replies)
+                                  author_identity, author_replies, opts=opts)
             prompt = prompt_tpl.render(
                 profiles.prompt_name(policy, "review", engine),
                 REPO=repo, PR=pr, TITLE=meta.get("title", ""),
@@ -337,7 +339,7 @@ def process(c, card):
                 CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
                 AUTHOR_NOTES=author_notes, MAX_FINDINGS=policy["max_findings"],
             )
-        result = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt)
+        result = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
         audit_result = {"findings": []}
         meta.pop("pathway_audit_invalid", None)
         if (not is_doc and CFG.get("pathway_audit_enabled", True)
@@ -353,7 +355,7 @@ def process(c, card):
             db.log_event(c, "pathway_audit_started", card["key"], {"engine": engine})
             try:
                 audit_result = pathway_auditor.validate_result(
-                    engines.run_json(audit_prompt, engine=engine, cwd=wt, add_dir=wt)
+                    engines.run_json(audit_prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
                 )
             except Exception as e:  # Audit failure must preserve the primary review and block LGTM.
                 if engines.is_quota_error(str(e)):

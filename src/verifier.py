@@ -35,6 +35,7 @@ def process(c, card):
     prior_findings, author_notes = ledger.build(c, repo, pr, replies)
     conversation = ghclient.pr_conversation(repo, pr) if is_doc else ""
     engine = card["engine"] or "claude"
+    opts = engines.run_opts(c, card)  # 리뷰를 시작할 때 찍힌 모델 · effort
     wt = None
     try:
         wt = worktree.make_worktree(repo, pr, head, engine)
@@ -61,7 +62,7 @@ def process(c, card):
                 REQUIRED_DECISION=detail.get("required_decision", ""),
             )
             try:
-                verdict = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt)
+                verdict = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
             except Exception:  # noqa: BLE001 - engine failure -> treat as unverified
                 verdict = {"confirmed": False, "reason": "verify failed"}
             status = "confirmed" if verdict.get("confirmed") else "rejected"

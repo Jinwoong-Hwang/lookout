@@ -7,7 +7,7 @@ import re
 import subprocess
 import time
 
-from . import agy_runner, claude_runner, codex_runner, config
+from . import agy_runner, claude_runner, codex_runner, config, db
 
 ENGINES = ("claude", "codex", "agy")
 
@@ -151,19 +151,161 @@ def is_ready(engine: str) -> bool:
     return availability().get(engine, {}).get("ready", False)
 
 
-def default_engine() -> str:
+# ── 자동 리뷰 기본값 (엔진 · 모델 · effort) ─────────────────────────────────────
+# 대시보드 ⚙ 설정이 유일한 출처다(DB meta review_defaults). config 의 default_review_engine ·
+# claude_model · claude_effort · codex_model · codex_effort 는 db.init 이 한 번만 옮긴다.
+# 엔진은 카드가 만들어질 때, 모델 · effort 는 리뷰가 **시작될 때** 정해져 카드에 찍힌다(stamp)
+# — 그 카드의 검증 · 경로 감사는 찍힌 값을 그대로 쓴다.
+LATEST = "latest"   # codex: 모델 목록 1순위를 그때그때 따른다
+CLAUDE_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-haiku-5-5")
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORTS = {"claude": CLAUDE_EFFORTS, "codex": CODEX_EFFORTS, "agy": AGY_EFFORTS}
+CODEX_MODELS_CACHE = os.path.expanduser("~/.codex/models_cache.json")
+CODEX_CONFIG = os.path.expanduser("~/.codex/config.toml")
+# 모델 이름은 CLI 인자로 그대로 넘어간다 — '-' 로 시작하면 플래그로 읽히므로 막는다
+_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}$")
+
+
+def codex_models(path: str = None) -> list:
+    """[{slug, efforts}] — codex 모델 목록(~/.codex/models_cache.json) 중 보이는 것, 우선순위 순.
+    이름을 코드에 박지 않아야 codex 가 새 모델을 내도 따라간다. 목록이 없으면 []."""
+    try:
+        with open(path or CODEX_MODELS_CACHE, encoding="utf-8") as f:
+            models = json.load(f).get("models") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    listed = [m for m in models if isinstance(m, dict) and isinstance(m.get("slug"), str)
+              and m["slug"] and m.get("visibility", "list") == "list"]
+    listed.sort(key=lambda m: m.get("priority", 999))
+    out = []
+    for m in listed:
+        levels = m.get("supported_reasoning_levels") or []
+        efforts = [(e.get("effort") if isinstance(e, dict) else e) for e in levels]
+        out.append({"slug": m["slug"], "efforts": [e for e in efforts if e in CODEX_EFFORTS]})
+    return out
+
+
+def codex_config_default(path: str = None) -> dict:
+    """codex 가 -m 없이 쓰는 모델 · effort — ~/.codex/config.toml 맨 위 키. 못 읽으면 빈 값.
+    (python 3.10 이라 tomllib 이 없다. 위쪽 두 줄만 필요해서 첫 [표] 전까지만 본다)"""
+    out = {"model": "", "effort": ""}
+    try:
+        with open(path or CODEX_CONFIG, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return out
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            break
+        m = re.match(r'^(model|model_reasoning_effort)\s*=\s*"([^"]*)"', s)
+        if m:
+            out["model" if m.group(1) == "model" else "effort"] = m.group(2)
+    return out
+
+
+def _clean(v) -> str:
+    return v.strip() if isinstance(v, str) else ""
+
+
+def normalize_defaults(data, strict: bool = False):
+    """{engine, <엔진>:{model,effort} …} 로 다듬는다. 빈 모델은 Claude 만 config 값으로 채우고
+    codex · agy 는 '그 CLI 기본' 이라는 뜻으로 둔다.
+    strict 면 틀린 값이 하나라도 있을 때 None(대시보드 저장), 아니면 틀린 칸만 기본값으로(읽기)."""
+    data = data if isinstance(data, dict) else {}
+    bad = False
+    engine = data.get("engine")
+    if engine not in ENGINES:
+        bad, engine = True, "claude"
+    out = {"engine": engine}
+    for eng in ENGINES:
+        efforts = EFFORTS[eng]
+        part = data.get(eng) if isinstance(data.get(eng), dict) else {}
+        model, effort = _clean(part.get("model")), _clean(part.get("effort"))
+        if model and model != LATEST and not _MODEL_RE.match(model):
+            bad, model = True, ""
+        if eng != "codex" and model == LATEST:   # '최신' 은 목록이 있는 codex 만
+            bad, model = True, ""
+        if eng == "claude" and not model:
+            model = _clean(config.CFG.get("claude_model")) or CLAUDE_MODELS[0]
+        if effort and effort not in efforts:
+            bad, effort = True, ""
+        out[eng] = {"model": model, "effort": effort}
+    return None if strict and bad else out
+
+
+def review_defaults(c) -> dict:
+    """지금 자동 리뷰 기본값. 저장된 게 없거나 깨졌으면 config 에서 만든 값."""
+    raw = db.get_meta(c, db.REVIEW_DEFAULTS)
+    try:
+        data = json.loads(raw) if raw else None
+    except ValueError:
+        data = None
+    return normalize_defaults(data if isinstance(data, dict) else db.review_defaults_from_config())
+
+
+def save_review_defaults(c, data):
+    """대시보드 저장. 틀린 값이 있으면 아무것도 바꾸지 않고 None."""
+    clean = normalize_defaults(data, strict=True)
+    if clean is None:
+        return None
+    db.set_meta(c, db.REVIEW_DEFAULTS, json.dumps(clean, ensure_ascii=False))
+    return clean
+
+
+def resolve(defaults: dict, engine: str) -> dict:
+    """설정값을 실제로 넘길 {model, effort} 로 푼다 — 'latest' 는 목록 1순위, 빈 codex 모델 ·
+    effort 는 ~/.codex/config.toml 값. 고른 effort 를 그 모델이 지원하지 않으면 모델 기본으로."""
+    part = (defaults or {}).get(engine) or {}
+    model, effort = part.get("model") or "", part.get("effort") or ""
+    if engine == "claude":
+        return {"model": model or _clean(config.CFG.get("claude_model")) or CLAUDE_MODELS[0],
+                "effort": effort}
+    if engine != "codex":   # agy: 빈 값이면 --model/--effort 없이 agy 기본
+        return {"model": model, "effort": effort}
+    listed = codex_models()
+    base = codex_config_default()
+    if model == LATEST:
+        model = listed[0]["slug"] if listed else ""
+    model = model or base["model"]
+    # effort 를 안 주면 codex 는 -m 과 상관없이 config.toml 의 model_reasoning_effort 를 쓴다
+    effort = effort or base["effort"]
+    supported = next((m["efforts"] for m in listed if m["slug"] == model), None)
+    if effort and supported and effort not in supported:
+        effort = ""
+    return {"model": model, "effort": effort}
+
+
+def stamp(c, card) -> dict:
+    """리뷰를 시작하는 순간의 기본값으로 이 카드의 모델 · effort 를 정해 찍는다.
+    같은 카드를 다시 리뷰하면(재시도 · 대기열 복귀) 그때의 기본값으로 다시 찍힌다."""
+    engine = card["engine"] or "claude"
+    opts = resolve(review_defaults(c), engine)
+    db.set_run_opts(c, card["id"], opts["model"], opts["effort"])
+    db.log_event(c, "review_engine", card["key"], {"engine": engine, **opts})
+    return opts
+
+
+def run_opts(c, card) -> dict:
+    """이 카드가 엔진에 넘길 {model, effort}. 찍힌 값이 있으면 그것, 없으면(이 기능 전 카드) 지금 기본값."""
+    if "model" in card.keys() and card["model"] is not None:
+        return {"model": card["model"], "effort": card["effort"] or ""}
+    return resolve(review_defaults(c), card["engine"] or "claude")
+
+
+def default_engine(c) -> str:
     """Engine for automatic review cards.
 
-    Prefer a ready configured engine. Otherwise pick the first ready engine so
-    installs where the configured runner is unavailable still schedule reviews.
+    Prefer the ready engine chosen in the dashboard. Otherwise pick the first
+    ready engine so installs where that runner is unavailable still schedule reviews.
     """
-    configured = config.CFG.get("default_review_engine")
+    configured = review_defaults(c)["engine"]
     avail = availability()
-    if configured in ENGINES and avail.get(configured, {}).get("ready"):
+    if avail.get(configured, {}).get("ready"):
         return configured
     ready = [e for e in ENGINES if avail.get(e, {}).get("ready")]
     if ready:
         return ready[0]
-    if configured in ENGINES:
-        return configured
-    return "claude"
+    return configured

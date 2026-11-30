@@ -139,6 +139,7 @@ def build_board():
                 "pathway_audit_invalid": bool(meta.get("pathway_audit_invalid")),
                 "id": card["id"], "kind": card["kind"], "status": card["status"],
                 "engine": card["engine"] or "claude",
+                "model": card["model"] or "", "effort": card["effort"] or "",
                 "repo": card["repo"], "pr": card["pr_number"],
                 "head": (card["head_sha"] or "")[:10], "blocked": card["blocked"],
                 "title": meta.get("title", ""), "url": meta.get("url", ""),
@@ -201,7 +202,7 @@ def do_action(action, card_id, engine="claude"):
                        ORDER BY id DESC LIMIT 1""",
                     (card["repo"], card["pr_number"], card["head_sha"]),
                 ).fetchone()
-                chosen_engine = prior["engine"] if prior and prior["engine"] else engines.default_engine()
+                chosen_engine = prior["engine"] if prior and prior["engine"] else engines.default_engine(c)
             if not engines.is_ready(chosen_engine):
                 db.log_event(c, "operator_rereview_blocked", card["key"],
                              {"engine": chosen_engine})
@@ -284,6 +285,34 @@ def build_authors():
     turned_on = {login for login, on in settings.items() if on}
     return [{"login": login, "auto_review": settings.get(login, False)}
             for login in sorted(watched | on_board | turned_on, key=str.lower)]
+
+
+def build_review_defaults():
+    """⚙ 자동 리뷰 기본값 — 저장된 값, 그게 지금 실제로 무엇으로 풀리는지, 고를 수 있는 목록."""
+    with db.connect() as c:
+        d = engines.review_defaults(c)
+    codex_listed = engines.codex_models()
+    return {**d,
+            "resolved": {e: engines.resolve(d, e) for e in engines.ENGINES},
+            "options": {
+                "claude": {"models": list(engines.CLAUDE_MODELS),
+                           "efforts": list(engines.CLAUDE_EFFORTS)},
+                "codex": {"models": codex_listed,
+                          "efforts": list(engines.CODEX_EFFORTS),
+                          "config": engines.codex_config_default()},
+                "agy": {"models": [], "efforts": list(engines.AGY_EFFORTS)},
+            }}
+
+
+def do_review_defaults(data):
+    """⚙ 저장. 다음에 시작하는 리뷰부터 적용된다 — 돌고 있는 리뷰는 시작할 때 찍힌 모델로 끝난다."""
+    with db.connect() as c:
+        before = engines.review_defaults(c)
+        saved = engines.save_review_defaults(c, data)
+        if saved is None:
+            return False
+        db.log_event(c, "operator_review_defaults", None, {"from": before, "to": saved})
+    return True
 
 
 def do_author_setting(login, enabled):
@@ -604,6 +633,39 @@ display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hi
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block}
 .high{background:var(--bad)}.medium{background:var(--warn)}.low{background:var(--accent)}
 .btns{display:flex;gap:7px;margin-top:11px}
+/* 🤖 자동 리뷰 기본값 — 엔진 하나를 고르고(라디오), 엔진마다 모델 · effort */
+header h1,header button,header .sub{white-space:nowrap}
+button.rdbtn{font-size:12px;font-weight:600;padding:5px 11px;color:var(--muted);min-width:0;flex-shrink:1;
+  overflow:hidden;text-overflow:ellipsis}
+button.rdbtn b{color:var(--ink);font-weight:700}
+button.rdbtn .warn{color:var(--warn)}
+.modal.rdmodal{max-width:620px}
+.rdlead{color:var(--muted);font-size:13px;line-height:1.6;margin:4px 0 16px}
+.rdeng{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0 0 10px;background:var(--panel2)}
+.rdeng.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.rdeng.off .rdname,.rdeng.off .rdfields{opacity:.6}
+.rdeng .rdhead{display:flex;align-items:center;gap:10px;cursor:pointer;min-height:24px}
+.rdeng.off .rdhead{cursor:not-allowed}
+.rdeng .rdhead input{accent-color:var(--accent);width:16px;height:16px;margin:0;flex:0 0 auto}
+.rdeng .rdname{font-weight:750;font-size:14px}
+.rdeng .rdtag{margin-left:auto;font-size:11.5px;font-weight:700;color:var(--btn-accent-fg);background:var(--btn-accent-bg);
+  border:1px solid var(--btn-accent-bd);border-radius:20px;padding:1px 9px;white-space:nowrap}
+.rdeng .rdstate{margin-left:auto;font-size:11.5px;color:var(--warn);white-space:nowrap}
+.rdeng .rdfields{display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:10px;margin:10px 0 0 26px}
+.rdeng .rdfields label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--dim);font-weight:600;min-width:0}
+.rdeng select,.rdeng .rdin{font:inherit;font-size:13px;color:var(--ink);background:var(--bg);border:1px solid var(--line);
+  border-radius:8px;padding:6px 8px;width:100%;min-width:0}
+.rdeng .rdin{margin-top:6px;font-family:ui-monospace,Menlo,monospace}
+.rdeng .rdnow{margin:8px 0 0 26px;font-size:11.5px;color:var(--dim)}
+.rdeng .rdnow.dirty{color:var(--warn)}
+.rdfoot{display:flex;align-items:center;gap:8px;margin-top:16px;flex-wrap:wrap}
+.rdfoot .rdhint{font-size:12px;color:var(--muted);flex:1 1 260px}
+.rdfoot .rdbtns{display:flex;gap:8px;margin-left:auto}
+.rev .revl{font-size:11.5px;color:var(--dim);font-weight:600;align-self:center;flex:0 0 auto}
+.rev button{min-width:0;padding-left:6px;padding-right:6px}
+@media (max-width:600px){.rdeng .rdfields{grid-template-columns:1fr;margin-left:0}.rdeng .rdnow{margin-left:0}}
+@media (max-width:1100px){#autoNote{display:none}}
+@media (max-width:960px){button.rdbtn b{display:none}#sub{display:none}}
 .rev{display:flex;flex-wrap:wrap;gap:7px;margin-top:11px}
 .rev button{flex:1 1 auto}
 .rev button:disabled{background:var(--panel);border-color:var(--line);color:var(--dim);filter:none;cursor:not-allowed}
@@ -756,9 +818,9 @@ a.ehead:hover .etitle{color:var(--accent)}
 <header><h1>👁 Lookout</h1>
 <button id="refreshBtn" onclick="refresh()">🔄 PR 가져오기</button>
 <span class="sub" id="sub">로딩…</span>
-<span class="sub" id="engStat" style="margin-left:14px"></span>
+<button id="rdBtn" class="rdbtn" onclick="openReviewDefaults()" title="자동 리뷰 기본값 — 엔진 · 모델 · effort">🤖 자동 리뷰</button>
 <button id="themeBtn" onclick="cycleTheme()" title="테마 전환 (시스템 · 라이트 · 다크)" style="margin-left:auto">🖥 시스템</button>
-<span class="sub" style="margin-left:12px">5초마다 자동 새로고침</span></header>
+<span class="sub" id="autoNote" style="margin-left:12px">5초마다 자동 새로고침</span></header>
 <div class="shell">
 <nav class="side">
   <div class="grp">PR 리뷰</div>
@@ -808,6 +870,9 @@ let LANE_SCROLL={};
 // 엔진 가용성 — 초기엔 낙관적(true)으로 두고 /api/engines 응답으로 갱신
 let ENGINES={claude:{installed:true,logged_in:true,ready:true},codex:{installed:true,logged_in:true,ready:true},agy:{installed:true,logged_in:true,ready:true}};
 function engReady(e){return !!(ENGINES&&ENGINES[e]&&ENGINES[e].ready);}
+let RD=null;       // /api/review-defaults — 자동 리뷰 기본값
+let RD_DRAFT=null; // ⚙ 창을 연 동안 고치는 값 — 5초 새로고침이 덮지 않는다
+let RD_CUSTOM={};  // 엔진별 모델 직접 입력 칸 — prompt() 는 Lookout.app(WKWebView)에서 안 뜬다
 function engReason(e){const s=ENGINES&&ENGINES[e];
   if(!s)return '상태 확인 중';
   if(!s.installed)return e+' CLI 미설치';
@@ -861,40 +926,116 @@ function renderSideCounts(){
 }
 function forceRender(){render_();}
 async function load(){
-  const [rb,re,rf,ri,ra,rs]=await Promise.all([fetch('/api/board'),fetch('/api/engines'),fetch('/api/feedback'),fetch('/api/issues'),fetch('/api/authors'),fetch('/api/recap')]);
+  const [rb,re,rf,ri,ra,rs,rr]=await Promise.all([fetch('/api/board'),fetch('/api/engines'),fetch('/api/feedback'),fetch('/api/issues'),fetch('/api/authors'),fetch('/api/recap'),fetch('/api/review-defaults')]);
   DATA=await rb.json();
   try{FEEDBACK=await rf.json();}catch(e){FEEDBACK=[];}
   try{ISSUES=await ri.json();}catch(e){ISSUES=[];}
   try{AUTHORS=await ra.json();}catch(e){AUTHORS=[];}
   try{RECAP=await rs.json();}catch(e){RECAP={days:[]};}
   try{ENGINES=await re.json();}catch(e){}
+  try{RD=await rr.json();}catch(e){}
   document.getElementById('sub').textContent=
     isIssueView()?ISSUES.length+'개 이슈':DATA.length+'개 카드';
-  renderEngStat();
+  renderRdBtn();
   renderSideCounts();
   renderFilter();
   render();
   if(SHOW_MENTIONS)loadMentions();
 }
-function renderEngStat(){
-  const el=document.getElementById('engStat');if(!el)return;
-  const parts=[['claude','Claude'],['codex','Codex'],['agy','Agy']].map(([e,n])=>{
-    const r=engReady(e);
-    return `<span title="${r?(n+' 사용 가능'):engReason(e)}" style="color:${r?'var(--good)':'var(--dim)'}">${n} ${r?'✓':'✗'}</span>`;
-  });
-  el.innerHTML='⚙️ '+parts.join(' · ');
-}
+const ENG_NAME={claude:'Claude',codex:'Codex',agy:'Agy'};
+const RD_ENGINES=['codex','claude','agy'];
+function rdLabel(e,o){return [ENG_NAME[e]||e,(o&&o.model)||`${e} 기본`,o&&o.effort].filter(Boolean).join(' · ');}
+// 헤더 버튼 — 자동 리뷰가 지금 무엇으로 도는지. 고른 엔진을 못 쓰면 ⚠ (준비된 다른 엔진으로 돈다)
+function renderRdBtn(){const b=document.getElementById('rdBtn');if(!b||!RD||!RD.resolved)return;
+  const e=RD.engine,ok=engReady(e);
+  b.innerHTML=`🤖 자동 리뷰 <b>${esc(rdLabel(e,RD.resolved[e]))}</b>${ok?'':' <span class="warn">⚠</span>'}`;
+  b.title=ok?'자동 리뷰 기본값 — 엔진 · 모델 · effort'
+    :`${ENG_NAME[e]||e} 를 지금 쓸 수 없습니다(${engReason(e)}) — 준비된 다른 엔진으로 리뷰합니다`;}
+// 고른 codex 모델이 지원하는 effort — 'latest' 는 목록 1순위, '' 는 config.toml 모델
+function rdCodexEfforts(model){const o=RD.options.codex;
+  let slug=model==='latest'?((o.models[0]||{}).slug||''):model;
+  if(!slug)slug=o.config.model||'';
+  const m=o.models.find(x=>x.slug===slug);
+  return m&&m.efforts.length?m.efforts:o.efforts;}
+function rdModelOpts(e,cur){
+  if(e==='codex'){const o=RD.options.codex;const first=(o.models[0]||{}).slug;
+    const opts=[['latest','최신 — 목록 1순위'+(first?` (${first})`:'')],
+      ['','codex 기본 — config.toml'+(o.config.model?` (${o.config.model})`:'')],
+      ...o.models.map(m=>[m.slug,m.slug])];
+    if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+' (목록에 없음)']);
+    return opts;}
+  // claude 는 목록에서, agy 는 목록이 없어 기본(빈 값) 아니면 직접 입력
+  const opts=e==='agy'?[['','agy 기본']]:RD.options[e].models.map(m=>[m,m]);
+  if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur]);
+  return [...opts,['__custom','직접 입력…']];}
+function rdEffortOpts(e,model){
+  const list=e==='codex'?rdCodexEfforts(model):RD.options[e].efforts;
+  const base=e==='codex'?RD.options.codex.config.effort:'';
+  return [['',e==='codex'?('기본'+(base?` (${base})`:'')):'모델 기본'],...list.map(x=>[x,x])];}
+function rdSaved(){return {engine:RD.engine,claude:RD.claude,codex:RD.codex,agy:RD.agy};}
+function rdDirty(){return JSON.stringify(RD_DRAFT)!==JSON.stringify(rdSaved());}
+function openReviewDefaults(){
+  if(!RD||!RD.options){showToast('설정을 불러오는 중입니다 — 잠시 뒤 다시 눌러 주세요',false);return;}
+  RD_DRAFT=JSON.parse(JSON.stringify(rdSaved()));
+  RD_CUSTOM={};
+  renderRd();document.getElementById('ov').classList.add('show');}
+// 엔진 카드 — 라디오가 '자동 리뷰에 쓸 엔진', 아래 칸은 그 엔진을 쓸 때의 모델 · effort.
+// (위에 엔진 버튼을 따로 두면 탭처럼 보여서, 누른 엔진 아래에 다른 엔진 설정이 들어간 것처럼 읽혔다)
+function rdNow(e){const d=RD_DRAFT[e];
+  return RD[e].model===d.model&&RD[e].effort===d.effort
+    ?`실제로 돌 모델: ${esc(rdLabel(e,RD.resolved[e]))}`:'바뀜 — 저장하면 다음 리뷰부터 적용';}
+function rdCard(e){const d=RD_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
+  const sel=(k,opts,v)=>`<select onchange="rdSet('${e}.${k}',this.value)">`
+    +opts.map(([val,t])=>`<option value="${escA(val)}"${val===v?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
+  const tag=on?'<span class="rdtag">자동 리뷰에 사용</span>'
+    :(ok?'':`<span class="rdstate">${esc(engReason(e))}</span>`);
+  return `<div class="rdeng${on?' on':''}${ok?'':' off'}">
+    <label class="rdhead"><input type="radio" name="rdeng"${on?' checked':''}${ok?'':' disabled'} onchange="rdSet('engine','${e}')">
+      <span class="rdname">${ENG_NAME[e]}</span>${tag}</label>
+    <div class="rdfields">
+      <label>모델${sel('model',rdModelOpts(e,cur.model),RD_CUSTOM[e]?'__custom':cur.model)}${RD_CUSTOM[e]
+        ?`<input class="rdin" value="${escA(cur.model)}" placeholder="${e==='claude'?'예: claude-opus-5-5':'모델 이름'}" spellcheck="false" oninput="rdTyped('${e}',this.value)">`:''}</label>
+      <label>effort${sel('effort',rdEffortOpts(e,cur.model),cur.effort)}</label>
+    </div>
+    <div class="rdnow${rdNow(e).startsWith('바뀜')?' dirty':''}" id="rdnow-${e}">${rdNow(e)}</div></div>`;}
+function renderRd(){
+  const m=document.getElementById('modal');
+  m.className='modal rdmodal';
+  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🤖 자동 리뷰 기본값</h3>
+    <div class="rdlead">새 PR · 새 커밋을 자동 리뷰할 엔진을 하나 고르고, 엔진마다 쓸 모델과 effort 를 정합니다.
+      Triage 카드에서 리뷰 버튼을 누르면 그 엔진의 모델로 돕니다.</div>
+    ${RD_ENGINES.map(rdCard).join('')}
+    <div class="rdfoot"><span class="rdhint">저장하면 다음에 시작하는 리뷰부터 적용됩니다. 이미 돌고 있는 리뷰는 시작할 때의 모델로 끝납니다.</span>
+      <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rdSave"${rdDirty()?'':' disabled'} onclick="saveRd(event)">저장</button></span></div>`;}
+function rdSet(path,v){const d=RD_DRAFT;
+  if(path==='engine'){d.engine=v;renderRd();return;}
+  const [e,k]=path.split('.');
+  if(k==='model'&&v==='__custom')RD_CUSTOM[e]=true;   // 지금 값을 채운 입력 칸을 편다
+  else{if(k==='model')RD_CUSTOM[e]=false;d[e][k]=v;}
+  if(e==='codex'&&k==='model'&&d.codex.effort&&!rdCodexEfforts(d.codex.model).includes(d.codex.effort))
+    d.codex.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
+  renderRd();}
+// 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 저장 버튼 · 안내 줄만 고친다
+function rdTyped(e,v){RD_DRAFT[e].model=v.trim();
+  const n=document.getElementById('rdnow-'+e);
+  if(n){n.innerHTML=rdNow(e);n.classList.toggle('dirty',rdNow(e).startsWith('바뀜'));}
+  const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
+async function saveRd(e){e.stopPropagation();
+  let j={};
+  try{const r=await fetch('/api/review-defaults',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(RD_DRAFT)});j=await r.json();}catch(err){}
+  if(!j.ok){showToast('저장하지 못했습니다 — 모델 이름을 확인하세요',false);return;}
+  try{RD=await (await fetch('/api/review-defaults')).json();}catch(err){}
+  renderRdBtn();closeM();
+  showToast('저장됨 — 다음 리뷰부터 '+esc(rdLabel(RD.engine,RD.resolved[RD.engine])),false);}
+// Triage 카드의 리뷰 버튼 — 지금 쓸 수 있는 엔진만 한 줄로. 못 쓰는 엔진까지 비활성 버튼으로 늘어놓으면
+// 카드마다 줄이 하나 더 생긴다(엔진 상태는 🤖 자동 리뷰 창에서 본다)
 function reviewButtons(id){
-  const defs=[['claude','리뷰 (Claude)'],['codex','리뷰 (Codex)'],['agy','리뷰 (Agy)']];
-  if(!defs.some(([e])=>engReady(e)))
+  const ready=['claude','codex','agy'].filter(engReady);
+  if(!ready.length)
     return `<div class="engnote">⚠️ 리뷰 엔진 미설정 — <code>claude</code>, <code>codex</code> 또는 <code>agy</code> CLI 로그인이 필요합니다.</div>`;
-  let h='<div class="rev">';
-  defs.forEach(([e,label])=>{
-    h+= engReady(e)
-      ? `<button class="${e}" onclick="act(event,'start',${id},'${e}')">${label}</button>`
-      : `<button class="${e}" disabled title="${engReason(e)}">${label}</button>`;
-  });
-  return h+'</div>';
+  return '<div class="rev"><span class="revl">리뷰</span>'+ready.map(e=>
+    `<button class="${e}" title="${escA(RD&&RD.resolved?rdLabel(e,RD.resolved[e])+' 로 리뷰':ENG_NAME[e]+' 로 리뷰')}" onclick="act(event,'start',${id},'${e}')">${ENG_NAME[e]}</button>`
+  ).join('')+'</div>';
 }
 async function loadMentions(){
   const r=await fetch('/api/mentions');const M=await r.json();
@@ -1301,7 +1442,7 @@ function tile(c){
   const sm=smeta(c.status);
   el.style.borderLeftColor=stripe(sm.c);
   const statusPill=`<span class="statuspill" style="${pill(sm.c)}">${c.pathway_audit_invalid&&c.status==='commented'?'⚠️ 경로 감사 실패 · 승인 차단':sm.ko}</span>`;
-  const enginePill=(c.status!=='triage')?`<span class="pill">${c.engine}</span>`:'';
+  const enginePill=(c.status!=='triage')?`<span class="pill" title="${escA(rdLabel(c.engine,c))}">${esc(c.model?[c.model,c.effort].filter(Boolean).join(' · '):c.engine)}</span>`:'';
   const clo=c.closure&&(c.closure.resolved||c.closure.dismissed||c.closure.deferred||c.closure.unresolved||c.closure.pending)?`<span class="pill">✅${c.closure.resolved} ↪️${c.closure.deferred||0} ⚠️${c.closure.unresolved} 🧑‍⚖️${c.closure.pending||0}</span>`:'';
   const fb=c.feedback&&(c.feedback.up||c.feedback.down||c.feedback.confused||c.feedback.replies)
     ?`<span class="pill" title="리뷰 피드백 스냅샷">👍${c.feedback.up||0} 👎${c.feedback.down||0} 💬${c.feedback.replies||0}</span>`:'';
@@ -1331,7 +1472,7 @@ function openModal(c){
   const m=document.getElementById('modal');const sm=smeta(c.status);
   let html=`<span class="close" onclick="closeM()">✕ 닫기</span>
     <h3>#${c.pr} ${esc(c.title)}</h3>
-    <div class="msub">${esc(c.repo)} · @${esc(c.author)} · <code>${c.head}</code>
+    <div class="msub">${esc(c.repo)} · @${esc(c.author)} · <code>${c.head}</code>${c.status!=='triage'?' · '+esc(rdLabel(c.engine,c)):''}
       <span class="statuspill" style="${pill(sm.c)}">${sm.ko}</span></div>`;
   if(c.url)html+=`<div class="mlink"><a href="${c.url}" target="_blank">GitHub에서 열기 ↗</a></div>`;
   if(c.error)html+=`<div class="lbl">실패 사유</div><div class="pre">${esc(c.error)}</div>`;
@@ -1491,6 +1632,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200 if item else 404, json.dumps(item or {}, ensure_ascii=False))
         elif path == "/api/engines":
             self._send(200, json.dumps(engines.availability(), ensure_ascii=False))
+        elif path == "/api/review-defaults":
+            self._send(200, json.dumps(build_review_defaults(), ensure_ascii=False))
         elif path == "/api/recap":
             self._send(200, json.dumps(build_recap(), ensure_ascii=False))
         else:
@@ -1516,6 +1659,8 @@ class Handler(BaseHTTPRequestHandler):
             ok = do_mention_action(data.get("action"), int(data.get("mention_id", 0)))
         elif self.path == "/api/author-setting":
             ok = do_author_setting(data.get("login"), data.get("auto_review"))
+        elif self.path == "/api/review-defaults":
+            ok = do_review_defaults(data)
         elif self.path == "/api/recap":
             ok = do_recap(data)
         else:

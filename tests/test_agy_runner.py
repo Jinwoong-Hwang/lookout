@@ -263,9 +263,13 @@ class AgyEngineIntegrationTest(unittest.TestCase):
             "codex": {"installed": False, "logged_in": False, "ready": False},
             "agy": {"installed": True, "logged_in": True, "ready": True},
         }
-        with (mock.patch.dict(config.CFG, {"default_review_engine": "codex"}),
-              mock.patch.object(engines, "availability", return_value=avail)):
-            self.assertEqual(engines.default_engine(), "claude")
+        # 기본 엔진은 대시보드 🤖 자동 리뷰 설정(DB)에서 온다
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(db.SCHEMA)
+        engines.save_review_defaults(conn, {"engine": "codex"})
+        with mock.patch.object(engines, "availability", return_value=avail):
+            self.assertEqual(engines.default_engine(conn), "claude")
 
     def test_agy_logged_in_requires_valid_env_or_state_and_keychain(self):
         # Whitespace-only API key must NOT count as logged in
