@@ -1,14 +1,15 @@
 """Review-engine dispatcher. A card's `engine` selects which LLM CLI runs the
-review/verify stages: 'claude' (Claude Code) or 'codex' (OpenAI Codex)."""
+review/verify stages: 'claude' (Claude Code), 'codex' (OpenAI Codex),
+or 'agy' (Google Antigravity CLI)."""
 import json
 import os
 import re
 import subprocess
 import time
 
-from . import claude_runner, codex_runner, config
+from . import agy_runner, claude_runner, codex_runner, config
 
-ENGINES = ("claude", "codex")
+ENGINES = ("claude", "codex", "agy")
 
 
 class EngineError(RuntimeError):
@@ -27,6 +28,8 @@ _QUOTA_MARKERS = (
     "rate_limit",
     "too many requests",
     "quota",
+    "resource_exhausted",   # agy/gemini: RESOURCE_EXHAUSTED
+    "resource exhausted",
     "credit balance",
     "out of credits",
 )
@@ -46,6 +49,8 @@ def quota_retry_hint(text: str) -> str:
 def run(prompt: str, engine: str = "claude", **kw) -> str:
     if engine == "codex":
         return codex_runner.run(prompt, **kw)
+    if engine == "agy":
+        return agy_runner.run(prompt, **kw)
     return claude_runner.run(prompt, **kw)
 
 
@@ -99,11 +104,34 @@ def _codex_logged_in() -> bool:
         return False
 
 
-_LOGIN_FN = {"claude": _claude_logged_in, "codex": _codex_logged_in}
+def _agy_logged_in() -> bool:
+    # 1) API key / ADC 인증 모드 (env 또는 env_file)
+    env = config.subprocess_env()
+    for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"):
+        if (env.get(key) or "").strip():
+            return True
+    # 2) OAuth 로그인: agy 상태 파일 존재 AND macOS Keychain 자격 증명 존재
+    # (/logout 시 Keychain 항목이 삭제되므로 상태 파일 단독 오탐을 방지하고,
+    # 타 gemini-cli만 설치된 환경에서는 상태 파일 부재로 오탐을 방지한다.)
+    state_path = os.path.expanduser("~/.gemini/antigravity-cli/jetski_state.pbtxt")
+    if not os.path.isfile(state_path):
+        return False
+    try:
+        r = subprocess.run(
+            ["security", "find-generic-password", "-s", "gemini"],
+            capture_output=True, timeout=4)
+        if r.returncode == 0:
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+_LOGIN_FN = {"claude": _claude_logged_in, "codex": _codex_logged_in, "agy": _agy_logged_in}
 
 
 def _status(engine: str) -> dict:
-    bin_name = config.CFG.get(f"{engine}_bin", engine)
+    bin_name = config.CFG.get(f"{engine}_bin") or engine
     inst = _installed(bin_name)
     li = bool(inst and _LOGIN_FN[engine]())
     return {"installed": inst, "logged_in": li, "ready": bool(inst and li)}
@@ -126,16 +154,15 @@ def is_ready(engine: str) -> bool:
 def default_engine() -> str:
     """Engine for automatic review cards.
 
-    Prefer a ready configured engine. If only one engine is usable, pick it so
-    Codex-only or Claude-only installs do not create cards for the unavailable
-    runner.
+    Prefer a ready configured engine. Otherwise pick the first ready engine so
+    installs where the configured runner is unavailable still schedule reviews.
     """
     configured = config.CFG.get("default_review_engine")
     avail = availability()
     if configured in ENGINES and avail.get(configured, {}).get("ready"):
         return configured
     ready = [e for e in ENGINES if avail.get(e, {}).get("ready")]
-    if len(ready) == 1:
+    if ready:
         return ready[0]
     if configured in ENGINES:
         return configured

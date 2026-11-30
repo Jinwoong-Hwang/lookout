@@ -72,7 +72,7 @@ cur = json.load(open("config.json"),         object_pairs_hook=collections.Order
 added = []
 for k, v in ex.items():
     if k not in cur:
-        cur[k] = v if k.startswith("_") else ("" if isinstance(v, str) else v)
+        cur[k] = v if (k.startswith("_") or k.endswith("_bin")) else ("" if isinstance(v, str) else v)
         if not k.startswith("_"):
             added.append(k)
 if added:
