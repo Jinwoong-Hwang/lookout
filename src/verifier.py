@@ -36,7 +36,7 @@ def process(c, card):
     engine = card["engine"] or "claude"
     wt = None
     try:
-        wt = worktree.make_worktree(repo, pr, head)
+        wt = worktree.make_worktree(repo, pr, head, engine)
         for f in pending:
             # 판정할 지적의 파일은 예산과 무관하게 넣는다. 안 그러면 정작 그 파일이
             # 빠진 채로 판정한다 — #10066 실측: diff 537KB/81파일에 예산 40,000 이라

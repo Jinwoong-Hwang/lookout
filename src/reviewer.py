@@ -256,10 +256,11 @@ def refresh_author_decisions(c, card):
     except ghclient.GhError as e:
         db.log_event(c, "closure_context_error", card["key"], {"error": str(e)})
         return
+    engine = card["engine"] or "claude"
     wt = None
     try:
-        wt = worktree.make_worktree(card["repo"], card["pr_number"], card["head_sha"])
-        _run_closure(c, card, priors, diff, card["engine"] or "claude", wt,
+        wt = worktree.make_worktree(card["repo"], card["pr_number"], card["head_sha"], engine)
+        _run_closure(c, card, priors, diff, engine, wt,
                      profiles.policy_from_card(card), author, replies)
     finally:
         if wt:
@@ -295,7 +296,7 @@ def process(c, card):
 
     wt = None
     try:
-        wt = worktree.make_worktree(repo, pr, head)
+        wt = worktree.make_worktree(repo, pr, head, engine)
         if is_doc:
             changed_files = ghclient.pr_changed_files(repo, pr)
             plan = doc_planner.build_plan(repo, pr, wt, raw_diff, changed_files, policy)

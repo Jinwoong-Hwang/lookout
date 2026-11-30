@@ -109,6 +109,30 @@ class AgyRunnerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             agy_runner._readonly_settings("/tmp/bad*path")
 
+    def test_readonly_settings_includes_linked_worktree_gitdir_and_commondir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_git = os.path.realpath(os.path.join(tmp, "repo", ".git"))
+            wt_gitdir = os.path.join(repo_git, "worktrees", "pr1")
+            wt_dir = os.path.realpath(os.path.join(tmp, "wt"))
+            os.makedirs(wt_gitdir)
+            os.makedirs(wt_dir)
+            with open(os.path.join(repo_git, "HEAD"), "w") as f:
+                f.write("ref: refs/heads/main\n")
+            with open(os.path.join(wt_gitdir, "HEAD"), "w") as f:
+                f.write("deadbeef\n")
+            with open(os.path.join(wt_gitdir, "commondir"), "w") as f:
+                f.write("../..\n")
+            with open(os.path.join(wt_dir, ".git"), "w") as f:
+                f.write(f"gitdir: {wt_gitdir}\n")
+
+            settings = json.loads(agy_runner._readonly_settings(wt_dir))
+            allow = settings["permissions"]["allow"]
+            self.assertIn(f"read_file({wt_dir})", allow)
+            self.assertIn(f"read_file({wt_gitdir})", allow)
+            self.assertIn(f"read_file({repo_git})", allow)
+            # Parent working tree directory itself must NOT be allowed
+            self.assertNotIn(f"read_file({os.path.dirname(repo_git)})", allow)
+
     def test_subprocess_env_strips_github_and_other_secrets(self):
         fake_env = {
             "PATH": "/usr/bin",

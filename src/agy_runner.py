@@ -147,6 +147,52 @@ def _subprocess_env() -> dict:
     }
 
 
+def _worktree_git_read_dirs(wt_real: str) -> list[str]:
+    """Return read-only git metadata dirs for a linked git worktree, if any.
+
+    A linked worktree's `.git` is a regular file containing `gitdir: <path>`
+    pointing outside the worktree (e.g. `<repo_cache>/<slug>/.git/worktrees/<wt>`),
+    and `<gitdir>/commondir` points to the shared `.git` directory. Granting
+    read-only access to those git metadata directories lets `git ls-files` work
+    inside `--sandbox` without exposing the parent working tree.
+    """
+    dot_git = os.path.join(wt_real, ".git")
+    if not os.path.isfile(dot_git) or os.path.islink(dot_git):
+        return []
+    try:
+        with open(dot_git, encoding="utf-8") as f:
+            first = f.readline().strip()
+    except OSError:
+        return []
+    if not first.startswith("gitdir:"):
+        return []
+    raw_gitdir = first.split("gitdir:", 1)[1].strip()
+    if not raw_gitdir:
+        return []
+    gitdir = os.path.realpath(
+        raw_gitdir if os.path.isabs(raw_gitdir) else os.path.join(wt_real, raw_gitdir)
+    )
+    if not os.path.isdir(gitdir) or not os.path.isfile(os.path.join(gitdir, "HEAD")):
+        return []
+    dirs = [gitdir]
+    commondir_file = os.path.join(gitdir, "commondir")
+    if os.path.isfile(commondir_file) and not os.path.islink(commondir_file):
+        try:
+            with open(commondir_file, encoding="utf-8") as f:
+                rel_common = f.readline().strip()
+        except OSError:
+            rel_common = ""
+        if rel_common:
+            commondir = os.path.realpath(
+                rel_common if os.path.isabs(rel_common) else os.path.join(gitdir, rel_common)
+            )
+            if (os.path.isdir(commondir)
+                    and os.path.isfile(os.path.join(commondir, "HEAD"))
+                    and commondir not in dirs):
+                dirs.append(commondir)
+    return [d for d in dirs if not any(ch in _INVALID_PATH_CHARS for ch in d)]
+
+
 def _readonly_settings(target_dir: str | None) -> str:
     """Build session-only `--settings` JSON with `read_file` scoped to target_dir.
 
@@ -159,7 +205,9 @@ def _readonly_settings(target_dir: str | None) -> str:
         real = os.path.realpath(target_dir)
         if any(ch in _INVALID_PATH_CHARS for ch in real):
             raise ValueError(f"invalid target_dir for agy sandbox: {real!r}")
-        read_rules = [f"read_file({real})"]
+        read_rules = [f"read_file({real})"] + [
+            f"read_file({d})" for d in _worktree_git_read_dirs(real)
+        ]
     else:
         read_rules = []
         deny.append("read_file(*)")
