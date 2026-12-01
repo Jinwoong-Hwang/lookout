@@ -181,6 +181,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if let open = q["open"], open.hasPrefix(DASH_URL + "/") || open == DASH_URL {
             content.userInfo = ["open": open]
         }
+        // 알림음은 빌드 때 gen_sound.py 가 만든 Lookout.wav. 옛 빌드처럼 파일이 없으면 시스템 기본음.
+        // 끄고 싶으면 시스템 설정 → 알림 → Lookout → '알림 사운드 재생'.
+        content.sound = Bundle.main.url(forResource: "Lookout", withExtension: "wav") != nil
+            ? UNNotificationSound(named: UNNotificationSoundName("Lookout.wav")) : .default
         // 같은 group 은 같은 identifier → 새 알림이 옛 알림을 덮는다(terminal-notifier -group 과 같다)
         let id = q["group"].flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
         let center = UNUserNotificationCenter.current()
@@ -195,10 +199,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    // 앱이 앞에 떠 있을 때도 배너를 보여 준다(기본은 앞에 있는 앱의 알림을 숨김)
+    // 앱이 앞에 떠 있을 때도 배너·소리를 낸다(기본은 앞에 있는 앱의 알림을 숨기고, .sound 를 빼면 소리도 안 난다)
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .list])
+        completionHandler([.banner, .list, .sound])
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,

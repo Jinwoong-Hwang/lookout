@@ -13,6 +13,9 @@ swiftc -O gen_icon.swift -o gen_icon -framework Cocoa
 iconutil -c icns Lookout.iconset -o "$APP/Contents/Resources/Lookout.icns"
 rm -rf gen_icon Lookout.iconset
 
+echo "→ 알림음 생성…"
+python3 gen_sound.py "$APP/Contents/Resources/Lookout.wav"
+
 echo "→ swiftc 컴파일…"
 swiftc -O main.swift -o "$APP/Contents/MacOS/Lookout" -framework Cocoa -framework WebKit \
   -framework UserNotifications
