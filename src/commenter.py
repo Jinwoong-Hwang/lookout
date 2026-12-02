@@ -36,49 +36,40 @@ def _marker(fp: str) -> str:
     return f"<!-- hermes:fp={fp} -->"
 
 
-def _mention_targets(target) -> list[str]:
-    if isinstance(target, str):
-        raw = [target]
-    else:
-        raw = list(target or [])
-    seen = set()
-    out = []
-    for item in raw:
-        login = (item.get("login") if isinstance(item, dict) else item) or ""
-        login = str(login).strip().lstrip("@")
-        if login and login not in seen:
-            seen.add(login)
-            out.append(login)
-    return out
+def _exclude_self(logins: list[str], self_login: str = "") -> list[str]:
+    me = (self_login or "").strip().lstrip("@").lower()
+    if not me:
+        return logins
+    return [login for login in logins if login.lower() != me]
 
 
 def _resolve_mention_targets(repo: str, pr: int, meta: dict, *, fetch: bool) -> list[str]:
     """PR assignee가 지정돼 있으면 작성자 대신 assignee를 멘션한다.
 
-    디자인 크루가 연 PR을 FE 담당자가 이어받아 assignee만 넘기는 경우가 있어,
-    게시 직전 최신 PR assignees를 우선 확인하고 실패하거나 비어 있으면
-    저장된 assignees / 원작성자(author)로 폴백한다.
+    게시 직전 최신 PR assignees를 우선 확인하고, 조회 실패 시 저장된 assignees로 폴백한다.
+    봇 계정(my_login) 자신이 assignee에 들어 있으면 셀프 멘션을 막기 위해 제외하고,
+    남는 담당자가 없으면 원작성자(author)로 폴백한다.
     """
     author = meta.get("author", "")
+    assignees = ghclient.normalize_logins(meta.get("assignees"))
+    me = ""
     if fetch:
+        me = ghclient.my_login()
         try:
             info = ghclient.pr_view(repo, pr)
         except ghclient.GhError:
             info = None
         if isinstance(info, dict):
-            if "assignees" in info:
-                assignees = ghclient.pr_assignees(info)
-                if assignees:
-                    return assignees
-                live_author = (info.get("author") or {}).get("login") or author
-                return _mention_targets(live_author)
+            assignees = ghclient.pr_assignees(info)
             author = (info.get("author") or {}).get("login") or author
-    stored = _mention_targets(meta.get("assignees"))
-    return stored or _mention_targets(author)
+    targets = _exclude_self(assignees, me)
+    if targets:
+        return targets
+    return _exclude_self(ghclient.normalize_logins(author), me)
 
 
 def _intro(target, n: int, mention: bool, custom: str = "", subject: str = "코드") -> str:
-    mentions = _mention_targets(target) if mention else []
+    mentions = ghclient.normalize_logins(target) if mention else []
     who = (" ".join(f"@{login}" for login in mentions) + " ") if mentions else ""
     custom = (custom or "").strip()
     if custom:  # LLM이 PR마다 쓴 인트로 사용

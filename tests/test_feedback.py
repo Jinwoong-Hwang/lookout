@@ -35,6 +35,16 @@ class FeedbackTest(unittest.TestCase):
         self.assertEqual(replies[0]["body"], "맥락 부족")
         self.assertEqual(replies[0]["url"], "u2")
 
+    def test_author_replies_accepts_assignees(self):
+        comments = [
+            {"user": "bot", "body": "리뷰\n<!-- hermes:fp=a -->", "id": 1},
+            {"user": "fe-dev", "body": "의도된 동작입니다", "id": 2, "html_url": "u2"},
+            {"user": "other", "body": "not responder", "id": 3},
+            {"user": "designer", "body": "확인했습니다", "id": 4, "html_url": "u4"},
+        ]
+        replies = feedback._author_replies(comments, 0, ["designer", "fe-dev"], "bot")
+        self.assertEqual([r["id"] for r in replies], ["2", "4"])
+
     def test_bot_review_comment_requires_bot_login_when_given(self):
         comment = {"user": "author", "body": "인용 <!-- hermes:fp=a -->"}
         self.assertFalse(feedback._is_bot_review_comment(comment, "bot"))

@@ -51,6 +51,7 @@ class CommenterMentionTest(unittest.TestCase):
             ghclient.pr_comment,
             ghclient.list_review_comments,
             ghclient.pr_view,
+            ghclient.my_login,
             commenter.CFG["dry_run_comments"],
         )
         self.posted = []
@@ -58,6 +59,7 @@ class CommenterMentionTest(unittest.TestCase):
         ghclient.pr_comment = lambda repo, pr, body: self.posted.append(body) or "url"
         ghclient.list_review_comments = lambda repo, pr: []
         ghclient.pr_view = lambda repo, pr: {"author": {"login": "designer"}, "assignees": []}
+        ghclient.my_login = lambda: "bot-reviewer"
         commenter.CFG["dry_run_comments"] = False
 
     def tearDown(self):
@@ -66,6 +68,7 @@ class CommenterMentionTest(unittest.TestCase):
             ghclient.pr_comment,
             ghclient.list_review_comments,
             ghclient.pr_view,
+            ghclient.my_login,
             commenter.CFG["dry_run_comments"],
         ) = self._orig
 
@@ -177,6 +180,54 @@ class CommenterMentionTest(unittest.TestCase):
         self.assertEqual(len(self.posted), 1)
         self.assertTrue(self.posted[0].startswith("🤖 @new-fe "))
         self.assertNotIn("@designer", self.posted[0])
+
+    def test_excludes_bot_self_assignee_and_falls_back_to_author(self):
+        c = _conn()
+        card_id = _card(c, author="gr8woo")
+        _finding(c, card_id)
+        ghclient.my_login = lambda: "breadceo"
+        ghclient.pr_view = lambda repo, pr: {
+            "author": {"login": "gr8woo"},
+            "assignees": [{"login": "breadceo"}],
+        }
+
+        commenter.process(c, _row(c, card_id))
+
+        self.assertEqual(len(self.posted), 1)
+        self.assertTrue(self.posted[0].startswith("🤖 @gr8woo "))
+        self.assertNotIn("@breadceo", self.posted[0])
+
+    def test_excludes_bot_self_from_multiple_assignees(self):
+        c = _conn()
+        card_id = _card(c, author="designer")
+        _finding(c, card_id)
+        ghclient.my_login = lambda: "breadceo"
+        ghclient.pr_view = lambda repo, pr: {
+            "author": {"login": "designer"},
+            "assignees": [{"login": "BreadCeo"}, {"login": "fe-dev"}],
+        }
+
+        commenter.process(c, _row(c, card_id))
+
+        self.assertEqual(len(self.posted), 1)
+        self.assertTrue(self.posted[0].startswith("🤖 @fe-dev "))
+        self.assertNotIn("@BreadCeo", self.posted[0])
+        self.assertNotIn("@designer", self.posted[0])
+
+    def test_omits_mention_when_both_assignee_and_author_are_self(self):
+        c = _conn()
+        card_id = _card(c, author="breadceo")
+        _finding(c, card_id)
+        ghclient.my_login = lambda: "breadceo"
+        ghclient.pr_view = lambda repo, pr: {
+            "author": {"login": "breadceo"},
+            "assignees": [{"login": "breadceo"}],
+        }
+
+        commenter.process(c, _row(c, card_id))
+
+        self.assertEqual(len(self.posted), 1)
+        self.assertFalse(self.posted[0].startswith("🤖 @"))
 
     def test_router_stores_assignees_on_pr_cards(self):
         c = _conn()

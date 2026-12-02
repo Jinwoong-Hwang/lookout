@@ -62,6 +62,32 @@ class AuthorDecisionBoundaryTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in got], ["review:9"])
         self.assertEqual(got[0]["url"], "u")
 
+    def test_assignee_replies_are_collected_alongside_author_replies(self):
+        """이관된 PR에서 assignee가 남긴 회신도 closure 근거로 인정된다."""
+        pages = {
+            "issues": [
+                {"id": 1, "author_id": "99", "created_at": "2",
+                 "body": "의도된 동작이라 유지합니다", "html_url": "u1"},
+                {"id": 2, "author_id": "99", "created_at": "3",
+                 "body": f"봇 코멘트\n{ghclient.FP_MARKER}x -->", "html_url": "u2"},
+                {"id": 3, "author_id": "7", "created_at": "4",
+                 "body": "제3자 코멘트", "html_url": "u3"},
+            ],
+            "reviews": [
+                {"id": 10, "author_id": "42", "created_at": "5",
+                 "body": "원작성자 확인", "html_url": "u10"},
+            ],
+            "comments": [],
+        }
+        self._wire(pages)
+        got = ghclient.collect_author_replies(
+            "owner/repo", 1, {
+                "id": "42", "login": "designer", "body": "", "created_at": "1",
+                "assignees": [{"id": "99", "login": "fe-dev"}],
+            })
+        self.assertEqual([(r["id"], r["author"]) for r in got],
+                         [("issue:1", "fe-dev"), ("review:10", "designer")])
+
     def test_trim_keeps_the_pinned_reply_and_the_pr_body(self):
         """보류 근거는 대개 가장 오래된 회신에 있다 — 최신부터 채우다 끊으면 그게 먼저 사라진다."""
         replies = [

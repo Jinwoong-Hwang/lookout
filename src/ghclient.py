@@ -52,17 +52,24 @@ def pr_view(repo: str, pr: int) -> dict:
     return json.loads(proc.stdout)
 
 
-def pr_assignees(info: dict) -> list[str]:
-    """Extract deduplicated non-empty assignee logins from a `gh pr view` payload."""
+def normalize_logins(items) -> list[str]:
+    """Normalize str/dict/iterable of GitHub logins into deduplicated non-empty logins."""
+    raw = [items] if isinstance(items, (str, dict)) else list(items or [])
     seen = set()
     out = []
-    for item in (info or {}).get("assignees") or []:
+    for item in raw:
         login = (item.get("login") if isinstance(item, dict) else item) or ""
         login = str(login).strip().lstrip("@")
-        if login and login not in seen:
-            seen.add(login)
+        key = login.lower()
+        if login and key not in seen:
+            seen.add(key)
             out.append(login)
     return out
+
+
+def pr_assignees(info: dict) -> list[str]:
+    """Extract deduplicated non-empty assignee logins from a `gh pr view` payload."""
+    return normalize_logins((info or {}).get("assignees"))
 
 
 def pr_list_open(repo: str) -> list:
@@ -471,10 +478,11 @@ def issue_comments(repo: str, pr: int) -> list:
 
 
 def pr_author_identity(repo: str, pr: int) -> dict:
-    """작성자 신원 + PR 본문. 본문도 작성자가 직접 쓴 글이라 '보류' 근거가 된다."""
+    """작성자·담당자(assignee) 신원 + PR 본문. 본문과 담당자 회신도 '보류' 근거가 된다."""
     proc = _run([
         "api", f"repos/{repo}/pulls/{pr}",
         "-q", '{login: .user.login, id: (.user.id|tostring), '
+              'assignees: [(.assignees // [])[] | {login: .login, id: (.id|tostring)}], '
               'body: (.body // ""), created_at}',
     ])
     return json.loads(proc.stdout)
@@ -492,17 +500,27 @@ def _author_record(source: str, ident, login: str, created_at: str, url: str,
 
 
 def collect_author_replies(repo: str, pr: int, author: dict) -> list[dict]:
-    """작성자가 직접 쓴 글을 네 출처에서 모은다 — 오래된 순.
+    """작성자·담당자(assignee)가 직접 쓴 글을 네 출처에서 모은다 — 오래된 순.
 
     closure 가 /issues/comments 하나만 읽고 있었다. #10066 실측으로 작성자 회신
     10라운드 중 9라운드가 PR '리뷰 본문'(/pulls/reviews)에 있었고, 판정기에 닿은
     건 작성자 글 32,469자 중 2,529자(7.8%)뿐이었다.
 
-    봇이 쓴 글은 제외한다 — 작성자도 자기 인스턴스를 돌리면 그 리뷰 코멘트가 같은
-    author_id 로 올라와(#10066 에서 10건) '작성자 회신'으로 섞인다.
+    이관된 PR에서는 assignee가 실제 수정·답글을 맡으므로 assignee의 immutable user id도
+    함께 인정한다. 봇이 쓴 글(FP_MARKER 포함)은 제외한다 — 작성자/담당자도 자기 인스턴스를
+    돌리면 그 리뷰 코멘트가 같은 author_id 로 올라와 회신으로 섞이기 때문이다.
     """
     author_id = str(author.get("id") or "")
     login = author.get("login", "")
+    allowed: dict[str, str] = {}
+    if author_id:
+        allowed[author_id] = login
+    for item in author.get("assignees") or []:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("id") or "")
+        if aid:
+            allowed.setdefault(aid, item.get("login") or "")
     out = []
 
     body = (author.get("body") or "").strip()
@@ -524,10 +542,10 @@ def collect_author_replies(repo: str, pr: int, author: dict) -> list[dict]:
             except json.JSONDecodeError:
                 continue
             text = (d.get("body") or "").strip()
-            if (not text or FP_MARKER in text
-                    or str(d.get("author_id") or "") != author_id):
+            cid = str(d.get("author_id") or "")
+            if not text or FP_MARKER in text or not cid or cid not in allowed:
                 continue
-            out.append(_author_record(source, d.get("id"), login,
+            out.append(_author_record(source, d.get("id"), allowed[cid],
                                       d.get("created_at", ""), d.get(url_key, ""), text))
 
     q = ("{id, author_id: (.user.id|tostring), created_at, body, html_url}")
