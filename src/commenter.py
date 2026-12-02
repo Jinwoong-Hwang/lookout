@@ -36,8 +36,50 @@ def _marker(fp: str) -> str:
     return f"<!-- hermes:fp={fp} -->"
 
 
-def _intro(author: str, n: int, mention: bool, custom: str = "", subject: str = "코드") -> str:
-    who = f"@{author} " if mention and author else ""
+def _mention_targets(target) -> list[str]:
+    if isinstance(target, str):
+        raw = [target]
+    else:
+        raw = list(target or [])
+    seen = set()
+    out = []
+    for item in raw:
+        login = (item.get("login") if isinstance(item, dict) else item) or ""
+        login = str(login).strip().lstrip("@")
+        if login and login not in seen:
+            seen.add(login)
+            out.append(login)
+    return out
+
+
+def _resolve_mention_targets(repo: str, pr: int, meta: dict, *, fetch: bool) -> list[str]:
+    """PR assignee가 지정돼 있으면 작성자 대신 assignee를 멘션한다.
+
+    디자인 크루가 연 PR을 FE 담당자가 이어받아 assignee만 넘기는 경우가 있어,
+    게시 직전 최신 PR assignees를 우선 확인하고 실패하거나 비어 있으면
+    저장된 assignees / 원작성자(author)로 폴백한다.
+    """
+    author = meta.get("author", "")
+    if fetch:
+        try:
+            info = ghclient.pr_view(repo, pr)
+        except ghclient.GhError:
+            info = None
+        if isinstance(info, dict):
+            if "assignees" in info:
+                assignees = ghclient.pr_assignees(info)
+                if assignees:
+                    return assignees
+                live_author = (info.get("author") or {}).get("login") or author
+                return _mention_targets(live_author)
+            author = (info.get("author") or {}).get("login") or author
+    stored = _mention_targets(meta.get("assignees"))
+    return stored or _mention_targets(author)
+
+
+def _intro(target, n: int, mention: bool, custom: str = "", subject: str = "코드") -> str:
+    mentions = _mention_targets(target) if mention else []
+    who = (" ".join(f"@{login}" for login in mentions) + " ") if mentions else ""
     custom = (custom or "").strip()
     if custom:  # LLM이 PR마다 쓴 인트로 사용
         return who + custom
@@ -91,10 +133,10 @@ def _block(idx: int, f, numbered: bool) -> str:
     return "\n".join(parts)
 
 
-def render_bundle(author: str, findings, mention: bool = True, intro: str = "",
+def render_bundle(target, findings, mention: bool = True, intro: str = "",
                   subject: str = "코드", feedback_subject: str = "") -> str:
     numbered = len(findings) > 1  # 단일이면 번호 생략 (인트로가 이미 '한 가지')
-    blocks = [BOT_PREFIX + _intro(author, len(findings), mention, intro, subject), ""]
+    blocks = [BOT_PREFIX + _intro(target, len(findings), mention, intro, subject), ""]
     for i, f in enumerate(findings, 1):
         blocks.append(_block(i, f, numbered))
         blocks.append("")
@@ -107,7 +149,6 @@ def process(c, card):
     repo, pr = card["repo"], card["pr_number"]
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}
-    author = meta.get("author", "")
     intro = meta.get("intro", "")
     force = bool(meta.get("force_post"))  # 미해결 리마인드 — 기존 댓글 있어도 다시 게시
     # A PR author can reply after review/verify but before this irreversible post.
@@ -180,7 +221,9 @@ def process(c, card):
     if force and any(f["comment_id"] in (None, "", "exists") for f in fresh):
         intro = ""
     subject = _review_subject(policy)
-    body = render_bundle(author, fresh, mention=force or not already, intro=intro,
+    mention = force or not already
+    targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent)
+    body = render_bundle(targets, fresh, mention=mention, intro=intro,
                          subject=subject,
                          feedback_subject=_feedback_subject(policy, posted_bodies))
     fps = [f["fp"] for f in fresh]
@@ -206,7 +249,6 @@ def publish_dryrun(c, card) -> bool:
     repo, pr = card["repo"], card["pr_number"]
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}
-    author = meta.get("author", "")
     intro = meta.get("intro", "")
     dry = c.execute(
         "SELECT * FROM findings WHERE card_id=? AND comment_id='DRYRUN' ORDER BY id",
@@ -229,7 +271,9 @@ def publish_dryrun(c, card) -> bool:
         return True
 
     subject = _review_subject(policy)
-    body = render_bundle(author, fresh, mention=not already, intro=intro,
+    mention = not already
+    targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
+    body = render_bundle(targets, fresh, mention=mention, intro=intro,
                          subject=subject,
                          feedback_subject=_feedback_subject(policy, posted_bodies))
     out = ghclient.pr_comment(repo, pr, body)

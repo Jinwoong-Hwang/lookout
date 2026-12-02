@@ -47,9 +47,22 @@ def _run(args, check=True):
 
 def pr_view(repo: str, pr: int) -> dict:
     """Authoritative fresh head/base/state. Never trust webhook payload head."""
-    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,url,mergeable,reviewDecision,statusCheckRollup"
+    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,reviewDecision,statusCheckRollup"
     proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields])
     return json.loads(proc.stdout)
+
+
+def pr_assignees(info: dict) -> list[str]:
+    """Extract deduplicated non-empty assignee logins from a `gh pr view` payload."""
+    seen = set()
+    out = []
+    for item in (info or {}).get("assignees") or []:
+        login = (item.get("login") if isinstance(item, dict) else item) or ""
+        login = str(login).strip().lstrip("@")
+        if login and login not in seen:
+            seen.add(login)
+            out.append(login)
+    return out
 
 
 def pr_list_open(repo: str) -> list:

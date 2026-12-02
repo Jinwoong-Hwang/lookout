@@ -54,15 +54,18 @@ def _events(c, type_):
 class CommenterReminderTest(unittest.TestCase):
     def setUp(self):
         self._orig = (reviewer.refresh_author_decisions, ghclient.pr_comment,
-                      ghclient.list_review_comments, commenter.CFG["dry_run_comments"])
+                      ghclient.list_review_comments, ghclient.pr_view,
+                      commenter.CFG["dry_run_comments"])
         self.posted = []
         ghclient.pr_comment = lambda repo, pr, body: self.posted.append(body) or "url"
         ghclient.list_review_comments = lambda repo, pr: [{"body": f"🤖 이전 묶음\n{MARKER}"}]
+        ghclient.pr_view = lambda repo, pr: {"author": {"login": "author"}, "assignees": []}
         commenter.CFG["dry_run_comments"] = False
 
     def tearDown(self):
         (reviewer.refresh_author_decisions, ghclient.pr_comment,
-         ghclient.list_review_comments, commenter.CFG["dry_run_comments"]) = self._orig
+         ghclient.list_review_comments, ghclient.pr_view,
+         commenter.CFG["dry_run_comments"]) = self._orig
 
     def test_reminder_posts_after_closure_downgrades_to_unresolved(self):
         c = _conn()

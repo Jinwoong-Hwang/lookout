@@ -42,6 +42,7 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
     if info.get("state") != "OPEN" or info.get("isDraft"):
         return None
     author = (info.get("author") or {}).get("login", "")
+    assignees = ghclient.pr_assignees(info)
     if not _author_ok(author):
         db.log_event(c, "skip_author", keys.root_key(repo, pr), {"author": author})
         return None
@@ -52,7 +53,8 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
     root_id = db.upsert_card(
         c, rkey, "root", repo, pr, status="monitoring", head_sha=head,
         base_sha=info.get("baseRefName"),
-        payload={"title": info.get("title"), "url": info.get("url"), "author": author},
+        payload={"title": info.get("title"), "url": info.get("url"),
+                 "author": author, "assignees": assignees},
     )
 
     # review card (per head). New head -> new key -> fresh review.
@@ -64,7 +66,7 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
             c, vkey, "review", repo, pr, status=status, head_sha=head,
             base_sha=info.get("baseRefName"),
             payload={"title": info.get("title"), "url": info.get("url"),
-                     "author": author, "source": source,
+                     "author": author, "assignees": assignees, "source": source,
                      "review_policy": profiles.policy_for_repo(repo)},
         )
         db.set_engine(c, review_id, engine)
@@ -140,6 +142,7 @@ def create_rereview(c, source_card_id: int, engine: str):
         payload = {
             "title": info.get("title"), "url": info.get("url"),
             "author": (info.get("author") or {}).get("login", ""),
+            "assignees": ghclient.pr_assignees(info),
             "source": "manual-rereview",
             "review_policy": profiles.policy_for_repo(source["repo"]),
         }
