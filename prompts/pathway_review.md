@@ -39,8 +39,14 @@ Only add distinct defects missed by the general reviewer.
    invent a finding.
 5. Only report regressions introduced by or made incomplete by this PR. Do not report pre-existing debt,
    style preferences, or test absence by itself.
+6. Inspect omitted or related files with `read_file` directly rather than running `git diff`, `git log`, `rg`, or `find`.
+   Never pass unquoted paths containing shell metacharacters (such as `[id]` or `~`) to shell commands.
 
 Fill `coverage` even when there is no finding. It is internal evidence that the sibling paths were actually checked.
+Every `coverage` row must include all 8 fields:
+- `outcome`, `entry_point`, `trigger`, `success_sink`, `failure_sink`: non-empty strings (never omit or use `null`; if a path has no error/failure sink or no separate success sink, write `"none"`).
+- `handler_chain`, `evidence`: non-empty JSON arrays of non-empty strings.
+- `covered_by_change`: JSON boolean (`true` or `false`, not a string or `null`).
 Maximum {MAX_FINDINGS} findings. Use high/medium confidence only. JSON only:
 {
   "coverage": [

@@ -197,6 +197,51 @@ class AgyRunnerTest(unittest.TestCase):
         self.stdout = '{"lgtm": true}'
         self.assertEqual(agy_runner.run("hi", cwd="/tmp/wt"), '{"lgtm": true}')
 
+    def test_run_retries_once_on_headless_permission_auto_deny(self):
+        """Headless command permission auto-deny triggers one retry with a read_file hint."""
+        responses = [
+            (
+                0,
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}}) + "\n",
+                'jetski: no output produced — a tool required the "command" permission '
+                'that headless mode cannot prompt for, so it was auto-denied.\n',
+            ),
+            (
+                0,
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": '{"coverage": []}'}}) + "\n",
+                "",
+            ),
+        ]
+        calls = []
+
+        def fake(args, **kw):
+            calls.append((args, kw))
+            rc, out, err = responses[len(calls) - 1]
+
+            class P:
+                returncode = rc
+                stdout = out
+                stderr = err
+
+            return P()
+
+        subprocess.run = fake
+        got = agy_runner.run("audit this PR", cwd="/tmp/wt")
+        self.assertEqual(got, '{"coverage": []}')
+        self.assertEqual(len(calls), 2)
+        first_prompt = json.loads(calls[0][1]["input"])["message"]["content"]
+        second_prompt = json.loads(calls[1][1]["input"])["message"]["content"]
+        self.assertEqual(first_prompt, "audit this PR")
+        self.assertIn("read_file", second_prompt)
+        self.assertIn("git diff", second_prompt)
+
+    def test_run_does_not_retry_on_non_permission_empty_response(self):
+        self.stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}}) + "\n"
+        self.stderr = "jetski: no output produced — transient empty response\n"
+        with self.assertRaises(agy_runner.AgyError):
+            agy_runner.run("hi", cwd="/tmp/wt")
+        self.assertEqual(len(self.calls), 1)
+
     def test_model_and_effort_options(self):
         agy_runner.run("hi", cwd="/tmp/wt", model="gemini-4-neon-high", effort="xhigh")
         args, _ = self.calls[-1]
