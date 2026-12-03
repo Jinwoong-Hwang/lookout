@@ -168,11 +168,20 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
             all_replies, pinned=str(pf["decision_comment_id"] or ""))
         cdiff, cfiles, _ = prdiff.pack(diff, CLOSURE_DIFF_CHARS, prefer=[pf["file"]])
         detail = _json.loads(pf["body"]) if pf["body"] else {}
+        author_login = (author.get("login") or "").strip()
+        extra_assignees = [
+            a for a in ghclient.normalize_logins(author.get("assignees"))
+            if a.lower() != author_login.lower()
+        ]
+        author_label = (
+            f"{author_login} (assignees: {', '.join(extra_assignees)})"
+            if extra_assignees else author_login
+        )
         cprompt = prompt_tpl.render(
             prompt_file, FILE=pf["file"], LINE=pf["line"], TITLE=pf["title"],
             PROBLEM=detail.get("problem", ""), DIFF=cdiff, FILES=cfiles,
             STATUS=pf["status"],
-            AUTHOR=author.get("login", ""),
+            AUTHOR=author_label,
             REPLIES_JSON=_json.dumps(replies, ensure_ascii=False),
             PLAN_JSON=doc_planner.dumps(plan or {}),
         )

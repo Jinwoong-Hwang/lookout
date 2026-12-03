@@ -60,12 +60,15 @@ def _reaction_counts(repo: str, comment: dict) -> dict:
     return ghclient.comment_reactions(repo, str(comment.get("id") or ""))
 
 
-def _author_replies(comments: list[dict], idx: int, author: str, bot_login: str = "") -> list[dict]:
+def _author_replies(comments: list[dict], idx: int, authors, bot_login: str = "") -> list[dict]:
+    allowed = {login.lower() for login in ghclient.normalize_logins(authors)}
+    if not allowed:
+        return []
     replies = []
     for c in comments[idx + 1:]:
         if _is_bot_review_comment(c, bot_login):
             break
-        if (c.get("user") or "") != author:
+        if (c.get("user") or "").strip().lower() not in allowed:
             continue
         body = (c.get("body") or "").strip()
         if not body:
@@ -145,7 +148,14 @@ def snapshot_card(c, card, snapshot_type: str = "manual",
             pr_info = ghclient.pr_view(card["repo"], card["pr_number"])
         except ghclient.GhError:
             pr_info = {}
-    author = (_payload(card).get("author") or ((pr_info.get("author") or {}).get("login")) or "")
+    payload = _payload(card)
+    author = (payload.get("author") or ((pr_info.get("author") or {}).get("login")) or "")
+    assignees = (
+        ghclient.pr_assignees(pr_info)
+        if isinstance(pr_info, dict) and "assignees" in pr_info
+        else ghclient.normalize_logins(payload.get("assignees"))
+    )
+    responders = ghclient.normalize_logins([author, *assignees])
     bot_login = ghclient.my_login()
     if not bot_login:
         raise ghclient.GhError("cannot resolve gh authenticated user for feedback snapshot")
@@ -157,7 +167,7 @@ def snapshot_card(c, card, snapshot_type: str = "manual",
         body = comment.get("body") or ""
         if not any(marker_matches(fp, body) for fp in markers):
             continue
-        replies = _author_replies(comments, idx, author, bot_login)
+        replies = _author_replies(comments, idx, responders, bot_login)
         snapshots.append(_upsert_snapshot(c, card, snapshot_type, comment, replies, pr_info))
     if snapshots:
         db.log_event(c, "feedback_snapshot", card["key"],
