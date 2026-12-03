@@ -289,6 +289,17 @@ def _one_line(text: str, limit: int = 240) -> str:
     return s
 
 
+def _first_paragraph_summary(text: str, limit: int = 260) -> str:
+    """Take only the leading summary paragraph (before sub-bullets) so 1-line items don't cut mid-bullet."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    first_para = raw.split("\n", 1)[0].strip()
+    if not first_para:
+        first_para = raw
+    return _one_line(first_para, limit=limit)
+
+
 def _is_blocking_row(f) -> bool:
     try:
         bl = f["blocking_level"]
@@ -355,7 +366,7 @@ def _hybrid_non_blocking_item(f, repo: str, head_sha: str) -> str:
     label = _finding_label(f, detail) or "[비차단]"
     title = (f["title"] or "").strip() or "참고 사항"
     loc_link = _github_loc_link(repo, head_sha, f["file"], f["line"])
-    summary = _one_line(detail.get("problem") or detail.get("fix") or "", limit=220)
+    summary = _first_paragraph_summary(detail.get("problem") or detail.get("fix") or "", limit=260)
     demote_note = ""
     if detail.get("demoted_from") == "blocking" and detail.get("demote_reason"):
         dcat = detail.get("demote_category") or "verified"
@@ -593,7 +604,7 @@ def process(c, card):
         if (hybrid and has_blocking) else ""
     )
     subject = _review_subject(policy)
-    mention = force or not already
+    mention = (bool(fresh) if hybrid else False) or force or (not already)
     targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent)
     if hybrid:
         lgtm_ready = (not has_blocking) and (not db.lgtm_blockers(c, card))
@@ -696,7 +707,7 @@ def publish_dryrun(c, card) -> bool:
         if (hybrid and has_blocking) else ""
     )
     subject = _review_subject(policy)
-    mention = not already
+    mention = (bool(fresh) if hybrid else False) or (not already)
     targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
     if hybrid:
         lgtm_ready = (not has_blocking) and (not db.lgtm_blockers(c, card))

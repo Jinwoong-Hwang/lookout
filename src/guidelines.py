@@ -872,24 +872,40 @@ def export_agent_bundle(
             "written_files": written_files,
         }
 
-    # fmt == "skill"
+    # fmt == "skill" — front-loaded description & branch-triggered context pointers (writing-for-agents)
     desc_map = {
         "both": (
-            "Bidirectional PR code-review & author-response protocol for Codex, Claude Code, and AGY. "
-            "Use when reviewing a PR (evidence-first blocking levels, guard pre-checks, exit criteria) "
-            "OR when responding to PR review feedback (3-Gate Stop-Before-Edit, Proof-Back questions, "
-            "Patch Circuit Breaker to prevent defensive regression loops)."
+            "Review PRs or respond to PR review comments with an evidence-first protocol. "
+            "Use when reviewing a PR/diff (blocking levels, guard pre-checks, exit criteria) "
+            "or evaluating/answering review feedback (3-Gate Stop-Before-Edit, Proof-Back, Circuit Breaker)."
         ),
         "reviewer": (
-            "Evidence-first PR code-review protocol for Codex, Claude Code, and AGY. "
-            "Use when reviewing a PR or diff: enforces code_verified blocking criteria, "
-            "guard/caller pre-checks, explicit unverified assumptions, and exit criteria."
+            "Review PRs and diffs with an evidence-first protocol. "
+            "Use when reviewing a PR: enforces code_verified blocking criteria, guard/caller pre-checks, "
+            "explicit unverified assumptions, and 1-line exit criteria."
         ),
         "author": (
-            "Author PR-review response protocol for Codex, Claude Code, and AGY. "
-            "Use when evaluating or responding to human/bot PR review comments: enforces "
-            "3-Gate Stop-Before-Edit, 5-way explicit decisions, Proof-Back templates, and Patch Circuit Breaker."
+            "Evaluate and respond to PR review comments before editing code. "
+            "Use when answering human or bot PR feedback: enforces 3-Gate Stop-Before-Edit, "
+            "5-way explicit decisions, Proof-Back templates, and Patch Circuit Breaker."
         ),
+    }
+
+    ref_triggers = {
+        "00-core/scope-and-blocking.md": "항상 먼저 읽기(리뷰어) — 스코프·입증 책임·차단 등급 7대 기준",
+        "00-core/verification-and-closure.md": "독립 검증·재리뷰·작성자 회신 판정 시 읽기",
+        "00-core/author-response-protocol.md": "항상 먼저 읽기(작성자) — 3-Gate·5분기 판정·Proof-Back·Circuit Breaker",
+        "10-domains/security-auth-env.md": "인증·토큰·세션·권한·로그·`.env`/CI 변경 시",
+        "10-domains/logic-state-async.md": "비동기·상태 전이·동시성·재시도·에러 경계 변경 시",
+        "10-domains/ui-a11y-compat.md": "UI 레이아웃·모달·접근성·모바일/웹뷰 호환성 변경 시",
+        "10-domains/domain-spec.md": "스펙·수용 조건(AC)·비즈니스 정책 분기 변경 시",
+        "10-domains/structure-refactor.md": "공용 타입·브리지 계약·리팩터·모듈 경계 변경 시",
+        "10-domains/test-verification.md": "테스트 추가·수정·mock/단언 변경 시",
+        "10-domains/text-and-docs.md": "단순 문구·번역·JSON·문서만 변경 시",
+        "10-domains/large-pr.md": "대형 PR(파일 20+ 또는 부분 검토) 시",
+        "20-engines/claude.md": "Claude 실행 보정 — 구체 값 트레이스·자가 반박",
+        "20-engines/codex.md": "Codex 실행 보정 — diff 바깥 구현 대조·4대 경계",
+        "20-engines/agy.md": "Antigravity/Gemini 실행 보정 — 확인 사실 압축 보고",
     }
 
     ref_lines: list[str] = []
@@ -897,28 +913,29 @@ def export_agent_bundle(
     for rel, text in contents:
         fname = _flat_ref_name(rel)
         ref_files[fname] = f"{stamp}\n\n{text}\n"
-        ref_lines.append(f"- `references/{fname}` (source: `{rel}`)")
+        trig = ref_triggers.get(rel) or rel
+        ref_lines.append(f"- `references/{fname}` — {trig}")
 
     usage_sections: list[str] = []
     if role in ("both", "reviewer"):
         usage_sections.append(
-            "## PR을 리뷰할 때 (Reviewer Mode)\n"
-            "1. 먼저 `references/00-scope-and-blocking.md`와 `references/00-verification-and-closure.md`를 읽는다.\n"
-            "2. 변경 파일의 성격에 맞는 `references/10-*.md` 도메인 체크리스트만 선택해 적용한다.\n"
-            "3. 미확인 전제가 남아 있거나 가드 통과 경로를 확인하지 못한 지적은 절대 `blocking`으로 올리지 말고 `non_blocking` 확인 질문으로 낮춘다."
+            "## PR 리뷰 절차 (Reviewer Mode)\n"
+            "1. `references/00-scope-and-blocking.md`를 읽는다(재리뷰·검증이면 `references/00-verification-and-closure.md` 함께 읽기).\n"
+            "2. 변경 파일 성격에 해당하는 `references/10-*.md`만 최대 2~3개 골라 적용한다.\n"
+            "3. **완료 기준**: 모든 `blocking` 항목에 `파일:행` 가드 통과 경로·`code_verified`·1줄 종료 조건이 갖춰졌고, 미확인 전제가 남은 항목은 `non_blocking` 확인 질문으로 분리되었다."
         )
     if role in ("both", "author"):
         usage_sections.append(
-            "## PR 리뷰에 대응할 때 (Author Mode)\n"
-            "1. 코드를 수정하기 전에 반드시 `references/00-author-response-protocol.md`의 **3-Gate 판별**을 거친다.\n"
-            "2. 도달 불가능하거나 미확인 전제 기반 지적은 코드를 고치지 않고 **증명 반환(Proof-Back)** 또는 **판단 보류**로 답한다.\n"
-            "3. 같은 파일에서 차단 수정이 2회 이상 반복되면 땜질 패치를 중단하고 호출자·제외 범위·종료 조건을 먼저 합의한다."
+            "## PR 리뷰 대응 절차 (Author Mode)\n"
+            "1. 코드를 수정하기 전에 `references/00-author-response-protocol.md`의 **3-Gate 판별**을 거친다.\n"
+            "2. 도달 불가·미확인 전제 지적은 코드를 고치지 않고 **Proof-Back** 또는 **판단 보류**로 답하며, 같은 파일 차단 수정이 2회 이상이면 호출자·제외 범위·종료 조건을 먼저 합의한다.\n"
+            "3. **완료 기준**: 모든 지적에 5분기 중 하나의 명시 판정·코드 근거·직접 검증/미검증 한계·원 리뷰어 `@멘션`(봇·본인 제외)이 포함되었다."
         )
     if target != "generic":
         eng_fname = _flat_ref_name(policy["engine_guidelines"][target])
         usage_sections.append(
             f"## 엔진 보정 ({target})\n"
-            f"- `references/{eng_fname}`를 함께 따른다."
+            f"- `references/{eng_fname}`를 함께 적용한다."
         )
 
     skill_md = (
@@ -929,7 +946,7 @@ def export_agent_bundle(
         f"{stamp}\n\n"
         f"# {eff_skill_name}\n\n"
         + "\n\n".join(usage_sections)
-        + "\n\n## 포함된 지침 문서 (`references/`)\n"
+        + "\n\n## 참조 문서 (`references/` — 해당 분기만 선택 읽기)\n"
         + "\n".join(ref_lines)
         + "\n"
     )

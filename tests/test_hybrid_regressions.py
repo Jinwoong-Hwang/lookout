@@ -1887,12 +1887,24 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertIn("**미해결 사유**:", rem)
         self.assertNotIn("**제안**:", rem)
 
-        # 3. Non-blocking only + lgtm_ready -> explicit "LGTM with comments"
+        # 3. Non-blocking only + lgtm_ready -> explicit "LGTM with comments" & first-paragraph summary (no mid-bullet truncation)
+        f_nb_multi = {
+            **f_nb,
+            "body": json.dumps({
+                "problem": "오프라인에서 axios 에러가 Sentry로 보고됩니다.\n- 바뀐 점: 이전에는 online 기본값이라 보고되지 않았습니다.",
+                "demoted_from": "blocking",
+                "demote_category": "base_unexpanded",
+                "demote_evidence": "ChatErrorReportScreen.tsx:104",
+                "demote_reason": "base 기존 경로와 동일",
+            }, ensure_ascii=False),
+        }
         lgtm_wc = commenter.render_hybrid_bundle(
-            ["dev1"], [f_nb],
+            ["dev1"], [f_nb_multi],
             repo=repo, head_sha=h1, meta={}, mention=True, force=False, lgtm_ready=True,
         )
         self.assertTrue(lgtm_wc.startswith("🤖 @dev1 `c06000fbc9` 기준 LGTM with comments"))
+        self.assertIn("오프라인에서 axios 에러가 Sentry로 보고됩니다.", lgtm_wc)
+        self.assertNotIn("- 바뀐 점:", lgtm_wc)
 
         # 4. Hybrid approval body (0-LLM fact-based: LGTM with comments vs pure LGTM)
         with db.connect() as c:
