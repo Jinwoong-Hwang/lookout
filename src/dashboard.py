@@ -72,6 +72,11 @@ def build_board():
                     "confidence": f["confidence"], "file": f["file"], "line": f["line"],
                     "title": f["title"], "problem": detail.get("problem", ""),
                     "fix": detail.get("fix", ""),
+                    "blocking_level": (f["blocking_level"] if "blocking_level" in f.keys() else None) or "",
+                    "decision_kind": (f["decision_kind"] if "decision_kind" in f.keys() else None) or "",
+                    "demoted_from": detail.get("demoted_from") or "",
+                    "demote_category": detail.get("demote_category") or "",
+                    "demote_reason": detail.get("demote_reason") or "",
                     "comment_id": f["comment_id"],
                     "decision_comment_id": f["decision_comment_id"],
                     "decision_evidence": f["decision_evidence"],
@@ -136,8 +141,21 @@ def build_board():
                     " ORDER BY id DESC LIMIT 1", (card["key"],)).fetchone()
                 detail = json.loads(audit["detail"]) if audit and audit["detail"] else {}
                 err = "경로 감사 실패 · 승인 차단: " + str(detail.get("error") or "감사 결과를 확인할 수 없습니다")[:300]
+            pr_st = db.get_pr_review_state(c, card["repo"], card["pr_number"]) or {}
+            blockers = db.lgtm_blockers(c, card) if card["kind"] == "review" else []
             out.append({
                 "pathway_audit_invalid": bool(meta.get("pathway_audit_invalid")),
+                "pipeline": profiles.pipeline_of(card),
+                "hybrid_tier": meta.get("hybrid_tier") or "",
+                "lgtm_blockers": blockers,
+                "partial_review": bool(meta.get("partial_review")),
+                "sync_human_check": bool(meta.get("sync_human_check")),
+                "omitted_code_files": list(meta.get("omitted_code_files") or []),
+                "oversize_files": list(meta.get("oversize_files") or []),
+                "circuit_breaker_files": list(meta.get("circuit_breaker_files") or []),
+                "roundtrip_count": int(pr_st.get("roundtrip_count") or 0),
+                "reviewed_files_count": len(pr_st.get("reviewed_file_hashes") or {}),
+                "waived_files_count": len(pr_st.get("waived_file_hashes") or {}),
                 "id": card["id"], "kind": card["kind"], "status": card["status"],
                 "engine": card["engine"] or "claude",
                 "model": card["model"] or "", "effort": card["effort"] or "",
@@ -216,56 +234,82 @@ def do_action(action, card_id, engine="claude"):
             db.log_event(c, "review_stopped", card["key"], {"from": card["status"]})
             stop_target = (card["repo"], card["pr_number"])
         elif action == "override_partial_review" and card["kind"] == "review" and card["status"] == "commented":
-            # M-1: record hash-scoped waivers for omitted files so subsequent edits to other files don't re-block
-            waived_hashes: dict[str, str] = {}
+            # M-1 + m5: verify status inside BEGIN IMMEDIATE so concurrent drain cannot race with override
             try:
-                cmeta = json.loads(card["payload"] or "{}") if card["payload"] else {}
-            except ValueError:
-                cmeta = {}
-            omitted = list(cmeta.get("omitted_code_files") or [])
-            if omitted:
-                att_row = c.execute(
-                    "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
-                    (card["key"],),
-                ).fetchone()
-                if att_row and att_row["file_diff_hashes"]:
-                    try:
-                        fh = json.loads(att_row["file_diff_hashes"])
-                        waived_hashes = {p: fh[p] for p in omitted if p in fh}
-                    except ValueError:
-                        waived_hashes = {}
-            db.set_partial_review_override(
-                c, card["repo"], card["pr_number"], True,
-                head_sha=card["head_sha"], waived_hashes=waived_hashes or None,
-            )
-            db.log_event(c, "operator_override_partial_review", card["key"],
-                         {"head": card["head_sha"], "waived_count": len(waived_hashes)})
-            if not db.lgtm_blockers(c, card):
-                info = ghclient.pr_view(card["repo"], card["pr_number"])
+                c.execute("BEGIN IMMEDIATE")
+                fresh = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if not fresh or fresh["kind"] != "review" or fresh["status"] != "commented":
+                    c.execute("ROLLBACK")
+                    return False
+                waived_hashes: dict[str, str] = {}
+                try:
+                    cmeta = json.loads(fresh["payload"] or "{}") if fresh["payload"] else {}
+                except ValueError:
+                    cmeta = {}
+                omitted = list(cmeta.get("omitted_code_files") or [])
+                if omitted:
+                    att_row = c.execute(
+                        "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
+                        (fresh["key"],),
+                    ).fetchone()
+                    if att_row and att_row["file_diff_hashes"]:
+                        try:
+                            fh = json.loads(att_row["file_diff_hashes"])
+                            waived_hashes = {p: fh[p] for p in omitted if p in fh}
+                        except ValueError:
+                            waived_hashes = {}
+                db.set_partial_review_override(
+                    c, fresh["repo"], fresh["pr_number"], True,
+                    head_sha=fresh["head_sha"], waived_hashes=waived_hashes or None,
+                )
+                db.log_event(c, "operator_override_partial_review", fresh["key"],
+                             {"head": fresh["head_sha"], "waived_count": len(waived_hashes)})
+                c.execute("COMMIT")
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            if not db.lgtm_blockers(c, fresh):
+                info = ghclient.pr_view(fresh["repo"], fresh["pr_number"])
                 if (info.get("state") == "OPEN" and not info.get("isDraft")
-                        and info.get("headRefOid") == card["head_sha"]):
-                    db.set_status(c, card["id"], profiles.policy_from_card(card)["no_finding_terminal"])
-                    kick = True
-            if profiles.pipeline_of(card) == "hybrid":
-                review_store.project_state_md(c, card["repo"], card["pr_number"])
+                        and info.get("headRefOid") == fresh["head_sha"]):
+                    if db.gate(c, fresh, profiles.policy_from_card(fresh)["no_finding_terminal"]):
+                        kick = True
+            if profiles.pipeline_of(fresh) == "hybrid":
+                review_store.project_state_md(c, fresh["repo"], fresh["pr_number"])
         elif action == "drain_coverage" and card["kind"] == "review" and card["status"] == "commented":
-            chosen_engine = engine if engine in engines.ENGINES else (card["engine"] or engines.default_engine(c))
+            chosen_engine = (card["engine"] if card["engine"] in engines.ENGINES
+                             else (engine if engine in engines.ENGINES else engines.default_engine(c)))
+            if not engines.is_ready(chosen_engine):
+                db.log_event(c, "operator_drain_blocked", card["key"], {"engine": chosen_engine})
+                return False
             if not router.create_coverage_drain(c, card["id"], chosen_engine):
                 return False
             kick = True
         elif action == "override_sync_human_check" and card["kind"] == "review" and card["status"] == "commented":
-            db.set_sync_human_check_override(
-                c, card["repo"], card["pr_number"], True, head_sha=card["head_sha"]
-            )
-            db.log_event(c, "operator_override_sync_human_check", card["key"], {"head": card["head_sha"]})
-            if not db.lgtm_blockers(c, card):
-                info = ghclient.pr_view(card["repo"], card["pr_number"])
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                fresh = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if not fresh or fresh["kind"] != "review" or fresh["status"] != "commented":
+                    c.execute("ROLLBACK")
+                    return False
+                db.set_sync_human_check_override(
+                    c, fresh["repo"], fresh["pr_number"], True, head_sha=fresh["head_sha"]
+                )
+                db.log_event(c, "operator_override_sync_human_check", fresh["key"], {"head": fresh["head_sha"]})
+                c.execute("COMMIT")
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            if not db.lgtm_blockers(c, fresh):
+                info = ghclient.pr_view(fresh["repo"], fresh["pr_number"])
                 if (info.get("state") == "OPEN" and not info.get("isDraft")
-                        and info.get("headRefOid") == card["head_sha"]):
-                    db.set_status(c, card["id"], profiles.policy_from_card(card)["no_finding_terminal"])
-                    kick = True
-            if profiles.pipeline_of(card) == "hybrid":
-                review_store.project_state_md(c, card["repo"], card["pr_number"])
+                        and info.get("headRefOid") == fresh["head_sha"]):
+                    if db.gate(c, fresh, profiles.policy_from_card(fresh)["no_finding_terminal"]):
+                        kick = True
+            if profiles.pipeline_of(fresh) == "hybrid":
+                review_store.project_state_md(c, fresh["repo"], fresh["pr_number"])
         else:
             return False
     if stop_target:
@@ -1600,10 +1644,27 @@ function tile(c){
     btns=`<div class="btns"><button class="stop" onclick="stopReview(event,${c.id})">🛑 리뷰 중지</button></div>`;
   if(c.dryrun_pending)
     btns+=`<div class="btns"><button class="go" onclick="publishDryRun(event,${c.id})">💬 dry-run 댓글 게시</button></div>`;
+  const blk=Array.isArray(c.lgtm_blockers)?c.lgtm_blockers:[];
+  if(c.kind==='review'&&c.status==='commented'){
+    if(blk.includes('partial_review'))
+      btns+=`<div class="btns"><button class="go" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 미검토 소진</button><button class="go" onclick="overridePartialReview(event,${c.id})">🔓 부분검토 해제</button></div>`;
+    if(blk.includes('sync_human_check'))
+      btns+=`<div class="btns"><button class="go" onclick="overrideSyncCheck(event,${c.id})">✅ Sync 확인 완료</button></div>`;
+  }
   const sm=smeta(c.status);
   el.style.borderLeftColor=stripe(sm.c);
   const statusPill=`<span class="statuspill" style="${pill(sm.c)}">${c.pathway_audit_invalid&&c.status==='commented'?'⚠️ 경로 감사 실패 · 승인 차단':sm.ko}</span>`;
   const enginePill=(c.status!=='triage')?`<span class="pill" title="${escA(rdLabel(c.engine,c))}">${esc(c.model?[c.model,c.effort].filter(Boolean).join(' · '):c.engine)}</span>`:'';
+  const tierPill=(c.pipeline==='hybrid'&&c.hybrid_tier)?`<span class="pill" title="hybrid tier">${esc(c.hybrid_tier)}</span>`:'';
+  const blkPills=[];
+  if(c.status==='commented'&&blk.includes('partial_review'))
+    blkPills.push(`<span class="pill" style="${pill('#fbbf24')}" title="미검토 프로덕션 파일이 남아 LGTM이 차단됨">📦 부분검토 (${(c.omitted_code_files||[]).length}개 미검토)</span>`);
+  if(c.status==='commented'&&blk.includes('sync_human_check'))
+    blkPills.push(`<span class="pill" style="${pill('#fbbf24')}" title="sync/릴리즈 PR은 사람 확인 전까지 자동 LGTM 차단">🔀 Sync 확인 필요</span>`);
+  if(c.status==='commented'&&blk.includes('slot_failed'))
+    blkPills.push(`<span class="pill" style="${pill('#fb7185')}">❌ 슬롯 실패</span>`);
+  if((c.circuit_breaker_files||[]).length)
+    blkPills.push(`<span class="pill" style="${pill('#fb7185')}" title="반복 차단 파일 경고">⚠️ 반복수정 ${(c.circuit_breaker_files||[]).length}건</span>`);
   const clo=c.closure&&(c.closure.resolved||c.closure.dismissed||c.closure.deferred||c.closure.unresolved||c.closure.pending)?`<span class="pill">✅${c.closure.resolved} ↪️${c.closure.deferred||0} ⚠️${c.closure.unresolved} 🧑‍⚖️${c.closure.pending||0}</span>`:'';
   const fb=c.feedback&&(c.feedback.up||c.feedback.down||c.feedback.confused||c.feedback.replies)
     ?`<span class="pill" title="리뷰 피드백 스냅샷">👍${c.feedback.up||0} 👎${c.feedback.down||0} 💬${c.feedback.replies||0}</span>`:'';
@@ -1621,7 +1682,7 @@ function tile(c){
   const repoPill=`<span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(repoShort(c.repo))}</span>`;
   el.innerHTML=`${xbtn}<div class="pr">${repoPill} <span class="num">#${c.pr}</span></div>
     <div class="title">${esc(c.title)||'(제목없음)'}</div>
-    <div class="row">${statusPill}<span class="pill">${esc(c.author)}</span>${enginePill}${inspect}${gate}</div>
+    <div class="row">${statusPill}<span class="pill">${esc(c.author)}</span>${enginePill}${tierPill}${inspect}${gate}${blkPills.join('')}</div>
     ${quiet?`<div class="row">${quiet}</div>`:''}
     <div class="row"><span>@${c.head}</span>${dots?`<span class="row">${dots} ${c.findings.length}건</span>`:''}${clo}${fb}</div>
     ${c.error?`<div class="errline ${c.status==='triage'?'warn':''}" title="${esc(c.error)}">${esc(c.error)}</div>`:''}${btns}`;
@@ -1637,6 +1698,24 @@ function openModal(c){
       <span class="statuspill" style="${pill(sm.c)}">${sm.ko}</span></div>`;
   if(c.url)html+=`<div class="mlink"><a href="${c.url}" target="_blank">GitHub에서 열기 ↗</a></div>`;
   if(c.error)html+=`<div class="lbl">실패 사유</div><div class="pre">${esc(c.error)}</div>`;
+  const mblk=Array.isArray(c.lgtm_blockers)?c.lgtm_blockers:[];
+  if(c.pipeline==='hybrid'&&(mblk.length||(c.omitted_code_files||[]).length||(c.circuit_breaker_files||[]).length||c.roundtrip_count||c.reviewed_files_count)){
+    const blkLabels={partial_review:'부분검토 미완료',sync_human_check:'Sync 사람확인 필요',open_blocking:'열린 차단 지적',author_decision_pending:'작성자 결정 운영자 수용 대기',pending_verify:'검증 대기',stale_head:'PR head 이동(stale)',slot_failed:'슬롯 실행 실패',audit_invalid:'경로 감사 실패'};
+    const blkText=mblk.length?mblk.map(b=>blkLabels[b]||b).join(' · '):'없음';
+    let hinfo=`티어: ${c.hybrid_tier||'-'} · 누적 왕복: ${c.roundtrip_count||0}회 · 검토 완료: ${c.reviewed_files_count||0}개 (면제 ${c.waived_files_count||0}개)\nLGTM 차단 사유: ${blkText}`;
+    if((c.omitted_code_files||[]).length)hinfo+=`\n미검토 프로덕션 파일 (${c.omitted_code_files.length}개): ${c.omitted_code_files.slice(0,12).join(', ')}${c.omitted_code_files.length>12?' ...':''}`;
+    if((c.oversize_files||[]).length)hinfo+=`\n단일 파일 예산 초과(oversize): ${c.oversize_files.join(', ')}`;
+    if((c.circuit_breaker_files||[]).length)hinfo+=`\n⚠️ 반복 수정 경고 (Circuit Breaker): ${c.circuit_breaker_files.join(', ')}`;
+    html+=`<div class="lbl">하이브리드 커버리지 · 차단 게이트</div><div class="pre">${esc(hinfo)}</div>`;
+    if(c.kind==='review'&&c.status==='commented'){
+      let mbtns='';
+      if(mblk.includes('partial_review'))
+        mbtns+=`<button class="go" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 미검토 소진(Drain)</button><button class="go" onclick="overridePartialReview(event,${c.id})">🔓 부분검토 해제(Waive)</button>`;
+      if(mblk.includes('sync_human_check'))
+        mbtns+=`<button class="go" onclick="overrideSyncCheck(event,${c.id})">✅ Sync 사람확인 완료</button>`;
+      if(mbtns)html+=`<div class="btns">${mbtns}</div>`;
+    }
+  }
   if(c.closure&&(c.closure.resolved||c.closure.dismissed||c.closure.deferred||c.closure.unresolved||c.closure.pending))
     html+=`<div class="lbl">이전 지적 추적</div><div class="pre">✅ ${c.closure.resolved} 해결 · ⏭️ ${c.closure.dismissed||0} 해명 수용 · ↪️ ${c.closure.deferred||0} 후속 작업 · ⚠️ ${c.closure.unresolved} 미해결 · 🧑‍⚖️ ${c.closure.pending||0} 운영자 판단</div>`;
   if(c.feedback&&(c.feedback.up||c.feedback.down||c.feedback.confused||c.feedback.replies)){
@@ -1660,11 +1739,13 @@ function openModal(c){
         html+=`<div class="finding" style="border-left-color:${stripe(sc)}">
           <div class="ft">${esc(f.title)}</div>
           <div class="meta">
+            ${f.blocking_level?`<span class="sevtag" style="${pill(f.blocking_level==='blocking'?'#fb7185':f.blocking_level==='non_blocking'?'#fbbf24':'#9fabbe')}">${esc(f.blocking_level==='blocking'?'차단':f.blocking_level==='non_blocking'?(f.demoted_from==='blocking'?'비차단·검증됨':'비차단'):'nit')}</span>`:''}
             <span class="sevtag" style="${pill(sc)}">${esc(f.severity||'?')}</span>
             <span>확신도 ${esc(f.confidence||'?')}</span><span>·</span>
             <code>${esc(f.file||'')}${f.line?(':'+esc(f.line)):''}</code>
-            <span class="fstatus">${esc(f.status)}</span>
+            <span class="fstatus">${esc(f.status)}${f.decision_kind?` (${esc(f.decision_kind)})`:''}</span>
           </div>
+          ${f.demoted_from==='blocking'&&f.demote_reason?`<div class="pre">검증 강등 근거 (${esc(f.demote_category||'verified')}): ${esc(f.demote_reason)}</div>`:''}
           <div class="pre">${esc(f.problem)}</div>
           ${f.fix?`<div class="lbl2">제안</div><div class="pre">${esc(f.fix)}</div>`:''}
           ${g.k==='them'?`<div class="pre">다른 인스턴스가 같은 지적을 이미 올렸습니다. 같은 말을 반복하지 않으려고 이 묶음에서 뺐고, 작성자는 그쪽 댓글에 답하면 됩니다.</div>`:''}
@@ -1699,14 +1780,14 @@ function openFeedbackModal(f){
 }
 function closeM(){document.getElementById('ov').classList.remove('show')}
 document.getElementById('ov').onclick=e=>{if(e.target.id==='ov')closeM()};
-const ACT_MSG={start:'리뷰 시작 — 곧 분석을 시작합니다 ⏳',rereview:'재리뷰 시작 — 곧 분석을 시작합니다 🔄',unblock:'승인 진행 중 🔓',ignore:'목록에서 제외됨',stop:'리뷰 중지됨 🛑'};
+const ACT_MSG={start:'리뷰 시작 — 곧 분석을 시작합니다 ⏳',rereview:'재리뷰 시작 — 곧 분석을 시작합니다 🔄',unblock:'승인 진행 중 🔓',ignore:'목록에서 제외됨',stop:'리뷰 중지됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 시작 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
 async function act(e,action,id,engine){e.stopPropagation();
   showToast(ACT_MSG[action]||'처리됨', action!=='ignore');
   let j={};
   try{const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action,card_id:id,engine:engine||'claude'})});j=await r.json();}catch(err){}
-  if(['start','rereview'].includes(action)&&j&&j.ok===false)
-    showToast(action==='rereview'?'재리뷰를 시작할 수 없습니다 — PR/head 상태를 확인하세요':'시작할 수 없습니다 — '+(engine?engReason(engine)||'엔진 상태 확인':'엔진 상태 확인'),false);
-  load();}
+  if(['start','rereview','drain_coverage','override_partial_review','override_sync_human_check'].includes(action)&&j&&j.ok===false)
+    showToast(action==='rereview'||action==='drain_coverage'?'요청을 시작할 수 없습니다 — PR/head 상태를 확인하세요':action==='start'?'시작할 수 없습니다 — '+(engine?engReason(engine)||'엔진 상태 확인':'엔진 상태 확인'):'상태를 변경할 수 없습니다 — 카드 상태를 확인하세요',false);
+  closeM();load();}
 function showToast(msg,spin){
   let t=document.getElementById('toast');
   if(!t){t=document.createElement('div');t.id='toast';t.className='toast';document.body.appendChild(t);}
@@ -1722,6 +1803,12 @@ function ignoreCard(e,id){e.stopPropagation();
   if(confirm('이 PR을 목록에서 제외할까요? (리뷰하지 않음)'))act(e,'ignore',id);}
 function publishDryRun(e,id){e.stopPropagation();
   if(confirm('dry-run 댓글을 실제 GitHub PR 댓글로 게시할까요?'))act(e,'publish_dryrun',id);}
+function drainCoverage(e,id,engine){e.stopPropagation();
+  if(confirm('남은 미검토 프로덕션 파일에 대해 소진(drain) 리뷰를 실행할까요?'))act(e,'drain_coverage',id,engine);}
+function overridePartialReview(e,id){e.stopPropagation();
+  if(confirm('현재 미검토 프로덕션 파일들을 이 해시 기준으로 면제(waive)하고 부분검토 LGTM 차단을 해제할까요?'))act(e,'override_partial_review',id);}
+function overrideSyncCheck(e,id){e.stopPropagation();
+  if(confirm('이 sync/릴리즈 PR의 사람 확인을 완료하고 LGTM 차단을 해제할까요?'))act(e,'override_sync_human_check',id);}
 async function acceptAuthorDecision(e,id,action){e.stopPropagation();
   if(!confirm(action==='operator_dismiss'?'이 지적을 운영자 판단으로 직접 수용할까요?':'작성자의 미반영/후속 결정을 수용할까요? 이 지적은 더 이상 LGTM을 막지 않습니다.'))return;
   const r=await fetch('/api/finding-action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action,finding_id:id})});

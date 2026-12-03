@@ -100,24 +100,8 @@ def worktree_path_for(
     return os.path.join(wt_base, f"{_slug(repo)}__pr{pr}__{head_sha[:8]}__{att_hash}__{safe_slot}")
 
 
-def make_worktree(
-    repo: str,
-    pr: int,
-    head_sha: str,
-    engine: str = "",
-    *,
-    attempt_id: str = "",
-    slot: str = "",
-) -> str:
-    repo_dir = ensure_clone(repo)
-    wt = worktree_path_for(repo, pr, head_sha, attempt_id=attempt_id, slot=slot)
-    os.makedirs(os.path.dirname(wt), exist_ok=True)
-    # 같은 repo의 fetch/worktree add는 직렬화 (다른 repo는 병렬)
-    with _repo_lock(repo):
-        _git(repo_dir, "fetch", "--quiet", "origin", f"pull/{pr}/head")
-        if os.path.isdir(wt):
-            _git(repo_dir, "worktree", "remove", "--force", wt, check=False)
-        _git(repo_dir, "worktree", "add", "--detach", "--force", wt, head_sha)
+def sanitize_worktree(wt: str, engine: str = ""):
+    """Remove runner-breaking / prompt-injection files from a disposable detached worktree."""
     # mise.toml이 있으면 codex/claude 실행 시 mise가 'untrusted'로 막음(rc=1).
     # 일회용 detached 트리라 제거해도 무해(diff는 프롬프트에 그대로 있음).
     for f in ("mise.toml", ".mise.toml", "mise/config.toml", ".config/mise/config.toml"):
@@ -147,6 +131,27 @@ def make_worktree(
                     os.remove(p)
                 except OSError:
                     pass
+
+
+def make_worktree(
+    repo: str,
+    pr: int,
+    head_sha: str,
+    engine: str = "",
+    *,
+    attempt_id: str = "",
+    slot: str = "",
+) -> str:
+    repo_dir = ensure_clone(repo)
+    wt = worktree_path_for(repo, pr, head_sha, attempt_id=attempt_id, slot=slot)
+    os.makedirs(os.path.dirname(wt), exist_ok=True)
+    # 같은 repo의 fetch/worktree add는 직렬화 (다른 repo는 병렬)
+    with _repo_lock(repo):
+        _git(repo_dir, "fetch", "--quiet", "origin", f"pull/{pr}/head")
+        if os.path.isdir(wt):
+            _git(repo_dir, "worktree", "remove", "--force", wt, check=False)
+        _git(repo_dir, "worktree", "add", "--detach", "--force", wt, head_sha)
+    sanitize_worktree(wt, engine)
     return wt
 
 

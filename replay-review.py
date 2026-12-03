@@ -128,6 +128,12 @@ def main():
                     help="드라이런 blocking 초안도 roundtrip_count에 포함 (수렴 테스트 전용)")
     ap.add_argument("--head", action="append", default=[],
                     help="지정 head SHA를 순서대로 리플레이 (여러 번 지정 시 다중 head 패스)")
+    ap.add_argument("--local-repo", default="",
+                    help="오프라인 로컬 Git 저장소 경로 (GitHub API 호출 없이 다중 head 리플레이)")
+    ap.add_argument("--base", default="",
+                    help="명시적 비교 base ref/SHA (--local-repo 또는 특정 base 지정 시)")
+    ap.add_argument("--title", default="",
+                    help="PR 제목 (--local-repo 오프라인 모드용)")
     ap.add_argument("--second-pass", action="store_true",
                     help="새 커밋이 온 상황을 흉내내 한 번 더 돌린다")
     args = ap.parse_args()
@@ -160,7 +166,7 @@ def main():
     config.CFG["notify_enabled"] = False
     config.CFG["count_dryrun_roundtrip"] = bool(args.count_dryrun_roundtrip)
 
-    from src import approver, commenter, db, ghclient, notify, prompt_tpl, reviewer, verifier, worktree  # noqa: E402
+    from src import approver, commenter, db, ghclient, notify, prdiff, prompt_tpl, reviewer, verifier, worktree  # noqa: E402
 
     saw = watch_prompts(prompt_tpl)
 
@@ -172,6 +178,19 @@ def main():
     orig_pr_approve = ghclient.pr_approve
     orig_notify_send = notify.send
     orig_prompt_render = getattr(prompt_tpl, "_orig_render", None)
+    orig_prdiff_fetch = prdiff.fetch
+    orig_pr_view = ghclient.pr_view
+    orig_pr_author_identity = ghclient.pr_author_identity
+    orig_collect_author_replies = ghclient.collect_author_replies
+    orig_list_review_comments = ghclient.list_review_comments
+    orig_other_bot_findings = ghclient.other_bot_findings
+    orig_my_login = ghclient.my_login
+    orig_pr_conversation = ghclient.pr_conversation
+    orig_pr_changed_files = ghclient.pr_changed_files
+    orig_make_worktree = worktree.make_worktree
+    orig_remove_worktree = worktree.remove_worktree
+    orig_changed_files_between = worktree.changed_files_between
+    orig_changed_hunks_between = worktree.changed_hunks_between
 
     def blocked(*_a, **_k):
         raise WriteViolation("replay: GitHub 쓰기 시도가 차단됐다")
@@ -180,26 +199,142 @@ def main():
     ghclient.pr_approve = blocked
     notify.send = lambda *_a, **_k: None  # S8c: suppress macOS notifications during replay
 
+    local_repo = os.path.abspath(args.local_repo) if args.local_repo else ""
+    replay_ctx = {"head_sha": "", "base_ref": args.base or ""}
+
     try:
-        before = pr_fingerprint(args.repo, args.pr)
-        pr_info = ghclient.pr_view(args.repo, args.pr)
-        heads = list(args.head) if args.head else [pr_info.get("headRefOid") or gh_text(["api", f"repos/{args.repo}/pulls/{args.pr}", "-q", ".head.sha"])]
-        log(f"{args.repo}#{args.pr} @ {heads[0][:10]} · engine={args.engine} · pipeline={args.pipeline}")
+        if local_repo:
+            if not os.path.isdir(local_repo):
+                raise SystemExit(f"--local-repo 경로가 없습니다: {local_repo}")
+            if not replay_ctx["base_ref"]:
+                replay_ctx["base_ref"] = "main"
+            heads = list(args.head) if args.head else [
+                subprocess.check_output(["git", "-C", local_repo, "rev-parse", "HEAD"], text=True).strip()
+            ]
+            pr_info = {
+                "number": args.pr,
+                "state": "OPEN",
+                "isDraft": False,
+                "title": args.title or f"Local replay {args.repo}#{args.pr}",
+                "url": f"https://github.com/{args.repo}/pull/{args.pr}",
+                "baseRefName": replay_ctx["base_ref"],
+                "headRefName": "replay-local",
+                "headRefOid": heads[0],
+                "author": {"login": "local-author"},
+                "assignees": [{"login": "local-author"}],
+                "reviews": [],
+            }
+            before = None
+
+            def _local_pr_view(_repo, _pr):
+                return {**pr_info, "headRefOid": replay_ctx["head_sha"] or heads[-1]}
+
+            def _local_prdiff_fetch(_c, card):
+                bref = card["base_sha"] or replay_ctx["base_ref"]
+                # M1: three-dot diff matches GitHub PR diff / worktree.local_diff semantics (merge-base..head)
+                return subprocess.check_output(
+                    ["git", "-C", local_repo, "diff", f"{bref}...{card['head_sha']}"], text=True,
+                )
+
+            def _local_make_wt(_repo, pr, hsha, engine="", *, attempt_id="", slot=""):
+                wt = worktree.worktree_path_for(args.repo, pr, hsha, attempt_id=attempt_id, slot=slot)
+                os.makedirs(os.path.dirname(wt), exist_ok=True)
+                if os.path.isdir(wt):
+                    subprocess.run(["git", "-C", local_repo, "worktree", "remove", "--force", wt], capture_output=True)
+                subprocess.run(["git", "-C", local_repo, "worktree", "add", "--detach", "--force", wt, hsha],
+                               check=True, capture_output=True)
+                # M2: apply same mise.toml & agy prompt-injection sanitization as production make_worktree
+                worktree.sanitize_worktree(wt, engine)
+                return wt
+
+            def _local_remove_wt(_repo, wt):
+                subprocess.run(["git", "-C", local_repo, "worktree", "remove", "--force", wt], capture_output=True)
+                if os.path.isdir(wt):
+                    shutil.rmtree(wt, ignore_errors=True)
+
+            def _local_changed_files(_repo, a, b):
+                if not a or not b:
+                    return None
+                if a == b:
+                    return set()
+                p = subprocess.run(["git", "-C", local_repo, "diff", "--name-only", f"{a}..{b}"],
+                                   capture_output=True, text=True)
+                if p.returncode != 0:
+                    return None
+                return {ln.strip() for ln in p.stdout.splitlines() if ln.strip()}
+
+            def _local_changed_hunks(_repo, a, b):
+                if not a or not b:
+                    return None
+                if a == b:
+                    return {}
+                p = subprocess.run(["git", "-C", local_repo, "diff", "-U0", f"{a}..{b}"],
+                                   capture_output=True, text=True)
+                if p.returncode != 0:
+                    return None
+                return prdiff.hunk_line_ranges(p.stdout or "")
+
+            ghclient.pr_view = _local_pr_view
+            ghclient.pr_author_identity = lambda _r, _p: {"login": "local-author", "assignees": ["local-author"]}
+            ghclient.collect_author_replies = lambda _r, _p, _a: []
+            ghclient.list_review_comments = lambda _r, _p: []
+            ghclient.other_bot_findings = lambda *_a, **_k: []
+            ghclient.my_login = lambda: "replay-bot"
+            ghclient.pr_conversation = lambda *_a, **_k: []
+            ghclient.pr_changed_files = lambda *_a, **_k: []
+            prdiff.fetch = _local_prdiff_fetch
+            worktree.make_worktree = _local_make_wt
+            worktree.remove_worktree = _local_remove_wt
+            worktree.changed_files_between = _local_changed_files
+            worktree.changed_hunks_between = _local_changed_hunks
+        else:
+            before = pr_fingerprint(args.repo, args.pr)
+            pr_info = orig_pr_view(args.repo, args.pr)
+            if args.base:
+                replay_ctx["base_ref"] = args.base
+            elif isinstance(pr_info, dict) and pr_info.get("baseRefName"):
+                replay_ctx["base_ref"] = pr_info["baseRefName"]
+            heads = list(args.head) if args.head else [
+                pr_info.get("headRefOid") or gh_text(["api", f"repos/{args.repo}/pulls/{args.pr}", "-q", ".head.sha"])
+            ]
+            # S8(d): when replaying explicit/multiple historical heads against a real GitHub PR,
+            # compute per-head diffs locally via worktree.local_diff instead of ghclient.pr_diff
+            # (which always returns the PR's latest head diff) and match pr_view headRefOid to the pass head.
+            if args.head:
+                def _head_scoped_prdiff_fetch(_c, card):
+                    bref = card["base_sha"] or replay_ctx["base_ref"] or "HEAD"
+                    return worktree.local_diff(card["repo"], card["pr_number"], card["head_sha"], bref)
+
+                def _head_scoped_pr_view(r, p):
+                    info = orig_pr_view(r, p)
+                    if isinstance(info, dict) and replay_ctx["head_sha"]:
+                        return {**info, "headRefOid": replay_ctx["head_sha"]}
+                    return info
+
+                prdiff.fetch = _head_scoped_prdiff_fetch
+                ghclient.pr_view = _head_scoped_pr_view
+
+        log(f"{args.repo}#{args.pr} @ {heads[0][:10]} · engine={args.engine} · pipeline={args.pipeline}"
+            + (f" · heads={len(heads)}" if len(heads) > 1 else "")
+            + (" · local-repo" if local_repo else ""))
 
         posted = 0
         try:
             for idx, h in enumerate(heads, 1):
+                replay_ctx["head_sha"] = h
                 label = f"{idx}차"
                 posted += run_pass(db, ghclient, reviewer, verifier, commenter, approver, worktree,
-                                   args, h, label=label, seen=saw, pr_info=pr_info)
+                                   args, h, label=label, seen=saw, pr_info=pr_info,
+                                   explicit_base=replay_ctx["base_ref"])
         except WriteViolation as e:
             log(f"!! 쓰기 차단 위반: {e}")
             return 4
         except StageFailed as e:
             log(f"!! {e} — 중단한다")
             return 3
-        if args.second_pass and len(heads) == 1:
+        if args.second_pass and len(heads) == 1 and not local_repo:
             head = heads[0]
+            replay_ctx["head_sha"] = head
             parent = gh_text(["api", f"repos/{args.repo}/commits/{head}",
                               "-q", ".parents[0].sha"])
             log("")
@@ -218,7 +353,8 @@ def main():
                 f"{len(changed) if changed is not None else '모름'}개")
             try:
                 posted += run_pass(db, ghclient, reviewer, verifier, commenter, approver, worktree,
-                                   args, head, label="2차", seen=saw, pr_info=pr_info)
+                                   args, head, label="2차", seen=saw, pr_info=pr_info,
+                                   explicit_base=replay_ctx["base_ref"])
             except WriteViolation as e:
                 log(f"!! 쓰기 차단 위반: {e}")
                 return 4
@@ -226,13 +362,14 @@ def main():
                 log(f"!! {e} — 중단한다")
                 return 3
 
-        after = pr_fingerprint(args.repo, args.pr)
-        log("")
-        if before != after:
-            log(f"!! PR 이 변했다 — before={before} after={after}")
-            return 2
-        log(f"PR 무변경 확인 — 코멘트 {after['comments']}건 · "
-            f"리뷰코멘트 {after['review_comments']}건 · updated_at {after['updated_at']}")
+        if not local_repo:
+            after = pr_fingerprint(args.repo, args.pr)
+            log("")
+            if before != after:
+                log(f"!! PR 이 변했다 — before={before} after={after}")
+                return 2
+            log(f"PR 무변경 확인 — 코멘트 {after['comments']}건 · "
+                f"리뷰코멘트 {after['review_comments']}건 · updated_at {after['updated_at']}")
         if posted:
             log(f"!! 게시될 뻔한 묶음 {posted}건")
             return 1
@@ -241,9 +378,24 @@ def main():
     finally:
         ghclient.pr_comment = orig_pr_comment
         ghclient.pr_approve = orig_pr_approve
+        ghclient.pr_view = orig_pr_view
+        ghclient.pr_author_identity = orig_pr_author_identity
+        ghclient.collect_author_replies = orig_collect_author_replies
+        ghclient.list_review_comments = orig_list_review_comments
+        ghclient.other_bot_findings = orig_other_bot_findings
+        ghclient.my_login = orig_my_login
+        ghclient.pr_conversation = orig_pr_conversation
+        ghclient.pr_changed_files = orig_pr_changed_files
+        prdiff.fetch = orig_prdiff_fetch
+        worktree.make_worktree = orig_make_worktree
+        worktree.remove_worktree = orig_remove_worktree
+        worktree.changed_files_between = orig_changed_files_between
+        worktree.changed_hunks_between = orig_changed_hunks_between
         notify.send = orig_notify_send
         if orig_prompt_render is not None:
             prompt_tpl.render = orig_prompt_render
+        if local_repo and os.path.isdir(local_repo):
+            subprocess.run(["git", "-C", local_repo, "worktree", "prune"], capture_output=True)
             delattr(prompt_tpl, "_orig_render")
 
 
@@ -279,7 +431,7 @@ def report_prompts(seen, label):
 
 
 def run_pass(db, ghclient, reviewer, verifier, commenter, approver, worktree, args, head, label,
-             seen=(), pr_info=None):
+             seen=(), pr_info=None, explicit_base=""):
     repo, pr = args.repo, args.pr
     key = f"replay:{args.pipeline}:{repo}#{pr}:{label}:{head}"
     with db.connect() as c:
@@ -301,7 +453,7 @@ def run_pass(db, ghclient, reviewer, verifier, commenter, approver, worktree, ar
         else:
             payload.pop("replay_engine", None)
         c.execute("DELETE FROM cards WHERE key=?", (key,))
-        base_sha = (base["base_sha"] if base else None) or (
+        base_sha = explicit_base or (base["base_sha"] if base else None) or (
             pr_info.get("baseRefName") if isinstance(pr_info, dict) else None
         )
         card_id = db.upsert_card(c, key, "review", repo, pr, "intake", head,

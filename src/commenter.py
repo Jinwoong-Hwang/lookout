@@ -5,6 +5,9 @@ Ethan 봇 스타일 — 이모지/severity 데코 없이, 시니어 동료의 �
 추적은 유지. dry_run_comments면 렌더+기록만(미게시).
 """
 import json
+import os
+import re
+from urllib.parse import quote
 
 from . import db, feedback, ghclient, guidelines, profiles, review_store, reviewer
 from .config import CFG
@@ -71,9 +74,13 @@ def _resolve_mention_targets(repo: str, pr: int, meta: dict, *, fetch: bool) -> 
     return _exclude_self(ghclient.normalize_logins(author), me)
 
 
+def _mention_prefix(target) -> str:
+    mentions = ghclient.normalize_logins(target)
+    return (" ".join(f"@{login}" for login in mentions) + " ") if mentions else ""
+
+
 def _intro(target, n: int, mention: bool, custom: str = "", subject: str = "코드") -> str:
-    mentions = ghclient.normalize_logins(target) if mention else []
-    who = (" ".join(f"@{login}" for login in mentions) + " ") if mentions else ""
+    who = _mention_prefix(target) if mention else ""
     custom = (custom or "").strip()
     if custom:  # LLM이 PR마다 쓴 인트로 사용
         return who + custom
@@ -243,6 +250,183 @@ def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
     )
 
 
+_LINE_RANGE_RE = re.compile(r"^L?(\d+)(?:\s*[-–~]\s*L?(\d+))?$")
+_AMBIGUOUS_NAMES = {"index.ts", "index.tsx", "index.js", "index.jsx", "index.py", "route.ts", "page.tsx", "layout.tsx", "__init__.py"}
+
+
+def _short_display_path(path: str) -> str:
+    p = (path or "").strip()
+    if not p:
+        return ""
+    base = os.path.basename(p)
+    if base.lower() in _AMBIGUOUS_NAMES and "/" in p:
+        parts = [x for x in p.split("/") if x]
+        return "/".join(parts[-2:])
+    return base
+
+
+def _github_loc_link(repo: str, head_sha: str, file_path: str, line: str) -> str:
+    p = (file_path or "").strip().lstrip("/")
+    ln = str(line or "").strip()
+    disp_file = _short_display_path(p) or p
+    disp = f"{disp_file}:{ln}" if ln else disp_file
+    if not (repo and head_sha and p):
+        return f"`{p}`" + (f":{ln}" if ln else "")
+    anchor = ""
+    if ln:
+        m = _LINE_RANGE_RE.match(ln)
+        if m:
+            start, end = m.group(1), m.group(2)
+            anchor = f"#L{start}-L{end}" if end else f"#L{start}"
+    url = f"https://github.com/{repo}/blob/{head_sha}/{quote(p, safe='/')}{anchor}"
+    return f"[`{disp}`]({url})"
+
+
+def _one_line(text: str, limit: int = 240) -> str:
+    s = " ".join((text or "").split())
+    if len(s) > limit:
+        s = s[: limit - 1].rstrip() + "…"
+    return s
+
+
+def _is_blocking_row(f) -> bool:
+    try:
+        bl = f["blocking_level"]
+    except (KeyError, IndexError, TypeError):
+        bl = None
+    return bl in (None, "", "blocking")
+
+
+def _hybrid_intro_line(
+    target,
+    head_sha: str,
+    fresh: list,
+    *,
+    mention: bool,
+    force: bool,
+    has_blocking: bool,
+    lgtm_ready: bool,
+    partial_review: bool,
+) -> str:
+    who = _mention_prefix(target) if mention else ""
+    sha_s = f"`{head_sha[:10]}` " if head_sha else ""
+    if not fresh:
+        if partial_review:
+            return f"{BOT_PREFIX}{who}{sha_s}기준으로 검토한 범위에서는 차단 결함이 없으나, 미검토 프로덕션 파일이 남아 승인을 보류합니다."
+        return f"{BOT_PREFIX}{who}{sha_s}기준으로 머지를 막는 차단 결함은 확인되지 않았습니다. PR 규모 관련 안내만 남깁니다."
+    all_reminding = force and not any(f["comment_id"] in (None, "", "exists") for f in fresh)
+    if all_reminding and has_blocking:
+        return f"{BOT_PREFIX}{who}{sha_s}기준으로 이전 라운드의 미해결 차단 항목을 다시 확인해 주세요."
+    if has_blocking:
+        return f"{BOT_PREFIX}{who}{sha_s}기준으로 머지 전 확인·수정이 필요한 차단 항목을 정리했습니다."
+    if lgtm_ready:
+        return f"{BOT_PREFIX}{who}{sha_s}기준 LGTM with comments — 머지를 막는 차단 결함은 없고, 참고용 비차단 의견만 남깁니다."
+    return f"{BOT_PREFIX}{who}{sha_s}기준으로 검토한 범위의 비차단 참고 사항을 남깁니다. (잔여 차단 조건 해소 전까지 승인을 보류합니다.)"
+
+
+def _hybrid_blocking_item(idx: int, f, repo: str, head_sha: str, *, numbered: bool, reminding: bool) -> str:
+    detail = json.loads(f["body"]) if f["body"] else {}
+    label = _finding_label(f, detail) or "[차단]"
+    title = (f["title"] or "").strip() or "차단 지적"
+    loc_link = _github_loc_link(repo, head_sha, f["file"], f["line"])
+    prev_cid = str(f["comment_id"] or "").strip() if "comment_id" in f.keys() else ""
+    if reminding and prev_cid.startswith("https://"):
+        loc_part = f"([이전 지적]({prev_cid}) · {loc_link})"
+    else:
+        loc_part = f"({loc_link})"
+    prefix = f"{idx}. " if numbered else "- "
+    lines = [f"{prefix}**{label} {title}** {loc_part}"]
+    problem = _one_line(detail.get("problem", ""), limit=320)
+    if problem:
+        prob_key = "미해결 사유" if (reminding and prev_cid.startswith("https://")) else "문제"
+        lines.append(f"   - **{prob_key}**: {problem}")
+    fix = _one_line(detail.get("fix", ""), limit=260)
+    exit_c = _one_line(detail.get("exit_criteria", ""), limit=220)
+    if fix and fix != exit_c and not (reminding and prev_cid.startswith("https://")):
+        lines.append(f"   - **제안**: {fix}")
+    if exit_c:
+        lines.append(f"   - **종료 조건**: {exit_c}")
+    lines.append(_marker(f["fp"]))
+    return "\n".join(lines)
+
+
+def _hybrid_non_blocking_item(f, repo: str, head_sha: str) -> str:
+    detail = json.loads(f["body"]) if f["body"] else {}
+    label = _finding_label(f, detail) or "[비차단]"
+    title = (f["title"] or "").strip() or "참고 사항"
+    loc_link = _github_loc_link(repo, head_sha, f["file"], f["line"])
+    summary = _one_line(detail.get("problem") or detail.get("fix") or "", limit=220)
+    demote_note = ""
+    if detail.get("demoted_from") == "blocking" and detail.get("demote_reason"):
+        dcat = detail.get("demote_category") or "verified"
+        dev = detail.get("demote_evidence") or ""
+        ev_s = f", `{dev}`" if dev else ""
+        demote_note = f" *(강등 근거: `{dcat}`{ev_s} — {_one_line(str(detail['demote_reason']), limit=140)})*"
+    body = f": {summary}" if summary else ""
+    return f"- **{label} {title}** ({loc_link}){body}{demote_note}\n{_marker(f['fp'])}"
+
+
+def render_hybrid_bundle(
+    target,
+    findings,
+    *,
+    repo: str,
+    head_sha: str,
+    meta: dict,
+    mention: bool = True,
+    force: bool = False,
+    lgtm_ready: bool = False,
+    feedback_subject: str = "",
+    large_pr_notice: str = "",
+    circuit_breaker_banner: str = "",
+) -> str:
+    """Clean pio-aligned hybrid comment format: 🤖 prefix, SHA permalinks, compact non-blocking, 1-line unverified note."""
+    blocking_rows = [f for f in findings if _is_blocking_row(f)]
+    non_blocking_rows = [f for f in findings if not _is_blocking_row(f)]
+    has_blocking = bool(blocking_rows)
+
+    blocks = [
+        _hybrid_intro_line(
+            target, head_sha, findings,
+            mention=mention, force=force, has_blocking=has_blocking,
+            lgtm_ready=lgtm_ready, partial_review=bool(meta.get("partial_review")),
+        ),
+        "",
+    ]
+    if circuit_breaker_banner:
+        blocks += [circuit_breaker_banner, ""]
+    if large_pr_notice:
+        blocks += [large_pr_notice, ""]
+
+    if blocking_rows:
+        numbered = len(blocking_rows) > 1
+        for i, f in enumerate(blocking_rows, 1):
+            reminding = force and (("comment_id" in f.keys()) and f["comment_id"] not in (None, "", "exists"))
+            blocks.append(_hybrid_blocking_item(i, f, repo, head_sha, numbered=numbered, reminding=reminding))
+            blocks.append("")
+
+    if non_blocking_rows:
+        if blocking_rows:
+            blocks += ["아래는 비차단 참고 사항입니다.", ""]
+        for f in non_blocking_rows:
+            blocks.append(_hybrid_non_blocking_item(f, repo, head_sha))
+        blocks.append("")
+
+    omitted_prod = len(meta.get("omitted_code_files") or [])
+    omitted_td = len(meta.get("omitted_test_doc_files") or [])
+    if omitted_prod:
+        limit_line = f"정적 코드 검토 기준이며 미검토 프로덕션 {omitted_prod}개 파일과 테스트·실기기 실행은 미검증입니다."
+    elif omitted_td:
+        limit_line = f"정적 코드 검토 기준이며 생략된 테스트·문서 {omitted_td}개 파일과 테스트·실기기 실행은 미검증입니다."
+    else:
+        limit_line = "정적 코드 검토 기준이며 테스트·실기기 실행은 미검증입니다."
+    blocks.append(limit_line)
+
+    if feedback_subject and findings:
+        blocks += ["", _feedback_footer(feedback_subject)]
+    return "\n".join(blocks).rstrip()
+
+
 def _hybrid_intro(fresh: list, *, force: bool, has_blocking: bool) -> str:
     gpolicy = guidelines.load_policy()
     intros = gpolicy["comment_intros"]
@@ -400,14 +584,9 @@ def process(c, card):
     # 처음 올리는 지적이 섞이면 기본 인트로로 낸다.
     if force and any(f["comment_id"] in (None, "", "exists") for f in fresh):
         intro = ""
-    fresh_blocking_rows = [
-        f for f in fresh
-        if (f["blocking_level"] if "blocking_level" in f.keys() else None) in (None, "", "blocking")
-    ]
+    fresh_blocking_rows = [f for f in fresh if _is_blocking_row(f)]
     has_blocking = bool(fresh_blocking_rows)
     fresh_blocking_files = {f["file"] for f in fresh_blocking_rows if f["file"]}
-    if hybrid:
-        intro = _hybrid_intro(fresh, force=force, has_blocking=has_blocking)
 
     cb_banner = (
         _hybrid_circuit_breaker_banner(meta, fresh_blocking_files=fresh_blocking_files)
@@ -416,11 +595,22 @@ def process(c, card):
     subject = _review_subject(policy)
     mention = force or not already
     targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent)
-    body = render_bundle(targets, fresh, mention=mention, intro=intro,
-                         subject=subject,
-                         feedback_subject=_feedback_subject(policy, posted_bodies),
-                         large_pr_notice=large_notice,
-                         circuit_breaker_banner=cb_banner)
+    if hybrid:
+        lgtm_ready = (not has_blocking) and (not db.lgtm_blockers(c, card))
+        body = render_hybrid_bundle(
+            targets, fresh,
+            repo=repo, head_sha=card["head_sha"] or "", meta=meta,
+            mention=mention, force=force, lgtm_ready=lgtm_ready,
+            feedback_subject=_feedback_subject(policy, posted_bodies),
+            large_pr_notice=large_notice,
+            circuit_breaker_banner=cb_banner,
+        )
+    else:
+        body = render_bundle(targets, fresh, mention=mention, intro=intro,
+                             subject=subject,
+                             feedback_subject=_feedback_subject(policy, posted_bodies),
+                             large_pr_notice=large_notice,
+                             circuit_breaker_banner=cb_banner)
     if hybrid and meta.get("hybrid_attempt_seq"):
         review_store.write_turn_text(repo, pr, int(meta["hybrid_attempt_seq"]), "comment-draft.md", body + "\n")
     fps = [f["fp"] for f in fresh]
@@ -496,30 +686,59 @@ def publish_dryrun(c, card) -> bool:
             db.set_status(c, card["id"], "commented")
         return True
 
-    has_blocking = any(
-        (f["blocking_level"] if "blocking_level" in f.keys() else None) in (None, "", "blocking")
-        for f in fresh
-    )
-    if hybrid:
-        intro = _hybrid_intro(fresh, force=False, has_blocking=has_blocking)
+    fresh_blocking_rows = [f for f in fresh if _is_blocking_row(f)]
+    has_blocking = bool(fresh_blocking_rows)
+    fresh_blocking_files = {f["file"] for f in fresh_blocking_rows if f["file"]}
 
-    cb_banner = _hybrid_circuit_breaker_banner(meta) if (hybrid and has_blocking) else ""
+    # nit-4: match process() semantics — intersect CB files with actually posted blocking files
+    cb_banner = (
+        _hybrid_circuit_breaker_banner(meta, fresh_blocking_files=fresh_blocking_files)
+        if (hybrid and has_blocking) else ""
+    )
     subject = _review_subject(policy)
     mention = not already
     targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
-    body = render_bundle(targets, fresh, mention=mention, intro=intro,
-                         subject=subject,
-                         feedback_subject=_feedback_subject(policy, posted_bodies),
-                         large_pr_notice=large_notice,
-                         circuit_breaker_banner=cb_banner)
+    if hybrid:
+        lgtm_ready = (not has_blocking) and (not db.lgtm_blockers(c, card))
+        body = render_hybrid_bundle(
+            targets, fresh,
+            repo=repo, head_sha=card["head_sha"] or "", meta=meta,
+            mention=mention, force=False, lgtm_ready=lgtm_ready,
+            feedback_subject=_feedback_subject(policy, posted_bodies),
+            large_pr_notice=large_notice,
+            circuit_breaker_banner=cb_banner,
+        )
+    else:
+        body = render_bundle(targets, fresh, mention=mention, intro=intro,
+                             subject=subject,
+                             feedback_subject=_feedback_subject(policy, posted_bodies),
+                             large_pr_notice=large_notice,
+                             circuit_breaker_banner=cb_banner)
     out = ghclient.pr_comment(repo, pr, body)
     for f in fresh:
         db.set_finding_status(c, f["id"], "posted", comment_id=out or "posted")
     if hybrid and has_blocking:
-        c.execute(
-            "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
-            (db.now(), card["key"]),
-        )
+        # nit-4: exclude creation-turn first_look findings from blocking_posted roundtrip count
+        cur_card_head = card["head_sha"] or ""
+        has_roundtrip_blocking = False
+        for f in fresh_blocking_rows:
+            try:
+                fdet = json.loads(f["body"]) if f["body"] else {}
+            except ValueError:
+                fdet = {}
+            is_created_first_look = (
+                isinstance(fdet, dict)
+                and bool(fdet.get("first_look"))
+                and (f["head_sha"] or "") == cur_card_head
+            )
+            if not is_created_first_look:
+                has_roundtrip_blocking = True
+                break
+        if has_roundtrip_blocking:
+            c.execute(
+                "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
+                (db.now(), card["key"]),
+            )
     db.log_event(c, "comment_dryrun_published", card["key"],
                  {"fps": [f["fp"] for f in fresh], "url": out, "body": body})
     # S3: never downgrade an already-terminal hybrid card (e.g. LGTM with comments or archived)

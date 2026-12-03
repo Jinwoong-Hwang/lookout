@@ -139,7 +139,8 @@ class HybridIntegrationTest(unittest.TestCase):
                 with open(draft_path, encoding="utf-8") as f:
                     draft_body = f.read()
                 self.assertIn("[nit]", draft_body)
-                self.assertIn("머지를 막는 차단 결함은 확인되지 않았습니다", draft_body)
+                self.assertIn("LGTM with comments", draft_body)
+                self.assertIn("머지를 막는 차단 결함은 없고", draft_body)
 
                 # approver.create_gate opens approve_blocked gate
                 with mock.patch("src.approver._notify_gate"):

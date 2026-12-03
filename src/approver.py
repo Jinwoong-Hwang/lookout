@@ -4,8 +4,96 @@ An approve card is created BLOCKED. It does nothing until the operator unblocks
 it (`hermes unblock <id>`), which flips it to 'approving'. Even then, approval
 only fires after re-resolving head + checks. Approval is NEVER automatic.
 """
+import json
+import os
+
 from . import db, ghclient, keys, notify, profiles, router
 from .config import CFG
+
+
+def _build_hybrid_approve_body(c, card) -> str:
+    """0-LLM fact-based pio-aligned LGTM / LGTM with comments approval body (preserves 🤖 prefix)."""
+    repo, pr, head = card["repo"], card["pr_number"], card["head_sha"] or ""
+    try:
+        meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+        if not isinstance(meta, dict):
+            meta = {}
+    except ValueError:
+        meta = {}
+
+    st = db.get_pr_review_state(c, repo, pr) or {}
+    att = c.execute(
+        """SELECT file_diff_hashes, included_file_hashes
+           FROM review_attempts
+           WHERE repo=? AND pr_number=? AND head_sha=? AND status='completed'
+           ORDER BY seq DESC LIMIT 1""",
+        (repo, pr, head),
+    ).fetchone()
+    try:
+        cur_hashes = json.loads(att["file_diff_hashes"] or "{}") if att and att["file_diff_hashes"] else {}
+    except ValueError:
+        cur_hashes = {}
+    reviewed_hashes = st.get("reviewed_file_hashes") or {}
+    waived_hashes = st.get("waived_file_hashes") or {}
+
+    reviewed_cur = [p for p, h in cur_hashes.items() if reviewed_hashes.get(p) == h]
+    waived_cur = [p for p, h in cur_hashes.items() if waived_hashes.get(p) == h and reviewed_hashes.get(p) != h]
+
+    resolved_blocking = c.execute(
+        """SELECT COUNT(*) n FROM findings
+           WHERE repo=? AND pr_number=? AND status='resolved'
+             AND COALESCE(blocking_level, 'blocking') IN ('', 'blocking')""",
+        (repo, pr),
+    ).fetchone()["n"]
+    decided_blocking = c.execute(
+        """SELECT COUNT(*) n FROM findings
+           WHERE repo=? AND pr_number=? AND status IN ('deferred', 'dismissed')
+             AND COALESCE(blocking_level, 'blocking') IN ('', 'blocking')""",
+        (repo, pr),
+    ).fetchone()["n"]
+    non_blocking_cur = c.execute(
+        """SELECT COUNT(*) n FROM findings
+           WHERE repo=? AND pr_number=? AND head_sha=? AND status='posted'
+             AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')""",
+        (repo, pr, head),
+    ).fetchone()["n"]
+
+    heading = f"🤖 {head} 기준 LGTM with comments" if non_blocking_cur > 0 else f"🤖 {head} 기준 LGTM"
+
+    # Line 1: - 검토:
+    if cur_hashes:
+        sample_src = reviewed_cur or sorted(cur_hashes.keys())
+        sample_names = [f"`{os.path.basename(p)}`" for p in sample_src[:3]]
+        extra = len(sample_src) - len(sample_names)
+        sample_str = ", ".join(sample_names) + (f" 외 {extra}개" if extra > 0 else "")
+        waive_str = f" · 면제 {len(waived_cur)}개" if waived_cur else ""
+        review_line = f"- 검토: 변경 파일 {len(reviewed_cur)}/{len(cur_hashes)}개 ({sample_str}){waive_str}."
+    else:
+        review_line = f"- 검토: PR head `{head[:10]}` 기준 정적 확인."
+
+    # Line 2: - 정적 확인:
+    confirm_bits = []
+    if resolved_blocking:
+        confirm_bits.append(f"기존 차단 지적 {resolved_blocking}건 해소")
+    if decided_blocking:
+        confirm_bits.append(f"작성자 결정 {decided_blocking}건 수용")
+    if non_blocking_cur:
+        confirm_bits.append(f"참고용 비차단 {non_blocking_cur}건은 리뷰 댓글에 남김")
+    suffix = f" ({', '.join(confirm_bits)})" if confirm_bits else ""
+    confirm_line = f"- 정적 확인: 신규 차단 결함 없음{suffix}."
+
+    # Line 3: - 미검증:
+    unverified_bits = ["테스트 실행 및 실기기·실서버 런타임 동작"]
+    omitted_td = len(meta.get("omitted_test_doc_files") or [])
+    if waived_cur:
+        unverified_bits.append(f"면제된 미검토 파일 {len(waived_cur)}개")
+    if omitted_td:
+        unverified_bits.append(f"diff 예산으로 생략된 테스트·문서 {omitted_td}개")
+    if meta.get("sync_human_check"):
+        unverified_bits.append("sync PR 병합 영향(검수자 확인으로 해제)")
+    unverified_line = f"- 미검증: {', '.join(unverified_bits)}."
+
+    return "\n".join([heading, "", review_line, confirm_line, unverified_line])
 
 
 def create_gate(c, review_card):
@@ -129,10 +217,13 @@ def process_gate(c, card):
         db.log_event(c, "approve_checks_failing_proceed", card["key"],
                      {"note": "CI 실패하지만 사람이 승인 결정 → 진행"})
 
-    body = "🤖 LGTM — Lookout 자동 리뷰 통과 후 검수자 승인."
+    if profiles.pipeline_of(card, policy) == "hybrid":
+        body = _build_hybrid_approve_body(c, card)
+    else:
+        body = "🤖 LGTM — Lookout 자동 리뷰 통과 후 검수자 승인."
     if CFG["dry_run_approve"]:
-        db.log_event(c, "approve_dryrun", card["key"], {"would_approve": True})
+        db.log_event(c, "approve_dryrun", card["key"], {"would_approve": True, "body": body})
     else:
         ghclient.pr_approve(repo, pr, body)
-        db.log_event(c, "approve_done", card["key"])
+        db.log_event(c, "approve_done", card["key"], {"body": body})
     db.set_status(c, card["id"], "done")
