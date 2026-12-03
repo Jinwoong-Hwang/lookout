@@ -396,8 +396,26 @@ def plan_review(
     ]
     inc_set = set(incremental_files)
     pending_only = [p for p in pending_before if p not in inc_set]
-    diff_budget = policy["budgets"]["max_diff_chars"]
-    oversize_files = sorted(p for p in pending_before if chunk_lens.get(p, 0) > diff_budget)
+    diff_budget = int(policy["budgets"]["max_diff_chars"])
+    max_prompt_chars = int(policy["budgets"].get("max_prompt_chars", 160000))
+    author_notes_budget = int(policy["budgets"]["max_author_notes_chars"])
+    trimmed_notes = (author_notes or "(없음)")[:author_notes_budget]
+    combined_focus = list(meta["focus_points"]) + [str(x).strip() for x in (extra_focus_points or []) if str(x).strip()]
+    focus_text = "\n".join(f"- {pt}" for pt in combined_focus) or "- (기본 리뷰)"
+    open_blocking_text = _format_open_blocking(open_blocking_findings)
+    est_files_chars = sum(len(ch[0]) + 40 for ch in all_chunks)
+    # Dynamically reserve prompt space for core/engine guidelines + AUTHOR_NOTES + FILES + FOCUS_POINTS
+    # so large PRs with rich metadata/lens never trip GuidelineError(required > max_prompt_chars).
+    non_diff_overhead = (
+        len(trimmed_notes)
+        + len(focus_text)
+        + len(prior_findings_text or "")
+        + len(open_blocking_text)
+        + est_files_chars
+        + 18000
+    )
+    effective_diff_budget = min(diff_budget, max(12000, max_prompt_chars - non_diff_overhead))
+    oversize_files = sorted(p for p in pending_before if chunk_lens.get(p, 0) > effective_diff_budget)
     oversize_set = set(oversize_files)
 
     # Determine which files enter new-defect exploration diff & exact pack order.
@@ -445,7 +463,7 @@ def plan_review(
 
     packed_diff, _raw_manifest, included_files, omitted_files = prdiff.pack_ordered(
         scoped_diff,
-        budget=diff_budget,
+        budget=effective_diff_budget,
         ordered_files=pack_order,
     )
     included_set = set(included_files)
@@ -501,12 +519,6 @@ def plan_review(
     tier_cfg = policy["tiers"][tier]
     partial_review = bool(omitted_code_files)
     include_large_pr = tier in ("large", "large_security") or partial_review
-
-    author_notes_budget = policy["budgets"]["max_author_notes_chars"]
-    trimmed_notes = (author_notes or "(없음)")[:author_notes_budget]
-    combined_focus = list(meta["focus_points"]) + [str(x).strip() for x in (extra_focus_points or []) if str(x).strip()]
-    focus_text = "\n".join(f"- {pt}" for pt in combined_focus) or "- (기본 리뷰)"
-    open_blocking_text = _format_open_blocking(open_blocking_findings)
 
     resolved_reviewers: list[dict] = []
     slot_prompts: dict[str, str] = {}

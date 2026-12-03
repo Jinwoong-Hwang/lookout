@@ -1890,6 +1890,7 @@ class HybridRegressionsTest(unittest.TestCase):
         # 3. Non-blocking only + lgtm_ready -> explicit "LGTM with comments" & first-paragraph summary (no mid-bullet truncation)
         f_nb_multi = {
             **f_nb,
+            "line": "113-114, 130",
             "body": json.dumps({
                 "problem": "오프라인에서 axios 에러가 Sentry로 보고됩니다.\n- 바뀐 점: 이전에는 online 기본값이라 보고되지 않았습니다.",
                 "demoted_from": "blocking",
@@ -1905,6 +1906,32 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertTrue(lgtm_wc.startswith("🤖 @dev1 `c06000fbc9` 기준 LGTM with comments"))
         self.assertIn("오프라인에서 axios 에러가 Sentry로 보고됩니다.", lgtm_wc)
         self.assertNotIn("- 바뀐 점:", lgtm_wc)
+        # Comma-separated multi-range line attaches first range anchor (#L113-L114)
+        self.assertIn("#L113-L114)", lgtm_wc)
+
+        # Dynamic effective_diff_budget prevents GuidelineError when AUTHOR_NOTES + large diff approach max_prompt_chars
+        policy = copy.deepcopy(guidelines.load_policy())
+        big_chunks = []
+        for i in range(40):
+            body = "".join(f"+export const v{i}_{j} = '{'a' * 80}';\n" for j in range(45))
+            big_chunks.append(
+                f"diff --git a/src/mod_{i}.ts b/src/mod_{i}.ts\n--- a/src/mod_{i}.ts\n+++ b/src/mod_{i}.ts\n@@ -1,1 +1,46 @@\n{body}"
+            )
+        big_diff = "".join(big_chunks)
+        huge_notes = "작성자 설명 " * 2000  # capped at max_author_notes_chars
+        huge_prior = "- 기존 지적 설명 " * 500
+        plan, prompts = handler.plan_review(
+            policy,
+            repo=repo, pr_number=741, title="fix: large auth pr", author="dev1",
+            base_ref="main", head_ref="fix/auth", head_sha=h1,
+            raw_diff=big_diff, author_notes=huge_notes, prior_findings_text=huge_prior,
+            extra_focus_points=["[주장 역검증] " + ("긴 초점 " * 30)] * 8,
+            availability_fn=lambda: {"claude": {"ready": True}, "codex": {"ready": True}},
+            codex_models_fn=lambda: [{"slug": "gpt-6.2-sol", "efforts": ["low", "medium", "high"]}],
+        )
+        self.assertTrue(prompts)
+        for ptext in prompts.values():
+            self.assertLessEqual(len(ptext), policy["budgets"]["max_prompt_chars"])
 
         # 4. Hybrid approval body (0-LLM fact-based: LGTM with comments vs pure LGTM)
         with db.connect() as c:

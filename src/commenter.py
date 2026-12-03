@@ -250,7 +250,7 @@ def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
     )
 
 
-_LINE_RANGE_RE = re.compile(r"^L?(\d+)(?:\s*[-–~]\s*L?(\d+))?$")
+_LINE_RANGE_RE = re.compile(r"L?(\d+)(?:\s*[-–~]\s*L?(\d+))?")
 _AMBIGUOUS_NAMES = {"index.ts", "index.tsx", "index.js", "index.jsx", "index.py", "route.ts", "page.tsx", "layout.tsx", "__init__.py"}
 
 
@@ -274,7 +274,7 @@ def _github_loc_link(repo: str, head_sha: str, file_path: str, line: str) -> str
         return f"`{p}`" + (f":{ln}" if ln else "")
     anchor = ""
     if ln:
-        m = _LINE_RANGE_RE.match(ln)
+        m = _LINE_RANGE_RE.search(ln)
         if m:
             start, end = m.group(1), m.group(2)
             anchor = f"#L{start}-L{end}" if end else f"#L{start}"
@@ -347,7 +347,7 @@ def _hybrid_blocking_item(idx: int, f, repo: str, head_sha: str, *, numbered: bo
         loc_part = f"({loc_link})"
     prefix = f"{idx}. " if numbered else "- "
     lines = [f"{prefix}**{label} {title}** {loc_part}"]
-    problem = _one_line(detail.get("problem", ""), limit=320)
+    problem = _first_paragraph_summary(detail.get("problem", ""), limit=320)
     if problem:
         prob_key = "미해결 사유" if (reminding and prev_cid.startswith("https://")) else "문제"
         lines.append(f"   - **{prob_key}**: {problem}")
