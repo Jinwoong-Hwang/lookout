@@ -93,6 +93,14 @@
 
   "worktree_dir": "worktrees",
   "repo_cache_dir": "repos",
+  "_reviews_dir": "hybrid 파이프라인 PR별 로컬 맥락·턴 산출물 폴더 (gitignore 제외).",
+  "reviews_dir": "reviews",
+  "_review_pipeline": "legacy(기본) 또는 hybrid(계층 지침 + 결정론 티어링 + reviews/ 폴더).",
+  "review_pipeline": "legacy",
+  "_max_concurrent_llm_calls": "hybrid 파이프라인 전체 동시 LLM 호출 수 상한.",
+  "max_concurrent_llm_calls": 4,
+  "_count_dryrun_roundtrip": "true면 드라이런 차단 초안도 roundtrip_count에 포함(테스트 전용, 기본 false).",
+  "count_dryrun_roundtrip": false,
 
   "poller_interval_minutes": 5,
   "gc_interval_minutes": 30,

@@ -4,8 +4,10 @@ One blob-filtered local clone per repo (repos/<owner>__<repo>) shares its object
 store across worktrees. PR head (incl. forks) is fetched via refs/pull/<n>/head.
 The worktree is detached and NEVER pushed; target code is read-only.
 """
-import os
 import base64
+import hashlib
+import os
+import re
 import shutil
 import subprocess
 import threading
@@ -14,6 +16,7 @@ from . import config
 
 CFG = config.CFG
 GH = config.resolve_bin(CFG["gh_bin"])
+_SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 # 같은 repo의 git 작업(fetch/worktree add·remove/clone)을 직렬화 — 동시 리뷰 시
 # index.lock 등 충돌 방지. 다른 repo끼리는 별도 락이라 병렬 유지. (RLock = 재진입)
@@ -77,11 +80,38 @@ def ensure_clone(repo: str) -> str:
     return repo_dir
 
 
-def make_worktree(repo: str, pr: int, head_sha: str, engine: str = "") -> str:
-    repo_dir = ensure_clone(repo)
+def worktree_path_for(
+    repo: str,
+    pr: int,
+    head_sha: str,
+    *,
+    attempt_id: str = "",
+    slot: str = "",
+) -> str:
+    """Build deterministic worktree path; isolated per (attempt_id, slot) when provided.
+
+    Always preserves `<slug>__pr<pr>__` prefix so `kill_review_process` still matches every slot.
+    """
     wt_base = config.path(CFG["worktree_dir"])
-    os.makedirs(wt_base, exist_ok=True)
-    wt = os.path.join(wt_base, f"{_slug(repo)}__pr{pr}__{head_sha[:10]}")
+    if not attempt_id and not slot:
+        return os.path.join(wt_base, f"{_slug(repo)}__pr{pr}__{head_sha[:10]}")
+    att_hash = hashlib.sha1((attempt_id or "default").encode("utf-8")).hexdigest()[:8]
+    safe_slot = _SAFE_TAG_RE.sub("-", (slot or "main").strip()).strip("-")[:32] or "main"
+    return os.path.join(wt_base, f"{_slug(repo)}__pr{pr}__{head_sha[:8]}__{att_hash}__{safe_slot}")
+
+
+def make_worktree(
+    repo: str,
+    pr: int,
+    head_sha: str,
+    engine: str = "",
+    *,
+    attempt_id: str = "",
+    slot: str = "",
+) -> str:
+    repo_dir = ensure_clone(repo)
+    wt = worktree_path_for(repo, pr, head_sha, attempt_id=attempt_id, slot=slot)
+    os.makedirs(os.path.dirname(wt), exist_ok=True)
     # 같은 repo의 fetch/worktree add는 직렬화 (다른 repo는 병렬)
     with _repo_lock(repo):
         _git(repo_dir, "fetch", "--quiet", "origin", f"pull/{pr}/head")
@@ -137,6 +167,28 @@ def changed_files_between(repo: str, a: str, b: str):
     if proc.returncode != 0:
         return None
     return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def changed_hunks_between(repo: str, a: str, b: str) -> dict[str, list[tuple[int, int]]] | None:
+    """Compute exact new-side changed hunk line ranges between commit `a` and `b` via `git diff -U0`.
+
+    Returns `{path: [(start, end), ...]}` on success (`{}` if `a == b`), or `None` if either
+    commit is missing/unreachable so callers fail safe (disable R5 rather than over-demoting).
+    """
+    if not a or not b:
+        return None
+    if a == b:
+        return {}
+    try:
+        from . import prdiff
+        repo_dir = ensure_clone(repo)
+        with _repo_lock(repo):
+            proc = _git(repo_dir, "diff", "-U0", f"{a}..{b}", check=False)
+    except Exception:  # noqa: BLE001
+        return None
+    if proc.returncode != 0:
+        return None
+    return prdiff.hunk_line_ranges(proc.stdout or "")
 
 
 def local_diff(repo: str, pr: int, head_sha: str, base_ref: str) -> str:

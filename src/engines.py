@@ -1,10 +1,12 @@
 """Review-engine dispatcher. A card's `engine` selects which LLM CLI runs the
 review/verify stages: 'claude' (Claude Code), 'codex' (OpenAI Codex),
 or 'agy' (Google Antigravity CLI)."""
+import contextlib
 import json
 import os
 import re
 import subprocess
+import threading
 import time
 
 from . import agy_runner, claude_runner, codex_runner, config, db
@@ -14,6 +16,52 @@ ENGINES = ("claude", "codex", "agy")
 
 class EngineError(RuntimeError):
     pass
+
+
+class StageEngineError(EngineError):
+    """Engine error annotated with the actual engine & stage that failed (S6)."""
+
+    def __init__(self, message: str, *, engine: str, stage: str = "", cause: Exception | None = None):
+        super().__init__(message)
+        self.engine = engine
+        self.stage = stage
+        self.cause = cause
+
+
+class _DynamicConcurrencyLimiter:
+    """Process-wide dynamic LLM concurrency cap honoring CFG['max_concurrent_llm_calls'] (S10)."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._active = 0
+
+    def _limit(self) -> int:
+        try:
+            return max(1, int(config.CFG.get("max_concurrent_llm_calls") or 4))
+        except (TypeError, ValueError):
+            return 4
+
+    @contextlib.contextmanager
+    def acquire(self):
+        with self._cond:
+            while self._active >= self._limit():
+                self._cond.wait()
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._active -= 1
+                self._cond.notify_all()
+
+
+_LLM_LIMITER = _DynamicConcurrencyLimiter()
+
+
+@contextlib.contextmanager
+def llm_call_slot():
+    with _LLM_LIMITER.acquire():
+        yield
 
 
 # ── 쿼터/레이트리밋 판별 ─────────────────────────────────────────────────────

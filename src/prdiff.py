@@ -7,10 +7,14 @@
      끊겨 리뷰어가 무엇을 못 봤는지조차 모르기 때문. 빠진 파일은 매니페스트에 전부
      남겨 워크트리에서 직접 열게 한다.
 """
+import hashlib
+import re
+
 from . import db, ghclient, worktree
 from .config import CFG
 
 MAX_DIFF_CHARS = int(CFG.get("max_diff_chars", 120000))
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 def split_by_file(diff: str):
@@ -114,3 +118,112 @@ def pack_logged(c, card, diff: str, budget: int = MAX_DIFF_CHARS):
 def collect(c, card, budget: int = MAX_DIFF_CHARS):
     """(packed_diff, manifest) — fetch + pack 한 번에."""
     return pack_logged(c, card, fetch(c, card), budget)
+
+
+def file_diff_hashes(diff: str) -> dict[str, str]:
+    """Return deterministic {path: sha256(chunk)} map across all files in a unified diff."""
+    out: dict[str, str] = {}
+    for path, chunk, _a, _d in split_by_file(diff or ""):
+        if path:
+            out[path] = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
+    return out
+
+
+def changed_files_by_hash(
+    current_hashes: dict[str, str],
+    previous_hashes: dict[str, str] | None,
+) -> list[str]:
+    """Files whose diff chunk hash is new or changed vs the previous completed turn.
+
+    Unifies Update branch, rebase, force-push, and pure rebase under a single deterministic rule:
+    a pure rebase with identical per-file diff chunks yields an empty list.
+    """
+    if not previous_hashes:
+        return list(current_hashes.keys())
+    return [p for p, h in current_hashes.items() if previous_hashes.get(p) != h]
+
+
+def filter_diff_by_files(diff: str, allowed_files: set[str]) -> str:
+    """Keep only unified diff chunks belonging to `allowed_files`."""
+    if not allowed_files:
+        return ""
+    return "".join(chunk for path, chunk, _a, _d in split_by_file(diff or "") if path in allowed_files)
+
+
+def hunk_line_ranges(diff: str) -> dict[str, list[tuple[int, int]]]:
+    """Parse unified diff hunks into inclusive new-file line ranges {path: [(start, end), ...]}."""
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    for path, chunk, _a, _d in split_by_file(diff or ""):
+        if not path:
+            continue
+        file_ranges: list[tuple[int, int]] = []
+        for line in chunk.splitlines():
+            m = _HUNK_RE.match(line)
+            if not m:
+                continue
+            start = int(m.group(1))
+            count = int(m.group(2)) if m.group(2) is not None else 1
+            if count == 0:
+                file_ranges.append((start, start))
+            else:
+                file_ranges.append((start, start + count - 1))
+        ranges[path] = file_ranges
+    return ranges
+
+
+def pack_ordered(
+    diff: str,
+    budget: int = MAX_DIFF_CHARS,
+    *,
+    ordered_files: list[str] | None = None,
+    prefer=(),
+) -> tuple[str, str, list[str], list[str]]:
+    """Pack diff chunks in explicit priority order.
+
+    Returns (packed_diff, manifest, included_files, omitted_files).
+    """
+    files = split_by_file(diff or "")
+    if not files:
+        return (diff or "")[:budget], "", [], []
+    prefer_set = {p for p in prefer if p}
+    rank = {p: idx for idx, p in enumerate(ordered_files or [])}
+    fallback_rank = len(rank)
+
+    total_a = sum(f[2] for f in files)
+    total_d = sum(f[3] for f in files)
+    if len(diff) <= budget:
+        all_paths = [f[0] for f in files if f[0]]
+        manifest = f"{len(files)} files changed, +{total_a} / -{total_d} — 전체 diff가 위에 포함됨."
+        return diff, manifest, all_paths, []
+
+    order = sorted(
+        range(len(files)),
+        key=lambda i: (
+            files[i][0] not in prefer_set,
+            rank.get(files[i][0], fallback_rank),
+            files[i][2] == 0,
+            i,
+        ),
+    )
+    kept, used = set(), 0
+    for i in order:
+        chunk = files[i][1]
+        forced = files[i][0] in prefer_set
+        if not forced and used + len(chunk) > budget:
+            continue
+        kept.add(i)
+        if not forced:
+            used += len(chunk)
+
+    text = "".join(files[i][1] for i in range(len(files)) if i in kept)
+    included = [files[i][0] for i in range(len(files)) if i in kept and files[i][0]]
+    omitted = [files[i][0] for i in range(len(files)) if i not in kept and files[i][0]]
+    lines = [
+        f"{len(files)} files changed, +{total_a} / -{total_d}. "
+        f"**위 diff에는 {len(included)}개 파일만 포함**됐다 (프롬프트 예산 초과). "
+        f"`[미포함]` 파일은 diff가 없으니, 판단이 필요하면 워크트리에서 Read/Grep으로 직접 열 것.",
+        "",
+    ]
+    for i, (path, _chunk, a, d) in enumerate(files):
+        lines.append(f"{'[포함]  ' if i in kept else '[미포함]'} {path} (+{a}/-{d})")
+    return text, "\n".join(lines), included, omitted

@@ -1,0 +1,329 @@
+import copy
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+from src import guidelines, profiles
+
+
+def _sample_context(**overrides):
+    base = {
+        "REPO": "zigbang/ceo-client",
+        "PR": 1234,
+        "TITLE": "feat: add auth guard",
+        "AUTHOR": "lovejaco",
+        "HEAD": "abcdef1234567890",
+        "DIFF": "diff --git a/src/auth.ts b/src/auth.ts\n+const ok = true;",
+        "FILES": "- src/auth.ts",
+        "PRIOR_FINDINGS": "(없음)",
+        "AUTHOR_NOTES": "(없음)",
+    }
+    base.update(overrides)
+    return base
+
+
+class GuidelinesTest(unittest.TestCase):
+    def setUp(self):
+        self.policy = guidelines.load_policy()
+
+    def _copy_guidelines(self, tmpdir):
+        dst = os.path.join(tmpdir, "guidelines")
+        shutil.copytree(guidelines.default_guidelines_dir(), dst)
+        return dst
+
+    def test_load_real_policy_and_hash_stability(self):
+        h1 = guidelines.guidelines_hash(self.policy)
+        h2 = guidelines.guidelines_hash(self.policy)
+        self.assertEqual(h1, h2)
+        self.assertEqual(len(h1), 64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = self._copy_guidelines(tmp)
+            p = guidelines.load_policy(gdir)
+            h_before = guidelines.guidelines_hash(p, gdir)
+            with open(os.path.join(gdir, "00-core/scope-and-blocking.md"), "a", encoding="utf-8") as f:
+                f.write("\n<!-- changed -->\n")
+            h_after = guidelines.guidelines_hash(p, gdir)
+            self.assertNotEqual(h_before, h_after)
+
+    def test_fail_fast_on_invalid_policy_mutations(self):
+        cases = []
+
+        # 1) unsupported version
+        p = copy.deepcopy(self.policy)
+        p["version"] = 99
+        cases.append(("version", p))
+
+        # 2) missing file
+        p = copy.deepcopy(self.policy)
+        p["types"]["text_only"]["guideline"] = "10-domains/does-not-exist.md"
+        cases.append(("missing_file", p))
+
+        # 3) path traversal
+        p = copy.deepcopy(self.policy)
+        p["types"]["text_only"]["guideline"] = "../README.md"
+        cases.append(("traversal", p))
+
+        # 4) unknown engine in tier
+        p = copy.deepcopy(self.policy)
+        p["tiers"]["standard"]["reviewers"][0]["engine"] = "unknown-engine"
+        cases.append(("unknown_engine", p))
+
+        # 5) unsupported effort for claude
+        p = copy.deepcopy(self.policy)
+        p["tiers"]["deep_single"]["reviewers"][0]["effort"] = "ultra"
+        cases.append(("bad_effort", p))
+
+        # 6) invalid regex
+        p = copy.deepcopy(self.policy)
+        p["sync_patterns"]["title_regex"].append("[unclosed")
+        cases.append(("bad_regex", p))
+
+        # 7) mismatched domain_priority
+        p = copy.deepcopy(self.policy)
+        p["domain_priority"] = ["security_auth"]
+        cases.append(("domain_priority_mismatch", p))
+
+        # 8) missing output schema in core_guidelines
+        p = copy.deepcopy(self.policy)
+        p["core_guidelines"] = ["00-core/scope-and-blocking.md"]
+        cases.append(("missing_schema", p))
+
+        for name, mutated in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                gdir = self._copy_guidelines(tmp)
+                with open(os.path.join(gdir, "policy.json"), "w", encoding="utf-8") as f:
+                    json.dump(mutated, f, ensure_ascii=False)
+                with self.assertRaises(guidelines.GuidelineError):
+                    guidelines.load_policy(gdir)
+
+    def test_duplicate_json_key_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = self._copy_guidelines(tmp)
+            with open(os.path.join(gdir, "policy.json"), "w", encoding="utf-8") as f:
+                f.write('{"version": 1, "version": 1}')
+            with self.assertRaises(guidelines.GuidelineError):
+                guidelines.load_policy(gdir)
+
+    def test_domain_priority_ordering_cap_and_large_pr(self):
+        selected, omitted = guidelines.select_domain_guidelines(
+            self.policy,
+            ["text_only", "ui_a11y_compat", "structure_refactor", "security_auth", "logic_state_async"],
+            include_large_pr=True,
+        )
+        self.assertEqual(
+            selected,
+            [
+                "10-domains/security-auth-env.md",
+                "10-domains/logic-state-async.md",
+                "10-domains/ui-a11y-compat.md",
+                "10-domains/large-pr.md",
+            ],
+        )
+        self.assertEqual(omitted, ["structure_refactor", "text_only"])
+
+        with self.assertRaises(guidelines.GuidelineError):
+            guidelines.select_domain_guidelines(self.policy, ["not_a_real_type"])
+
+    def test_model_resolution_no_silent_fallback_and_explicit_fallback(self):
+        avail_both = lambda: {"claude": {"ready": True}, "codex": {"ready": True}, "agy": {"ready": False}}
+        codex_list = lambda: [{"slug": "gpt-6.2-sol", "efforts": ["low", "medium", "high"]}]
+
+        # Happy path
+        slot = self.policy["tiers"]["standard"]["reviewers"][0]
+        res = guidelines.resolve_slot_model(slot, availability_fn=avail_both, codex_models_fn=codex_list)
+        self.assertFalse(res["fallback_used"])
+        self.assertEqual(res["resolved"], {"engine": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
+
+        # Missing codex model -> ModelUnavailableError (no silent substitution)
+        with self.assertRaises(guidelines.ModelUnavailableError) as ctx:
+            guidelines.resolve_slot_model(
+                {"engine": "codex", "model": "gpt-nonexistent", "effort": "high"},
+                availability_fn=avail_both,
+                codex_models_fn=codex_list,
+            )
+        self.assertIn("model_not_found", ctx.exception.reason)
+
+        # Unsupported effort by codex model -> ModelUnavailableError
+        with self.assertRaises(guidelines.ModelUnavailableError) as ctx:
+            guidelines.resolve_slot_model(
+                {"engine": "codex", "model": "gpt-6.2-sol", "effort": "ultra"},
+                availability_fn=avail_both,
+                codex_models_fn=codex_list,
+            )
+        self.assertIn("effort_not_supported_by_model", ctx.exception.reason)
+
+        # Engine not ready + explicit fallback -> uses explicit fallback and records reason
+        avail_claude_only = lambda: {"claude": {"ready": True}, "codex": {"ready": False}}
+        slot_with_fb = {
+            "engine": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "high",
+            "fallback": {"engine": "claude", "model": "claude-opus-5-5", "effort": "high"},
+        }
+        res_fb = guidelines.resolve_slot_model(
+            slot_with_fb, availability_fn=avail_claude_only, codex_models_fn=codex_list
+        )
+        self.assertTrue(res_fb["fallback_used"])
+        self.assertEqual(res_fb["resolved"]["engine"], "claude")
+        self.assertEqual(res_fb["requested"]["engine"], "codex")
+        self.assertIn("engine_not_ready:codex", res_fb["fallback_reason"])
+
+        # Unknown explicit engine -> GuidelineError
+        with self.assertRaises(guidelines.GuidelineError):
+            guidelines.resolve_slot_model(slot, explicit_engine="bogus", availability_fn=avail_both)
+
+    def test_assemble_review_prompt_single_schema_and_budget_trimming(self):
+        out = guidelines.assemble_review_prompt(
+            self.policy,
+            engine="claude",
+            pr_types=["security_auth", "ui_a11y_compat"],
+            context_tokens=_sample_context(FOCUS_POINTS="- 401 경계 확인"),
+        )
+        self.assertIn("blocking_level", out["prompt"])
+        self.assertIn("401 경계 확인", out["prompt"])
+        self.assertEqual(out["files_included"].count("00-core/output-schema.md"), 1)
+        self.assertIn("20-engines/claude.md", out["files_included"])
+        self.assertEqual(out["domains_omitted_by_budget"], [])
+        self.assertEqual(len(out["prompt_sha256"]), 64)
+
+        # Tight budget drops lowest-priority domain guideline while preserving core + engine + schema
+        full_len = out["chars"]
+        tight_budget = full_len - 100
+        trimmed = guidelines.assemble_review_prompt(
+            self.policy,
+            engine="claude",
+            pr_types=["security_auth", "ui_a11y_compat"],
+            context_tokens=_sample_context(),
+            max_prompt_chars=tight_budget,
+        )
+        self.assertLessEqual(trimmed["chars"], tight_budget)
+        self.assertEqual(trimmed["files_included"].count("00-core/output-schema.md"), 1)
+        self.assertIn("20-engines/claude.md", trimmed["files_included"])
+        self.assertTrue(len(trimmed["domains_omitted_by_budget"]) >= 1)
+
+        # Budget smaller than required core/context -> fail-fast GuidelineError
+        with self.assertRaises(guidelines.GuidelineError):
+            guidelines.assemble_review_prompt(
+                self.policy,
+                engine="claude",
+                pr_types=["text_only"],
+                context_tokens=_sample_context(),
+                max_prompt_chars=200,
+            )
+
+    def test_unreplaced_placeholder_fails_fast(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = self._copy_guidelines(tmp)
+            # Runtime adapter file allows known tokens but fails fast on unknown placeholders at assemble time
+            with open(os.path.join(gdir, "00-core/dedupe-and-ledger.md"), "a", encoding="utf-8") as f:
+                f.write("\nCheck {MISSING_TOKEN} carefully.\n")
+            p = guidelines.load_policy(gdir)
+            with self.assertRaises(guidelines.GuidelineError):
+                guidelines.assemble_review_prompt(
+                    p,
+                    engine="claude",
+                    pr_types=["text_only"],
+                    context_tokens=_sample_context(),
+                    guidelines_dir=gdir,
+                )
+
+    def test_portable_core_rejects_runtime_placeholders_at_load_time(self):
+        for rel in ("10-domains/text-and-docs.md", "00-core/author-response-protocol.md", "20-engines/agy.md"):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as tmp:
+                gdir = self._copy_guidelines(tmp)
+                with open(os.path.join(gdir, rel), "a", encoding="utf-8") as f:
+                    f.write("\nLeaked {DIFF} placeholder.\n")
+                with self.assertRaises(guidelines.GuidelineError):
+                    guidelines.load_policy(gdir)
+
+    def test_verify_and_closure_prompts_compose_shared_portable_core(self):
+        v = guidelines.assemble_verify_prompt(
+            self.policy,
+            tokens={
+                "REPO": "o/r", "PR": 1, "HEAD": "abc", "FILE": "a.ts", "LINE": "1",
+                "BLOCKING_LEVEL": "blocking", "EVIDENCE_LEVEL": "code_verified",
+                "UNVERIFIED_ASSUMPTIONS": "[]", "EXIT_CRITERIA": "guard",
+                "TITLE": "t", "PROBLEM": "p", "FIX": "f", "DIFF": "",
+                "FILES": "", "PRIOR_FINDINGS": "", "AUTHOR_NOTES": "",
+            },
+        )
+        self.assertEqual(v["files_included"], ["00-core/verification-and-closure.md", "30-stages/verify.md"])
+        self.assertIn("3갈래 독립 검증 기준", v["prompt"])
+
+        cl = guidelines.assemble_closure_prompt(
+            self.policy,
+            tokens={
+                "FILE": "a.ts", "LINE": "1", "TITLE": "t", "PROBLEM": "p",
+                "DIFF": "", "FILES": "", "STATUS": "posted", "AUTHOR": "dev", "REPLIES_JSON": "[]",
+            },
+        )
+        self.assertEqual(cl["files_included"], ["00-core/verification-and-closure.md", "30-stages/closure.md"])
+        self.assertIn("proof_requested", cl["prompt"])
+
+    def test_export_agent_bundle_skill_and_rules_for_claude_codex_agy(self):
+        from src import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Default --format skill: unified pr-review-protocol, engine-neutral, 0 placeholders
+            skill_dir = os.path.join(tmp, "pr-review-protocol")
+            res_skill = guidelines.export_agent_bundle(
+                self.policy, fmt="skill", role="both", target="generic", domains="all", out_path=skill_dir
+            )
+            self.assertEqual(res_skill["skill_name"], "pr-review-protocol")
+            self.assertTrue(os.path.isfile(os.path.join(skill_dir, "SKILL.md")))
+            self.assertTrue(os.path.isfile(os.path.join(skill_dir, "references", "00-author-response-protocol.md")))
+            self.assertTrue(os.path.isfile(os.path.join(skill_dir, "references", "00-scope-and-blocking.md")))
+            self.assertFalse(any("20-engines" in rel for rel in res_skill["files_included"]))
+            self.assertNotIn("JSON ONLY", res_skill["skill_md"])
+            self.assertEqual(guidelines._PLACEHOLDER_RE.findall(res_skill["skill_md"]), [])
+
+            # 2) --format rules with explicit --target agy / claude / codex includes engine calibration
+            for eng in ("claude", "codex", "agy"):
+                out_file = os.path.join(tmp, f"rules-{eng}.md")
+                res_rules = guidelines.export_agent_bundle(
+                    self.policy, fmt="rules", role="reviewer", target=eng,
+                    domains="security_auth,logic_state_async", out_path=out_file,
+                )
+                self.assertIn(f"20-engines/{eng}.md", res_rules["files_included"])
+                self.assertIn("10-domains/security-auth-env.md", res_rules["files_included"])
+                self.assertNotIn("00-core/author-response-protocol.md", res_rules["files_included"])
+                self.assertEqual(guidelines._PLACEHOLDER_RE.findall(res_rules["content"]), [])
+                self.assertTrue(os.path.isfile(out_file))
+
+            # 3) Author-only rules file + CLI smoke test
+            author_out = os.path.join(tmp, "author-rules.md")
+            cli.cmd_export_guidelines(["--format", "rules", "--role", "author", "--out", author_out])
+            with open(author_out, encoding="utf-8") as f:
+                author_txt = f.read()
+            self.assertIn("3-Gate 판별", author_txt)
+            self.assertIn("Proof-Back", author_txt)
+            self.assertNotIn("10-domains", author_txt)
+
+    def test_assemble_merge_prompt(self):
+        out = guidelines.assemble_merge_prompt(
+            self.policy,
+            repo="zigbang/ceo-client",
+            pr=99,
+            title="fix: auth",
+            candidate_pairs='[{"pair_id":"p1"}]',
+        )
+        self.assertIn("pair_id", out["prompt"])
+        self.assertIn('"same_root_cause": true', out["prompt"])
+        self.assertEqual(out["files_included"], ["30-stages/handler-merge.md"])
+
+    def test_legacy_profiles_compatibility(self):
+        self.assertTrue(guidelines.supports_hybrid(self.policy, profiles.CODE_POLICY))
+        self.assertFalse(guidelines.supports_hybrid(self.policy, profiles.DOC_POLICY))
+
+        # Existing profiles.py legacy prompt_set shapes remain intact
+        self.assertEqual(profiles.prompt_name(profiles.CODE_POLICY, "review", "claude"), "review.claude.md")
+        self.assertEqual(profiles.prompt_name(profiles.CODE_POLICY, "review", "codex"), "review.codex.md")
+        self.assertEqual(profiles.prompt_name(profiles.DOC_POLICY, "review", "claude"), "doc_review.md")
+        legacy_card_policy = {"prompt_set": {"review": "review.md"}}
+        self.assertEqual(profiles.prompt_name(legacy_card_policy, "review", "claude"), "review.claude.md")
+
+
+if __name__ == "__main__":
+    unittest.main()

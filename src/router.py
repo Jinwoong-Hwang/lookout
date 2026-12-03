@@ -67,7 +67,9 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
             base_sha=info.get("baseRefName"),
             payload={"title": info.get("title"), "url": info.get("url"),
                      "author": author, "assignees": assignees, "source": source,
-                     "review_policy": profiles.policy_for_repo(repo)},
+                     "head_ref": info.get("headRefName") or "",
+                     "review_policy": profiles.policy_for_repo(repo),
+                     "review_pipeline": config.CFG.get("review_pipeline", "legacy")},
         )
         db.set_engine(c, review_id, engine)
         db.log_event(c, "review_card_created", vkey,
@@ -143,8 +145,10 @@ def create_rereview(c, source_card_id: int, engine: str):
             "title": info.get("title"), "url": info.get("url"),
             "author": (info.get("author") or {}).get("login", ""),
             "assignees": ghclient.pr_assignees(info),
+            "head_ref": info.get("headRefName") or "",
             "source": "manual-rereview",
             "review_policy": profiles.policy_for_repo(source["repo"]),
+            "review_pipeline": config.CFG.get("review_pipeline", "legacy"),
         }
         target_id = db.upsert_card(
             c, target_key, "review", source["repo"], source["pr_number"],
@@ -167,6 +171,47 @@ def create_rereview(c, source_card_id: int, engine: str):
         if c.in_transaction:
             c.execute("ROLLBACK")
         raise
+
+
+def create_coverage_drain(c, source_card_id, engine):
+    """M-1 A-1: Create one same-head coverage-drain review attempt to review remaining unreviewed files."""
+    source = c.execute("SELECT * FROM cards WHERE id=?", (source_card_id,)).fetchone()
+    if not source or source["kind"] != "review" or source["status"] != "commented":
+        return None
+    try:
+        src_meta = json.loads(source["payload"] or "{}") if source["payload"] else {}
+    except ValueError:
+        src_meta = {}
+    if not src_meta.get("partial_review"):
+        return None
+    target_key = f"{keys.rereview_key(source['repo'], source['pr_number'], source['head_sha'], source_card_id)}:drain"
+    existing = db.get_card(c, target_key)
+    if existing:
+        return existing["id"]
+
+    info = ghclient.pr_view(source["repo"], source["pr_number"])
+    if info.get("state") != "OPEN" or info.get("isDraft") or info.get("headRefOid") != source["head_sha"]:
+        return None
+
+    payload = {
+        "title": info.get("title"), "url": info.get("url"),
+        "author": (info.get("author") or {}).get("login", ""),
+        "assignees": ghclient.pr_assignees(info),
+        "head_ref": info.get("headRefName") or "",
+        "source": "coverage-drain",
+        "review_policy": profiles.policy_for_repo(source["repo"]),
+        "review_pipeline": "hybrid",
+    }
+    target_id = db.upsert_card(
+        c, target_key, "review", source["repo"], source["pr_number"],
+        status="intake", head_sha=source["head_sha"],
+        base_sha=info.get("baseRefName"), payload=payload,
+    )
+    db.set_engine(c, target_id, engine)
+    db.set_status(c, source_card_id, "archived")
+    db.log_event(c, "operator_coverage_drain", target_key,
+                 {"source_card_id": source_card_id, "engine": engine})
+    return target_id
 
 
 def _handle_pull_request(c, payload):

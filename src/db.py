@@ -53,12 +53,15 @@ CREATE TABLE IF NOT EXISTS findings (
   line       TEXT,
   severity   TEXT,
   confidence TEXT,
+  blocking_level TEXT,                  -- blocking | non_blocking | nit (NULL = legacy blocking)
   status     TEXT NOT NULL,             -- pending_verify|confirmed|rejected|posted|resolved|dismissed|deferred|unresolved
   comment_id TEXT,
   decision_head TEXT,
   decision_comment_id TEXT,
   decision_evidence TEXT,
   decision_follow_up TEXT,
+  decision_file_hash TEXT,
+  decision_kind TEXT,
   last_judged_head TEXT,              -- closure 를 마지막으로 돌린 head
   last_seen_reply TEXT,               -- 그때 본 작성자 회신 중 가장 최근 시각
   created_at REAL NOT NULL,
@@ -152,12 +155,58 @@ CREATE TABLE IF NOT EXISTS session_recaps (
   updated_at   REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS review_attempts (
+  seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+  attempt_id       TEXT UNIQUE NOT NULL,
+  card_id          INTEGER,
+  repo             TEXT NOT NULL,
+  pr_number        INTEGER NOT NULL,
+  head_sha         TEXT NOT NULL,
+  tier             TEXT,
+  policy_version   INTEGER,
+  guidelines_hash  TEXT,
+  manifest_path        TEXT,
+  file_diff_hashes     TEXT,                -- JSON {path: sha256} (full PR snapshot)
+  included_file_hashes TEXT,                -- JSON {path: sha256} (files actually packed in this turn)
+  status               TEXT NOT NULL DEFAULT 'running', -- running | completed | partial_failed
+  blocking_posted      INTEGER NOT NULL DEFAULT 0,
+  created_at           REAL NOT NULL,
+  updated_at           REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pr_review_state (
+  repo                              TEXT NOT NULL,
+  pr_number                         INTEGER NOT NULL,
+  last_completed_attempt_id         TEXT,
+  last_completed_head               TEXT,
+  last_file_diff_hashes             TEXT,       -- JSON {path: sha256} (last seen PR snapshot)
+  reviewed_file_hashes              TEXT,       -- JSON {path: sha256} (cumulative actually-reviewed coverage)
+  waived_file_hashes                TEXT,       -- JSON {path: sha256} (operator-waived coverage hashes)
+  roundtrip_count                   INTEGER NOT NULL DEFAULT 0,
+  last_roundtrip_attempt_id         TEXT,
+  partial_review_overridden         INTEGER NOT NULL DEFAULT 0,
+  partial_review_overridden_head    TEXT,
+  sync_human_check_overridden_head  TEXT,
+  updated_at                        REAL NOT NULL,
+  PRIMARY KEY (repo, pr_number)
+);
+
+CREATE TABLE IF NOT EXISTS pr_roundtrip_events (
+  repo            TEXT NOT NULL,
+  pr_number       INTEGER NOT NULL,
+  base_attempt_id TEXT NOT NULL,
+  new_attempt_id  TEXT NOT NULL,
+  created_at      REAL NOT NULL,
+  PRIMARY KEY (repo, pr_number, base_attempt_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status);
 CREATE INDEX IF NOT EXISTS idx_findings_card ON findings(card_id);
 CREATE INDEX IF NOT EXISTS idx_inbox_processed ON inbox(processed);
 CREATE INDEX IF NOT EXISTS idx_mentions_status ON mentions(status);
 CREATE INDEX IF NOT EXISTS idx_feedback_card ON review_feedback_snapshots(card_id);
 CREATE INDEX IF NOT EXISTS idx_events_key_type_ts ON events(key,type,ts);
+CREATE INDEX IF NOT EXISTS idx_attempts_repo_pr ON review_attempts(repo,pr_number);
 """
 
 
@@ -195,9 +244,18 @@ def init():
                 c.execute(f"ALTER TABLE cards ADD COLUMN {name} TEXT")
         finding_cols = {r["name"] for r in c.execute("PRAGMA table_info(findings)").fetchall()}
         for name in ("decision_head", "decision_comment_id", "decision_evidence",
-                     "decision_follow_up", "last_judged_head", "last_seen_reply"):
+                     "decision_follow_up", "decision_file_hash", "decision_kind",
+                     "last_judged_head", "last_seen_reply", "blocking_level"):
             if name not in finding_cols:
                 c.execute(f"ALTER TABLE findings ADD COLUMN {name} TEXT")
+        pr_state_cols = {r["name"] for r in c.execute("PRAGMA table_info(pr_review_state)").fetchall()}
+        for name in ("partial_review_overridden_head", "sync_human_check_overridden_head",
+                     "reviewed_file_hashes", "waived_file_hashes"):
+            if name not in pr_state_cols:
+                c.execute(f"ALTER TABLE pr_review_state ADD COLUMN {name} TEXT")
+        attempt_cols = {r["name"] for r in c.execute("PRAGMA table_info(review_attempts)").fetchall()}
+        if "included_file_hashes" not in attempt_cols:
+            c.execute("ALTER TABLE review_attempts ADD COLUMN included_file_hashes TEXT")
         _drop_line_from_fps(c)
         _migrate_auto_review_from_config(c)
         _migrate_review_defaults_from_config(c)
@@ -536,14 +594,14 @@ def mark_seen_head(c, repo, pr, head):
 
 # ---- findings -------------------------------------------------------------
 def upsert_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
-                   severity, confidence, status):
+                   severity, confidence, status, blocking_level=None):
     try:
         c.execute(
             """INSERT INTO findings(card_id,repo,pr_number,head_sha,fp,title,body,
-               file,line,severity,confidence,status,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               file,line,severity,confidence,blocking_level,status,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (card_id, repo, pr, head, fp, title, body, file, str(line),
-             severity, confidence, status, now(), now()),
+             severity, confidence, blocking_level, status, now(), now()),
         )
         return True
     except sqlite3.IntegrityError:
@@ -622,19 +680,285 @@ OPEN_STATUSES = ("posted", "confirmed", "unresolved", "pending_verify",
 
 
 def open_findings_count(c, repo, pr) -> int:
-    """이 PR 에 아직 닫히지 않은 지적 수 — LGTM 차단 기준.
-
-    unresolved 만 세면 안 된다. 호출 게이트가 재판정을 건너뛰면 지적이 posted /
-    confirmed 로 남는데, 그건 '문제가 없다' 가 아니라 '다시 묻지 않았다' 는 뜻이다.
-    게이트 전에는 closure 가 매번 판정해 unresolved 로 내려왔기 때문에 이 구멍이
-    없었다(셀프 리뷰 2회차 지적).
-    """
+    """이 PR 에 아직 닫히지 않은 지적 수 — LGTM 차단 기준(레거시 호환)."""
     row = c.execute(
         "SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=? "
         f"AND status IN ({','.join('?' * len(OPEN_STATUSES))})",
         (repo, pr, *OPEN_STATUSES),
     ).fetchone()
     return int(row["n"] if row else 0)
+
+
+def open_blocking_findings_count(c, repo, pr) -> int:
+    """차단(blocking) 등급이거나 라벨이 없는 레거시(NULL) 열린 지적 수."""
+    row = c.execute(
+        "SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=? "
+        "AND status IN ('posted','confirmed','unresolved') "
+        "AND COALESCE(blocking_level, 'blocking') = 'blocking'",
+        (repo, pr),
+    ).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def pending_verify_count(c, repo, pr) -> int:
+    row = c.execute(
+        "SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=? AND status='pending_verify'",
+        (repo, pr),
+    ).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def pending_blocking_decision_findings(c, repo, pr):
+    return c.execute(
+        """SELECT * FROM findings WHERE repo=? AND pr_number=?
+           AND status IN ('dismiss_pending','defer_pending')
+           AND COALESCE(blocking_level, 'blocking') = 'blocking'""",
+        (repo, pr),
+    ).fetchall()
+
+
+def get_pr_review_state(c, repo: str, pr: int) -> dict | None:
+    row = c.execute(
+        "SELECT * FROM pr_review_state WHERE repo=? AND pr_number=?", (repo, pr)
+    ).fetchone()
+    if not row:
+        return None
+    out = dict(row)
+    for col in ("last_file_diff_hashes", "reviewed_file_hashes", "waived_file_hashes"):
+        try:
+            parsed = json.loads(out[col]) if out.get(col) else {}
+            out[col] = parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            out[col] = {}
+    return out
+
+
+def set_partial_review_override(
+    c,
+    repo: str,
+    pr: int,
+    overridden: bool = True,
+    head_sha: str | None = None,
+    waived_hashes: dict[str, str] | None = None,
+):
+    ts = now()
+    head_val = (head_sha or "") if overridden else ""
+    existing = get_pr_review_state(c, repo, pr)
+    merged_waived = dict(existing["waived_file_hashes"]) if (existing and overridden) else {}
+    if overridden and waived_hashes:
+        merged_waived.update({str(k): str(v) for k, v in waived_hashes.items() if k and v})
+    waived_json = json.dumps(merged_waived, sort_keys=True, ensure_ascii=False)
+    c.execute(
+        """INSERT INTO pr_review_state(
+             repo, pr_number, partial_review_overridden, partial_review_overridden_head,
+             waived_file_hashes, updated_at
+           ) VALUES (?,?,?,?,?,?)
+           ON CONFLICT(repo, pr_number) DO UPDATE SET
+             partial_review_overridden=excluded.partial_review_overridden,
+             partial_review_overridden_head=excluded.partial_review_overridden_head,
+             waived_file_hashes=excluded.waived_file_hashes,
+             updated_at=excluded.updated_at""",
+        (repo, pr, 1 if overridden else 0, head_val, waived_json, ts),
+    )
+
+
+def set_sync_human_check_override(
+    c, repo: str, pr: int, overridden: bool = True, head_sha: str | None = None
+):
+    ts = now()
+    head_val = (head_sha or "") if overridden else ""
+    c.execute(
+        """INSERT INTO pr_review_state(
+             repo, pr_number, sync_human_check_overridden_head, updated_at
+           ) VALUES (?,?,?,?)
+           ON CONFLICT(repo, pr_number) DO UPDATE SET
+             sync_human_check_overridden_head=excluded.sync_human_check_overridden_head,
+             updated_at=excluded.updated_at""",
+        (repo, pr, head_val, ts),
+    )
+
+
+def lgtm_blockers(c, card, *, stale_head: bool = False) -> list[str]:
+    """Single canonical LGTM gate predicate shared by reviewer, verifier, commenter, and dashboard.
+
+    Returns an empty list iff the PR card may transition to `lgtm`.
+    """
+    repo, pr = card["repo"], card["pr_number"]
+    card_head = card["head_sha"] or ""
+    try:
+        meta = json.loads(card["payload"]) if card["payload"] else {}
+        if not isinstance(meta, dict):
+            meta = {}
+    except ValueError:
+        meta = {}
+
+    st = None
+    if meta.get("partial_review") or meta.get("sync_human_check"):
+        st = get_pr_review_state(c, repo, pr)
+
+    blockers: list[str] = []
+    if stale_head:
+        blockers.append("stale_head")
+    if meta.get("slot_failed"):
+        blockers.append("slot_failed")
+    if meta.get("pathway_audit_invalid"):
+        blockers.append("audit_invalid")
+    if meta.get("partial_review"):
+        overridden = bool(st and st.get("partial_review_overridden"))
+        ov_head = (st or {}).get("partial_review_overridden_head") or ""
+        if not (overridden and (not ov_head or ov_head == card_head)):
+            blockers.append("partial_review")
+    if meta.get("sync_human_check"):
+        sync_ov_head = (st or {}).get("sync_human_check_overridden_head") or ""
+        if not (sync_ov_head and sync_ov_head == card_head):
+            blockers.append("sync_human_check")
+    if pending_verify_count(c, repo, pr) > 0:
+        blockers.append("pending_verify")
+    if open_blocking_findings_count(c, repo, pr) > 0:
+        blockers.append("open_blocking")
+    if pending_blocking_decision_findings(c, repo, pr):
+        blockers.append("author_decision_pending")
+    return blockers
+
+
+def reserve_attempt(
+    c,
+    attempt_id: str,
+    card_id: int | None,
+    repo: str,
+    pr: int,
+    head_sha: str,
+    *,
+    tier: str = "",
+    policy_version: int = 1,
+    guidelines_hash: str = "",
+) -> dict:
+    """Idempotently reserve a review attempt identified by card key (attempt_id)."""
+    existing = c.execute(
+        "SELECT * FROM review_attempts WHERE attempt_id=?", (attempt_id,)
+    ).fetchone()
+    if existing:
+        return dict(existing)
+    ts = now()
+    c.execute(
+        """INSERT INTO review_attempts(
+             attempt_id, card_id, repo, pr_number, head_sha, tier,
+             policy_version, guidelines_hash, status, created_at, updated_at
+           ) VALUES (?,?,?,?,?,?,?,?,'running',?,?)""",
+        (attempt_id, card_id, repo, pr, head_sha, tier, policy_version, guidelines_hash, ts, ts),
+    )
+    row = c.execute(
+        "SELECT * FROM review_attempts WHERE attempt_id=?", (attempt_id,)
+    ).fetchone()
+    return dict(row)
+
+
+def complete_attempt(
+    c,
+    attempt_id: str,
+    *,
+    file_diff_hashes: dict | None = None,
+    included_file_hashes: dict | None = None,
+    merge_coverage: bool = True,
+    blocking_posted: bool = False,
+    manifest_path: str = "",
+    status: str = "completed",
+) -> dict | None:
+    """Mark an attempt completed/partial_failed and advance pr_review_state atomically when completed.
+
+    `last_file_diff_hashes` always records the full PR snapshot seen at this head (used by
+    roundtrip_count / F8 fallback / operator_dismiss), while `reviewed_file_hashes` accumulates
+    ONLY files actually packed into completed non-skipped review turns (M-1 coverage invariant).
+    """
+    row = c.execute(
+        "SELECT * FROM review_attempts WHERE attempt_id=?", (attempt_id,)
+    ).fetchone()
+    if not row:
+        return None
+    ts = now()
+    hashes_json = json.dumps(file_diff_hashes or {}, sort_keys=True, ensure_ascii=False)
+    inc_hashes = included_file_hashes
+    if inc_hashes is None and row["included_file_hashes"]:
+        try:
+            parsed_inc = json.loads(row["included_file_hashes"])
+            inc_hashes = parsed_inc if isinstance(parsed_inc, dict) else None
+        except ValueError:
+            inc_hashes = None
+    inc_json = json.dumps(inc_hashes or {}, sort_keys=True, ensure_ascii=False)
+    c.execute(
+        """UPDATE review_attempts
+           SET status=?, file_diff_hashes=?, included_file_hashes=?, blocking_posted=?, manifest_path=?, updated_at=?
+           WHERE attempt_id=?""",
+        (status, hashes_json, inc_json, 1 if blocking_posted else 0, manifest_path, ts, attempt_id),
+    )
+    if status == "completed":
+        existing_st = get_pr_review_state(c, row["repo"], row["pr_number"])
+        merged_reviewed = dict(existing_st["reviewed_file_hashes"]) if existing_st else {}
+        if merge_coverage and inc_hashes:
+            merged_reviewed.update({str(k): str(v) for k, v in inc_hashes.items() if k and v})
+        reviewed_json = json.dumps(merged_reviewed, sort_keys=True, ensure_ascii=False)
+        c.execute(
+            """INSERT INTO pr_review_state(
+                 repo, pr_number, last_completed_attempt_id, last_completed_head,
+                 last_file_diff_hashes, reviewed_file_hashes, updated_at
+               ) VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(repo, pr_number) DO UPDATE SET
+                 last_completed_attempt_id=excluded.last_completed_attempt_id,
+                 last_completed_head=excluded.last_completed_head,
+                 last_file_diff_hashes=excluded.last_file_diff_hashes,
+                 reviewed_file_hashes=excluded.reviewed_file_hashes,
+                 updated_at=excluded.updated_at""",
+            (row["repo"], row["pr_number"], attempt_id, row["head_sha"], hashes_json, reviewed_json, ts),
+        )
+    return dict(c.execute("SELECT * FROM review_attempts WHERE attempt_id=?", (attempt_id,)).fetchone())
+
+
+def record_roundtrip_if_due(
+    c,
+    repo: str,
+    pr: int,
+    new_attempt_id: str,
+    current_file_hashes: dict[str, str],
+) -> int:
+    """Increment roundtrip_count once iff the previous completed attempt posted/reminded >=1 blocking
+    finding AND the PR's file diff hashes actually changed. Idempotent per (repo, pr, base_attempt_id).
+    """
+    st = get_pr_review_state(c, repo, pr)
+    if not st or not st.get("last_completed_attempt_id"):
+        return 0
+    base_id = st["last_completed_attempt_id"]
+    if base_id == new_attempt_id:
+        return int(st["roundtrip_count"])
+    prev_attempt = c.execute(
+        "SELECT blocking_posted, file_diff_hashes FROM review_attempts WHERE attempt_id=?",
+        (base_id,),
+    ).fetchone()
+    if not prev_attempt or not prev_attempt["blocking_posted"]:
+        return int(st["roundtrip_count"])
+    try:
+        prev_hashes = json.loads(prev_attempt["file_diff_hashes"] or "{}")
+    except ValueError:
+        prev_hashes = {}
+    if prev_hashes == (current_file_hashes or {}):
+        return int(st["roundtrip_count"])
+    ts = now()
+    cur = c.execute(
+        """INSERT OR IGNORE INTO pr_roundtrip_events(
+             repo, pr_number, base_attempt_id, new_attempt_id, created_at
+           ) VALUES (?,?,?,?,?)""",
+        (repo, pr, base_id, new_attempt_id, ts),
+    )
+    if cur.rowcount > 0:
+        c.execute(
+            """UPDATE pr_review_state
+               SET roundtrip_count = roundtrip_count + 1,
+                   last_roundtrip_attempt_id = ?,
+                   updated_at = ?
+               WHERE repo=? AND pr_number=?""",
+            (new_attempt_id, ts, repo, pr),
+        )
+    updated = get_pr_review_state(c, repo, pr)
+    return int(updated["roundtrip_count"]) if updated else 0
 
 
 def unresolved_findings(c, repo, pr):
@@ -674,7 +998,18 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
     def meaningful_body(raw):
         try:
             value = json.loads(raw or "{}")
-            return {k: v for k, v in value.items() if v not in (None, "", [], {})}
+            if isinstance(value, dict):
+                return {
+                    k: v for k, v in value.items()
+                    if v not in (None, "", [], {})
+                    and k not in (
+                        "source_slots", "blocking_level",
+                        "evidence_level", "unverified_assumptions", "exit_criteria",
+                        "first_look", "demoted_from", "demote_category", "harm_class",
+                        "demote_evidence", "demote_reason",
+                    )
+                }
+            return value
         except (json.JSONDecodeError, AttributeError):
             return raw or ""
 
@@ -700,7 +1035,8 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
     c.execute(
         """UPDATE findings SET card_id=?,head_sha=?,title=?,body=?,file=?,line=?,
              severity=?,confidence=?,status='pending_verify',decision_head=NULL,
-             decision_comment_id=NULL,decision_evidence=NULL,decision_follow_up=NULL,updated_at=?
+             decision_comment_id=NULL,decision_evidence=NULL,decision_follow_up=NULL,
+             decision_file_hash=NULL,decision_kind=NULL,updated_at=?
            WHERE id=?""",
         (card_id, head, title, body, file, str(line), severity, confidence,
          now(), row["id"]),
@@ -726,21 +1062,28 @@ def mark_finding_judged(c, finding_id, head, newest_reply):
               (head, newest_reply or "", finding_id))
 
 
-def set_finding_decision(c, finding_id, status, head, comment_id, evidence, follow_up=""):
+def set_finding_decision(
+    c, finding_id, status, head, comment_id, evidence, follow_up="",
+    decision_file_hash=None, decision_kind=None,
+):
     """Persist a decision; follow-up references belong to deferred decisions only."""
     c.execute(
         """UPDATE findings SET status=?,decision_head=?,decision_comment_id=?,
-             decision_evidence=?,decision_follow_up=?,updated_at=? WHERE id=?""",
+             decision_evidence=?,decision_follow_up=?,
+             decision_file_hash=COALESCE(?, decision_file_hash),
+             decision_kind=COALESCE(?, decision_kind),
+             updated_at=? WHERE id=?""",
         (status, head, str(comment_id), evidence,
          follow_up if status in {"defer_pending", "deferred"} and follow_up else None,
-         now(), finding_id),
+         decision_file_hash, decision_kind, now(), finding_id),
     )
 
 
 def clear_finding_decision(c, finding_id, status):
     c.execute(
         """UPDATE findings SET status=?,decision_head=NULL,decision_comment_id=NULL,
-             decision_evidence=NULL,decision_follow_up=NULL,updated_at=? WHERE id=?""",
+             decision_evidence=NULL,decision_follow_up=NULL,decision_file_hash=NULL,
+             decision_kind=NULL,updated_at=? WHERE id=?""",
         (status, now(), finding_id),
     )
 
@@ -783,12 +1126,18 @@ def purge_old(c, days: int = 14) -> dict:
     cutoff = now() - days * 86400
     sub = "(SELECT id FROM cards WHERE status='archived' AND updated_at < ?)"
     subk = "(SELECT key FROM cards WHERE status='archived' AND updated_at < ?)"
-    # 열린 지적은 남긴다. 재게시 쿨다운이 지적을 옛 카드에 남겨 두므로, 카드가
-    # archived 되면 열려 있는 PR 의 미해결 지적까지 함께 지워졌다(셀프 리뷰 3회차).
-    # 게시 여부와 보존 수명은 별개다.
+    # 열린 지적(OPEN_STATUSES)과, 아직 열려 있는 PR(root 미-archived)의 억제 이력
+    # (dismissed/deferred/rejected)은 보존해 오탐·닫힌 지적이 14일 뒤 되살아나지 않게 한다.
     findings = c.execute(
         f"DELETE FROM findings WHERE card_id IN {sub} "
-        f"AND status NOT IN ({','.join('?' * len(OPEN_STATUSES))})",
+        f"AND status NOT IN ({','.join('?' * len(OPEN_STATUSES))}) "
+        "AND NOT ("
+        "  status IN ('dismissed','deferred','rejected') "
+        "  AND EXISTS ("
+        "    SELECT 1 FROM cards r WHERE r.repo=findings.repo "
+        "      AND r.pr_number=findings.pr_number AND r.kind='root' AND r.status!='archived'"
+        "  )"
+        ")",
         (cutoff, *OPEN_STATUSES)).rowcount
     events = c.execute(f"DELETE FROM events WHERE key IN {subk}", (cutoff,)).rowcount
     cards = c.execute(

@@ -31,7 +31,12 @@ sha 를 쓰면 두 커밋 사이 변경 파일을 계산할 수 없어 호출 �
   · 작성자 회신이 한 번뿐인 상태에서 새 커밋이 와도 보류가 유지되는가
   · 달라진 게 없는 지적의 closure 호출을 실제로 건너뛰는가
 
-종료 코드: 게시될 뻔한 것이 있으면 1, 아니면 0.
+종료 코드:
+  0 = 게시될 것 없음
+  1 = 드라이런 댓글 초안 생성됨
+  2 = 실행 전후 PR 외부 변경 감지
+  3 = 파이프라인 단계 실행 실패
+  4 = GitHub 쓰기 차단 위반 (pr_comment / pr_approve 호출 시도)
 """
 import argparse
 import json
@@ -53,6 +58,10 @@ from src import config  # noqa: E402
 
 class StageFailed(RuntimeError):
     """단계가 깨졌다 — 뒤 단계·2차를 이어가면 같은 실패를 반복한다."""
+
+
+class WriteViolation(AssertionError):
+    """드라이런 쓰기 가드 위반 — 전용 종료 코드 4로 분리한다."""
 
 
 def log(*a):
@@ -86,6 +95,8 @@ def copy_live_db(dest):
         live = config.path("db/kanban.sqlite")
     if os.path.exists(dest):
         os.remove(dest)
+    if not os.path.isfile(live):
+        return "(fresh)"
     src = sqlite3.connect(f"file:{live}?mode=ro", uri=True)
     dst = sqlite3.connect(dest)
     src.backup(dst)
@@ -105,28 +116,51 @@ def main():
     default_engine = config.CFG.get("default_review_engine") or "codex"
     if default_engine not in valid_engines:
         default_engine = "codex"
-    ap.add_argument("--engine", default=default_engine, choices=valid_engines,
-                    help=f"기본값은 config.default_review_engine (현재 {default_engine})")
+    ap.add_argument("--engine", default=None, choices=valid_engines,
+                    help=f"명시적 엔진 오버라이드 (미지정 시 legacy={default_engine}, hybrid=policy.json 티어 프리셋)")
+    ap.add_argument("--pipeline", default="legacy", choices=("legacy", "hybrid"),
+                    help="실행할 리뷰 파이프라인 (legacy | hybrid)")
     ap.add_argument("--workdir", default=os.path.join(HOME, ".replay"))
+    ap.add_argument("--share-repo-cache", action="store_true",
+                    help="운영 repo_cache_dir(~/hermes-pr/repos)를 공유한다 (기본은 완전 격리)")
+    ap.add_argument("--isolate-cache", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--count-dryrun-roundtrip", action="store_true",
+                    help="드라이런 blocking 초안도 roundtrip_count에 포함 (수렴 테스트 전용)")
+    ap.add_argument("--head", action="append", default=[],
+                    help="지정 head SHA를 순서대로 리플레이 (여러 번 지정 시 다중 head 패스)")
     ap.add_argument("--second-pass", action="store_true",
                     help="새 커밋이 온 상황을 흉내내 한 번 더 돌린다")
     args = ap.parse_args()
+    args.explicit_engine = args.engine
+    if args.engine is None:
+        args.engine = default_engine
 
-    os.makedirs(args.workdir, exist_ok=True)
-    db_path = os.path.join(args.workdir, "replay.sqlite")
+    run_dir = os.path.join(args.workdir, args.pipeline)
+    os.makedirs(run_dir, exist_ok=True)
+    db_path = os.path.join(run_dir, "replay.sqlite")
     live = copy_live_db(db_path)
-    log(f"DB 사본: {live} → {db_path}")
+    log(f"DB 사본: {live} → {db_path} (pipeline={args.pipeline})")
 
     # run-demo.py 와 같은 방식 — CFG 를 덮은 뒤에 import 해야 반영된다
     config.CFG["db_path"] = db_path
-    config.CFG["worktree_dir"] = os.path.join(args.workdir, "worktrees")
-    shared_repos = os.path.expanduser("~/hermes-pr/repos")
-    if os.path.isdir(shared_repos):
-        config.CFG["repo_cache_dir"] = shared_repos  # 1.2G 재클론 회피
+    config.CFG["worktree_dir"] = os.path.join(run_dir, "worktrees")
+    config.CFG["reviews_dir"] = os.path.join(run_dir, "reviews")
+    config.CFG["review_pipeline"] = args.pipeline
+    if args.share_repo_cache and not args.isolate_cache:
+        shared_repos = os.path.expanduser("~/hermes-pr/repos")
+        if os.path.isdir(shared_repos):
+            config.CFG["repo_cache_dir"] = shared_repos
+        else:
+            config.CFG["repo_cache_dir"] = os.path.join(run_dir, "repos")
+    else:
+        # S8a: complete scratch isolation by default
+        config.CFG["repo_cache_dir"] = os.path.join(run_dir, "repos")
     config.CFG["dry_run_comments"] = True
     config.CFG["dry_run_approve"] = True
+    config.CFG["notify_enabled"] = False
+    config.CFG["count_dryrun_roundtrip"] = bool(args.count_dryrun_roundtrip)
 
-    from src import commenter, db, ghclient, prompt_tpl, reviewer, verifier, worktree  # noqa: E402
+    from src import approver, commenter, db, ghclient, notify, prompt_tpl, reviewer, verifier, worktree  # noqa: E402
 
     saw = watch_prompts(prompt_tpl)
 
@@ -134,58 +168,83 @@ def main():
     # 마이그레이션하므로, 재현도 같은 단계를 거쳐야 새 칼럼이 생긴다.
     db.init()
 
+    orig_pr_comment = ghclient.pr_comment
+    orig_pr_approve = ghclient.pr_approve
+    orig_notify_send = notify.send
+    orig_prompt_render = getattr(prompt_tpl, "_orig_render", None)
+
     def blocked(*_a, **_k):
-        raise AssertionError("replay: GitHub 쓰기 시도가 차단됐다")
+        raise WriteViolation("replay: GitHub 쓰기 시도가 차단됐다")
 
     ghclient.pr_comment = blocked
     ghclient.pr_approve = blocked
-
-    before = pr_fingerprint(args.repo, args.pr)
-    head = gh_text(["api", f"repos/{args.repo}/pulls/{args.pr}", "-q", ".head.sha"])
-    log(f"{args.repo}#{args.pr} @ {head[:10]} · engine={args.engine}")
+    notify.send = lambda *_a, **_k: None  # S8c: suppress macOS notifications during replay
 
     try:
-        posted = run_pass(db, ghclient, reviewer, verifier, commenter, worktree,
-                          args, head, label="1차", seen=saw)
-    except StageFailed as e:
-        log(f"!! {e} — 중단한다")
-        return 3
-    if args.second_pass:
-        parent = gh_text(["api", f"repos/{args.repo}/commits/{head}",
-                          "-q", ".parents[0].sha"])
-        log("")
-        log(f"=== 2차: 새 커밋이 온 상황 — 판정 시점을 부모 커밋 {parent[:10]} 로 ===")
-        with db.connect() as c:
-            n = c.execute(
-                """UPDATE findings SET decision_head=? WHERE repo=? AND pr_number=?
-                   AND decision_head IS NOT NULL AND decision_head!=''""",
-                (parent, args.repo, args.pr)).rowcount
-            m = c.execute(
-                """UPDATE findings SET last_judged_head=? WHERE repo=? AND pr_number=?
-                   AND last_judged_head IS NOT NULL AND last_judged_head!=''""",
-                (parent, args.repo, args.pr)).rowcount
-        changed = worktree.changed_files_between(args.repo, parent, head)
-        log(f"결정 {n}건 · 판정시점 {m}건 되돌림 · 그 사이 변경 파일 "
-            f"{len(changed) if changed is not None else '모름'}개")
+        before = pr_fingerprint(args.repo, args.pr)
+        pr_info = ghclient.pr_view(args.repo, args.pr)
+        heads = list(args.head) if args.head else [pr_info.get("headRefOid") or gh_text(["api", f"repos/{args.repo}/pulls/{args.pr}", "-q", ".head.sha"])]
+        log(f"{args.repo}#{args.pr} @ {heads[0][:10]} · engine={args.engine} · pipeline={args.pipeline}")
+
+        posted = 0
         try:
-            posted += run_pass(db, ghclient, reviewer, verifier, commenter, worktree,
-                               args, head, label="2차", seen=saw)
+            for idx, h in enumerate(heads, 1):
+                label = f"{idx}차"
+                posted += run_pass(db, ghclient, reviewer, verifier, commenter, approver, worktree,
+                                   args, h, label=label, seen=saw, pr_info=pr_info)
+        except WriteViolation as e:
+            log(f"!! 쓰기 차단 위반: {e}")
+            return 4
         except StageFailed as e:
             log(f"!! {e} — 중단한다")
             return 3
+        if args.second_pass and len(heads) == 1:
+            head = heads[0]
+            parent = gh_text(["api", f"repos/{args.repo}/commits/{head}",
+                              "-q", ".parents[0].sha"])
+            log("")
+            log(f"=== 2차: 새 커밋이 온 상황 — 판정 시점을 부모 커밋 {parent[:10]} 로 ===")
+            with db.connect() as c:
+                n = c.execute(
+                    """UPDATE findings SET decision_head=? WHERE repo=? AND pr_number=?
+                       AND decision_head IS NOT NULL AND decision_head!=''""",
+                    (parent, args.repo, args.pr)).rowcount
+                m = c.execute(
+                    """UPDATE findings SET last_judged_head=? WHERE repo=? AND pr_number=?
+                       AND last_judged_head IS NOT NULL AND last_judged_head!=''""",
+                    (parent, args.repo, args.pr)).rowcount
+            changed = worktree.changed_files_between(args.repo, parent, head)
+            log(f"결정 {n}건 · 판정시점 {m}건 되돌림 · 그 사이 변경 파일 "
+                f"{len(changed) if changed is not None else '모름'}개")
+            try:
+                posted += run_pass(db, ghclient, reviewer, verifier, commenter, approver, worktree,
+                                   args, head, label="2차", seen=saw, pr_info=pr_info)
+            except WriteViolation as e:
+                log(f"!! 쓰기 차단 위반: {e}")
+                return 4
+            except StageFailed as e:
+                log(f"!! {e} — 중단한다")
+                return 3
 
-    after = pr_fingerprint(args.repo, args.pr)
-    log("")
-    if before != after:
-        log(f"!! PR 이 변했다 — before={before} after={after}")
-        return 2
-    log(f"PR 무변경 확인 — 코멘트 {after['comments']}건 · "
-        f"리뷰코멘트 {after['review_comments']}건 · updated_at {after['updated_at']}")
-    if posted:
-        log(f"!! 게시될 뻔한 묶음 {posted}건")
-        return 1
-    log("게시될 것 없음")
-    return 0
+        after = pr_fingerprint(args.repo, args.pr)
+        log("")
+        if before != after:
+            log(f"!! PR 이 변했다 — before={before} after={after}")
+            return 2
+        log(f"PR 무변경 확인 — 코멘트 {after['comments']}건 · "
+            f"리뷰코멘트 {after['review_comments']}건 · updated_at {after['updated_at']}")
+        if posted:
+            log(f"!! 게시될 뻔한 묶음 {posted}건")
+            return 1
+        log("게시될 것 없음")
+        return 0
+    finally:
+        ghclient.pr_comment = orig_pr_comment
+        ghclient.pr_approve = orig_pr_approve
+        notify.send = orig_notify_send
+        if orig_prompt_render is not None:
+            prompt_tpl.render = orig_prompt_render
+            delattr(prompt_tpl, "_orig_render")
 
 
 def watch_prompts(prompt_tpl):
@@ -197,6 +256,7 @@ def watch_prompts(prompt_tpl):
     패킹해 대조해야 했다 — 여기서 세 두면 다음부터는 실행 로그에 바로 뜬다.
     """
     seen, real = [], prompt_tpl.render
+    prompt_tpl._orig_render = real
 
     def render(name, **kw):
         f, diff = kw.get("FILE"), kw.get("DIFF")
@@ -218,10 +278,10 @@ def report_prompts(seen, label):
     del seen[:]
 
 
-def run_pass(db, ghclient, reviewer, verifier, commenter, worktree, args, head, label,
-             seen=()):
+def run_pass(db, ghclient, reviewer, verifier, commenter, approver, worktree, args, head, label,
+             seen=(), pr_info=None):
     repo, pr = args.repo, args.pr
-    key = f"replay:{repo}#{pr}:{label}:{head}"
+    key = f"replay:{args.pipeline}:{repo}#{pr}:{label}:{head}"
     with db.connect() as c:
         base = c.execute(
             """SELECT * FROM cards WHERE repo=? AND pr_number=? AND kind='review'
@@ -229,18 +289,33 @@ def run_pass(db, ghclient, reviewer, verifier, commenter, worktree, args, head, 
         payload = json.loads(base["payload"]) if base and base["payload"] else {}
         payload.pop("force_post", None)
         payload.pop("intro", None)
+        if isinstance(pr_info, dict):
+            payload.setdefault("title", pr_info.get("title") or "")
+            payload.setdefault("url", pr_info.get("url") or "")
+            payload.setdefault("author", ((pr_info.get("author") or {}).get("login") if isinstance(pr_info.get("author"), dict) else "") or "")
+            payload["head_ref"] = pr_info.get("headRefName") or payload.get("head_ref") or ""
+            payload["approval_state"] = ghclient.approval_state_from_pr_view(pr_info)
+        payload["review_pipeline"] = args.pipeline
+        if args.explicit_engine:
+            payload["replay_engine"] = args.explicit_engine
+        else:
+            payload.pop("replay_engine", None)
         c.execute("DELETE FROM cards WHERE key=?", (key,))
+        base_sha = (base["base_sha"] if base else None) or (
+            pr_info.get("baseRefName") if isinstance(pr_info, dict) else None
+        )
         card_id = db.upsert_card(c, key, "review", repo, pr, "intake", head,
-                                 base["base_sha"] if base else None, payload=payload)
+                                 base_sha, payload=payload)
         c.execute("UPDATE cards SET engine=? WHERE id=?", (args.engine, card_id))
         priors = db.prior_open_findings(c, repo, pr, card_id)
-        log(f"[{label}] 카드 #{card_id} · 기존 지적 {len(priors)}건")
+        log(f"[{label}] 카드 #{card_id} ({args.pipeline}) · 기존 지적 {len(priors)}건")
         for p in priors:
             log(f"    [{p['status']}] {p['fp'].rsplit(':', 1)[-1]}")
 
     for name, fn, want in (("reviewer", reviewer.process, "intake"),
                            ("verifier", verifier.process, "verifying"),
-                           ("commenter", commenter.process, "commenting")):
+                           ("commenter", commenter.process, "commenting"),
+                           ("create_gate", approver.create_gate, "lgtm")):
         with db.connect() as c:
             card = c.execute("SELECT * FROM cards WHERE id=?", (card_id,)).fetchone()
             if card["status"] != want:
@@ -249,6 +324,8 @@ def run_pass(db, ghclient, reviewer, verifier, commenter, worktree, args, head, 
             t0 = time.time()
             try:
                 fn(c, card)
+            except WriteViolation:
+                raise
             except Exception:
                 log(f"[{label}] {name} 실패\n{traceback.format_exc()}")
                 report_prompts(seen, label)
@@ -299,12 +376,15 @@ def report(db, repo, pr, card_id, key, label):
 
 
 if __name__ == "__main__":
+    code = 1
     try:
         code = main()
     finally:
-        shared = os.path.expanduser("~/hermes-pr/repos")
-        if os.path.isdir(shared):
-            for d in os.listdir(shared):
-                subprocess.run(["git", "-C", os.path.join(shared, d), "worktree", "prune"],
-                               capture_output=True)
+        cache_dir = config.path(config.CFG.get("repo_cache_dir", "repos"))
+        if os.path.isdir(cache_dir):
+            for d in os.listdir(cache_dir):
+                rd = os.path.join(cache_dir, d)
+                if os.path.isdir(os.path.join(rd, ".git")):
+                    subprocess.run(["git", "-C", rd, "worktree", "prune"],
+                                   capture_output=True)
     sys.exit(code)

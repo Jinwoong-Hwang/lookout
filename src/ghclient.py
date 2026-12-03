@@ -47,9 +47,77 @@ def _run(args, check=True):
 
 def pr_view(repo: str, pr: int) -> dict:
     """Authoritative fresh head/base/state. Never trust webhook payload head."""
-    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,reviewDecision,statusCheckRollup"
+    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,reviewDecision,reviews,statusCheckRollup"
     proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields])
     return json.loads(proc.stdout)
+
+
+def approval_state_from_pr_view(info: dict | None, *, my_login_fn=None) -> dict:
+    """Derive deterministic R5 approval_state from a `pr_view` payload (M4).
+
+    Never invokes network calls when no APPROVED reviews exist.
+    """
+    if not isinstance(info, dict):
+        return {
+            "my_approved": False,
+            "other_approved": False,
+            "revoked": False,
+            "approved_head_sha": "",
+            "fetch_failed": True,
+        }
+    reviews = info.get("reviews")
+    if not isinstance(reviews, list):
+        reviews = []
+    decision = str(info.get("reviewDecision") or "").strip().upper()
+
+    # Track latest decisive review state per reviewer login (chronological order from GitHub)
+    latest_by_reviewer: dict[str, tuple[str, str]] = {}
+    for rev in reviews:
+        if not isinstance(rev, dict):
+            continue
+        state = str(rev.get("state") or "").strip().upper()
+        if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            continue
+        login = str(((rev.get("author") or {}).get("login") if isinstance(rev.get("author"), dict) else "") or "").strip().lower()
+        if not login:
+            continue
+        commit = rev.get("commit")
+        oid = str(commit.get("oid") or "") if isinstance(commit, dict) else ""
+        latest_by_reviewer[login] = (state, oid)
+
+    active_approvals = [(login, oid) for login, (st, oid) in latest_by_reviewer.items() if st == "APPROVED"]
+    revoked = (decision == "CHANGES_REQUESTED") or (
+        not active_approvals and any(st in ("DISMISSED", "CHANGES_REQUESTED") for st, _ in latest_by_reviewer.values())
+    )
+
+    my_approved = False
+    other_approved = False
+    approved_head_sha = ""
+    if active_approvals:
+        me = ""
+        try:
+            fn = my_login_fn or my_login
+            me = (fn() or "").strip().lower()
+        except Exception:  # noqa: BLE001
+            me = ""
+        for login, oid in active_approvals:
+            if me and login == me:
+                my_approved = True
+            else:
+                other_approved = True
+            if oid:
+                approved_head_sha = oid
+    elif decision == "APPROVED":
+        # reviewDecision says APPROVED even if reviews array wasn't provided (e.g. minimal mock)
+        other_approved = True
+
+    return {
+        "my_approved": my_approved,
+        "other_approved": other_approved,
+        "revoked": revoked,
+        "approved_head_sha": approved_head_sha,
+        "fetch_failed": False,
+    }
 
 
 def normalize_logins(items) -> list[str]:

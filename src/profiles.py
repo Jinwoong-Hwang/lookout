@@ -123,6 +123,32 @@ def policy_from_card(card) -> dict:
     return policy_from_payload(card["payload"]) or policy_for_repo(card["repo"])
 
 
+def pipeline_of(card, repo_policy: dict | None = None) -> str:
+    """Single canonical pipeline selector shared by reviewer, verifier, and commenter (M2).
+
+    Reads ONLY the card payload snapshot (`review_pipeline`); missing/unknown values
+    default strictly to `legacy` and never fall back to live `CFG`. Non-code profiles
+    (e.g. `doc`) always stay on `legacy`.
+    """
+    try:
+        raw_payload = card["payload"] if card is not None else None
+        meta = json.loads(raw_payload) if isinstance(raw_payload, str) and raw_payload else (
+            raw_payload if isinstance(raw_payload, dict) else {}
+        )
+        if not isinstance(meta, dict):
+            meta = {}
+    except (ValueError, KeyError, TypeError):
+        meta = {}
+
+    if meta.get("review_pipeline") != "hybrid":
+        return "legacy"
+
+    pol = repo_policy if isinstance(repo_policy, dict) else policy_from_card(card)
+    if (pol or {}).get("profile_type", "code") != "code":
+        return "legacy"
+    return "hybrid"
+
+
 def prompt_name(policy: dict, stage: str, engine: str = "") -> str:
     """Resolve one stage's prompt file.
 

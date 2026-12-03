@@ -7,6 +7,9 @@
   python -m src.cli start <card> [claude|codex|agy]   start review on a triaged PR
   python -m src.cli ignore <card>     dismiss a triaged PR from the list
   python -m src.cli unblock <card>    approve a blocked approve-gate card
+  python -m src.cli override-partial-review <card>  clear partial_review LGTM blocker for card head
+  python -m src.cli override-sync-check <card>      clear sync_human_check LGTM blocker for card head
+  python -m src.cli export-guidelines [--format skill|rules] [--role both|reviewer|author] [--target generic|claude|codex|agy] [--domains all|core-only|<types>] [--out <path>]
   python -m src.cli publish-dryrun <card>  post a dry-run comment to GitHub
   python -m src.cli feedback-snapshot <card>  capture feedback for one card
   python -m src.cli feedback-weekly   capture weekly open-PR feedback samples
@@ -138,6 +141,67 @@ def cmd_publish_dryrun(card_id):
             print("no dry-run comment to publish")
 
 
+def cmd_override_partial_review(card_id):
+    from . import dashboard
+    db.init()
+    if dashboard.do_action("override_partial_review", int(card_id)):
+        print(f"overrode partial_review for #{card_id}")
+    else:
+        print(f"cannot override partial_review for #{card_id} (must be a commented review card)")
+
+
+def cmd_drain_coverage(card_id):
+    from . import dashboard
+    db.init()
+    if dashboard.do_action("drain_coverage", int(card_id)):
+        print(f"queued coverage drain for #{card_id}")
+    else:
+        print(f"cannot drain coverage for #{card_id} (must be a commented partial_review card)")
+
+
+def cmd_override_sync_check(card_id):
+    from . import dashboard
+    db.init()
+    if dashboard.do_action("override_sync_human_check", int(card_id)):
+        print(f"overrode sync_human_check for #{card_id}")
+    else:
+        print(f"cannot override sync_human_check for #{card_id} (must be a commented review card)")
+
+
+def cmd_export_guidelines(rest):
+    import argparse
+    from . import guidelines
+
+    ap = argparse.ArgumentParser(prog="hermes export-guidelines")
+    ap.add_argument("--format", dest="fmt", default="skill", choices=("skill", "rules"))
+    ap.add_argument("--role", default="both", choices=("both", "reviewer", "author"))
+    ap.add_argument("--target", default="generic", choices=("generic", "claude", "codex", "agy"))
+    ap.add_argument("--domains", default="all")
+    ap.add_argument("--name", dest="skill_name", default=None)
+    ap.add_argument("--out", dest="out_path", default=None)
+    args = ap.parse_args(rest)
+
+    policy = guidelines.load_policy()
+    res = guidelines.export_agent_bundle(
+        policy,
+        fmt=args.fmt,
+        role=args.role,
+        target=args.target,
+        domains=args.domains,
+        out_path=args.out_path,
+        skill_name=args.skill_name,
+    )
+    if args.out_path:
+        print(
+            f"exported {res['format']} bundle (role={res['role']}, target={res['target']}, "
+            f"hash={res['guidelines_hash'][:12]}, files={len(res['written_files'])}) -> {args.out_path}"
+        )
+    elif res["format"] == "rules":
+        print(res["content"], end="")
+    else:
+        print(res["skill_md"], end="")
+
+
 def cmd_feedback_snapshot(card_id):
     db.init()
     with db.connect() as c:
@@ -201,6 +265,14 @@ def main(argv):
         cmd_unblock(rest[0])
     elif cmd == "publish-dryrun":
         cmd_publish_dryrun(rest[0])
+    elif cmd == "override-partial-review":
+        cmd_override_partial_review(rest[0])
+    elif cmd == "drain-coverage":
+        cmd_drain_coverage(rest[0])
+    elif cmd == "override-sync-check":
+        cmd_override_sync_check(rest[0])
+    elif cmd == "export-guidelines":
+        cmd_export_guidelines(rest)
     elif cmd == "feedback-snapshot":
         cmd_feedback_snapshot(rest[0])
     elif cmd == "feedback-weekly":

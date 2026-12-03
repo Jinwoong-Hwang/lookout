@@ -6,11 +6,14 @@ Ethan 봇 스타일 — 이모지/severity 데코 없이, 시니어 동료의 �
 """
 import json
 
-from . import db, feedback, ghclient, profiles, reviewer
+from . import db, feedback, ghclient, guidelines, profiles, review_store, reviewer
 from .config import CFG
 
 BOT_PREFIX = "🤖 "
 FEEDBACK_SENTINEL = "리뷰가 도움이 되었나요?"
+LARGE_PR_NOTICE_MARKER = "<!-- hermes:large-pr-notice -->"
+CIRCUIT_BREAKER_MARKER = "<!-- hermes:circuit-breaker -->"
+_BLOCKING_LABELS = {"blocking": "[차단]", "non_blocking": "[비차단]", "nit": "[nit]"}
 
 
 def _feedback_footer(subject: str) -> str:
@@ -95,15 +98,30 @@ def _lang(path: str) -> str:
     return ""
 
 
+def _finding_label(f, detail: dict | None = None) -> str:
+    try:
+        bl = f["blocking_level"]
+    except (KeyError, IndexError, TypeError):
+        bl = None
+    bl_s = str(bl or "").strip()
+    if bl_s == "non_blocking" and isinstance(detail, dict) and detail.get("demoted_from") == "blocking":
+        return "[비차단 · 검증된 결함]"
+    return _BLOCKING_LABELS.get(bl_s, "")
+
+
 def _block(idx: int, f, numbered: bool) -> str:
     detail = json.loads(f["body"]) if f["body"] else {}
     loc = f"`{f['file']}`" + (f":{f['line']}" if f["line"] else "")
     title = (f["title"] or "").strip()
+    label = _finding_label(f, detail)
+    prefix = f"{label} " if label else ""
     parts = []
     if title:  # 제목 있을 때만 — 빈 제목으로 '****' 깨지는 것 방지
-        parts += [(f"{idx}. " if numbered else "") + f"**{title}**", ""]
+        parts += [(f"{idx}. " if numbered else "") + f"**{prefix}{title}**", ""]
     elif numbered:
-        parts += [f"**{idx}.**", ""]
+        parts += [f"**{idx}. {label}**" if label else f"**{idx}.**", ""]
+    elif label:
+        parts += [f"**{label}**", ""]
     parts += ["**문제**", (detail.get("problem", "") or "").strip()]
     ev = (detail.get("evidence") or "").strip()
     if ev:
@@ -114,6 +132,15 @@ def _block(idx: int, f, numbered: bool) -> str:
     fix = (detail.get("fix") or "").strip()
     if fix:
         parts += ["", "**제안**", fix]
+    exit_c = (detail.get("exit_criteria") or "").strip()
+    if exit_c:
+        parts += ["", "**종료 조건**", exit_c]
+    # S-3: expose R6b demote provenance so authors distinguish verified defects from open questions
+    if detail.get("demoted_from") == "blocking" and detail.get("demote_reason"):
+        dcat = detail.get("demote_category") or "verified"
+        dev = detail.get("demote_evidence") or ""
+        ev_s = f" (`{dev}`)" if dev else ""
+        parts += ["", f"> 검증 강등 근거 (`{dcat}`{ev_s}): {str(detail['demote_reason']).strip()}"]
     impact = (detail.get("impact") or "").strip()
     if impact:
         parts += ["", "**영향**", impact]
@@ -125,9 +152,17 @@ def _block(idx: int, f, numbered: bool) -> str:
 
 
 def render_bundle(target, findings, mention: bool = True, intro: str = "",
-                  subject: str = "코드", feedback_subject: str = "") -> str:
+                  subject: str = "코드", feedback_subject: str = "",
+                  large_pr_notice: str = "",
+                  circuit_breaker_banner: str = "") -> str:
     numbered = len(findings) > 1  # 단일이면 번호 생략 (인트로가 이미 '한 가지')
     blocks = [BOT_PREFIX + _intro(target, len(findings), mention, intro, subject), ""]
+    if circuit_breaker_banner:
+        blocks.append(circuit_breaker_banner)
+        blocks.append("")
+    if large_pr_notice:
+        blocks.append(large_pr_notice)
+        blocks.append("")
     for i, f in enumerate(findings, 1):
         blocks.append(_block(i, f, numbered))
         blocks.append("")
@@ -136,10 +171,158 @@ def render_bundle(target, findings, mention: bool = True, intro: str = "",
     return "\n".join(blocks).rstrip()
 
 
+def _hybrid_circuit_breaker_banner(meta: dict, fresh_blocking_files: set[str] | None = None) -> str:
+    # S-2: intersect candidate circuit-breaker files with actually posted blocking files
+    cb_files = meta.get("circuit_breaker_files") or []
+    if fresh_blocking_files is not None:
+        cb_files = [p for p in cb_files if p in fresh_blocking_files]
+    if not cb_files:
+        return ""
+    gpolicy = guidelines.load_policy()
+    msg = gpolicy["comment_intros"]["circuit_breaker"]
+    files_md = ", ".join(f"`{p}`" for p in cb_files[:10])
+    return f"> ⚠️ {msg}\n> - 반복 차단 파일: {files_md}\n{CIRCUIT_BREAKER_MARKER}"
+
+
+COVERAGE_STATUS_MARKER = "<!-- hermes:coverage-status -->"
+
+
+def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
+    omitted = meta.get("omitted_code_files") or []
+    omitted_td = meta.get("omitted_test_doc_files") or []
+    first_look = meta.get("first_look_files") or []
+    oversize = meta.get("oversize_files") or []
+    already_noticed = any(LARGE_PR_NOTICE_MARKER in b for b in posted_bodies)
+
+    if already_noticed:
+        # S-5: on follow-up turns, show concise coverage delta when files were drained or still unreviewed
+        if not (omitted or first_look):
+            return ""
+        lines = ["> **커버리지 현황 업데이트**"]
+        if first_look:
+            fl_md = ", ".join(f"`{p}`" for p in first_look[:8]) + (
+                f" 외 {len(first_look) - 8}개" if len(first_look) > 8 else ""
+            )
+            lines.append(f"- 이번 턴 첫 검토(소진): {fl_md}")
+        if omitted:
+            om_md = ", ".join(f"`{p}`" for p in omitted[:8]) + (
+                f" 외 {len(omitted) - 8}개" if len(omitted) > 8 else ""
+            )
+            lines.append(f"- 잔여 미검토 프로덕션 파일({len(omitted)}개): {om_md}")
+        if oversize:
+            lines.append(f"- 단일 파일 예산 초과(oversize, 운영자 확인 필요): " + ", ".join(f"`{p}`" for p in oversize[:5]))
+        lines.append(COVERAGE_STATUS_MARKER)
+        return "\n".join(lines)
+
+    if not (meta.get("partial_review") or meta.get("hybrid_tier") in ("large", "large_security")):
+        return ""
+    gpolicy = guidelines.load_policy()
+    if omitted:
+        omitted_md = (
+            "\n- 미검토 파일: " + ", ".join(f"`{p}`" for p in omitted[:10])
+            + (f" 외 {len(omitted) - 10}개" if len(omitted) > 10 else "")
+        )
+        if oversize:
+            omitted_md += "\n- 단일 파일 예산 초과(oversize): " + ", ".join(f"`{p}`" for p in oversize[:5])
+        if omitted_td:
+            omitted_md += f"\n- 함께 생략된 테스트·문서 파일: {len(omitted_td)}개"
+        return f"> {gpolicy['comment_intros']['large_pr_notice']}{omitted_md}\n{LARGE_PR_NOTICE_MARKER}"
+    if omitted_td:
+        td_md = (
+            "\n- 생략된 테스트·문서 파일: " + ", ".join(f"`{p}`" for p in omitted_td[:10])
+            + (f" 외 {len(omitted_td) - 10}개" if len(omitted_td) > 10 else "")
+        )
+        return (
+            "> 변경 규모가 커서 가능하면 기능 단위로 분할을 권장합니다. "
+            f"(프로덕션 코드 파일은 전수 검토했고, 테스트·문서 파일 {len(omitted_td)}개는 diff 예산으로 생략했습니다.)"
+            f"{td_md}\n{LARGE_PR_NOTICE_MARKER}"
+        )
+    return (
+        "> 변경 규모가 커서 가능하면 기능 단위로 분할을 권장합니다. "
+        f"(이번 턴에서는 코드 파일 전수 검토를 완료했습니다.)\n{LARGE_PR_NOTICE_MARKER}"
+    )
+
+
+def _hybrid_intro(fresh: list, *, force: bool, has_blocking: bool) -> str:
+    gpolicy = guidelines.load_policy()
+    intros = gpolicy["comment_intros"]
+    if not fresh:
+        return "머지를 막는 차단 결함은 확인되지 않았습니다. PR 규모 관련 안내만 남깁니다."
+    if force and not any(f["comment_id"] in (None, "", "exists") for f in fresh):
+        return intros["reminder"]
+    if has_blocking:
+        return intros["blocking"]
+    return intros["non_blocking_only"]
+
+
+def _hybrid_terminal(c, card, repo_policy: dict, *, blocking_posted: bool):
+    """Unified commenter terminal transition for hybrid cards (M1, S9, S13)."""
+    repo, pr = card["repo"], card["pr_number"]
+    refreshed = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+    meta = json.loads(refreshed["payload"] or "{}") if refreshed and refreshed["payload"] else {}
+    att = c.execute(
+        "SELECT seq, head_sha, tier, policy_version, guidelines_hash, file_diff_hashes, included_file_hashes, manifest_path "
+        "FROM review_attempts WHERE attempt_id=?",
+        (card["key"],),
+    ).fetchone()
+    hashes = json.loads(att["file_diff_hashes"] or "{}") if att and att["file_diff_hashes"] else {}
+    inc_hashes = json.loads(att["included_file_hashes"] or "{}") if att and att["included_file_hashes"] else {}
+    mpath = att["manifest_path"] if att and att["manifest_path"] else ""
+    seq = att["seq"] if att else meta.get("hybrid_attempt_seq")
+    if seq:
+        # S13: finalize manifest.json LAST (after comment-draft.md is written)
+        manifest_payload = {
+            "attempt_id": card["key"],
+            "head_sha": (att["head_sha"] if att else card["head_sha"]) or "",
+            "tier": (att["tier"] if att else meta.get("hybrid_tier")) or "",
+            "policy_version": (att["policy_version"] if att else 1) or 1,
+            "guidelines_hash": (att["guidelines_hash"] if att else "") or "",
+            "file_diff_hashes": hashes,
+            "included_files": sorted(inc_hashes.keys()),
+            "pending_before": list(meta.get("pending_before") or []),
+            "pending_after": list(meta.get("omitted_code_files") or []),
+            "oversize_files": list(meta.get("oversize_files") or []),
+            "status": "completed",
+            "blocking_posted": bool(blocking_posted),
+        }
+        if meta.get("hybrid_synthesis_counts"):
+            manifest_payload["counts"] = meta["hybrid_synthesis_counts"]
+        mpath = review_store.finalize_turn_manifest(repo, pr, int(seq), manifest_payload)
+
+    db.complete_attempt(
+        c, card["key"], file_diff_hashes=hashes, included_file_hashes=inc_hashes,
+        merge_coverage=not bool(meta.get("skip_new_exploration")),
+        blocking_posted=blocking_posted,
+        manifest_path=mpath or "", status="completed",
+    )
+    review_store.project_state_md(c, repo, pr)
+
+    # S9: check if PR head moved while this card was in flight -> stale_head blocks LGTM
+    stale_head = False
+    try:
+        info = ghclient.pr_view(repo, pr)
+        cur_head = (info or {}).get("headRefOid") or ""
+        if cur_head and cur_head != refreshed["head_sha"]:
+            stale_head = True
+    except ghclient.GhError:
+        pass
+
+    blockers = db.lgtm_blockers(c, refreshed, stale_head=stale_head)
+    if not blockers:
+        terminal = repo_policy["no_finding_terminal"]
+        db.set_status(c, card["id"], terminal)
+        db.log_event(c, "comment_lgtm_with_comments", card["key"], {"terminal": terminal})
+    else:
+        db.set_status(c, card["id"], "commented")
+        if stale_head:
+            db.log_event(c, "comment_stale_head_blocked_lgtm", card["key"], {"blockers": blockers})
+
+
 def process(c, card):
     repo, pr = card["repo"], card["pr_number"]
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}
+    hybrid = profiles.pipeline_of(card, policy) == "hybrid"
     intro = meta.get("intro", "")
     force = bool(meta.get("force_post"))  # 미해결 리마인드 — 기존 댓글 있어도 다시 게시
     # A PR author can reply after review/verify but before this irreversible post.
@@ -193,13 +376,19 @@ def process(c, card):
         else:
             fresh.append(f)
 
-    if not fresh:
+    # F5 + S5: large PR split notice emitted once per PR via dedicated marker
+    large_notice = _hybrid_large_notice(meta, posted_bodies) if hybrid else ""
+
+    if not fresh and not large_notice:
         # 조용히 끝내면 "댓글 없이 댓글완료"로 남아 원인을 못 찾는다.
-        db.set_status(c, card["id"], "commented")
         db.log_event(c, "comment_nothing_to_post", card["key"],
                      {"force": force, "postable": len(postable),
                       "held_author_decision": len(held),
                       "card_findings": len(db.findings_for_card(c, card["id"]))})
+        if hybrid:
+            _hybrid_terminal(c, card, policy, blocking_posted=False)
+        else:
+            db.set_status(c, card["id"], "commented")
         return
 
     if force:  # 1회성 플래그 — 게시할 게 확정된 뒤에만 소진
@@ -211,13 +400,31 @@ def process(c, card):
     # 처음 올리는 지적이 섞이면 기본 인트로로 낸다.
     if force and any(f["comment_id"] in (None, "", "exists") for f in fresh):
         intro = ""
+    fresh_blocking_rows = [
+        f for f in fresh
+        if (f["blocking_level"] if "blocking_level" in f.keys() else None) in (None, "", "blocking")
+    ]
+    has_blocking = bool(fresh_blocking_rows)
+    fresh_blocking_files = {f["file"] for f in fresh_blocking_rows if f["file"]}
+    if hybrid:
+        intro = _hybrid_intro(fresh, force=force, has_blocking=has_blocking)
+
+    cb_banner = (
+        _hybrid_circuit_breaker_banner(meta, fresh_blocking_files=fresh_blocking_files)
+        if (hybrid and has_blocking) else ""
+    )
     subject = _review_subject(policy)
     mention = force or not already
     targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent)
     body = render_bundle(targets, fresh, mention=mention, intro=intro,
                          subject=subject,
-                         feedback_subject=_feedback_subject(policy, posted_bodies))
+                         feedback_subject=_feedback_subject(policy, posted_bodies),
+                         large_pr_notice=large_notice,
+                         circuit_breaker_banner=cb_banner)
+    if hybrid and meta.get("hybrid_attempt_seq"):
+        review_store.write_turn_text(repo, pr, int(meta["hybrid_attempt_seq"]), "comment-draft.md", body + "\n")
     fps = [f["fp"] for f in fresh]
+    actually_posted = False
     if silent:
         for f in fresh:
             db.set_finding_status(c, f["id"], "posted", comment_id="SILENT")
@@ -231,25 +438,52 @@ def process(c, card):
         for f in fresh:
             db.set_finding_status(c, f["id"], "posted", comment_id=out or "posted")
         db.log_event(c, "comment_posted", card["key"], {"fps": fps, "url": out})
+        actually_posted = True
 
-    db.set_status(c, card["id"], "commented")
+    if hybrid:
+        # S2 + M-1 A-1 + S-B: count toward roundtrip_count only when actually posted (or opt-in dryrun)
+        # AND at least one blocking finding is NOT a first-look finding created on THIS head
+        # (reminders of an unresolved first-look finding on later heads DO count toward roundtrip_count).
+        has_roundtrip_blocking = False
+        cur_card_head = card["head_sha"] or ""
+        for f in fresh_blocking_rows:
+            try:
+                fdet = json.loads(f["body"]) if f["body"] else {}
+            except ValueError:
+                fdet = {}
+            is_created_first_look = (
+                isinstance(fdet, dict)
+                and bool(fdet.get("first_look"))
+                and (f["head_sha"] or "") == cur_card_head
+            )
+            if not is_created_first_look:
+                has_roundtrip_blocking = True
+                break
+        count_for_roundtrip = has_roundtrip_blocking and (
+            actually_posted or bool(CFG.get("count_dryrun_roundtrip", False))
+        )
+        _hybrid_terminal(c, card, policy, blocking_posted=count_for_roundtrip)
+    else:
+        db.set_status(c, card["id"], "commented")
 
 
 def publish_dryrun(c, card) -> bool:
-    """Operator override: publish a previously rendered dry-run bundle."""
+    """Operator override: publish a previously rendered dry-run bundle (hybrid-aware, S3)."""
     repo, pr = card["repo"], card["pr_number"]
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}
+    hybrid = profiles.pipeline_of(card, policy) == "hybrid"
     intro = meta.get("intro", "")
     dry = c.execute(
         "SELECT * FROM findings WHERE card_id=? AND comment_id='DRYRUN' ORDER BY id",
         (card["id"],),
     ).fetchall()
-    if not dry:
-        return False
-
     existing = ghclient.list_review_comments(repo, pr)
     posted_bodies = [com["body"] for com in existing if com.get("body")]
+    large_notice = _hybrid_large_notice(meta, posted_bodies) if hybrid else ""
+    if not dry and not large_notice:
+        return False
+
     already = any("hermes:fp" in b for b in posted_bodies)
     fresh = []
     for f in dry:
@@ -257,20 +491,38 @@ def publish_dryrun(c, card) -> bool:
             db.set_finding_status(c, f["id"], "posted", comment_id="exists")
         else:
             fresh.append(f)
-    if not fresh:
-        db.set_status(c, card["id"], "commented")
+    if not fresh and not large_notice:
+        if not hybrid or card["status"] not in ("lgtm", "archived", "done"):
+            db.set_status(c, card["id"], "commented")
         return True
 
+    has_blocking = any(
+        (f["blocking_level"] if "blocking_level" in f.keys() else None) in (None, "", "blocking")
+        for f in fresh
+    )
+    if hybrid:
+        intro = _hybrid_intro(fresh, force=False, has_blocking=has_blocking)
+
+    cb_banner = _hybrid_circuit_breaker_banner(meta) if (hybrid and has_blocking) else ""
     subject = _review_subject(policy)
     mention = not already
     targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
     body = render_bundle(targets, fresh, mention=mention, intro=intro,
                          subject=subject,
-                         feedback_subject=_feedback_subject(policy, posted_bodies))
+                         feedback_subject=_feedback_subject(policy, posted_bodies),
+                         large_pr_notice=large_notice,
+                         circuit_breaker_banner=cb_banner)
     out = ghclient.pr_comment(repo, pr, body)
     for f in fresh:
         db.set_finding_status(c, f["id"], "posted", comment_id=out or "posted")
+    if hybrid and has_blocking:
+        c.execute(
+            "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
+            (db.now(), card["key"]),
+        )
     db.log_event(c, "comment_dryrun_published", card["key"],
                  {"fps": [f["fp"] for f in fresh], "url": out, "body": body})
-    db.set_status(c, card["id"], "commented")
+    # S3: never downgrade an already-terminal hybrid card (e.g. LGTM with comments or archived)
+    if not hybrid or card["status"] not in ("lgtm", "archived", "done"):
+        db.set_status(c, card["id"], "commented")
     return True

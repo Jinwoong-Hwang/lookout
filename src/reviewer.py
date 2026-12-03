@@ -7,8 +7,8 @@ import hashlib
 import json as _json
 import re
 
-from . import (db, doc_planner, engines, ghclient, keys, ledger, pathway_auditor,
-               prdiff, profiles, prompt_tpl, worktree)
+from . import (db, doc_planner, engines, ghclient, guidelines, handler, keys, ledger,
+               pathway_auditor, pr_classifier, prdiff, profiles, prompt_tpl, review_store, worktree)
 from .config import CFG
 
 ACTIONABLE_SEVERITY_DOC = {"blocking", "should-fix"}
@@ -126,8 +126,31 @@ def _nothing_changed(card, pf, head, newest_reply, cache) -> bool:
     return (pf["file"] or "") not in changed
 
 
+def _is_hybrid_card(card, repo_policy: dict) -> bool:
+    if profiles.pipeline_of(card, repo_policy) != "hybrid":
+        return False
+    gpolicy = guidelines.load_policy()
+    return guidelines.supports_hybrid(gpolicy, repo_policy)
+
+
+def _finding_blocking_level(row) -> str:
+    try:
+        val = row["blocking_level"]
+    except (KeyError, IndexError, TypeError):
+        val = None
+    return val or "blocking"
+
+
+VALID_DECISION_KINDS = (
+    "disputed_guard", "proof_requested", "pending_observation",
+    "deferred", "accepted_exception",
+)
+
+
 def _run_closure(c, card, priors, diff, engine, wt, policy,
-                 author: dict, all_replies: list[dict], plan=None, opts=None):
+                 author: dict, all_replies: list[dict], plan=None, opts=None,
+                 *, hybrid: bool = False, file_hashes: dict[str, str] | None = None,
+                 gpolicy: dict | None = None):
     """Re-judge previous findings using backend-verified PR-author replies.
 
     회신은 카드당 한 번만 모은다. 예전엔 지적마다 '그 지적의 봇 댓글 뒤 창' 을
@@ -154,6 +177,10 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
     changed_cache = {}
     judged = set()
     for pf in priors:
+        if hybrid and _finding_blocking_level(pf) != "blocking":
+            # F2② + S7: 비차단·nit는 새 작성자 회신이 도착했을 때만 closure LLM을 부른다.
+            if not all_replies or (pf["last_seen_reply"] or "") == newest_reply:
+                continue
         decision_head = pf["decision_head"]
         if pf["status"] in DECIDED and decision_head == head:
             continue
@@ -177,17 +204,45 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
             f"{author_login} (assignees: {', '.join(extra_assignees)})"
             if extra_assignees else author_login
         )
-        cprompt = prompt_tpl.render(
-            prompt_file, FILE=pf["file"], LINE=pf["line"], TITLE=pf["title"],
-            PROBLEM=detail.get("problem", ""), DIFF=cdiff, FILES=cfiles,
-            STATUS=pf["status"],
-            AUTHOR=author_label,
-            REPLIES_JSON=_json.dumps(replies, ensure_ascii=False),
-            PLAN_JSON=doc_planner.dumps(plan or {}),
-        )
+        if hybrid:
+            gp = gpolicy or guidelines.load_policy()
+            cprompt = guidelines.assemble_closure_prompt(
+                gp,
+                tokens={
+                    "FILE": pf["file"] or "", "LINE": pf["line"] or "",
+                    "TITLE": pf["title"] or "", "PROBLEM": detail.get("problem", ""),
+                    "DIFF": cdiff, "FILES": cfiles,
+                    "STATUS": pf["status"], "AUTHOR": author_label,
+                    "REPLIES_JSON": _json.dumps(replies, ensure_ascii=False),
+                },
+            )["prompt"]
+        else:
+            cprompt = prompt_tpl.render(
+                prompt_file, FILE=pf["file"], LINE=pf["line"], TITLE=pf["title"],
+                PROBLEM=detail.get("problem", ""), DIFF=cdiff, FILES=cfiles,
+                STATUS=pf["status"],
+                AUTHOR=author_label,
+                REPLIES_JSON=_json.dumps(replies, ensure_ascii=False),
+                PLAN_JSON=doc_planner.dumps(plan or {}),
+            )
         try:
-            verdict = engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+            if hybrid:
+                with engines.llm_call_slot():
+                    verdict = engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+            else:
+                verdict = engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt, **opts)
         except Exception as e:  # noqa: BLE001 - closure failure must block LGTM
+            if hybrid:
+                # Should-fix #4 + S6: hybrid에서는 closure 예외 시 기존 결정 필드를 지우지 않고
+                # 실제 closure 엔진 정보를 실어 전파한다.
+                db.log_event(c, "finding_closure_error", card["key"],
+                             {"fp": pf["fp"], "error": str(e), "preserved_status": pf["status"],
+                              "engine": engine})
+                if isinstance(e, engines.StageEngineError):
+                    raise
+                raise engines.StageEngineError(
+                    f"closure ({engine}) failed: {e}", engine=engine, stage="closure", cause=e
+                ) from e
             db.clear_finding_decision(c, pf["id"], "unresolved")
             # 판정한 것으로 친다 — 실패를 '조용히 넘어간 지적' 으로 두면 LGTM 을
             # 막으려던 의도가 쿨다운에 먹힌다
@@ -201,6 +256,22 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
         evidence = (verdict.get("evidence") or "").strip()
         verified_reply = _verified_reply(verdict, replies)
         follow_up = _verified_follow_up(verdict, verified_reply) if status == "deferred" else ""
+        raw_dk = str(verdict.get("decision_kind") or "").strip().lower()
+        decision_kind = raw_dk if raw_dk in VALID_DECISION_KINDS else None
+        dec_hash = (file_hashes or {}).get(pf["file"])
+        if hybrid and _finding_blocking_level(pf) != "blocking":
+            # F2: 비차단·nit는 검증된 작성자 회신 시 운영자 대기 없이 즉시 dismissed/deferred.
+            if status in {"dismissed", "deferred"} and verified_reply:
+                db.set_finding_decision(
+                    c, pf["id"], status, card["head_sha"], verified_reply["id"],
+                    (verdict.get("reply_evidence") or "").strip(), follow_up,
+                    decision_file_hash=dec_hash, decision_kind=decision_kind,
+                )
+            elif status == "resolved":
+                db.set_finding_status(c, pf["id"], "resolved")
+            db.mark_finding_judged(c, pf["id"], head, newest_reply)
+            judged.add(pf["fp"])
+            continue
         if pf["status"] in {"dismissed", "deferred"} and status == pf["status"]:
             # A new head rechecks the decision, but keeps the accepted author's
             # original evidence/reference unless current code refutes it.
@@ -211,6 +282,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
                 c, pf["id"], status, card["head_sha"], verified_reply["id"],
                 (verdict.get("reply_evidence") or "").strip(),
                 follow_up,
+                decision_file_hash=dec_hash, decision_kind=decision_kind,
             )
         elif (pf["status"] in DECIDED and status == "unresolved" and verified_reply
               and _is_withdrawal(pf, verified_reply, verdict)):
@@ -266,15 +338,433 @@ def refresh_author_decisions(c, card):
     except ghclient.GhError as e:
         db.log_event(c, "closure_context_error", card["key"], {"error": str(e)})
         return
+    repo_policy = profiles.policy_from_card(card)
+    hybrid = _is_hybrid_card(card, repo_policy)
     engine = card["engine"] or "claude"
+    opts = None
+    file_hashes = None
+    if hybrid:
+        gpolicy = guidelines.load_policy()
+        res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
+        engine = res_cl["resolved"]["engine"]
+        opts = {"model": res_cl["resolved"]["model"] or None, "effort": res_cl["resolved"]["effort"] or None}
+        file_hashes = prdiff.file_diff_hashes(diff)
     wt = None
     try:
-        wt = worktree.make_worktree(card["repo"], card["pr_number"], card["head_sha"], engine)
-        _run_closure(c, card, priors, diff, engine, wt,
-                     profiles.policy_from_card(card), author, replies)
+        if hybrid:
+            wt = worktree.make_worktree(
+                card["repo"], card["pr_number"], card["head_sha"], engine,
+                attempt_id=card["key"], slot="commenter-recheck",
+            )
+        else:
+            wt = worktree.make_worktree(card["repo"], card["pr_number"], card["head_sha"], engine)
+        _run_closure(
+            c, card, priors, diff, engine, wt, repo_policy, author, replies,
+            opts=opts, hybrid=hybrid, file_hashes=file_hashes,
+        )
     finally:
         if wt:
             worktree.remove_worktree(card["repo"], wt)
+
+
+def _process_hybrid(c, card, repo_policy: dict):
+    """v2.1 hybrid review pipeline (code profile only; deterministic planning + isolated slots)."""
+    repo, pr, head = card["repo"], card["pr_number"], card["head_sha"]
+    gpolicy = guidelines.load_policy()
+    ghash = guidelines.guidelines_hash(gpolicy)
+    meta = _payload(card)
+
+    raw_diff = prdiff.fetch(c, card)
+    current_hashes = prdiff.file_diff_hashes(raw_diff)
+    prev_state = db.get_pr_review_state(c, repo, pr)
+    prev_hashes = prev_state["last_file_diff_hashes"] if prev_state else None
+    reviewed_hashes = prev_state["reviewed_file_hashes"] if prev_state else {}
+    waived_hashes = prev_state["waived_file_hashes"] if prev_state else {}
+
+    att = db.reserve_attempt(
+        c, card["key"], card["id"], repo, pr, head,
+        policy_version=gpolicy["version"], guidelines_hash=ghash,
+    )
+    seq = att["seq"]
+    roundtrip_count = db.record_roundtrip_if_due(c, repo, pr, card["key"], current_hashes)
+
+    priors = db.prior_open_findings(c, repo, pr, card["id"])
+    open_blocking_rows = [
+        pf for pf in priors
+        if pf["status"] in ("posted", "confirmed", "unresolved")
+        and _finding_blocking_level(pf) == "blocking"
+    ]
+    open_blocking_files = [pf["file"] for pf in open_blocking_rows if pf["file"]]
+
+    # M4: Ensure head_ref and approval_state are populated from authoritative pr_view
+    pr_info = None
+    if not meta.get("head_ref") or not isinstance(meta.get("approval_state"), dict):
+        try:
+            pr_info = ghclient.pr_view(repo, pr)
+        except ghclient.GhError as e:
+            pr_info = None
+            db.log_event(c, "hybrid_pr_view_error", card["key"], {"error": str(e)})
+    head_ref = meta.get("head_ref") or (pr_info.get("headRefName") if isinstance(pr_info, dict) else "") or ""
+    if isinstance(meta.get("approval_state"), dict):
+        approval_state = dict(meta["approval_state"])
+    else:
+        approval_state = ghclient.approval_state_from_pr_view(pr_info)
+
+    try:
+        author_identity = ghclient.pr_author_identity(repo, pr)
+        author_replies = ghclient.collect_author_replies(repo, pr, author_identity)
+    except ghclient.GhError as e:
+        author_identity, author_replies = {}, []
+        db.log_event(c, "closure_context_error", card["key"], {"error": str(e)})
+    prior_findings_text, author_notes = ledger.build(c, repo, pr, author_replies)
+
+    explicit_engine = meta.get("replay_engine") or None
+    force_full_scan = meta.get("source") in ("manual-rereview", "rereview")
+    drain_mode = meta.get("source") == "coverage-drain"
+
+    # S-E: Review Lens is strictly 1st-turn only (not prev_hashes, not drain_mode).
+    # Follow-up turns reuse cached lens in context.md only (0 LLM calls, never injected into follow-up focus).
+    review_lens = {"status": "skipped", "llm_calls": 0, "bullets": []}
+    is_first_turn = not bool(prev_hashes)
+    if CFG.get("enable_review_lens", True) and not drain_mode:
+        if is_first_turn:
+            pr_body_text = next(
+                (str(r.get("body") or "") for r in (author_replies or []) if r.get("source") == "body"),
+                "",
+            )
+            if len(pr_body_text.strip()) >= 40:
+                pre_meta = pr_classifier.classify_pr(
+                    gpolicy,
+                    repo=repo,
+                    pr_number=pr,
+                    title=meta.get("title", ""),
+                    author=meta.get("author", ""),
+                    base_ref=card["base_sha"] or "",
+                    head_ref=head_ref,
+                    head_sha=head,
+                    raw_diff=raw_diff,
+                    approval_state=approval_state,
+                    roundtrip_count=roundtrip_count,
+                    open_blocking_count=len(open_blocking_rows),
+                )
+                review_lens = handler.prepare_review_lens(
+                    gpolicy,
+                    repo=repo,
+                    pr_number=pr,
+                    title=meta.get("title", ""),
+                    author=meta.get("author", ""),
+                    tier=pre_meta["tier"],
+                    pr_body=pr_body_text,
+                    changed_files=pre_meta["changed_files"],
+                    risk_signals=pre_meta["risk_signals"],
+                    repo_policy=repo_policy,
+                )
+                if review_lens.get("status") == "fallback":
+                    db.log_event(c, "review_lens_fallback", card["key"], {"error": review_lens.get("error", "")})
+                elif review_lens.get("status") in ("generated", "cached"):
+                    db.log_event(c, "review_lens_ready", card["key"], {
+                        "status": review_lens["status"],
+                        "bullets": len(review_lens.get("bullets") or []),
+                    })
+        else:
+            cached_lens = review_store.load_review_lens(repo, pr)
+            if cached_lens:
+                review_lens = {**cached_lens, "status": "context_only", "llm_calls": 0}
+
+    lens_focus_bullets = (
+        (review_lens.get("bullets") or None)
+        if (is_first_turn and review_lens.get("status") in ("generated", "cached"))
+        else None
+    )
+
+    plan, slot_prompts = handler.plan_review(
+        gpolicy,
+        repo=repo,
+        pr_number=pr,
+        title=meta.get("title", ""),
+        author=meta.get("author", ""),
+        base_ref=card["base_sha"] or "",
+        head_ref=head_ref,
+        head_sha=head,
+        raw_diff=raw_diff,
+        prior_findings_text=prior_findings_text,
+        author_notes=author_notes,
+        previous_file_hashes=prev_hashes,
+        reviewed_file_hashes=reviewed_hashes,
+        waived_file_hashes=waived_hashes,
+        drain_mode=drain_mode,
+        extra_focus_points=lens_focus_bullets,
+        approval_state=approval_state,
+        roundtrip_count=roundtrip_count,
+        open_blocking_files=open_blocking_files,
+        open_blocking_findings=[dict(r) for r in open_blocking_rows],
+        open_blocking_count=len(open_blocking_rows),
+        explicit_engine=explicit_engine,
+        repo_policy=repo_policy,
+        force_full_scan=force_full_scan,
+    )
+
+    c.execute(
+        "UPDATE review_attempts SET tier=?, file_diff_hashes=?, included_file_hashes=?, updated_at=? WHERE attempt_id=?",
+        (
+            plan["tier"],
+            _json.dumps(current_hashes, sort_keys=True, ensure_ascii=False),
+            _json.dumps(plan.get("included_file_hashes") or {}, sort_keys=True, ensure_ascii=False),
+            db.now(),
+            card["key"],
+        ),
+    )
+    review_store.write_meta(repo, pr, plan["meta"])
+    review_store.write_context(repo, pr, plan["meta"], author_notes=author_notes, review_lens=review_lens)
+    review_store.write_turn_json(repo, pr, seq, "plan.json", plan)
+
+    meta["head_ref"] = head_ref
+    meta["hybrid_attempt_seq"] = seq
+    meta["hybrid_tier"] = plan["tier"]
+    meta["partial_review"] = bool(plan["partial_review"])
+    meta["omitted_code_files"] = list(plan.get("omitted_code_files") or [])
+    meta["omitted_test_doc_files"] = list(plan.get("omitted_test_doc_files") or [])
+    meta["first_look_files"] = list(plan.get("first_look_files") or [])
+    meta["oversize_files"] = list(plan.get("oversize_files") or [])
+    meta["pending_before"] = list(plan.get("pending_before") or [])
+    meta["skip_new_exploration"] = bool(plan.get("skip_new_exploration"))
+    meta.pop("slot_failed", None)
+    meta.pop("sync_human_check", None)
+    _save_payload(c, card["id"], meta)
+
+    newest_reply = ghclient.replies_digest(author_replies)
+
+    def _run_hybrid_closure(targets: list, slot_name: str) -> set[str]:
+        filtered = [
+            pf for pf in targets
+            if not (
+                _finding_blocking_level(pf) != "blocking"
+                and (not author_replies or (pf["last_seen_reply"] or "") == newest_reply)
+            )
+        ]
+        if not filtered:
+            return set()
+        res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
+        cl_eng = res_cl["resolved"]["engine"]
+        cl_opts = {"model": res_cl["resolved"]["model"] or None, "effort": res_cl["resolved"]["effort"] or None}
+        wt_cl = None
+        try:
+            wt_cl = worktree.make_worktree(repo, pr, head, cl_eng, attempt_id=card["key"], slot=slot_name)
+            return _run_closure(
+                c, card, filtered, raw_diff, cl_eng, wt_cl, repo_policy,
+                author_identity, author_replies, opts=cl_opts, hybrid=True,
+                file_hashes=current_hashes,
+            )
+        finally:
+            if wt_cl:
+                worktree.remove_worktree(repo, wt_cl)
+
+    # F5 + S16: sync PR -> run closure on existing priors (if any), then human check only (0 review LLM calls)
+    if plan["tier"] == "sync":
+        _run_hybrid_closure(priors, "closure-sync")
+        meta["sync_human_check"] = True
+        _save_payload(c, card["id"], meta)
+        mpath = review_store.finalize_turn_manifest(repo, pr, seq, {
+            "attempt_id": card["key"], "head_sha": head, "tier": "sync",
+            "policy_version": gpolicy["version"], "guidelines_hash": ghash,
+            "file_diff_hashes": current_hashes, "status": "completed",
+        })
+        db.complete_attempt(c, card["key"], file_diff_hashes=current_hashes,
+                            merge_coverage=False, blocking_posted=False, manifest_path=mpath, status="completed")
+        review_store.project_state_md(c, repo, pr)
+        db.set_status(c, card["id"], "commented")
+        db.log_event(c, "hybrid_sync_human_check", card["key"], {"reason": plan["tier_reason"]})
+        return
+
+    # Closure on prior open findings:
+    # In converge_deep mode, open_blocking_rows are evaluated by dual-slot blocking_verdicts first;
+    # any open blocking fp missing dual-slot verdicts falls back to closure AFTER slots run (M3).
+    judged: set[str] = set()
+    pre_closure_targets = [
+        pf for pf in priors
+        if not (plan["converge_deep"] and pf in open_blocking_rows)
+    ]
+    judged |= _run_hybrid_closure(pre_closure_targets, "closure")
+
+    try:
+        slot_outputs = handler.run_review_slots(
+            plan, slot_prompts, attempt_id=card["key"], seq=seq,
+        )
+    except Exception:
+        meta["slot_failed"] = True
+        _save_payload(c, card["id"], meta)
+        db.complete_attempt(c, card["key"], file_diff_hashes=current_hashes,
+                            merge_coverage=False, blocking_posted=False, status="partial_failed")
+        review_store.project_state_md(c, repo, pr)
+        raise
+
+    # M4: Compute exact hunk-level diff since approved head for R5
+    post_approval_changed_hunks = None
+    has_valid_approval = (
+        (approval_state.get("my_approved") or approval_state.get("other_approved"))
+        and not approval_state.get("revoked")
+        and not approval_state.get("fetch_failed")
+    )
+    if has_valid_approval and approval_state.get("approved_head_sha"):
+        post_approval_changed_hunks = worktree.changed_hunks_between(
+            repo, approval_state["approved_head_sha"], head
+        )
+
+    existing_rows = [dict(r) for r in c.execute(
+        "SELECT * FROM findings WHERE repo=? AND pr_number=?", (repo, pr)
+    ).fetchall()]
+    syn = handler.synthesize_review(
+        gpolicy, plan, slot_outputs,
+        raw_diff=raw_diff,
+        existing_findings=existing_rows,
+        previous_file_hashes=prev_hashes,
+        post_approval_changed_hunks=post_approval_changed_hunks,
+        repo_policy=repo_policy,
+    )
+    review_store.write_turn_json(repo, pr, seq, "synthesis.json", syn)
+
+    # Apply converge-deep dual-slot verdicts strictly to injected open_blocking_rows (F4 + M3 + N2)
+    open_blocking_fps = {pf["fp"] for pf in open_blocking_rows}
+    converge_decided_fps: set[str] = set()
+    for cv in syn.get("converge_verdicts") or []:
+        if not cv.get("dual_slot_decided") or cv["fp"] not in open_blocking_fps:
+            continue
+        row = c.execute("SELECT * FROM findings WHERE repo=? AND pr_number=? AND fp=?",
+                        (repo, pr, cv["fp"])).fetchone()
+        if not row:
+            continue
+        if cv["action"] == "resolved":
+            db.set_finding_status(c, row["id"], "resolved")
+        elif cv["action"] == "dismiss_pending":
+            db.set_finding_decision(
+                c, row["id"], "dismiss_pending", head, "", cv["evidence"] or "자체 철회",
+                decision_file_hash=current_hashes.get(row["file"]),
+            )
+        else:
+            db.set_finding_status(c, row["id"], "unresolved")
+        converge_decided_fps.add(cv["fp"])
+        judged.add(cv["fp"])
+
+    # M3 fallback: if converge_deep ran but any open blocking fp did not receive dual-slot verdicts,
+    # fall back to standard closure so open blocking rows can never deadlock.
+    if plan["converge_deep"] and open_blocking_rows:
+        missing_converge = [pf for pf in open_blocking_rows if pf["fp"] not in converge_decided_fps]
+        if missing_converge:
+            judged |= _run_hybrid_closure(missing_converge, "closure-converge-fallback")
+
+    repeat_blocking = False
+    first_look_set = set(plan.get("first_look_files") or [])
+    for f in syn["findings"]:
+        fp = f["fp"]
+        bl = f["blocking_level"]
+        is_first_look = bool(f.get("file") and f["file"] in first_look_set)
+        body = _json.dumps({
+            "problem": f.get("problem", ""),
+            "fix": f.get("fix", ""),
+            "evidence": f.get("evidence", ""),
+            "evidence_level": f.get("evidence_level") or "",
+            "unverified_assumptions": f.get("unverified_assumptions") or [],
+            "exit_criteria": f.get("exit_criteria") or "",
+            "blocking_level": bl,
+            "first_look": is_first_look,
+            "source_slots": f.get("source_slots") or [],
+        }, ensure_ascii=False)
+        if not db.upsert_finding(
+            c, card["id"], repo, pr, head, fp,
+            title=f.get("title", ""), body=body,
+            file=f.get("file"), line=f.get("line"),
+            severity=f.get("severity"), confidence=f.get("confidence"),
+            status="pending_verify", blocking_level=bl,
+        ):
+            existing_f = c.execute(
+                "SELECT status, COALESCE(blocking_level, 'blocking') AS bl FROM findings WHERE repo=? AND pr_number=? AND fp=?",
+                (repo, pr, fp),
+            ).fetchone()
+            previous = db.revalidate_finding(
+                c, card["id"], repo, pr, head, fp,
+                title=f.get("title", ""), body=body,
+                file=f.get("file"), line=f.get("line"),
+                severity=f.get("severity"), confidence=f.get("confidence"),
+            )
+            # M-2 + MF-1: preserve blocking_level strictly on sticky rows only.
+            # On non-sticky rows, revalidate_finding already reset status='pending_verify' and cleared
+            # the prior decision, so we MUST honor the new synthesized `bl` (never override R4b demotion).
+            if previous == "sticky":
+                if existing_f and bl != existing_f["bl"]:
+                    db.log_event(c, "sticky_level_change_suppressed", card["key"], {
+                        "fp": fp, "previous_status": existing_f["status"],
+                        "kept_level": existing_f["bl"], "attempted_level": bl,
+                    })
+            else:
+                c.execute("UPDATE findings SET blocking_level=? WHERE repo=? AND pr_number=? AND fp=?",
+                          (bl, repo, pr, fp))
+            if bl == "blocking" and previous in {"posted", "confirmed", "unresolved"}:
+                repeat_blocking = True
+
+    for pf in db.recoverable_pending_findings(c, card):
+        db.reattach_finding(c, pf["id"], card["id"], "pending_verify")
+    to_verify = len(db.findings_for_card(c, card["id"], status="pending_verify"))
+
+    # F2: only blocking unresolved findings participate in remind/force_post
+    all_unresolved_blocking = [
+        pf for pf in db.unresolved_findings(c, repo, pr)
+        if _finding_blocking_level(pf) == "blocking"
+    ]
+    unresolved_blocking = [pf for pf in all_unresolved_blocking if pf["fp"] in judged]
+    for pf in unresolved_blocking:
+        db.reattach_finding(c, pf["id"], card["id"], "confirmed")
+    for pf in db.pending_blocking_decision_findings(c, repo, pr):
+        db.reattach_finding(c, pf["id"], card["id"], pf["status"])
+
+    if unresolved_blocking or repeat_blocking:
+        meta["force_post"] = True
+        meta["intro"] = gpolicy["comment_intros"]["reminder"]
+    else:
+        meta.pop("force_post", None)
+    meta["hybrid_synthesis_counts"] = syn["counts"]
+    meta["circuit_breaker_files"] = list(syn.get("circuit_breaker_files") or [])
+    _save_payload(c, card["id"], meta)
+
+    refreshed = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+    # S5: large/large_security PRs route through commenter so the once-per-PR split notice is emitted
+    # (commenter still allows lgtm if omitted_code_files == 0 and no blockers remain).
+    needs_large_notice = plan["tier"] in ("large", "large_security") or plan["partial_review"]
+
+    if to_verify:
+        # S13: manifest.json is written LAST when the attempt finishes in commenter._hybrid_terminal
+        db.set_status(c, card["id"], "verifying")
+        db.log_event(c, "hybrid_review_findings", card["key"],
+                     {"tier": plan["tier"], "to_verify": to_verify, "counts": syn["counts"]})
+    elif unresolved_blocking or needs_large_notice:
+        db.set_status(c, card["id"], "commenting")
+    else:
+        mpath = review_store.finalize_turn_manifest(repo, pr, seq, {
+            "attempt_id": card["key"], "head_sha": head, "tier": plan["tier"],
+            "policy_version": gpolicy["version"], "guidelines_hash": ghash,
+            "file_diff_hashes": current_hashes,
+            "included_files": plan.get("included_files") or [],
+            "pending_before": plan.get("pending_before") or [],
+            "pending_after": plan.get("pending_after") or [],
+            "oversize_files": plan.get("oversize_files") or [],
+            "status": "completed",
+            "counts": syn["counts"],
+        })
+        blockers = db.lgtm_blockers(c, refreshed)
+        db.complete_attempt(
+            c, card["key"],
+            file_diff_hashes=current_hashes,
+            included_file_hashes=plan.get("included_file_hashes") or {},
+            merge_coverage=not bool(plan.get("skip_new_exploration")),
+            blocking_posted=False, manifest_path=mpath, status="completed",
+        )
+        review_store.project_state_md(c, repo, pr)
+        if blockers:
+            db.set_status(c, card["id"], "commented")
+            db.log_event(c, "hybrid_review_blocked_lgtm", card["key"], {"blockers": blockers})
+        else:
+            terminal = repo_policy["no_finding_terminal"]
+            db.set_status(c, card["id"], terminal)
+            db.log_event(c, "review_lgtm", card["key"], {"tier": plan["tier"], "terminal": terminal})
 
 
 def process(c, card):
@@ -286,6 +776,9 @@ def process(c, card):
         return
 
     db.set_status(c, card["id"], "reviewing")
+    if _is_hybrid_card(card, policy):
+        _process_hybrid(c, card, policy)
+        return
     opts = engines.stamp(c, card)  # 지금 기본값의 모델 · effort — 이 카드의 검증까지 같은 값
     raw_diff = prdiff.fetch(c, card)
     diff, manifest = prdiff.pack_logged(c, card, raw_diff)

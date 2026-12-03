@@ -1,0 +1,293 @@
+"""Deterministic, zero-LLM PR metadata extractor, multi-label classifier, and tier selector.
+
+Every vocabulary term (types, risk_signals, exclude_globs, sync_patterns, large_pr thresholds)
+is loaded from guidelines/policy.json so identical inputs always yield the exact same tier,
+domain guidelines, priority-ordered file list, and focus points.
+"""
+from __future__ import annotations
+
+import datetime
+import fnmatch
+import re
+from pathlib import PurePosixPath
+
+from . import prdiff
+
+
+def match_glob(path: str, pattern: str) -> bool:
+    """Match a POSIX relative path against globs supporting `**/` at root or nested depths."""
+    norm = (path or "").lstrip("./")
+    pat = (pattern or "").lstrip("./")
+    if not norm or not pat:
+        return False
+    if fnmatch.fnmatch(norm, pat):
+        return True
+    if "**/" in pat:
+        # Handle zero-directory match for `**/` (e.g. `**/tests/**` matching `tests/a.py`)
+        collapsed = pat.replace("**/", "", 1)
+        if fnmatch.fnmatch(norm, collapsed):
+            return True
+        if "**/" in collapsed and match_glob(norm, collapsed):
+            return True
+    try:
+        if PurePosixPath(norm).match(pat):
+            return True
+    except ValueError:
+        pass
+    # Base filename match for simple patterns like `*.lock`, `yarn.lock`
+    if "/" not in pat and fnmatch.fnmatch(PurePosixPath(norm).name, pat):
+        return True
+    return False
+
+
+def _matches_any_glob(path: str, globs: list[str]) -> bool:
+    return any(match_glob(path, g) for g in (globs or []))
+
+
+def _added_lines_from_chunk(chunk: str) -> list[str]:
+    out = []
+    in_hunk = False
+    for line in (chunk or "").splitlines():
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if in_hunk and line.startswith("+") and not line.startswith("+++"):
+            out.append(line[1:])
+    return out
+
+
+def _matches_any_regex(lines: list[str], patterns: list[str]) -> bool:
+    if not lines or not patterns:
+        return False
+    compiled = [re.compile(p) for p in patterns]
+    for line in lines:
+        for cre in compiled:
+            if cre.search(line):
+                return True
+    return False
+
+
+def _is_sync_pr(policy: dict, *, title: str, head_ref: str, base_ref: str) -> tuple[bool, str]:
+    sync_pat = policy["sync_patterns"]
+    for pat in sync_pat.get("branch_regex") or []:
+        cre = re.compile(pat)
+        if head_ref and cre.search(head_ref):
+            return True, f"branch:{pat}"
+    for pat in sync_pat.get("title_regex") or []:
+        if title and re.search(pat, title):
+            return True, f"title:{pat}"
+    return False, ""
+
+
+def _default_approval_state(raw: dict | None) -> dict:
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        "my_approved": bool(src.get("my_approved", False)),
+        "other_approved": bool(src.get("other_approved", False)),
+        "approved_head_sha": str(src.get("approved_head_sha") or ""),
+        "revoked": bool(src.get("revoked", False)),
+        "fetch_failed": bool(src.get("fetch_failed", False)),
+    }
+
+
+def classify_pr(
+    policy: dict,
+    *,
+    repo: str,
+    pr_number: int,
+    title: str,
+    author: str,
+    base_ref: str,
+    head_ref: str,
+    head_sha: str,
+    raw_diff: str,
+    approval_state: dict | None = None,
+    roundtrip_count: int = 0,
+    open_blocking_count: int = 0,
+    packed_omitted_code_files: int = 0,
+    data_complete: bool = True,
+) -> dict:
+    """Extract PR metadata, multi-label types, risk signals, priority file order, and tier."""
+    chunks = prdiff.split_by_file(raw_diff or "")
+    exclude_globs = policy.get("exclude_globs") or []
+
+    included_entries = []
+    excluded_files = []
+    for path, chunk, added, deleted in chunks:
+        if not path:
+            continue
+        if _matches_any_glob(path, exclude_globs):
+            excluded_files.append(path)
+        else:
+            included_entries.append((path, chunk, added, deleted, _added_lines_from_chunk(chunk)))
+
+    changed_files = [e[0] for e in included_entries]
+    additions = sum(e[2] for e in included_entries)
+    deletions = sum(e[3] for e in included_entries)
+    changed_lines = additions + deletions
+    changed_files_count = len(included_entries)
+
+    large_cfg = policy["large_pr"]
+    is_large_pr = (
+        changed_lines > large_cfg["max_changed_lines"]
+        or changed_files_count > large_cfg["max_changed_files"]
+    )
+    is_sync, sync_reason = _is_sync_pr(policy, title=title or "", head_ref=head_ref or "", base_ref=base_ref or "")
+
+    # Match risk signals per file
+    matched_risk_signals: list[str] = []
+    risk_files: set[str] = set()
+    for sig in policy.get("risk_signals") or []:
+        sid = sig["id"]
+        sig_globs = sig.get("path_globs") or []
+        sig_regex = sig.get("added_line_regex") or []
+        hit = False
+        for path, _chunk, _a, _d, added_lines in included_entries:
+            if _matches_any_glob(path, sig_globs) or _matches_any_regex(added_lines, sig_regex):
+                risk_files.add(path)
+                hit = True
+        if hit and sid not in matched_risk_signals:
+            matched_risk_signals.append(sid)
+
+    types_cfg = policy["types"]
+    text_globs = (types_cfg.get("text_only") or {}).get("path_globs") or []
+    test_globs = (types_cfg.get("test_only") or {}).get("path_globs") or []
+
+    matched_types: list[str] = []
+    # Pure text_only / test_only require ALL non-excluded files to stay within those globs
+    if included_entries and all(_matches_any_glob(p, text_globs) for p, *_ in included_entries):
+        matched_types.append("text_only")
+    if included_entries and all(_matches_any_glob(p, test_globs) for p, *_ in included_entries):
+        matched_types.append("test_only")
+
+    lower_title = (title or "").strip().lower()
+    for tname, tcfg in types_cfg.items():
+        if tname in ("text_only", "test_only"):
+            continue
+        t_globs = tcfg.get("path_globs") or []
+        t_prefixes = [p.lower() for p in (tcfg.get("title_prefix") or [])]
+        t_regex = tcfg.get("added_line_regex") or []
+
+        hit = any(lower_title.startswith(pref) for pref in t_prefixes)
+        if not hit:
+            for path, _chunk, _a, _d, added_lines in included_entries:
+                if _matches_any_glob(path, t_globs) or _matches_any_regex(added_lines, t_regex):
+                    hit = True
+                    break
+        if hit and tname not in matched_types:
+            matched_types.append(tname)
+
+    # Order matched types strictly by domain_priority
+    priority_index = {t: i for i, t in enumerate(policy["domain_priority"])}
+    matched_types.sort(key=lambda t: priority_index.get(t, 999))
+
+    # Classification uncertainty (N2): 0 matched types, or text/test mixed with code type
+    non_trivial_types = [t for t in matched_types if t not in ("text_only", "test_only")]
+    trivial_types = [t for t in matched_types if t in ("text_only", "test_only")]
+    uncertain = (len(matched_types) == 0) or (bool(trivial_types) and bool(non_trivial_types))
+
+    # Core file priority ordering (N9):
+    # 1) risk signal files -> 2) non-test production code -> 3) added lines desc -> 4) path asc
+    ordered_entries = sorted(
+        included_entries,
+        key=lambda e: (
+            e[0] not in risk_files,
+            _matches_any_glob(e[0], test_globs) or _matches_any_glob(e[0], text_globs),
+            -e[2],
+            e[0],
+        ),
+    )
+    priority_ordered_files = [e[0] for e in ordered_entries]
+
+    # Converge-deep mode (F4): evaluated freshly each turn (stateless)
+    converge_eligible = (roundtrip_count >= 3) and (open_blocking_count >= 1)
+
+    # Deterministic tier selection in strict v2.1 priority order
+    light_cfg = policy["tiers"]["light"]
+    light_allowed = set(light_cfg.get("allowed_types") or ["text_only", "test_only"])
+    light_max_lines = int(light_cfg.get("max_changed_lines", 200))
+    light_max_files = int(light_cfg.get("max_changed_files", 20))
+
+    has_partial_pressure = is_large_pr or (packed_omitted_code_files > 0)
+    if is_sync:
+        tier, tier_reason = "sync", f"sync_pattern({sync_reason})"
+    elif has_partial_pressure and matched_risk_signals:
+        tier, tier_reason = "large_security", f"large_or_omitted+risk({','.join(matched_risk_signals)})"
+    elif has_partial_pressure:
+        tier, tier_reason = "large", f"large_or_omitted(lines={changed_lines},files={changed_files_count},omitted={packed_omitted_code_files})"
+    elif matched_risk_signals or converge_eligible:
+        reasons = []
+        if matched_risk_signals:
+            reasons.append(f"risk({','.join(matched_risk_signals)})")
+        if converge_eligible:
+            reasons.append(f"converge_deep(rt={roundtrip_count},open_blocking={open_blocking_count})")
+        tier, tier_reason = "multi_agent", "+".join(reasons)
+    elif ("structure_refactor" in matched_types or "domain_spec" in matched_types or changed_lines >= 300):
+        tier, tier_reason = "deep_single", f"deep(types={matched_types},lines={changed_lines})"
+    elif (
+        matched_types
+        and set(matched_types) <= light_allowed
+        and changed_lines <= light_max_lines
+        and changed_files_count <= light_max_files
+        and not matched_risk_signals
+        and not uncertain
+        and data_complete
+    ):
+        tier, tier_reason = "light", f"light(types={matched_types},lines={changed_lines},files={changed_files_count})"
+    else:
+        tier = "standard"
+        tier_reason = "uncertain->standard" if uncertain else "default_standard"
+
+    # Converge-deep requires a 2-slot tier (multi_agent or large_security);
+    # 1-slot `large` and 0-slot `sync` disable converge_deep so closure handles open blocking (M3).
+    converge_deep = bool(converge_eligible and tier in ("multi_agent", "large_security"))
+
+    # Deterministic focus points (no LLM required)
+    focus_points: list[str] = []
+    if matched_risk_signals:
+        focus_points.append(f"고위험 신호 감지: {', '.join(matched_risk_signals)}")
+    if converge_deep:
+        focus_points.append(
+            f"심층 수렴 모드(왕복 {roundtrip_count}회, 열린 차단 {open_blocking_count}건): "
+            "열린 차단 지적과 증분 변경 지점에 집중하고 범위 밖 발산을 금지"
+        )
+    if has_partial_pressure:
+        focus_points.append(
+            f"대형/부분 검토(코드 {changed_files_count}파일, {changed_lines}줄): "
+            "핵심 우선 파일 중심으로 확실한 결함만 검토"
+        )
+    if priority_ordered_files:
+        focus_points.append(f"우선 검토 파일: {', '.join(priority_ordered_files[:5])}")
+
+    return {
+        "repo": repo,
+        "pr_number": int(pr_number),
+        "title": title or "",
+        "author": author or "",
+        "base_ref": base_ref or "",
+        "head_ref": head_ref or "",
+        "head_sha": head_sha or "",
+        "collected_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "data_complete": bool(data_complete),
+        "additions": additions,
+        "deletions": deletions,
+        "changed_lines": changed_lines,
+        "changed_files_count": changed_files_count,
+        "changed_files": changed_files,
+        "excluded_files": excluded_files,
+        "is_large_pr": is_large_pr,
+        "is_sync_pr": is_sync,
+        "sync_reason": sync_reason,
+        "types": matched_types,
+        "risk_signals": matched_risk_signals,
+        "risk_files": sorted(risk_files),
+        "uncertain": uncertain,
+        "priority_ordered_files": priority_ordered_files,
+        "approval_state": _default_approval_state(approval_state),
+        "roundtrip_count": int(roundtrip_count),
+        "open_blocking_count": int(open_blocking_count),
+        "converge_deep": converge_deep,
+        "tier": tier,
+        "tier_reason": tier_reason,
+        "focus_points": focus_points,
+    }

@@ -3,19 +3,68 @@
 Only verifier-confirmed findings advance to commenting.
 """
 import json
+import re
 
-from . import db, engines, ghclient, ledger, prdiff, profiles, prompt_tpl, worktree
+from . import db, engines, ghclient, guidelines, ledger, prdiff, profiles, prompt_tpl, worktree
 
 # finding 하나만 재검증하므로 리뷰보다 적은 예산으로 충분
 VERIFY_DIFF_CHARS = 40000
+
+VALID_DEMOTE_CATEGORIES = frozenset({
+    "platform_runtime_assumption",
+    "base_unexpanded",
+    "debug_or_test_only_caller",
+    "documented_intended_tradeoff",
+})
+VALID_HARM_CLASSES = frozenset({
+    "security_privacy",
+    "data_loss_or_duplicate",
+    "unrecoverable_state",
+    "functional",
+    "ux",
+    "perf",
+})
+HIGH_HARM_CLASSES = frozenset({
+    "security_privacy",
+    "data_loss_or_duplicate",
+    "unrecoverable_state",
+})
+_FILE_LINE_RE = re.compile(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+:\d+")
+
+
+def _evaluate_r6b_demote_veto(verdict: dict) -> tuple[bool, str]:
+    """Return (vetoed, veto_rule). Vetoing a demotion keeps `blocking` (never upgrades).
+
+    S-D: require closed-enum `demote_category`, closed-enum `harm_class`, and `file:line` strictly
+    in `demote_evidence` so missing/off-enum harm_class cannot bypass high-harm veto.
+    """
+    cat = str(verdict.get("demote_category") or "").strip().lower()
+    harm = str(verdict.get("harm_class") or "").strip().lower()
+    ev = str(verdict.get("demote_evidence") or "").strip()
+    if cat not in VALID_DEMOTE_CATEGORIES:
+        return True, "R6b_veto_unstructured_category"
+    if harm not in VALID_HARM_CLASSES:
+        return True, "R6b_veto_unstructured_harm"
+    if not _FILE_LINE_RE.search(ev):
+        return True, "R6b_veto_missing_evidence_loc"
+    if harm in HIGH_HARM_CLASSES and cat == "platform_runtime_assumption":
+        return True, "R6b_veto_high_harm_runtime"
+    return False, ""
 
 
 def process(c, card):
     repo, pr, head = card["repo"], card["pr_number"], card["head_sha"]
     policy = profiles.policy_from_card(card)
-    audit_invalid = (json.loads(card["payload"] or "{}")).get("pathway_audit_invalid")
+    meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+    hybrid = profiles.pipeline_of(card, policy) == "hybrid"
+    audit_invalid = meta.get("pathway_audit_invalid")
     pending = db.findings_for_card(c, card["id"], status="pending_verify")
     if not pending:
+        if hybrid:
+            # M1 & S12: always hand off to commenter so _hybrid_terminal runs
+            # complete_attempt, manifest finalization, posting of confirmed rows, and lgtm_blockers.
+            db.set_status(c, card["id"], "commenting")
+            return
         decision_pending = db.pending_decision_findings(c, repo, pr)
         if audit_invalid or decision_pending or db.open_findings_count(c, repo, pr):
             terminal = "commented"
@@ -34,11 +83,20 @@ def process(c, card):
         replies = []
     prior_findings, author_notes = ledger.build(c, repo, pr, replies)
     conversation = ghclient.pr_conversation(repo, pr) if is_doc else ""
-    engine = card["engine"] or "claude"
-    opts = engines.run_opts(c, card)  # 리뷰를 시작할 때 찍힌 모델 · effort
+    if hybrid:
+        gpolicy = guidelines.load_policy()
+        res_v = guidelines.resolve_slot_model(gpolicy["stages"]["verify"], repo_policy=policy)
+        engine = res_v["resolved"]["engine"]
+        opts = {"model": res_v["resolved"]["model"] or None, "effort": res_v["resolved"]["effort"] or None}
+    else:
+        engine = card["engine"] or "claude"
+        opts = engines.run_opts(c, card)  # 리뷰를 시작할 때 찍힌 모델 · effort
     wt = None
     try:
-        wt = worktree.make_worktree(repo, pr, head, engine)
+        if hybrid:
+            wt = worktree.make_worktree(repo, pr, head, engine, attempt_id=card["key"], slot="verify")
+        else:
+            wt = worktree.make_worktree(repo, pr, head, engine)
         for f in pending:
             # 판정할 지적의 파일은 예산과 무관하게 넣는다. 안 그러면 정작 그 파일이
             # 빠진 채로 판정한다 — #10066 실측: diff 537KB/81파일에 예산 40,000 이라
@@ -51,30 +109,116 @@ def process(c, card):
                              {"fp": f["fp"], "omitted_files": omitted,
                               "total_chars": len(raw_diff), "budget": VERIFY_DIFF_CHARS})
             detail = json.loads(f["body"]) if f["body"] else {}
-            prompt = prompt_tpl.render(
-                profiles.prompt_name(policy, "verify"), REPO=repo, PR=pr, HEAD=head,
-                FILE=f["file"], LINE=f["line"], TITLE=f["title"],
-                PROBLEM=detail.get("problem", ""), FIX=detail.get("fix", ""),
-                DIFF=diff, FILES=manifest, CONVERSATION=conversation,
-                PRIOR_FINDINGS=prior_findings, AUTHOR_NOTES=author_notes,
-                CATEGORY=detail.get("category", ""),
-                IMPACT=detail.get("impact", ""),
-                REQUIRED_DECISION=detail.get("required_decision", ""),
-            )
-            try:
-                verdict = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
-            except Exception:  # noqa: BLE001 - engine failure -> treat as unverified
-                verdict = {"confirmed": False, "reason": "verify failed"}
+            if hybrid:
+                cur_bl = (f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking"
+                v_prompt = guidelines.assemble_verify_prompt(
+                    gpolicy,
+                    tokens={
+                        "REPO": repo, "PR": pr, "HEAD": head,
+                        "FILE": f["file"] or "", "LINE": f["line"] or "",
+                        "BLOCKING_LEVEL": cur_bl,
+                        "EVIDENCE_LEVEL": detail.get("evidence_level") or "(미기재)",
+                        "UNVERIFIED_ASSUMPTIONS": json.dumps(
+                            detail.get("unverified_assumptions") or [], ensure_ascii=False
+                        ),
+                        "EXIT_CRITERIA": detail.get("exit_criteria") or "(미기재)",
+                        "TITLE": f["title"] or "",
+                        "PROBLEM": detail.get("problem", ""),
+                        "FIX": detail.get("fix", ""),
+                        "DIFF": diff,
+                        "FILES": manifest,
+                        "PRIOR_FINDINGS": prior_findings,
+                        "AUTHOR_NOTES": author_notes,
+                    },
+                )
+                prompt = v_prompt["prompt"]
+            else:
+                prompt = prompt_tpl.render(
+                    profiles.prompt_name(policy, "verify"), REPO=repo, PR=pr, HEAD=head,
+                    FILE=f["file"], LINE=f["line"], TITLE=f["title"],
+                    PROBLEM=detail.get("problem", ""), FIX=detail.get("fix", ""),
+                    DIFF=diff, FILES=manifest, CONVERSATION=conversation,
+                    PRIOR_FINDINGS=prior_findings, AUTHOR_NOTES=author_notes,
+                    CATEGORY=detail.get("category", ""),
+                    IMPACT=detail.get("impact", ""),
+                    REQUIRED_DECISION=detail.get("required_decision", ""),
+                )
+            if hybrid:
+                # F3 + S6 + S10 + v2.2 R6b: hybrid propagates verifier exceptions/timeouts/non-bool confirmed
+                # and supports 3-way verdict (confirmed / demote_to=non_blocking / rejected; never upgrades).
+                try:
+                    with engines.llm_call_slot():
+                        verdict = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+                    if not isinstance(verdict, dict) or not isinstance(verdict.get("confirmed"), bool):
+                        raise ValueError(f"verifier returned non-boolean confirmed for {f['fp']}: {verdict!r}")
+                except engines.StageEngineError:
+                    raise
+                except Exception as exc:
+                    raise engines.StageEngineError(
+                        f"verify ({engine}) failed: {exc}",
+                        engine=engine,
+                        stage="verify",
+                        cause=exc,
+                    ) from exc
+            else:
+                try:
+                    verdict = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+                except Exception:  # noqa: BLE001 - engine failure -> treat as unverified
+                    verdict = {"confirmed": False, "reason": "verify failed"}
             status = "confirmed" if verdict.get("confirmed") else "rejected"
             db.set_finding_status(c, f["id"], status)
+            demoted = False
+            veto_rule = ""
+            if hybrid and status == "confirmed":
+                cur_bl = (f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking"
+                if cur_bl == "blocking" and str(verdict.get("demote_to") or "").strip().lower() == "non_blocking":
+                    vetoed, veto_rule = _evaluate_r6b_demote_veto(verdict)
+                    demote_cat = str(verdict.get("demote_category") or "").strip().lower()
+                    harm_cls = str(verdict.get("harm_class") or "").strip().lower()
+                    demote_ev = str(verdict.get("demote_evidence") or "").strip()
+                    demote_rsn = str(verdict.get("demote_reason") or verdict.get("reason") or "").strip()
+                    if vetoed:
+                        db.log_event(c, "finding_verifier_demote_vetoed", card["key"], {
+                            "fp": f["fp"], "veto_rule": veto_rule,
+                            "demote_category": demote_cat, "harm_class": harm_cls,
+                            "demote_evidence": demote_ev, "demote_reason": demote_rsn,
+                        })
+                    else:
+                        # S-3: persist demote provenance in finding body so commenter can display it
+                        updated_detail = dict(detail) if isinstance(detail, dict) else {}
+                        updated_detail["blocking_level"] = "non_blocking"
+                        updated_detail["demoted_from"] = "blocking"
+                        updated_detail["demote_category"] = demote_cat
+                        if harm_cls in VALID_HARM_CLASSES:
+                            updated_detail["harm_class"] = harm_cls
+                        if demote_ev:
+                            updated_detail["demote_evidence"] = demote_ev
+                        updated_detail["demote_reason"] = demote_rsn
+                        c.execute(
+                            "UPDATE findings SET blocking_level='non_blocking', body=?, updated_at=? WHERE id=?",
+                            (json.dumps(updated_detail, ensure_ascii=False), db.now(), f["id"]),
+                        )
+                        demoted = True
+                        db.log_event(c, "finding_verifier_demoted", card["key"], {
+                            "fp": f["fp"], "from": "blocking", "to": "non_blocking",
+                            "rule": "R6b_verifier_demoted",
+                            "demote_category": demote_cat, "harm_class": harm_cls,
+                            "demote_evidence": demote_ev, "demote_reason": demote_rsn,
+                        })
             db.log_event(c, "finding_verified", card["key"],
                          {"fp": f["fp"], "confirmed": verdict.get("confirmed"),
+                          "demoted": demoted, "veto_rule": veto_rule,
                           "reason": verdict.get("reason")})
     finally:
         if wt:
             worktree.remove_worktree(repo, wt)
 
     confirmed = db.findings_for_card(c, card["id"], status="confirmed")
+    if hybrid:
+        # M1: hybrid verifier never decides terminal directly; commenter._hybrid_terminal
+        # owns complete_attempt, manifest finalization, large_pr_notice, and lgtm_blockers.
+        db.set_status(c, card["id"], "commenting")
+        return
     decision_pending = db.pending_decision_findings(c, repo, pr)
     if confirmed:
         terminal = "commenting"

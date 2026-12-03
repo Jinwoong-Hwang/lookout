@@ -1,0 +1,1472 @@
+"""Comprehensive regression tests for Opus 5.5 review findings (M1-M5, S1-S16, and §3a gaps)."""
+import importlib.util
+import copy
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from src import (approver, cli, commenter, config, dashboard, db, engines,
+                 ghclient, guidelines, handler, pr_classifier, prdiff,
+                 profiles, review_store, reviewer, router, tick, verifier,
+                 worktree)
+
+
+CODE_DIFF_A = (
+    "diff --git a/src/auth/session.ts b/src/auth/session.ts\n"
+    "--- a/src/auth/session.ts\n"
+    "+++ b/src/auth/session.ts\n"
+    "@@ -10,2 +10,5 @@\n"
+    " export function check() {\n"
+    "+  const token = refreshToken();\n"
+    "+  if (!token) return null;\n"
+    "+  return token;\n"
+    " }\n"
+)
+
+CODE_DIFF_A_V2 = (
+    "diff --git a/src/auth/session.ts b/src/auth/session.ts\n"
+    "--- a/src/auth/session.ts\n"
+    "+++ b/src/auth/session.ts\n"
+    "@@ -10,2 +10,6 @@\n"
+    " export function check() {\n"
+    "+  const token = refreshToken();\n"
+    "+  if (!token) throw new Error('unauthorized');\n"
+    "+  return token.trim();\n"
+    "+  // v2\n"
+    " }\n"
+)
+
+SIMPLE_DIFF_H1 = (
+    "diff --git a/src/a.ts b/src/a.ts\n"
+    "--- a/src/a.ts\n"
+    "+++ b/src/a.ts\n"
+    "@@ -1,2 +1,4 @@\n"
+    " export function a() {\n"
+    "+  const x = 1;\n"
+    "+  return x;\n"
+    " }\n"
+)
+
+SIMPLE_DIFF_H2 = (
+    "diff --git a/src/a.ts b/src/a.ts\n"
+    "--- a/src/a.ts\n"
+    "+++ b/src/a.ts\n"
+    "@@ -1,2 +1,5 @@\n"
+    " export function a() {\n"
+    "+  const x = 2;\n"
+    "+  const y = x + 1;\n"
+    "+  return y;\n"
+    " }\n"
+)
+
+
+class HybridRegressionsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved_cfg = dict(config.CFG)
+        config.CFG["db_path"] = os.path.join(self.tmp.name, "test.sqlite")
+        config.CFG["reviews_dir"] = os.path.join(self.tmp.name, "reviews")
+        config.CFG["worktree_dir"] = os.path.join(self.tmp.name, "worktrees")
+        config.CFG["repo_cache_dir"] = os.path.join(self.tmp.name, "repos")
+        config.CFG["review_pipeline"] = "hybrid"
+        config.CFG["dry_run_comments"] = True
+        config.CFG["dry_run_approve"] = True
+        config.CFG["count_dryrun_roundtrip"] = False
+        db.init()
+
+        self.avail_patch = mock.patch.object(
+            engines, "availability",
+            return_value={"claude": {"ready": True}, "codex": {"ready": True}, "agy": {"ready": False}},
+        )
+        self.codex_patch = mock.patch.object(
+            engines, "codex_models",
+            return_value=[{"slug": "gpt-6.2-sol", "efforts": ["low", "medium", "high"]}],
+        )
+        self.avail_patch.start()
+        self.codex_patch.start()
+
+    def tearDown(self):
+        self.avail_patch.stop()
+        self.codex_patch.stop()
+        config.CFG.clear()
+        config.CFG.update(self.saved_cfg)
+        self.tmp.cleanup()
+
+    def _make_wt(self, repo, pr, head, engine="", *, attempt_id="", slot=""):
+        wt = os.path.join(self.tmp.name, f"wt_{pr}_{head[:6]}_{slot or 'legacy'}")
+        os.makedirs(wt, exist_ok=True)
+        return wt
+
+    def _create_card(self, c, repo, pr, head, *, pipeline="hybrid", title="feat: a",
+                     head_ref="feat/a", extra_payload=None):
+        payload = {"title": title, "author": "dev", "head_ref": head_ref}
+        if pipeline is not None:
+            payload["review_pipeline"] = pipeline
+        if extra_payload:
+            payload.update(extra_payload)
+        key = f"pr-auto-review:{repo}#{pr}:review:{head}"
+        cid = db.upsert_card(c, key, "review", repo, pr, "intake", head, "main", payload=payload)
+        return c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+
+    # ── M1 + S12 + S13 ────────────────────────────────────────────────────────
+    def test_m1_verifier_reject_all_completes_attempt_and_suppresses_next_turn_nit(self):
+        repo, pr, h1, h2 = "zigbang/ceo-client", 601, "a" * 40, "b" * 40
+        with db.connect() as c:
+            card1 = self._create_card(c, repo, pr, h1)
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1, "headRefName": "feat/a", "reviews": []}), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", side_effect=[
+                     {"lgtm": False, "summary": "s", "findings": [{
+                         "file": "src/a.ts", "line": "2", "rule": "fp-bug",
+                         "blocking_level": "blocking", "severity": "high", "confidence": "high",
+                         "title": "오탐", "evidence": "const x = 1;", "problem": "p", "fix": "f",
+                     }]},
+                     {"confirmed": False, "reason": "false positive"},
+                 ]):
+                reviewer.process(c, card1)
+                card1 = c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone()
+                self.assertEqual(card1["status"], "verifying")
+                # S13: manifest.json must NOT be finalized yet while in verifying
+                self.assertIsNone(review_store.load_turn_manifest(repo, pr, 1))
+
+                verifier.process(c, card1)
+                card1 = c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone()
+                # M1: hybrid verifier ALWAYS routes to commenting
+                self.assertEqual(card1["status"], "commenting")
+
+                commenter.process(c, card1)
+                card1 = c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone()
+                self.assertEqual(card1["status"], "lgtm")
+
+                # pr_review_state advanced & attempt completed & manifest finalized last
+                st = db.get_pr_review_state(c, repo, pr)
+                self.assertIsNotNone(st)
+                self.assertEqual(st["last_completed_head"], h1)
+                att = c.execute("SELECT status FROM review_attempts WHERE attempt_id=?", (card1["key"],)).fetchone()
+                self.assertEqual(att["status"], "completed")
+                manifest = review_store.load_turn_manifest(repo, pr, 1)
+                self.assertIsNotNone(manifest)
+                self.assertEqual(manifest["status"], "completed")
+
+            # Turn 2: follow-up turn MUST suppress new nit!
+            card2 = self._create_card(c, repo, pr, h2)
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h2, "headRefName": "feat/a", "reviews": []}), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H2), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", return_value={
+                     "lgtm": True, "summary": "nit only", "findings": [{
+                         "file": "src/a.ts", "line": "2", "rule": "n1",
+                         "blocking_level": "nit", "severity": "low", "confidence": "medium",
+                         "title": "사소한 스타일", "evidence": "const x = 2;", "problem": "p", "fix": "f",
+                     }]
+                 }):
+                reviewer.process(c, card2)
+                card2 = c.execute("SELECT * FROM cards WHERE id=?", (card2["id"],)).fetchone()
+                self.assertEqual(card2["status"], "lgtm")
+                nits = c.execute("SELECT * FROM findings WHERE card_id=?", (card2["id"],)).fetchall()
+                self.assertEqual(nits, [])
+
+    def test_s12_verifier_reentry_with_confirmed_finding_still_routes_to_commenting(self):
+        repo, pr, h1 = "zigbang/ceo-client", 602, "c" * 40
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, h1)
+            db.set_status(c, card["id"], "verifying")
+            db.upsert_finding(
+                c, card["id"], repo, pr, h1, f"{repo}#{pr}:src/a.ts:b1",
+                "bug", "{}", "src/a.ts", "2", "high", "high", "confirmed", blocking_level="blocking",
+            )
+            card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            verifier.process(c, card)
+            card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            self.assertEqual(card["status"], "commenting")
+
+    # ── M2 ────────────────────────────────────────────────────────────────────
+    def test_m2_legacy_card_missing_pipeline_stays_legacy_even_when_cfg_hybrid(self):
+        repo, pr, h1 = "zigbang/ceo-client", 603, "d" * 40
+        with db.connect() as c:
+            # Card created BEFORE switching CFG["review_pipeline"]="hybrid" (no review_pipeline key)
+            card = self._create_card(c, repo, pr, h1, pipeline=None)
+            self.assertEqual(profiles.pipeline_of(card), "legacy")
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1}), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "stamp", return_value={}), \
+                 mock.patch.object(engines, "run_json", return_value={"lgtm": True, "findings": []}):
+                reviewer.process(c, card)
+                # Must NOT have created a hybrid review_attempts row
+                attempts = c.execute("SELECT * FROM review_attempts WHERE pr_number=?", (pr,)).fetchall()
+                self.assertEqual(attempts, [])
+
+    # ── M3 ────────────────────────────────────────────────────────────────────
+    def test_m3_converge_deep_prompt_schema_dual_verdicts_and_closure_fallback(self):
+        policy = guidelines.load_policy()
+        repo, pr, h1, h2 = "zigbang/ceo-client", 604, "e" * 40, "f" * 40
+        open_fp = f"{repo}#{pr}:src/auth/session.ts:null-token"
+
+        # 1) Plan injects OPEN_BLOCKING & uses single converge output schema
+        plan, prompts = handler.plan_review(
+            policy,
+            repo=repo, pr_number=pr, title="fix: auth", author="dev",
+            base_ref="main", head_ref="fix/auth", head_sha=h2, raw_diff=CODE_DIFF_A_V2,
+            roundtrip_count=3,
+            open_blocking_findings=[{"fp": open_fp, "file": "src/auth/session.ts", "line": "11", "title": "널 체크"}],
+        )
+        self.assertTrue(plan["converge_deep"])
+        self.assertEqual(plan["tier"], "multi_agent")
+        for slot, ptext in prompts.items():
+            self.assertIn(open_fp, ptext)
+            self.assertIn("blocking_verdicts", ptext)
+            self.assertIn("00-core/output-schema-converge.md", next(r["files_included"] for r in plan["reviewers"] if r["slot"] == slot))
+            self.assertNotIn("00-core/output-schema.md", next(r["files_included"] for r in plan["reviewers"] if r["slot"] == slot))
+
+        # 2) Large (25 files, non-security) + roundtrip=3 -> converge_deep=False (1-slot large uses closure)
+        big_diff = "".join(
+            f"diff --git a/src/f{i}.ts b/src/f{i}.ts\n--- a/src/f{i}.ts\n+++ b/src/f{i}.ts\n@@ -1,1 +1,2 @@\n a\n+b{i}\n"
+            for i in range(25)
+        )
+        meta_large = pr_classifier.classify_pr(
+            policy, repo=repo, pr_number=pr, title="feat: big", author="dev",
+            base_ref="main", head_ref="feat/big", head_sha=h2, raw_diff=big_diff,
+            roundtrip_count=3, open_blocking_count=1,
+        )
+        self.assertEqual(meta_large["tier"], "large")
+        self.assertFalse(meta_large["converge_deep"])
+
+        # 3) Large security (25 files + auth file) + roundtrip=3 -> tier=large_security, converge_deep=True (2 slots)
+        big_sec_diff = big_diff + CODE_DIFF_A
+        meta_lsec = pr_classifier.classify_pr(
+            policy, repo=repo, pr_number=pr, title="feat: big auth", author="dev",
+            base_ref="main", head_ref="feat/big-auth", head_sha=h2, raw_diff=big_sec_diff,
+            roundtrip_count=3, open_blocking_count=1,
+        )
+        self.assertEqual(meta_lsec["tier"], "large_security")
+        self.assertTrue(meta_lsec["converge_deep"])
+
+        # 4) End-to-end reviewer fallback: if slots omit blocking_verdicts, closure fallback resolves it!
+        with db.connect() as c:
+            c1 = self._create_card(c, repo, pr, h1)
+            db.upsert_finding(
+                c, c1["id"], repo, pr, h1, open_fp, "널 체크", "{}",
+                "src/auth/session.ts", "11", "high", "high", "posted", blocking_level="blocking",
+            )
+            db.reserve_attempt(c, c1["key"], c1["id"], repo, pr, h1)
+            db.complete_attempt(c, c1["key"], file_diff_hashes=prdiff.file_diff_hashes(CODE_DIFF_A),
+                                blocking_posted=True, status="completed")
+            c.execute("UPDATE pr_review_state SET roundtrip_count=3 WHERE repo=? AND pr_number=?", (repo, pr))
+
+            c2 = self._create_card(c, repo, pr, h2)
+            closure_called = []
+
+            def fake_llm(prompt, *, engine, cwd, add_dir, model=None, effort=None):
+                if "blocking_verdicts" in prompt:
+                    # Slots forgot blocking_verdicts!
+                    return {"lgtm": True, "summary": "ok", "findings": []}
+                closure_called.append(engine)
+                return {"status": "resolved", "evidence": "throw 추가됨"}
+
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h2, "headRefName": "fix/auth", "reviews": []}), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_A_V2), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(worktree, "changed_files_between", return_value={"src/auth/session.ts"}), \
+                 mock.patch.object(engines, "run_json", side_effect=fake_llm):
+                reviewer.process(c, c2)
+                self.assertEqual(len(closure_called), 1)
+                row = c.execute("SELECT status FROM findings WHERE fp=?", (open_fp,)).fetchone()
+                self.assertEqual(row["status"], "resolved")
+                c2_after = c.execute("SELECT status FROM cards WHERE id=?", (c2["id"],)).fetchone()
+                self.assertEqual(c2_after["status"], "lgtm")
+
+    # ── M4 (real git repo hunk R5 + router head_ref sync) ────────────────────
+    def test_m4_real_git_hunk_r5_and_router_head_ref_branch_sync(self):
+        # 1) Create real local git repo in repo_cache_dir to verify exact hunk-level R5
+        repo = "zigbang/ceo-client"
+        repo_dir = os.path.join(config.CFG["repo_cache_dir"], "zigbang__ceo-client")
+        os.makedirs(repo_dir, exist_ok=True)
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "-C", repo_dir, "init", "-q"], check=True, env=env)
+        src_dir = os.path.join(repo_dir, "src")
+        os.makedirs(src_dir, exist_ok=True)
+        fpath = os.path.join(src_dir, "calc.ts")
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write("\n".join(f"const l{i} = {i};" for i in range(1, 26)) + "\n")
+        subprocess.run(["git", "-C", repo_dir, "add", "."], check=True, env=env)
+        subprocess.run(["git", "-C", repo_dir, "commit", "-q", "-m", "base"], check=True, env=env)
+        base_sha = subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "HEAD"], text=True).strip()
+
+        # Commit 1 (approved_head): modifies line 5
+        lines = [f"const l{i} = {i};" for i in range(1, 26)]
+        lines[4] = "const l5 = 555; // pre-approval bug"
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        subprocess.run(["git", "-C", repo_dir, "commit", "-q", "-am", "pre-approval"], check=True, env=env)
+        approved_sha = subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "HEAD"], text=True).strip()
+
+        # Commit 2 (current head): modifies line 20 only
+        lines[19] = "const l20 = 2000; // post-approval bug"
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        subprocess.run(["git", "-C", repo_dir, "commit", "-q", "-am", "post-approval"], check=True, env=env)
+        head_sha = subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "HEAD"], text=True).strip()
+        pr_diff = subprocess.check_output(["git", "-C", repo_dir, "diff", f"{base_sha}..{head_sha}"], text=True)
+
+        # Verify exact hunk calculation
+        post_hunks = worktree.changed_hunks_between(repo, approved_sha, head_sha)
+        self.assertEqual(post_hunks, {"src/calc.ts": [(20, 20)]})
+
+        # Run through reviewer._process_hybrid with pr_view returning APPROVED @ approved_sha
+        pr = 605
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, head_sha, head_ref="")
+            pr_view_data = {
+                "state": "OPEN", "isDraft": False, "headRefOid": head_sha,
+                "headRefName": "feat/calc", "reviewDecision": "APPROVED",
+                "reviews": [{"author": {"login": "teammate"}, "state": "APPROVED", "commit": {"oid": approved_sha}}],
+            }
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_view_data), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=pr_diff), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", return_value={
+                     "lgtm": False, "summary": "2 findings", "findings": [
+                         {
+                             "file": "src/calc.ts", "line": "5", "rule": "pre-approval-line",
+                             "blocking_level": "blocking", "evidence_level": "code_verified",
+                             "unverified_assumptions": [], "exit_criteria": "line 5 수정",
+                             "severity": "high", "confidence": "high",
+                             "title": "승인 전 줄 결함", "evidence": "const l5 = 555;", "problem": "p", "fix": "f",
+                         },
+                         {
+                             "file": "src/calc.ts", "line": "20", "rule": "post-approval-line",
+                             "blocking_level": "blocking", "evidence_level": "code_verified",
+                             "unverified_assumptions": [], "exit_criteria": "line 20 수정",
+                             "severity": "high", "confidence": "high",
+                             "title": "승인 후 줄 결함", "evidence": "const l20 = 2000;", "problem": "p", "fix": "f",
+                         },
+                     ],
+                 }):
+                reviewer.process(c, card)
+                rows = {
+                    r["fp"].rsplit(":", 1)[-1]: r["blocking_level"]
+                    for r in c.execute("SELECT fp, blocking_level FROM findings WHERE pr_number=?", (pr,)).fetchall()
+                }
+                # Line 5 (outside post-approval hunk) demoted to non_blocking; line 20 stays blocking!
+                self.assertEqual(rows["pre-approval-line"], "non_blocking")
+                self.assertEqual(rows["post-approval-line"], "blocking")
+
+        # 2) router.ensure_pr_cards populates head_ref -> branch-based sync works!
+        with db.connect() as c:
+            with mock.patch.object(router, "ALLOWLIST", {repo}), \
+                 mock.patch.object(router, "WATCH_AUTHORS", set()), \
+                 mock.patch.object(ghclient, "pr_view", return_value={
+                     "state": "OPEN", "isDraft": False, "headRefOid": "9" * 40,
+                     "baseRefName": "main", "headRefName": "release/2026-12",
+                     "title": "deploy wave", "author": {"login": "dev"}, "assignees": [], "url": "http://x",
+                 }):
+                router.ensure_pr_cards(c, repo, 606)
+                rc = c.execute("SELECT payload FROM cards WHERE kind='review' AND pr_number=606").fetchone()
+                self.assertEqual(json.loads(rc["payload"])["head_ref"], "release/2026-12")
+
+    # ── M5 ────────────────────────────────────────────────────────────────────
+    def test_m5_multi_slot_merge_preserves_blocking_level_and_logs_carry(self):
+        policy = guidelines.load_policy()
+        plan, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=607, title="feat: auth", author="dev",
+            base_ref="main", head_ref="feat/auth", head_sha="1" * 40, raw_diff=CODE_DIFF_A,
+        )
+        f_primary_nit = {
+            "file": "src/auth/session.ts", "line": "11", "rule": "a-nit",
+            "blocking_level": "nit", "severity": "low", "confidence": "medium",
+            "title": "사소한 체크", "evidence": "const token = refreshToken();", "problem": "p", "fix": "f",
+        }
+        f_adv_block = {
+            "file": "src/auth/session.ts", "line": "11", "rule": "b-block",
+            "blocking_level": "blocking", "evidence_level": "code_verified",
+            "unverified_assumptions": [], "exit_criteria": "null 분기 가드 추가",
+            "severity": "high", "confidence": "high",
+            "title": "널 역참조 크래시", "evidence": "const token = refreshToken();", "problem": "실패시 크래시", "fix": "가드",
+        }
+        captured_cwds = []
+
+        def fake_merge(prompt, *, engine, model, effort, cwd=None):
+            captured_cwds.append(cwd)
+            return {"decisions": [{"pair_id": "pair_0_1", "same_root_cause": True, "reason": "same"}]}
+
+        syn = handler.synthesize_review(
+            policy, plan,
+            {"primary": {"findings": [f_primary_nit]}, "adversarial": {"findings": [f_adv_block]}},
+            raw_diff=CODE_DIFF_A,
+            run_json_fn=fake_merge,
+        )
+        self.assertEqual(len(syn["findings"]), 1)
+        # Rule stability keeps primary's rule, while blocking_level carries adversarial's blocking!
+        self.assertEqual(syn["findings"][0]["rule"], "a-nit")
+        self.assertEqual(syn["findings"][0]["blocking_level"], "blocking")
+        self.assertTrue(any("merge_level_carry" in d for d in syn["merge_decisions"]))
+        # S14: merge LLM received a scratch cwd
+        self.assertEqual(len(captured_cwds), 1)
+        self.assertTrue(captured_cwds[0] and "lookout-merge-" in captured_cwds[0])
+
+    # ── S1 + S15 ──────────────────────────────────────────────────────────────
+    def test_s1_closed_by_decision_uses_decision_file_hash_and_s15_sticky_ignores_slots(self):
+        policy = guidelines.load_policy()
+        h_dec = prdiff.file_diff_hashes(CODE_DIFF_A)["src/auth/session.ts"]
+        h_v2 = prdiff.file_diff_hashes(CODE_DIFF_A_V2)
+        prev_with_other_change = {**h_v2, "src/other.ts": "0" * 64}
+        plan, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=608, title="feat: auth", author="dev",
+            base_ref="main", head_ref="feat/auth", head_sha="2" * 40,
+            raw_diff=CODE_DIFF_A_V2 + SIMPLE_DIFF_H1,
+            previous_file_hashes=prev_with_other_change,  # prev turn ALREADY had v2 hash for session.ts!
+        )
+        existing = [{
+            "fp": "zigbang/ceo-client#608:src/auth/session.ts:r1",
+            "file": "src/auth/session.ts",
+            "status": "dismissed",
+            "decision_file_hash": h_dec,
+        }]
+        cand = {
+            "file": "src/auth/session.ts", "line": "11", "rule": "r1",
+            "blocking_level": "blocking", "severity": "high", "confidence": "high",
+            "title": "t", "evidence": "const token = refreshToken();", "problem": "p", "fix": "f",
+        }
+        syn = handler.synthesize_review(
+            policy, plan, {"primary": {"findings": [cand]}, "adversarial": {"findings": []}},
+            raw_diff=CODE_DIFF_A_V2, existing_findings=existing, previous_file_hashes=h_v2,
+        )
+        # Because decision_file_hash (h_dec) != current hash (h_v2), finding is NOT suppressed!
+        self.assertEqual(len(syn["findings"]), 1)
+
+        # S15: revalidate_finding remains sticky even when source_slots/blocking_level differ in body JSON
+        with db.connect() as c:
+            card = self._create_card(c, "zigbang/ceo-client", 608, "2" * 40)
+            b1 = json.dumps({"problem": "p", "fix": "f", "evidence": "e", "blocking_level": "blocking", "source_slots": ["primary"]})
+            b2 = json.dumps({"problem": "p", "fix": "f", "evidence": "e", "blocking_level": "non_blocking", "source_slots": ["primary", "adversarial"]})
+            db.upsert_finding(c, card["id"], "zigbang/ceo-client", 608, "2" * 40, "fp1", "t", b1, "src/a.ts", "1", "high", "high", "dismiss_pending")
+            res = db.revalidate_finding(c, card["id"], "zigbang/ceo-client", 608, "2" * 40, "fp1", "t", b2, "src/a.ts", "1", "high", "high")
+            self.assertEqual(res, "sticky")
+
+    # ── S2 + S3 + S5 + S9 ─────────────────────────────────────────────────────
+    def test_s2_dryrun_no_roundtrip_and_s3_publish_dryrun_and_s5_non_omitted_large_lgtm(self):
+        # S5: 22 small files (>20 files => tier=large) that fit in 120K diff (omitted_code_files=0), 0 findings
+        big_22 = "".join(
+            f"diff --git a/src/m{i}.ts b/src/m{i}.ts\n--- a/src/m{i}.ts\n+++ b/src/m{i}.ts\n@@ -1,1 +1,2 @@\n a\n+const v{i} = {i};\n"
+            for i in range(22)
+        )
+        repo, pr, h1 = "zigbang/ceo-client", 609, "1" * 40
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, h1)
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1, "headRefName": "feat/big", "reviews": []}), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=big_22), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", return_value={"lgtm": True, "summary": "ok", "findings": []}):
+                reviewer.process(c, card)
+                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                # Routed to commenting so split notice is emitted once
+                self.assertEqual(card["status"], "commenting")
+
+                commenter.process(c, card)
+                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                # Non-omitted large PR with 0 findings reaches LGTM!
+                self.assertEqual(card["status"], "lgtm")
+                draft = os.path.join(review_store.turn_dir(repo, pr, 1), "comment-draft.md")
+                with open(draft, encoding="utf-8") as f:
+                    body = f.read()
+                self.assertIn(commenter.LARGE_PR_NOTICE_MARKER, body)
+
+            # S3: publish_dryrun on already-LGTM hybrid card preserves lgtm & uses hybrid intro/notice!
+            with mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_view", return_value={"author": {"login": "dev"}, "assignees": []}), \
+                 mock.patch.object(ghclient, "pr_comment", return_value="https://gh/c1") as m_post:
+                self.assertTrue(commenter.publish_dryrun(c, card))
+                m_post.assert_called_once()
+                self.assertIn(commenter.LARGE_PR_NOTICE_MARKER, m_post.call_args[0][2])
+                card_after = c.execute("SELECT status FROM cards WHERE id=?", (card["id"],)).fetchone()
+                self.assertEqual(card_after["status"], "lgtm")
+
+        # S2: default dry-run blocking does NOT set blocking_posted=1
+        repo2, pr2, h2 = "zigbang/ceo-client", 610, "2" * 40
+        with db.connect() as c:
+            card2 = self._create_card(c, repo2, pr2, h2)
+            db.reserve_attempt(c, card2["key"], card2["id"], repo2, pr2, h2)
+            db.set_status(c, card2["id"], "commenting")
+            db.upsert_finding(
+                c, card2["id"], repo2, pr2, h2, f"{repo2}#{pr2}:src/a.ts:b1",
+                "bug", "{}", "src/a.ts", "2", "high", "high", "confirmed", blocking_level="blocking",
+            )
+            card2 = c.execute("SELECT * FROM cards WHERE id=?", (card2["id"],)).fetchone()
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h2, "author": {"login": "dev"}}), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]):
+                commenter.process(c, card2)
+                att = c.execute("SELECT blocking_posted FROM review_attempts WHERE attempt_id=?", (card2["key"],)).fetchone()
+                self.assertEqual(att["blocking_posted"], 0)
+
+        # S9: stale_head blocks lgtm in commenter._hybrid_terminal
+        repo3, pr3, h3 = "zigbang/ceo-client", 611, "3" * 40
+        with db.connect() as c:
+            card3 = self._create_card(c, repo3, pr3, h3)
+            db.reserve_attempt(c, card3["key"], card3["id"], repo3, pr3, h3)
+            db.set_status(c, card3["id"], "commenting")
+            card3 = c.execute("SELECT * FROM cards WHERE id=?", (card3["id"],)).fetchone()
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": "9" * 40}), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]):
+                commenter.process(c, card3)
+                c3_after = c.execute("SELECT status FROM cards WHERE id=?", (card3["id"],)).fetchone()
+                self.assertEqual(c3_after["status"], "commented")
+
+    # ── S4 + S16 + S6 + S7 + S11 ──────────────────────────────────────────────
+    def test_s4_override_guard_per_head_and_s16_sync_closure_and_override(self):
+        repo, pr, h1, h2 = "zigbang/ceo-client", 612, "4" * 40, "5" * 40
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, h1, extra_payload={"partial_review": True})
+            # Card is in intake -> override MUST be refused!
+            self.assertFalse(dashboard.do_action("override_partial_review", card["id"]))
+            db.set_status(c, card["id"], "commented")
+
+        with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1}), \
+             mock.patch.object(dashboard, "kick_tick"):
+            self.assertTrue(dashboard.do_action("override_partial_review", card["id"]))
+
+        # Next head h2 with partial_review=True MUST be blocked again (per-head override)!
+        with db.connect() as c:
+            card2 = self._create_card(c, repo, pr, h2, extra_payload={"partial_review": True})
+            self.assertIn("partial_review", db.lgtm_blockers(c, card2))
+
+        # S16: sync PR runs closure on prior open finding + sync_human_check blocks until overridden
+        repo_s, pr_s, hs = "zigbang/ceo-client", 613, "6" * 40
+        with db.connect() as c:
+            old_c = self._create_card(c, repo_s, pr_s, "0" * 40)
+            db.upsert_finding(c, old_c["id"], repo_s, pr_s, "0" * 40, f"{repo_s}#{pr_s}:src/a.ts:b1",
+                              "bug", "{}", "src/a.ts", "2", "high", "high", "posted", blocking_level="blocking")
+            sync_c = self._create_card(c, repo_s, pr_s, hs, title="chore(sync): merge", head_ref="release/v2")
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": hs, "headRefName": "release/v2", "reviews": []}), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(worktree, "changed_files_between", return_value={"src/a.ts"}), \
+                 mock.patch.object(engines, "run_json", return_value={"status": "resolved", "evidence": "fixed"}):
+                reviewer.process(c, sync_c)
+                f_row = c.execute("SELECT status FROM findings WHERE pr_number=?", (pr_s,)).fetchone()
+                self.assertEqual(f_row["status"], "resolved")
+                sync_after = c.execute("SELECT * FROM cards WHERE id=?", (sync_c["id"],)).fetchone()
+                self.assertEqual(sync_after["status"], "commented")
+                self.assertEqual(db.lgtm_blockers(c, sync_after), ["sync_human_check"])
+
+        with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": hs}), \
+             mock.patch.object(dashboard, "kick_tick"):
+            self.assertTrue(dashboard.do_action("override_sync_human_check", sync_c["id"]))
+            with db.connect() as c:
+                sync_done = c.execute("SELECT status FROM cards WHERE id=?", (sync_c["id"],)).fetchone()
+                self.assertEqual(sync_done["status"], "lgtm")
+
+    def test_s6_verifier_quota_engine_attribution_and_s11_repo_policy_model_cap(self):
+        # S6: card["engine"]="codex", verify stage is "claude" -> quota notification attributes "claude"!
+        repo, pr, h1 = "zigbang/ceo-client", 614, "7" * 40
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, h1)
+            db.set_engine(c, card["id"], "codex")
+            db.set_status(c, card["id"], "verifying")
+            db.upsert_finding(c, card["id"], repo, pr, h1, f"{repo}#{pr}:src/a.ts:b1",
+                              "bug", "{}", "src/a.ts", "2", "high", "high", "pending_verify", blocking_level="blocking")
+            card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+
+        with mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+             mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+             mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+             mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+             mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+             mock.patch.object(worktree, "remove_worktree"), \
+             mock.patch.object(engines, "run_json", side_effect=RuntimeError("Claude usage limit reached")), \
+             mock.patch("src.tick.notify.send") as m_notify:
+            tick._process_one(verifier.process, card, "verifier")
+            m_notify.assert_called_once()
+            self.assertIn("claude", m_notify.call_args[0][0].lower())
+
+        # S11: repo_policy allowed_engines blocks codex slot
+        policy = guidelines.load_policy()
+        with self.assertRaises(guidelines.ModelUnavailableError) as ctx:
+            guidelines.resolve_slot_model(
+                policy["tiers"]["standard"]["reviewers"][0],
+                repo_policy={"allowed_engines": ["claude"]},
+            )
+        self.assertIn("repo_policy_disallowed_engine", ctx.exception.reason)
+
+    # ── Coverage gaps #6, #8, #9, #10 ─────────────────────────────────────────
+    def test_gap6_tick_run_once_full_wave_and_gap8_commenter_recheck_to_lgtm(self):
+        # Gap #8: commenter refresh_author_decisions closes existing blocking -> nothing to post -> lgtm!
+        repo, pr, h1 = "zigbang/ceo-client", 615, "8" * 40
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, h1)
+            db.reserve_attempt(c, card["key"], card["id"], repo, pr, h1)
+            db.set_status(c, card["id"], "commenting")
+            db.upsert_finding(c, card["id"], repo, pr, h1, f"{repo}#{pr}:src/a.ts:b1",
+                              "bug", "{}", "src/a.ts", "2", "high", "high", "posted", blocking_level="blocking")
+            c.execute("UPDATE findings SET comment_id='c1' WHERE pr_number=?", (pr,))
+            card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1}), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[{"id": "r1", "source": "issue_comment", "body": "수정했습니다", "created_at": "2026-12-03T10:00:00Z", "updated_at": "2026-12-03T10:00:00Z"}]), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", return_value={"status": "resolved", "evidence": "고침"}):
+                commenter.process(c, card)
+                after = c.execute("SELECT status FROM cards WHERE id=?", (card["id"],)).fetchone()
+                self.assertEqual(after["status"], "lgtm")
+
+        # Gap #6: tick.run_once() end-to-end wave -> creates approve_blocked gate
+        repo2, pr2, h2 = "zigbang/ceo-client", 616, "9" * 40
+        with db.connect() as c:
+            self._create_card(c, repo2, pr2, h2)
+        with mock.patch.object(tick, "_recover_orphan_reviewing"), \
+             mock.patch.object(tick.router, "drain", return_value=0), \
+             mock.patch.object(tick, "_maybe_poll"), \
+             mock.patch.object(tick, "_monitor_github_state"), \
+             mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h2, "headRefName": "feat/a", "reviews": []}), \
+             mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+             mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+             mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+             mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+             mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+             mock.patch.object(worktree, "remove_worktree"), \
+             mock.patch.object(engines, "run_json", return_value={"lgtm": True, "summary": "clean", "findings": []}), \
+             mock.patch("src.approver._notify_gate"):
+            tick.run_once()
+        with db.connect() as c:
+            gate = c.execute("SELECT status FROM cards WHERE kind='approve' AND pr_number=?", (pr2,)).fetchone()
+            self.assertIsNotNone(gate)
+            self.assertEqual(gate["status"], "approve_blocked")
+
+    def test_gap9_two_slot_partial_failure_reuses_cached_slot_on_retry(self):
+        repo, pr, h1 = "zigbang/ceo-client", 617, "a" * 39 + "1"
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, h1)
+            calls_1 = []
+
+            def fail_second(prompt, *, engine, cwd, add_dir, model=None, effort=None):
+                calls_1.append(engine)
+                if engine == "claude":
+                    raise RuntimeError("transient 500")
+                return {"lgtm": True, "summary": "ok", "findings": []}
+
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1, "headRefName": "feat/auth", "reviews": []}), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_A), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", side_effect=fail_second):
+                with self.assertRaises(handler.SlotExecutionError):
+                    reviewer.process(c, card)
+                att = c.execute("SELECT status FROM review_attempts WHERE attempt_id=?", (card["key"],)).fetchone()
+                self.assertEqual(att["status"], "partial_failed")
+                c_mid = c.execute("SELECT payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+                self.assertTrue(json.loads(c_mid["payload"]).get("slot_failed"))
+
+            # Retry: codex slot MUST be reused from cache -> only claude called!
+            db.set_status(c, card["id"], "intake")
+            card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            calls_2 = []
+
+            def succeed_retry(prompt, *, engine, cwd, add_dir, model=None, effort=None):
+                calls_2.append(engine)
+                return {"lgtm": True, "summary": "ok", "findings": []}
+
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1, "headRefName": "feat/auth", "reviews": []}), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_A), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", side_effect=succeed_retry):
+                reviewer.process(c, card)
+                self.assertEqual(calls_2, ["claude"])
+                after = c.execute("SELECT status, payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+                self.assertEqual(after["status"], "lgtm")
+                self.assertFalse(json.loads(after["payload"]).get("slot_failed"))
+
+    def test_gap10_replay_script_isolation_and_write_violation_exit_code_4(self):
+        replay_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "replay-review.py")
+        spec = importlib.util.spec_from_file_location("replay_review_mod", replay_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Verify WriteViolation propagates with exit code 4 (separate from StageFailed=3)
+        repo, pr, h1 = "zigbang/ceo-client", 618, "b" * 39 + "2"
+        workdir = os.path.join(self.tmp.name, "replay_wd")
+        pr_info = {
+            "state": "OPEN", "isDraft": False, "headRefOid": h1,
+            "headRefName": "feat/a", "baseRefName": "main",
+            "title": "feat: a", "author": {"login": "dev"}, "reviews": [],
+        }
+        with mock.patch("sys.argv", ["replay-review.py", repo, str(pr), "--pipeline", "hybrid", "--workdir", workdir]), \
+             mock.patch.object(mod, "copy_live_db", return_value="(test-fresh)"), \
+             mock.patch.object(mod, "pr_fingerprint", return_value={"updated_at": "t", "comments": 0, "review_comments": 0}), \
+             mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+             mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+             mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+             mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+             mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+             mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+             mock.patch.object(worktree, "remove_worktree"), \
+             mock.patch.object(engines, "run_json", return_value={"lgtm": True, "summary": "clean", "findings": []}):
+            code = mod.main()
+            self.assertEqual(code, 0)
+            # S8a: repo_cache_dir isolated inside workdir/hybrid/repos by default
+            self.assertEqual(config.CFG["repo_cache_dir"], os.path.join(workdir, "hybrid", "repos"))
+            # S8c: notify disabled
+            self.assertFalse(config.CFG["notify_enabled"])
+
+        # Simulate write-guard violation -> exit code 4
+        def rogue_reviewer(c, card):
+            ghclient.pr_comment(card["repo"], card["pr_number"], "oops")
+
+        with mock.patch("sys.argv", ["replay-review.py", repo, str(pr), "--pipeline", "hybrid", "--workdir", workdir]), \
+             mock.patch.object(mod, "copy_live_db", return_value="(test-fresh)"), \
+             mock.patch.object(mod, "pr_fingerprint", return_value={"updated_at": "t", "comments": 0, "review_comments": 0}), \
+             mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+             mock.patch.object(reviewer, "process", side_effect=rogue_reviewer):
+            code = mod.main()
+            self.assertEqual(code, 4)
+
+    def test_n1_env_var_braces_and_n2_unknown_converge_fp_and_n3_carry_line(self):
+        policy = guidelines.load_policy()
+        repo, pr, h1 = "zigbang/ceo-client", 619, "c" * 39 + "3"
+        open_fp = f"{repo}#{pr}:src/auth/session.ts:real-open"
+        deferred_fp = f"{repo}#{pr}:src/auth/session.ts:deferred-rule"
+
+        # N1: `${API_URL}` / `${BASE_URL}` in OPEN_BLOCKING title & merge candidate problem must NOT raise GuidelineError
+        plan, prompts = handler.plan_review(
+            policy, repo=repo, pr_number=pr, title="fix: `${API_URL}` fallback", author="dev",
+            base_ref="main", head_ref="fix/env", head_sha=h1, raw_diff=CODE_DIFF_A,
+            roundtrip_count=3,
+            open_blocking_findings=[{
+                "fp": open_fp, "file": "src/auth/session.ts", "line": "11",
+                "title": "`${API_URL}` 미설정 시 크래시",
+            }],
+        )
+        self.assertIn("`${API_URL}`", prompts["primary"])
+
+        # N2 + N3 + N1(merge):
+        # - verdict on deferred_fp outside OPEN_BLOCKING is dropped as converge_verdict_unknown_fp
+        # - merge with `${BASE_URL}` succeeds AND carries dropper's in-hunk line (11) over keeper's line (16)
+        f_primary_nit = {
+            "file": "src/auth/session.ts", "line": "16", "rule": "n1",
+            "blocking_level": "nit", "severity": "low", "confidence": "medium",
+            "title": "nit", "evidence": "return token;", "problem": "`${BASE_URL}` 스타일", "fix": "f",
+        }
+        f_adv_block = {
+            "file": "src/auth/session.ts", "line": "11", "rule": "b1",
+            "blocking_level": "blocking", "evidence_level": "code_verified",
+            "unverified_assumptions": [], "exit_criteria": "BASE_URL 미설정 가드 추가",
+            "severity": "high", "confidence": "high",
+            "title": "block", "evidence": "const token = refreshToken();", "problem": "`${BASE_URL}/token` 누락", "fix": "f",
+        }
+        # Test N1 + N3 on non-converge multi_agent (so nit isn't suppressed before merge)
+        plan_std, _ = handler.plan_review(
+            policy, repo=repo, pr_number=pr, title="fix: `${API_URL}`", author="dev",
+            base_ref="main", head_ref="fix/env", head_sha=h1, raw_diff=CODE_DIFF_A,
+        )
+        syn_merge = handler.synthesize_review(
+            policy, plan_std,
+            {"primary": {"findings": [f_primary_nit]}, "adversarial": {"findings": [f_adv_block]}},
+            raw_diff=CODE_DIFF_A,
+            run_json_fn=lambda p, **kw: {"decisions": [{"pair_id": "pair_0_1", "same_root_cause": True, "reason": "same"}]},
+        )
+        self.assertEqual(len(syn_merge["findings"]), 1)
+        self.assertEqual(syn_merge["findings"][0]["blocking_level"], "blocking")
+        self.assertEqual(syn_merge["findings"][0]["line"], "11")  # N3: carried in-hunk line!
+
+        # N2: converge_verdicts ignores fp outside OPEN_BLOCKING
+        syn_conv = handler.synthesize_review(
+            policy, plan,
+            {
+                "primary": {"findings": [], "blocking_verdicts": [
+                    {"fp": open_fp, "verdict": "fixed", "reason": "ok"},
+                    {"fp": deferred_fp, "verdict": "still_valid", "reason": "hallucinated"},
+                ]},
+                "adversarial": {"findings": [], "blocking_verdicts": [
+                    {"fp": open_fp, "verdict": "fixed", "reason": "ok"},
+                    {"fp": deferred_fp, "verdict": "still_valid", "reason": "hallucinated"},
+                ]},
+            },
+            raw_diff=CODE_DIFF_A,
+        )
+        self.assertEqual([v["fp"] for v in syn_conv["converge_verdicts"]], [open_fp])
+        self.assertTrue(any(
+            r["fp"] == deferred_fp and r["reason"] == "converge_verdict_unknown_fp"
+            for r in syn_conv["rejected"]
+        ))
+
+    # ── v2.2 Bidirectional Contract: R2b/R4b, R6b, decision_kind, Circuit Breaker ──
+    def test_v22_r2b_r4b_demotions_and_r6b_verifier_demote_allows_lgtm(self):
+        policy = guidelines.load_policy()
+        plan, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=620, title="feat: auth", author="dev",
+            base_ref="main", head_ref="feat/auth", head_sha="1" * 40, raw_diff=CODE_DIFF_A,
+        )
+        base = {
+            "file": "src/auth/session.ts", "line": "11",
+            "blocking_level": "blocking", "severity": "high", "confidence": "high",
+            "evidence_level": "code_verified", "unverified_assumptions": [],
+            "exit_criteria": "가드 추가", "title": "t",
+            "evidence": "const token = refreshToken();", "problem": "p", "fix": "f",
+        }
+        cands = [
+            {**base, "rule": "missing-exit", "exit_criteria": ""},
+            {**base, "rule": "static-inf", "evidence_level": "static_inference"},
+            {**base, "rule": "runtime-unv", "evidence_level": "runtime_unverified"},
+            {**base, "rule": "has-assump", "unverified_assumptions": ["iOS NSE IPC 지연 가정"]},
+            {**base, "rule": "verified-ok"},
+        ]
+        syn = handler.synthesize_review(
+            policy, plan, {"primary": {"findings": cands}, "adversarial": {"findings": []}},
+            raw_diff=CODE_DIFF_A,
+        )
+        levels = {f["rule"]: f["blocking_level"] for f in syn["findings"]}
+        self.assertEqual(levels["missing-exit"], "non_blocking")
+        self.assertEqual(levels["static-inf"], "non_blocking")
+        self.assertEqual(levels["runtime-unv"], "non_blocking")
+        self.assertEqual(levels["has-assump"], "non_blocking")
+        self.assertEqual(levels["verified-ok"], "blocking")
+        reasons = [r for d in syn["demotions"] for r in d["reasons"]]
+        self.assertIn("R2b_missing_exit_criteria", reasons)
+        self.assertIn("R4b_non_code_verified_evidence", reasons)
+        self.assertIn("R4b_unverified_assumptions", reasons)
+
+        # R6b: verifier 3-way demotes blocking -> non_blocking -> LGTM with comments!
+        repo, pr, h1 = "zigbang/ceo-client", 621, "2" * 40
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, h1)
+            verify_prompts = []
+
+            def fake_llm(prompt, *, engine, cwd, add_dir, model=None, effort=None):
+                if "3갈래 검증 기준" in prompt:
+                    verify_prompts.append(prompt)
+                    return {
+                        "confirmed": True,
+                        "harm_class": "functional",
+                        "demote_to": "non_blocking",
+                        "demote_category": "base_unexpanded",
+                        "demote_evidence": "src/auth/session.ts:11",
+                        "demote_reason": "base 기존 동작이며 노출 확대 근거 없음",
+                        "reason": "비차단 강등",
+                    }
+                return {"lgtm": False, "summary": "s", "findings": [{**base, "rule": "base-behavior"}]}
+
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1, "headRefName": "feat/auth", "reviews": []}), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_A), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", side_effect=fake_llm):
+                reviewer.process(c, card)
+                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                verifier.process(c, card)
+                self.assertEqual(len(verify_prompts), 1)
+                row = c.execute("SELECT status, blocking_level FROM findings WHERE pr_number=?", (pr,)).fetchone()
+                self.assertEqual(row["status"], "confirmed")
+                self.assertEqual(row["blocking_level"], "non_blocking")
+
+                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                commenter.process(c, card)
+                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                self.assertEqual(card["status"], "lgtm")
+
+    def test_v22_closure_decision_kind_and_patch_circuit_breaker_banner(self):
+        repo, pr, h1, h2 = "zigbang/ceo-client", 622, "3" * 40, "4" * 40
+        fp1 = f"{repo}#{pr}:src/auth/session.ts:r-proof"
+        with db.connect() as c:
+            c1 = self._create_card(c, repo, pr, h1)
+            db.upsert_finding(
+                c, c1["id"], repo, pr, h1, fp1, "가드 질문", "{}",
+                "src/auth/session.ts", "11", "high", "high", "posted", blocking_level="blocking",
+            )
+            c.execute("UPDATE findings SET comment_id='c1' WHERE fp=?", (fp1,))
+            db.reserve_attempt(c, c1["key"], c1["id"], repo, pr, h1)
+            db.complete_attempt(c, c1["key"], file_diff_hashes=prdiff.file_diff_hashes(CODE_DIFF_A),
+                                blocking_posted=True, status="completed")
+
+            # Turn 2 (h2): author replies with Proof-Back -> closure marks dismiss_pending + decision_kind=proof_requested
+            # AND a new blocking finding lands on the SAME file -> Patch Circuit Breaker triggers!
+            c2 = self._create_card(c, repo, pr, h2)
+            reply_text = "src/auth/session.ts:10 가드에서 종료됩니다. 통과 경로를 제시해 주세요."
+
+            def fake_llm_t2(prompt, *, engine, cwd, add_dir, model=None, effort=None):
+                if "decision_kind" in prompt:
+                    return {
+                        "status": "dismissed",
+                        "decision_kind": "proof_requested",
+                        "evidence": "",
+                        "reply_comment_id": "issue:99",
+                        "reply_evidence": reply_text,
+                        "follow_up": "",
+                    }
+                if "3갈래 검증 기준" in prompt:
+                    return {"confirmed": True, "demote_to": "", "demote_reason": "", "reason": "ok"}
+                return {
+                    "lgtm": False, "summary": "new bug on same file",
+                    "findings": [{
+                        "file": "src/auth/session.ts", "line": "12", "rule": "second-bug-same-file",
+                        "blocking_level": "blocking", "evidence_level": "code_verified",
+                        "unverified_assumptions": [], "exit_criteria": "throw 에러 핸들링 추가",
+                        "severity": "high", "confidence": "high",
+                        "title": "같은 파일 2차 차단", "evidence": "if (!token) throw new Error('unauthorized');",
+                        "problem": "미처리 예외 전파", "fix": "호출자 catch 확인 후 처리",
+                    }],
+                }
+
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h2, "headRefName": "feat/auth", "reviews": []}), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[{
+                     "id": "issue:99", "source": "issue", "body": reply_text,
+                     "created_at": "2026-12-03T12:00:00Z", "updated_at": "2026-12-03T12:00:00Z",
+                 }]), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_A_V2), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(worktree, "changed_files_between", return_value={"src/auth/session.ts"}), \
+                 mock.patch.object(engines, "run_json", side_effect=fake_llm_t2):
+                reviewer.process(c, c2)
+                r_old = c.execute("SELECT status, decision_kind FROM findings WHERE fp=?", (fp1,)).fetchone()
+                self.assertEqual(r_old["status"], "dismiss_pending")
+                self.assertEqual(r_old["decision_kind"], "proof_requested")
+
+                c2 = c.execute("SELECT * FROM cards WHERE id=?", (c2["id"],)).fetchone()
+                self.assertEqual(json.loads(c2["payload"])["circuit_breaker_files"], ["src/auth/session.ts"])
+
+                verifier.process(c, c2)
+                c2 = c.execute("SELECT * FROM cards WHERE id=?", (c2["id"],)).fetchone()
+                commenter.process(c, c2)
+
+                draft_path = os.path.join(review_store.turn_dir(repo, pr, 2), "comment-draft.md")
+                with open(draft_path, encoding="utf-8") as f:
+                    draft = f.read()
+                self.assertIn(commenter.CIRCUIT_BREAKER_MARKER, draft)
+                self.assertIn("**종료 조건**", draft)
+
+                state_path = os.path.join(review_store.pr_dir(repo, pr), "state.md")
+                with open(state_path, encoding="utf-8") as f:
+                    st_md = f.read()
+                self.assertIn("(proof_requested)", st_md)
+                self.assertIn("반복 수정 경고 (Circuit Breaker)", st_md)
+
+    def test_partial_review_separates_prod_vs_test_doc_omissions(self):
+        policy = copy.deepcopy(guidelines.load_policy())
+        policy["budgets"]["max_diff_chars"] = 500
+
+        def _make_file_diff(path: str, line_count: int = 3) -> str:
+            body = "".join(f"+export const v{i} = '{'x' * 40}';\n" for i in range(line_count))
+            return (
+                f"diff --git a/{path} b/{path}\n"
+                f"--- a/{path}\n"
+                f"+++ b/{path}\n"
+                f"@@ -1,0 +1,{line_count} @@\n"
+                f"{body}"
+            )
+
+        # Case 1: Mixed PR where prod fits completely and ONLY test/doc files overflow budget
+        mixed_td_only = (
+            _make_file_diff("src/components/Form.tsx", 2)
+            + _make_file_diff("src/__tests__/Form.test.tsx", 12)
+            + _make_file_diff("docs/architecture/form.md", 12)
+        )
+        plan1, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=630, title="feat: form", author="dev",
+            base_ref="main", head_ref="feat/form", head_sha="5" * 40, raw_diff=mixed_td_only,
+        )
+        self.assertFalse(plan1["partial_review"])
+        self.assertEqual(plan1["omitted_code_files"], [])
+        self.assertEqual(
+            sorted(plan1["omitted_test_doc_files"]),
+            ["docs/architecture/form.md", "src/__tests__/Form.test.tsx"],
+        )
+        notice1 = commenter._hybrid_large_notice(
+            {"partial_review": False, "hybrid_tier": "large_security",
+             "omitted_code_files": [], "omitted_test_doc_files": plan1["omitted_test_doc_files"]},
+            [],
+        )
+        self.assertIn("프로덕션 코드 파일은 전수 검토했고", notice1)
+        self.assertIn("src/__tests__/Form.test.tsx", notice1)
+
+        # Case 2: Mixed PR where a production file overflows -> partial_review=True
+        mixed_prod_omit = (
+            _make_file_diff("src/auth/token.ts", 2)
+            + _make_file_diff("src/components/BigScreen.tsx", 14)
+            + _make_file_diff("src/__tests__/BigScreen.test.tsx", 14)
+        )
+        plan2, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=631, title="feat: big", author="dev",
+            base_ref="main", head_ref="feat/big", head_sha="6" * 40, raw_diff=mixed_prod_omit,
+        )
+        self.assertTrue(plan2["partial_review"])
+        self.assertEqual(plan2["omitted_code_files"], ["src/components/BigScreen.tsx"])
+        self.assertEqual(plan2["omitted_test_doc_files"], ["src/__tests__/BigScreen.test.tsx"])
+
+        # Case 3: Pure test_only PR where test files overflow -> partial_review=True
+        pure_test_omit = (
+            _make_file_diff("src/__tests__/a.test.tsx", 2)
+            + _make_file_diff("src/__tests__/b.test.tsx", 14)
+        )
+        plan3, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=632, title="test: suite", author="dev",
+            base_ref="main", head_ref="test/suite", head_sha="7" * 40, raw_diff=pure_test_omit,
+        )
+        self.assertTrue(plan3["partial_review"])
+        self.assertEqual(plan3["omitted_code_files"], ["src/__tests__/b.test.tsx"])
+        self.assertEqual(plan3["omitted_test_doc_files"], [])
+
+    # ── Claude Cross-Review Fixes: M-1, M-2, S-1..S-5, B structured veto, n-4 ──
+    def test_m1_cumulative_coverage_prevents_rebase_and_edit_bypass_and_drains_inc_first(self):
+        policy = copy.deepcopy(guidelines.load_policy())
+        policy["budgets"]["max_diff_chars"] = 550
+
+        def _f(path: str, tag: str = "x", n: int = 4) -> str:
+            body = "".join(f"+export const v{i}_{tag} = '{tag * 35}';\n" for i in range(n))
+            return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,0 +1,{n} @@\n{body}"
+
+        diff_t1 = (
+            _f("src/auth/token.ts", "a", 4)
+            + _f("src/services/push.ts", "b", 4)
+            + _f("ios/SharedStorage.swift", "c", 4)
+        )
+        # T1: budget fits 1 file (token.ts), leaves push.ts & SharedStorage.swift omitted
+        p1, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=701, title="feat: push", author="dev",
+            base_ref="main", head_ref="feat/push", head_sha="a" * 40, raw_diff=diff_t1,
+            reviewed_file_hashes={}, waived_file_hashes={},
+        )
+        self.assertTrue(p1["partial_review"])
+        self.assertIn("src/auth/token.ts", p1["included_files"])
+        self.assertIn("src/services/push.ts", p1["omitted_code_files"])
+        self.assertIn("ios/SharedStorage.swift", p1["omitted_code_files"])
+
+        prev_full = p1["file_diff_hashes"]
+        reviewed_after_t1 = dict(p1["included_file_hashes"])
+
+        # T2 (1-line edit on SharedStorage.swift): incremental file MUST be packed first,
+        # and unreviewed push.ts MUST keep partial_review=True (never silently LGTM!)
+        diff_t2 = (
+            _f("src/auth/token.ts", "a", 4)
+            + _f("src/services/push.ts", "b", 4)
+            + _f("ios/SharedStorage.swift", "d", 4)
+        )
+        p2, prompts2 = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=701, title="feat: push", author="dev",
+            base_ref="main", head_ref="feat/push", head_sha="b" * 40, raw_diff=diff_t2,
+            previous_file_hashes=prev_full,
+            reviewed_file_hashes=reviewed_after_t1,
+            waived_file_hashes={},
+        )
+        self.assertIn("ios/SharedStorage.swift", p2["included_files"])  # incremental packed FIRST!
+        self.assertTrue(p2["partial_review"])  # push.ts is still unreviewed!
+        self.assertEqual(p2["omitted_code_files"], ["src/services/push.ts"])
+        # S-4: PR-wide coverage manifest shows accurate tags
+        first_prompt = next(iter(prompts2.values()))
+        self.assertIn("[이전 검토 완료] src/auth/token.ts", first_prompt)
+        self.assertIn("[미검토·예산 생략] src/services/push.ts", first_prompt)
+
+        reviewed_after_t2 = {**reviewed_after_t1, **p2["included_file_hashes"]}
+        # T3 (pure rebase — 0 file hash changes, but push.ts is still pending):
+        # MUST NOT silently skip & LGTM — instead drains push.ts as first_look!
+        p3, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=701, title="feat: push", author="dev",
+            base_ref="main", head_ref="feat/push", head_sha="c" * 40, raw_diff=diff_t2,
+            previous_file_hashes=p2["file_diff_hashes"],
+            reviewed_file_hashes=reviewed_after_t2,
+            waived_file_hashes={},
+        )
+        self.assertFalse(p3["skip_new_exploration"])
+        self.assertEqual(p3["included_files"], ["src/services/push.ts"])
+        self.assertEqual(p3["first_look_files"], ["src/services/push.ts"])
+        self.assertFalse(p3["partial_review"])  # all 3 prod files now covered!
+
+        # Hash-scoped waiver: waiving push.ts at T2 clears partial_review without re-reviewing it,
+        # until push.ts itself changes!
+        p_waived, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=701, title="feat: push", author="dev",
+            base_ref="main", head_ref="feat/push", head_sha="d" * 40, raw_diff=diff_t2,
+            previous_file_hashes=p2["file_diff_hashes"],
+            reviewed_file_hashes=reviewed_after_t2,
+            waived_file_hashes={"src/services/push.ts": p2["file_diff_hashes"]["src/services/push.ts"]},
+        )
+        self.assertFalse(p_waived["partial_review"])
+        self.assertTrue(p_waived["skip_new_exploration"])
+
+        # Oversize single file (> budget): stops futile LLM loop on pure rebase while keeping partial_review=True
+        oversize_diff = _f("src/huge.ts", "z", 20)
+        p_ov, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=702, title="feat: huge", author="dev",
+            base_ref="main", head_ref="feat/huge", head_sha="e" * 40, raw_diff=oversize_diff,
+            previous_file_hashes=prdiff.file_diff_hashes(oversize_diff),
+            reviewed_file_hashes={}, waived_file_hashes={},
+        )
+        self.assertTrue(p_ov["partial_review"])
+        self.assertEqual(p_ov["oversize_files"], ["src/huge.ts"])
+        self.assertTrue(p_ov["skip_new_exploration"])
+
+    def test_m2_sticky_reraise_preserves_blocking_level_and_author_decision_pending(self):
+        repo, pr, h1, h2 = "zigbang/ceo-client", 703, "1" * 40, "2" * 40
+        fp = f"{repo}#{pr}:src/auth/session.ts:sticky-gate-rule"
+        body_orig = json.dumps({
+            "problem": "토큰 누락 시 인증 우회",
+            "fix": "가드 추가",
+            "evidence": "const token = refreshToken();",
+            "evidence_level": "code_verified",
+            "unverified_assumptions": [],
+            "exit_criteria": "가드 추가 확인",
+            "blocking_level": "blocking",
+            "source_slots": ["primary"],
+        }, ensure_ascii=False)
+        with db.connect() as c:
+            c1 = self._create_card(c, repo, pr, h1)
+            db.upsert_finding(
+                c, c1["id"], repo, pr, h1, fp, "인증 우회", body_orig,
+                "src/auth/session.ts", "11", "high", "high", "posted", blocking_level="blocking",
+            )
+            db.set_finding_decision(
+                c, 1, "defer_pending", h1, "c1", "후속 처리 예정",
+                decision_file_hash="old_file_hash_before_change",
+            )
+            db.reserve_attempt(c, c1["key"], c1["id"], repo, pr, h1)
+            db.complete_attempt(
+                c, c1["key"],
+                file_diff_hashes={"src/auth/session.ts": "old_file_hash_before_change"},
+                included_file_hashes={"src/auth/session.ts": "old_file_hash_before_change"},
+                status="completed",
+            )
+            self.assertIn("author_decision_pending", db.lgtm_blockers(c, c1))
+
+            # Turn 2: same file modified (passes F8), slot re-raises SAME body but with missing exit_criteria
+            # (R2b demotes candidate to non_blocking). Sticky decision MUST keep blocking_level='blocking'!
+            c2 = self._create_card(c, repo, pr, h2)
+            def fake_llm(prompt, *, engine, cwd, add_dir, model=None, effort=None):
+                if "decision_kind" in prompt:
+                    return {"status": "deferred", "decision_kind": "deferred", "evidence": "", "reply_comment_id": "", "reply_evidence": "", "follow_up": ""}
+                return {
+                    "lgtm": False, "summary": "s",
+                    "findings": [{
+                        "file": "src/auth/session.ts", "line": "11", "rule": "sticky-gate-rule",
+                        "blocking_level": "blocking", "evidence_level": "code_verified",
+                        "unverified_assumptions": [], "exit_criteria": "",  # triggers R2b -> non_blocking
+                        "severity": "high", "confidence": "high",
+                        "title": "인증 우회", "evidence": "const token = refreshToken();",
+                        "problem": "토큰 누락 시 인증 우회", "fix": "가드 추가",
+                    }],
+                }
+
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h2, "headRefName": "feat/auth", "reviews": []}), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_A_V2), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", side_effect=fake_llm):
+                reviewer.process(c, c2)
+                row = c.execute("SELECT status, blocking_level FROM findings WHERE fp=?", (fp,)).fetchone()
+                self.assertEqual(row["status"], "defer_pending")
+                self.assertEqual(row["blocking_level"], "blocking")
+                c2 = c.execute("SELECT * FROM cards WHERE id=?", (c2["id"],)).fetchone()
+                self.assertIn("author_decision_pending", db.lgtm_blockers(c, c2))
+
+    def test_s1_narrow_coverage_exempt_globs_and_s2_s3_r6b_veto_and_n4_export_cleanup(self):
+        policy = guidelines.load_policy()
+        # S-1: requirements.txt, CMakeLists.txt, prompts/system.md, src/fixtures/prodSeed.ts are NOT exempt
+        for prod_path in ("requirements.txt", "CMakeLists.txt", "prompts/system.md", "src/fixtures/prodSeed.ts"):
+            self.assertFalse(handler._is_coverage_exempt(prod_path, policy), prod_path)
+        for exempt_path in ("README.md", "docs/architecture/bridge.md", "apps/TalkWebView/__tests__/a.test.mts"):
+            self.assertTrue(handler._is_coverage_exempt(exempt_path, policy), exempt_path)
+
+        # B structured veto: unstructured OR high-harm+platform_runtime_assumption MUST be vetoed!
+        v1, r1 = verifier._evaluate_r6b_demote_veto({
+            "demote_to": "non_blocking", "demote_category": "invalid_cat",
+            "harm_class": "functional", "demote_evidence": "src/a.ts:10",
+        })
+        self.assertTrue(v1)
+        self.assertEqual(r1, "R6b_veto_unstructured_category")
+
+        v2, r2 = verifier._evaluate_r6b_demote_veto({
+            "demote_to": "non_blocking", "demote_category": "base_unexpanded",
+            "harm_class": "functional", "demote_evidence": "", "demote_reason": "근거 위치 없음",
+        })
+        self.assertTrue(v2)
+        self.assertEqual(r2, "R6b_veto_missing_evidence_loc")
+
+        v3, r3 = verifier._evaluate_r6b_demote_veto({
+            "demote_to": "non_blocking", "demote_category": "platform_runtime_assumption",
+            "harm_class": "data_loss_or_duplicate", "demote_evidence": "src/a.ts:15",
+        })
+        self.assertTrue(v3)
+        self.assertEqual(r3, "R6b_veto_high_harm_runtime")
+
+        # Valid debug_or_test_only_caller demotion is allowed even for high harm
+        v4, _ = verifier._evaluate_r6b_demote_veto({
+            "demote_to": "non_blocking", "demote_category": "debug_or_test_only_caller",
+            "harm_class": "data_loss_or_duplicate", "demote_evidence": "src/dev/Probe.tsx:71",
+        })
+        self.assertFalse(v4)
+
+        # S-3: commenter displays [비차단 · 검증된 결함] and demote reason
+        fake_row = {
+            "fp": "zigbang/ceo-client#1:src/a.ts:r1",
+            "file": "src/a.ts", "line": "10", "title": "제목",
+            "blocking_level": "non_blocking",
+            "body": json.dumps({
+                "problem": "문제", "fix": "수정", "exit_criteria": "조건",
+                "demoted_from": "blocking", "demote_category": "debug_or_test_only_caller",
+                "demote_evidence": "src/dev/Probe.tsx:71", "demote_reason": "개발 패널 한정",
+            }, ensure_ascii=False),
+        }
+        rendered = commenter._block(1, fake_row, False)
+        self.assertIn("[비차단 · 검증된 결함]", rendered)
+        self.assertIn("개발 패널 한정", rendered)
+
+        # S-2: Circuit Breaker banner intersects with actually posted blocking files
+        self.assertEqual(
+            commenter._hybrid_circuit_breaker_banner(
+                {"circuit_breaker_files": ["src/rejected.ts"]},
+                fresh_blocking_files={"src/other.ts"},
+            ),
+            "",
+        )
+
+        # n-4: re-exporting skill with narrower domains cleans stale references/*.md
+        out_dir = os.path.join(self.tmp.name, "skill_clean_test")
+        guidelines.export_agent_bundle(policy, fmt="skill", role="both", domains="all", out_path=out_dir)
+        refs_all = set(os.listdir(os.path.join(out_dir, "references")))
+        self.assertTrue(any(f.startswith("10-") for f in refs_all))
+        guidelines.export_agent_bundle(policy, fmt="skill", role="both", domains="core-only", out_path=out_dir)
+        refs_core = set(os.listdir(os.path.join(out_dir, "references")))
+        self.assertFalse(any(f.startswith("10-") for f in refs_core))
+
+    def test_review_lens_tier_gating_caching_and_fail_safe_fallback(self):
+        policy = guidelines.load_policy()
+        body = (
+            "## 개요\n설정 웹화 알림 브리지 구현. 명시 OFF 후 백그라운드 전환 시 완료를 보장합니다. "
+            "실제 UI 화면은 후속 티켓에서 연결합니다."
+        )
+        calls = []
+
+        def fake_runner(prompt, *, engine, cwd, add_dir, model=None, effort=None):
+            calls.append((engine, model, effort, prompt))
+            return {
+                "claims_to_verify": ["명시 OFF 후 백그라운드 전환 시 완료 보장 여부와 취소 경합 확인"],
+                "unmentioned_changes": ["SharedStorage.swift 변경이 기존 네이티브 호출자에 미치는 로그 영향"],
+                "declared_non_goals": ["실제 설정 UI 화면은 후속 티켓 범위"],
+            }
+
+        # Non-eligible tier (light / standard) -> 0 LLM calls
+        res_std = handler.prepare_review_lens(
+            policy, repo="zigbang/ceo-client", pr_number=710, title="fix: minor", author="dev",
+            tier="standard", pr_body=body, changed_files=["src/a.ts"], risk_signals=[],
+            run_json_fn=fake_runner,
+        )
+        self.assertEqual(res_std["status"], "skipped")
+        self.assertEqual(len(calls), 0)
+
+        # Eligible tier (large_security) -> 1 LLM call, writes review-lens.json, formats bullets
+        res1 = handler.prepare_review_lens(
+            policy, repo="zigbang/ceo-client", pr_number=710, title="feat: push", author="dev",
+            tier="large_security", pr_body=body, changed_files=["src/a.ts", "ios/SharedStorage.swift"],
+            risk_signals=["auth_session"], run_json_fn=fake_runner,
+        )
+        self.assertEqual(res1["status"], "generated")
+        self.assertEqual(res1["llm_calls"], 1)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(any("[주장 역검증]" in b for b in res1["bullets"]))
+        self.assertTrue(any("[본문 미언급 변경]" in b for b in res1["bullets"]))
+        # S-F: declared_non_goals must NOT be injected into reviewer bullets (only kept in lens/context.md)
+        self.assertFalse(any("비범위" in b for b in res1["bullets"]))
+        self.assertEqual(res1["declared_non_goals"], ["실제 설정 UI 화면은 후속 티켓 범위"])
+
+        # Follow-up turn with same body & files -> disk cache hit, 0 LLM calls
+        res2 = handler.prepare_review_lens(
+            policy, repo="zigbang/ceo-client", pr_number=710, title="feat: push", author="dev",
+            tier="large_security", pr_body=body, changed_files=["ios/SharedStorage.swift", "src/a.ts"],
+            risk_signals=["auth_session"], run_json_fn=fake_runner,
+        )
+        self.assertEqual(res2["status"], "cached")
+        self.assertEqual(res2["llm_calls"], 0)
+        self.assertEqual(len(calls), 1)
+
+        # Prompt injection into plan_review & context.md
+        plan, prompts = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=710, title="feat: push", author="dev",
+            base_ref="main", head_ref="feat/push", head_sha="f" * 40, raw_diff=CODE_DIFF_A,
+            extra_focus_points=res2["bullets"],
+        )
+        self.assertIn("[주장 역검증] 명시 OFF 후 백그라운드 전환 시 완료 보장 여부와 취소 경합 확인", next(iter(prompts.values())))
+        ctx_path = review_store.write_context("zigbang/ceo-client", 710, plan["meta"], review_lens=res2)
+        with open(ctx_path, encoding="utf-8") as f:
+            ctx_md = f.read()
+        self.assertIn("## 사전 리뷰 관점 (Review Lens)", ctx_md)
+
+        # Fail-safe fallback on LLM failure -> never raises, returns empty bullets
+        def boom(*_a, **_k):
+            raise RuntimeError("transient timeout")
+
+        res_err = handler.prepare_review_lens(
+            policy, repo="zigbang/ceo-client", pr_number=711, title="feat: push", author="dev",
+            tier="multi_agent", pr_body=body, changed_files=["src/a.ts"], risk_signals=[],
+            run_json_fn=boom,
+        )
+        self.assertEqual(res_err["status"], "fallback")
+        self.assertEqual(res_err["bullets"], [])
+
+    def test_mf1_non_sticky_r4b_demotion_and_sa_sc_sd_regressions(self):
+        # S-D: missing or off-enum harm_class MUST be vetoed!
+        vd1, rd1 = verifier._evaluate_r6b_demote_veto({
+            "demote_to": "non_blocking", "demote_category": "platform_runtime_assumption",
+            "harm_class": "", "demote_evidence": "src/a.ts:10",
+        })
+        self.assertTrue(vd1)
+        self.assertEqual(rd1, "R6b_veto_unstructured_harm")
+
+        vd2, rd2 = verifier._evaluate_r6b_demote_veto({
+            "demote_to": "non_blocking", "demote_category": "platform_runtime_assumption",
+            "harm_class": "security", "demote_evidence": "src/a.ts:10",
+        })
+        self.assertTrue(vd2)
+        self.assertEqual(rd2, "R6b_veto_unstructured_harm")
+
+        # S-C: incremental change consisting solely of an oversize file (> budget) skips empty-diff LLM
+        policy = copy.deepcopy(guidelines.load_policy())
+        policy["budgets"]["max_diff_chars"] = 500
+        big_v1 = "diff --git a/src/huge.ts b/src/huge.ts\n--- a/src/huge.ts\n+++ b/src/huge.ts\n@@ -1,0 +1,20 @@\n" + "".join(f"+const a{i} = '{'x'*35}';\n" for i in range(20))
+        big_v2 = "diff --git a/src/huge.ts b/src/huge.ts\n--- a/src/huge.ts\n+++ b/src/huge.ts\n@@ -1,0 +1,20 @@\n" + "".join(f"+const b{i} = '{'y'*35}';\n" for i in range(20))
+        p_sc, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=720, title="feat: huge", author="dev",
+            base_ref="main", head_ref="feat/huge", head_sha="a" * 40, raw_diff=big_v2,
+            previous_file_hashes=prdiff.file_diff_hashes(big_v1),
+            reviewed_file_hashes={}, waived_file_hashes={},
+        )
+        self.assertTrue(p_sc["partial_review"])
+        self.assertTrue(p_sc["skip_new_exploration"])
+        self.assertEqual(p_sc["reviewers"], [])
+
+        # S-A: converge_deep on multi_agent must NOT be disabled by Pass-2 out-of-scope pending files
+        small_a = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,0 +1,2 @@\n+export const a = 1;\n+export const a2 = 2;\n"
+        small_b = "diff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1,0 +1,2 @@\n+export const b = 1;\n+export const b2 = 2;\n"
+        p_sa, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=721, title="feat: conv", author="dev",
+            base_ref="main", head_ref="feat/conv", head_sha="b" * 40, raw_diff=small_a + small_b,
+            previous_file_hashes={"src/a.ts": "old_a", "src/b.ts": prdiff.file_diff_hashes(small_b)["src/b.ts"]},
+            reviewed_file_hashes={}, waived_file_hashes={},
+            roundtrip_count=3, open_blocking_count=1, open_blocking_files=["src/a.ts"],
+            open_blocking_findings=[{"fp": "o/r#721:src/a.ts:r1", "file": "src/a.ts", "line": "1", "title": "t"}],
+        )
+        self.assertTrue(p_sa["converge_deep"])
+        self.assertEqual(p_sa["tier"], "multi_agent")
+        self.assertTrue(p_sa["partial_review"])
+
+        # S-G: explicit operator drain_mode MUST drain pending files even when roundtrip>=3 & open_blocking>=1
+        p_sg, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=721, title="feat: conv", author="dev",
+            base_ref="main", head_ref="feat/conv", head_sha="b" * 40, raw_diff=small_a + small_b,
+            previous_file_hashes={"src/a.ts": prdiff.file_diff_hashes(small_a)["src/a.ts"], "src/b.ts": prdiff.file_diff_hashes(small_b)["src/b.ts"]},
+            reviewed_file_hashes={"src/a.ts": prdiff.file_diff_hashes(small_a)["src/a.ts"]},
+            waived_file_hashes={}, drain_mode=True,
+            roundtrip_count=3, open_blocking_count=1, open_blocking_files=["src/a.ts"],
+            open_blocking_findings=[{"fp": "o/r#721:src/a.ts:r1", "file": "src/a.ts", "line": "1", "title": "t"}],
+        )
+        self.assertFalse(p_sg["converge_deep"])
+        self.assertEqual(p_sg["included_files"], ["src/b.ts"])
+        self.assertFalse(p_sg["partial_review"])
+
+        # MF-1: non-sticky re-raise (changed body text) with R4b runtime_unverified MUST stay non_blocking!
+        repo, pr, h1, h2 = "zigbang/ceo-client", 722, "8" * 40, "9" * 40
+        fp = f"{repo}#{pr}:src/auth/session.ts:mf1-rule"
+        with db.connect() as c:
+            c1 = self._create_card(c, repo, pr, h1)
+            db.upsert_finding(
+                c, c1["id"], repo, pr, h1, fp, "원래 제목",
+                json.dumps({"problem": "원래 문제", "fix": "원래 수정", "evidence": "x"}, ensure_ascii=False),
+                "src/auth/session.ts", "11", "high", "high", "posted", blocking_level="blocking",
+            )
+            db.set_finding_decision(c, 1, "defer_pending", h1, "c1", "후속 처리", decision_file_hash="old_hash")
+            db.reserve_attempt(c, c1["key"], c1["id"], repo, pr, h1)
+            db.complete_attempt(
+                c, c1["key"],
+                file_diff_hashes={"src/auth/session.ts": "old_hash"},
+                included_file_hashes={"src/auth/session.ts": "old_hash"},
+                status="completed",
+            )
+            c2 = self._create_card(c, repo, pr, h2)
+            def fake_llm_mf1(prompt, *, engine, cwd, add_dir, model=None, effort=None):
+                return {
+                    "lgtm": False, "summary": "s",
+                    "findings": [{
+                        "file": "src/auth/session.ts", "line": "11", "rule": "mf1-rule",
+                        "blocking_level": "blocking", "evidence_level": "runtime_unverified",
+                        "unverified_assumptions": ["OS 콜백 재호출 가정"], "exit_criteria": "확인",
+                        "severity": "high", "confidence": "high",
+                        "title": "원래 제목", "evidence": "const token = refreshToken();",
+                        "problem": "바뀐 문제 설명(비-sticky)", "fix": "바뀐 수정",
+                    }],
+                }
+            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h2, "headRefName": "feat/auth", "reviews": []}), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_A_V2), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", side_effect=fake_llm_mf1):
+                reviewer.process(c, c2)
+                row = c.execute("SELECT status, blocking_level FROM findings WHERE fp=?", (fp,)).fetchone()
+                self.assertEqual(row["status"], "pending_verify")
+                self.assertEqual(row["blocking_level"], "non_blocking")  # MF-1: R4b honored!
+
+
+if __name__ == "__main__":
+    unittest.main()

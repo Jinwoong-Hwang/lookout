@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (commenter, config, db, engines, feedback, ghclient, poller, profiles,
-               recap, router, worktree)
+               recap, review_store, router, worktree)
 from .config import CFG
 
 
@@ -215,6 +215,57 @@ def do_action(action, card_id, engine="claude"):
             db.set_status(c, card["id"], "archived")  # terminal → 워커가 되살리지 않음
             db.log_event(c, "review_stopped", card["key"], {"from": card["status"]})
             stop_target = (card["repo"], card["pr_number"])
+        elif action == "override_partial_review" and card["kind"] == "review" and card["status"] == "commented":
+            # M-1: record hash-scoped waivers for omitted files so subsequent edits to other files don't re-block
+            waived_hashes: dict[str, str] = {}
+            try:
+                cmeta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+            except ValueError:
+                cmeta = {}
+            omitted = list(cmeta.get("omitted_code_files") or [])
+            if omitted:
+                att_row = c.execute(
+                    "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
+                    (card["key"],),
+                ).fetchone()
+                if att_row and att_row["file_diff_hashes"]:
+                    try:
+                        fh = json.loads(att_row["file_diff_hashes"])
+                        waived_hashes = {p: fh[p] for p in omitted if p in fh}
+                    except ValueError:
+                        waived_hashes = {}
+            db.set_partial_review_override(
+                c, card["repo"], card["pr_number"], True,
+                head_sha=card["head_sha"], waived_hashes=waived_hashes or None,
+            )
+            db.log_event(c, "operator_override_partial_review", card["key"],
+                         {"head": card["head_sha"], "waived_count": len(waived_hashes)})
+            if not db.lgtm_blockers(c, card):
+                info = ghclient.pr_view(card["repo"], card["pr_number"])
+                if (info.get("state") == "OPEN" and not info.get("isDraft")
+                        and info.get("headRefOid") == card["head_sha"]):
+                    db.set_status(c, card["id"], profiles.policy_from_card(card)["no_finding_terminal"])
+                    kick = True
+            if profiles.pipeline_of(card) == "hybrid":
+                review_store.project_state_md(c, card["repo"], card["pr_number"])
+        elif action == "drain_coverage" and card["kind"] == "review" and card["status"] == "commented":
+            chosen_engine = engine if engine in engines.ENGINES else (card["engine"] or engines.default_engine(c))
+            if not router.create_coverage_drain(c, card["id"], chosen_engine):
+                return False
+            kick = True
+        elif action == "override_sync_human_check" and card["kind"] == "review" and card["status"] == "commented":
+            db.set_sync_human_check_override(
+                c, card["repo"], card["pr_number"], True, head_sha=card["head_sha"]
+            )
+            db.log_event(c, "operator_override_sync_human_check", card["key"], {"head": card["head_sha"]})
+            if not db.lgtm_blockers(c, card):
+                info = ghclient.pr_view(card["repo"], card["pr_number"])
+                if (info.get("state") == "OPEN" and not info.get("isDraft")
+                        and info.get("headRefOid") == card["head_sha"]):
+                    db.set_status(c, card["id"], profiles.policy_from_card(card)["no_finding_terminal"])
+                    kick = True
+            if profiles.pipeline_of(card) == "hybrid":
+                review_store.project_state_md(c, card["repo"], card["pr_number"])
         else:
             return False
     if stop_target:
@@ -240,27 +291,33 @@ def do_finding_action(action, finding_id):
         accepted = ("deferred" if action == "accept_author_decision"
                     and finding["status"] == "defer_pending" else "dismissed")
         if action == "operator_dismiss":
+            dec_file_hash = None
+            att_row = c.execute(
+                "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
+                (card["key"],),
+            ).fetchone()
+            if att_row and att_row["file_diff_hashes"]:
+                try:
+                    dec_file_hash = json.loads(att_row["file_diff_hashes"]).get(finding["file"])
+                except ValueError:
+                    dec_file_hash = None
             db.set_finding_decision(c, finding_id, accepted, card["head_sha"], "",
-                                    "operator override")
+                                    "operator override", decision_file_hash=dec_file_hash)
         else:
             db.set_finding_status(c, finding_id, accepted)
         db.log_event(c, "operator_author_decision", card["key"],
                      {"finding_id": finding_id, "status": accepted,
                       "comment_id": finding["decision_comment_id"],
                       "manual_override": action == "operator_dismiss"})
-        blockers = c.execute(
-            """SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=?
-               AND status IN ('posted','confirmed','unresolved','pending_verify',
-                              'dismiss_pending','defer_pending')""",
-            (finding["repo"], finding["pr_number"]),
-        ).fetchone()["n"]
         meta = json.loads(card["payload"] or "{}")
-        if not blockers and not meta.get("pathway_audit_invalid"):
+        if not db.lgtm_blockers(c, card):
             info = ghclient.pr_view(finding["repo"], finding["pr_number"])
             if (info.get("state") == "OPEN" and not info.get("isDraft")
                     and info.get("headRefOid") == card["head_sha"]):
                 db.set_status(c, card["id"], profiles.policy_from_card(card)["no_finding_terminal"])
                 kick = True
+        if meta.get("review_pipeline") == "hybrid":
+            review_store.project_state_md(c, finding["repo"], finding["pr_number"])
     if kick:
         kick_tick()
     return True

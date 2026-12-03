@@ -14,8 +14,8 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (approver, commenter, config, db, engines, feedback, ghclient, monitor, notify,
-               poller, reviewer, router, verifier, worktree)
+from . import (approver, commenter, config, db, engines, feedback, ghclient, guidelines,
+               handler, monitor, notify, poller, reviewer, router, verifier, worktree)
 
 CFG = config.CFG
 LOG = logging.getLogger(__name__)
@@ -84,10 +84,10 @@ def _quota_notify_due(c, engine: str) -> bool:
     return True
 
 
-def _requeue_quota(c, card, label, msg):
+def _requeue_quota(c, card, label, msg, engine_override: str | None = None):
     """엔진 토큰/쿼터 소진 — 실패가 아니라 '지금은 못 돎'. 재시도 예산을 태우지 않고
     대기목록(triage)으로 되돌리고 사람에게 알린다."""
-    engine = card["engine"] or "claude"
+    engine = engine_override or card["engine"] or "claude"
     hint = engines.quota_retry_hint(msg)
     db.set_status(c, card["id"], "triage")
     db.log_event(c, "review_quota_paused", card["key"],
@@ -108,10 +108,25 @@ def _process_one(fn, card, label, kwargs=None):
             fn(c, card, **(kwargs or {}))
     except Exception as exc:  # noqa: BLE001
         with db.connect() as c:
+            if label in RETRYABLE_STAGES and isinstance(exc, guidelines.ModelUnavailableError):
+                db.set_status(c, card["id"], "triage")
+                db.log_event(c, "review_model_unavailable", card["key"],
+                             {"stage": label, "engine": exc.engine, "model": exc.model,
+                              "effort": exc.effort, "reason": exc.reason})
+                return
+            slot_eng = (
+                exc.engine
+                if isinstance(exc, (handler.SlotExecutionError, engines.StageEngineError))
+                else None
+            )
+            is_quota = (
+                (isinstance(exc, handler.SlotExecutionError) and exc.is_quota)
+                or engines.is_quota_error(str(exc))
+            )
             # 쿼터 소진은 결함이 아니므로 stage_error로 세지 않는다 — 세면 3번 만에
             # 카드가 failed로 죽고, 쿼터가 풀려도 아무도 다시 돌리지 않는다.
-            if label in RETRYABLE_STAGES and engines.is_quota_error(str(exc)):
-                _requeue_quota(c, card, label, str(exc))
+            if label in RETRYABLE_STAGES and is_quota:
+                _requeue_quota(c, card, label, str(exc), engine_override=slot_eng)
                 return
             db.log_event(c, "stage_error", card["key"],
                          {"stage": label, "trace": traceback.format_exc()[-800:]})
@@ -238,8 +253,18 @@ def _fast_stages():
     _stage(["approving"], approver.process_gate, "approver", kind="approve")
 
 
+def _recover_orphan_reviewing():
+    """tick은 flock 직렬화이므로 시작 시점의 reviewing 카드는 비정상 종료 고아로 보고 intake 복구."""
+    with db.connect() as c:
+        orphans = db.cards_in(c, ["reviewing"], kind="review")
+        for card in orphans:
+            db.set_status(c, card["id"], "intake")
+            db.log_event(c, "orphan_reviewing_recovered", card["key"], {"card_id": card["id"]})
+
+
 def run_once():
     db.init()
+    _recover_orphan_reviewing()
     with db.connect() as c:
         router.drain(c)
     _maybe_poll()
