@@ -1939,8 +1939,8 @@ class HybridRegressionsTest(unittest.TestCase):
             db.reserve_attempt(c, c1["key"], c1["id"], repo, pr, h1)
             db.complete_attempt(
                 c, c1["key"],
-                file_diff_hashes={"src/a.ts": "ha", "src/b.ts": "hb", "src/c.ts": "hc"},
-                included_file_hashes={"src/a.ts": "ha", "src/b.ts": "hb"},
+                file_diff_hashes={"__tests__/a.test.ts": "ht", "src/a.ts": "ha", "src/b.ts": "hb", "src/c.ts": "hc"},
+                included_file_hashes={"__tests__/a.test.ts": "ht", "src/a.ts": "ha", "src/b.ts": "hb"},
                 status="completed",
             )
             db.set_partial_review_override(c, repo, pr, True, head_sha=h1, waived_hashes={"src/c.ts": "hc"})
@@ -1948,8 +1948,9 @@ class HybridRegressionsTest(unittest.TestCase):
                 c, c1["id"], repo, pr, h1, f"{repo}#{pr}:src/a.ts:old-blk", "기존 차단",
                 json.dumps({"problem": "p"}), "src/a.ts", "1", "high", "high", "resolved", blocking_level="blocking",
             )
+            nb_fp = f"{repo}#{pr}:src/b.ts:nb1"
             db.upsert_finding(
-                c, c1["id"], repo, pr, h1, f"{repo}#{pr}:src/b.ts:nb1", "참고 비차단",
+                c, c1["id"], repo, pr, h1, nb_fp, "참고 비차단",
                 json.dumps({"problem": "p"}), "src/b.ts", "2", "low", "medium", "posted", blocking_level="non_blocking",
             )
             ap_id = db.upsert_card(
@@ -1957,9 +1958,21 @@ class HybridRegressionsTest(unittest.TestCase):
                 payload={"review_pipeline": "hybrid", "omitted_test_doc_files": ["a.test.ts", "b.md"]},
             )
             ap_card = c.execute("SELECT * FROM cards WHERE id=?", (ap_id,)).fetchone()
+
+            # DRYRUN / exists non-blocking findings are NOT posted on GitHub -> must render pure LGTM!
+            c.execute("UPDATE findings SET comment_id='DRYRUN' WHERE fp=?", (nb_fp,))
+            body_dry = approver._build_hybrid_approve_body(c, ap_card)
+            self.assertTrue(body_dry.startswith(f"🤖 {h1} 기준 LGTM\n"))
+            self.assertNotIn("LGTM with comments", body_dry)
+            self.assertNotIn("리뷰 댓글에 남김", body_dry)
+            # Production files listed before test files in - 검토:
+            self.assertIn("(`a.ts`, `b.ts`, `a.test.ts`)", body_dry)
+
+            # Actually published GitHub comment URL -> renders LGTM with comments
+            c.execute("UPDATE findings SET comment_id='https://github.com/zigbang/ceo-client/pull/740#issuecomment-999' WHERE fp=?", (nb_fp,))
             body_wc = approver._build_hybrid_approve_body(c, ap_card)
             self.assertTrue(body_wc.startswith(f"🤖 {h1} 기준 LGTM with comments"))
-            self.assertIn("- 검토: 변경 파일 2/3개", body_wc)
+            self.assertIn("- 검토: 변경 파일 3/4개", body_wc)
             self.assertIn("면제 1개", body_wc)
             self.assertIn("기존 차단 지적 1건 해소", body_wc)
             self.assertIn("참고용 비차단 1건은 리뷰 댓글에 남김", body_wc)

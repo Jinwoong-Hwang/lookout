@@ -54,7 +54,8 @@ def _build_hybrid_approve_body(c, card) -> str:
     non_blocking_cur = c.execute(
         """SELECT COUNT(*) n FROM findings
            WHERE repo=? AND pr_number=? AND head_sha=? AND status='posted'
-             AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')""",
+             AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
+             AND COALESCE(comment_id, '') NOT IN ('', 'DRYRUN', 'SILENT', 'exists')""",
         (repo, pr, head),
     ).fetchone()["n"]
 
@@ -62,7 +63,12 @@ def _build_hybrid_approve_body(c, card) -> str:
 
     # Line 1: - 검토:
     if cur_hashes:
-        sample_src = reviewed_cur or sorted(cur_hashes.keys())
+        def _is_test_or_doc(path: str) -> bool:
+            pl = path.lower()
+            return ("__tests__" in pl or ".test." in pl or ".spec." in pl
+                    or pl.endswith((".md", ".mdx", ".txt")))
+        raw_src = reviewed_cur or list(cur_hashes.keys())
+        sample_src = sorted(raw_src, key=lambda p: (1 if _is_test_or_doc(p) else 0, p))
         sample_names = [f"`{os.path.basename(p)}`" for p in sample_src[:3]]
         extra = len(sample_src) - len(sample_names)
         sample_str = ", ".join(sample_names) + (f" 외 {extra}개" if extra > 0 else "")
