@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import subprocess
+import time
 
 from . import config
 
@@ -50,6 +51,67 @@ def pr_view(repo: str, pr: int) -> dict:
     fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,reviewDecision,reviews,statusCheckRollup,files"
     proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields])
     return json.loads(proc.stdout)
+
+
+def pr_brief(repo: str, pr: int) -> dict:
+    """0-LLM triage briefing snapshot from GitHub (body, commits, size, files)."""
+    fields = "number,title,body,url,headRefOid,baseRefName,headRefName,additions,deletions,changedFiles,commits,files,isDraft,state"
+    proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields])
+    return json.loads(proc.stdout)
+
+
+def issue_comment_body(repo: str, comment_id: str) -> str:
+    """Fetch a single GitHub issue comment body by numeric comment ID (0-LLM)."""
+    cid = str(comment_id or "").strip()
+    if not cid.isdigit():
+        return ""
+    proc = _run(["api", f"repos/{repo}/issues/comments/{cid}", "--jq", ".body"])
+    return (proc.stdout or "").strip()
+
+
+def compare_commits(repo: str, base_sha: str, head_sha: str) -> dict:
+    """0-LLM GitHub compare between a previously reviewed head and the current head."""
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return {}
+    proc = _run(["api", f"repos/{repo}/compare/{base_sha}...{head_sha}"])
+    raw = json.loads(proc.stdout or "{}")
+    commits = []
+    for c in (raw.get("commits") or [])[:20]:
+        cm = c.get("commit") or {}
+        msg = (cm.get("message") or "").splitlines()
+        title = msg[0].strip() if msg else ""
+        author = ((c.get("author") or {}).get("login")
+                  or (cm.get("author") or {}).get("name") or "")
+        commits.append({
+            "sha": str(c.get("sha") or "")[:10],
+            "title": title[:160],
+            "author": author,
+        })
+    files_raw = raw.get("files") or []
+    files = []
+    total_add = 0
+    total_del = 0
+    for f in files_raw:
+        add = int(f.get("additions") or 0)
+        dlt = int(f.get("deletions") or 0)
+        total_add += add
+        total_del += dlt
+        if len(files) < 20:
+            files.append({
+                "path": f.get("filename") or "",
+                "status": f.get("status") or "",
+                "additions": add,
+                "deletions": dlt,
+            })
+    return {
+        "ahead_by": int(raw.get("ahead_by") or len(commits)),
+        "commits": commits,
+        "total_files": len(files_raw),
+        "total_additions": total_add,
+        "total_deletions": total_del,
+        "files": files,
+        "html_url": raw.get("html_url") or f"https://github.com/{repo}/compare/{base_sha[:10]}...{head_sha[:10]}",
+    }
 
 
 def approval_state_from_pr_view(info: dict | None, *, my_login_fn=None) -> dict:
@@ -171,7 +233,8 @@ def pr_states(refs: list[tuple[str, int]], batch_size: int = 75) -> dict:
                 aliases[(f"r{repo_idx}", alias)] = (repo, pr)
                 pr_fields.append(
                     f"{alias}: pullRequest(number: {pr}) "
-                    "{ number state headRefOid author { login } }"
+                    "{ number state headRefOid isDraft baseRefName mergeable mergeStateStatus reviewDecision "
+                    "author { login } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"
                 )
             fields.append(
                 f"r{repo_idx}: repository(owner: {json.dumps(owner)}, "
@@ -201,6 +264,108 @@ def pr_states(refs: list[tuple[str, int]], batch_size: int = 75) -> dict:
     if errors and not out:
         raise errors[0]
     return out
+
+
+def merge_status_from_pr_info(info: dict | None) -> dict | None:
+    """Normalize merge readiness fields from either GraphQL `pr_states` or `gh pr view`.
+
+    Returns None when the payload lacks merge/check fields (e.g. minimal test stubs).
+    """
+    if not isinstance(info, dict):
+        return None
+    has_any = any(
+        k in info for k in ("mergeable", "mergeStateStatus", "reviewDecision", "statusCheckRollup", "commits")
+    )
+    if not has_any:
+        return None
+
+    mergeable = str(info.get("mergeable") or "").strip().upper()
+    merge_state = str(info.get("mergeStateStatus") or "").strip().upper()
+    review_decision = str(info.get("reviewDecision") or "").strip().upper()
+    is_draft = bool(info.get("isDraft"))
+    base_ref = str(info.get("baseRefName") or "").strip()
+
+    checks_state = "NONE"
+    # 1. GraphQL pr_states shape: commits.nodes[0].commit.statusCheckRollup.state
+    commits = info.get("commits")
+    if isinstance(commits, dict):
+        nodes = commits.get("nodes") or []
+        if nodes and isinstance(nodes[0], dict):
+            rollup = ((nodes[0].get("commit") or {}).get("statusCheckRollup") or {})
+            st = str(rollup.get("state") or "").strip().upper()
+            if st == "SUCCESS":
+                checks_state = "SUCCESS"
+            elif st in ("FAILURE", "ERROR"):
+                checks_state = "FAILURE"
+            elif st in ("PENDING", "EXPECTED"):
+                checks_state = "PENDING"
+            else:
+                checks_state = "NONE"
+    # 2. gh pr view shape: statusCheckRollup = [...]
+    elif isinstance(info.get("statusCheckRollup"), list):
+        rollup = info.get("statusCheckRollup") or []
+        if rollup:
+            fail_set = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+            ok_set = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+            has_fail = False
+            has_pending = False
+            for ch in rollup:
+                if not isinstance(ch, dict):
+                    continue
+                status = str(ch.get("status") or "").strip().upper()
+                conclusion = str(ch.get("conclusion") or "").strip().upper()
+                state = str(ch.get("state") or "").strip().upper()
+                if conclusion in fail_set or state in fail_set:
+                    has_fail = True
+                elif (status and status != "COMPLETED") or state in ("PENDING", "EXPECTED") or (
+                    conclusion and conclusion not in ok_set
+                ):
+                    has_pending = True
+            if has_fail:
+                checks_state = "FAILURE"
+            elif has_pending:
+                checks_state = "PENDING"
+            else:
+                checks_state = "SUCCESS"
+
+    reasons: list[str] = []
+    if is_draft or merge_state == "DRAFT":
+        reasons.append("draft")
+    if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+        reasons.append("conflict")
+    if review_decision == "CHANGES_REQUESTED":
+        reasons.append("changes_requested")
+    if checks_state == "FAILURE":
+        reasons.append("ci_failed")
+    elif checks_state == "PENDING":
+        reasons.append("ci_pending")
+    if review_decision == "REVIEW_REQUIRED":
+        reasons.append("review_required")
+    if merge_state == "BEHIND":
+        reasons.append("behind")
+    if merge_state == "BLOCKED" and not reasons:
+        reasons.append("blocked")
+
+    if reasons:
+        readiness = reasons[0]
+    elif mergeable == "MERGEABLE" and checks_state in ("SUCCESS", "NONE"):
+        readiness = "ready"
+    elif mergeable == "UNKNOWN" or not mergeable:
+        readiness = "unknown"
+    else:
+        readiness = "ready"
+
+    return {
+        "readiness": readiness,
+        "reasons": reasons,
+        "mergeable": mergeable,
+        "merge_state": merge_state,
+        "review_decision": review_decision,
+        "checks_state": checks_state,
+        "is_draft": is_draft,
+        "base_ref": base_ref,
+        "synced_at": int(time.time()),
+    }
 
 
 def issue_list(repo: str, assignee: str = None, title_prefixes=None,

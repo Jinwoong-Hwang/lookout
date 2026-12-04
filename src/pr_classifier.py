@@ -380,3 +380,122 @@ def preview_auto_plan(
         "risk_signals": meta["risk_signals"],
         "reason": " · ".join(bits),
     }
+
+
+_TICKET_TITLE_RE = re.compile(r"(?<![A-Za-z0-9-])([A-Z]{2,6}-\d{2,6})\b")
+_TICKET_BRANCH_RE = re.compile(r"(?:^|[/_\-])([A-Za-z]{2,6}-\d{2,6})(?=$|[/_\-])")
+_TICKET_EXCLUDE_PREFIXES = frozenset({
+    "UTF", "ISO", "HTTP", "HTTPS", "TLS", "AES", "SHA", "RSA", "JWT", "API", "SDK",
+    "CLI", "PR", "UI", "UX", "RN", "IOS", "MAC", "WIN", "CPU", "GPU", "RAM", "SQL",
+    "CSS", "DOM", "URL", "URI", "DNS", "TCP", "UDP", "SSL", "SSH", "E2E", "A11Y",
+    "I18N", "L10N", "GPT", "LLM", "NODE", "NPM", "PNG", "JPG", "SVG", "PDF", "CSV",
+    "ON", "TO", "BY", "IN", "AT", "OF", "AS", "UP", "NO", "OR", "IF", "IS", "BE",
+    "DO", "GO", "FOR", "AND", "THE", "NOT", "FROM", "WITH", "INTO", "OVER",
+    "FIX", "FEAT", "DOCS", "TEST", "MAIN", "DEV", "VER", "REV",
+})
+_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9/])#(\d{2,6})\b")
+_HOTFIX_TITLE_RE = re.compile(r"(?i)\b(?:hotfix|backmerge|cherry-pick)\b|역머지|\[MASTER\]")
+_HOTFIX_BRANCH_RE = re.compile(r"(?i)^(?:hotfix|backmerge|sync|release)/")
+_CONV_DOCS_RE = re.compile(r"(?i)^(?:\[[^\]]+\]\s*)*docs?(?:\([^)]*\))?\s*:")
+_CONV_FIX_RE = re.compile(r"(?i)^(?:\[[^\]]+\]\s*)*(?:fix|bugfix)(?:\([^)]*\))?\s*:")
+_CONV_REFACTOR_RE = re.compile(r"(?i)^(?:\[[^\]]+\]\s*)*(?:refactor|perf|style)(?:\([^)]*\))?\s*:")
+_CONV_CHORE_RE = re.compile(r"(?i)^(?:\[[^\]]+\]\s*)*(?:chore|ci|build|deps|test)(?:\([^)]*\))?\s*:")
+_CONV_FEAT_RE = re.compile(r"(?i)^(?:\[[^\]]+\]\s*)*feat(?:ure)?(?:\([^)]*\))?\s*:")
+_KO_FIX_RE = re.compile(r"회귀|버그|오류|무한\s*로딩|튀는\s*문제|크래시|누락|수정")
+_KO_REFACTOR_RE = re.compile(r"리팩터|리팩토링|정리|제거|최적화|보완|개선")
+_KO_FEAT_RE = re.compile(r"추가|신규|도입|이관|지원|구현")
+
+
+def extract_pr_insights(
+    *,
+    title: str = "",
+    head_ref: str = "",
+    pr_number: int = 0,
+    tier: str = "",
+    profile_type: str = "",
+    partial_review: bool = False,
+    sync_human_check: bool = False,
+    risk_signals: list[str] | None = None,
+) -> dict:
+    """0-LLM deterministic PR category, ticket IDs, related PRs, and risk bucket."""
+    t = (title or "").strip()
+    br = (head_ref or "").strip()
+    br_low = br.lower()
+
+    if sync_human_check or _HOTFIX_BRANCH_RE.match(br) or _HOTFIX_TITLE_RE.search(t):
+        category = "hotfix"
+    elif profile_type == "doc" or _CONV_DOCS_RE.match(t) or br_low.startswith("docs/"):
+        category = "docs"
+    elif _CONV_FIX_RE.match(t):
+        category = "fix"
+    elif _CONV_REFACTOR_RE.match(t):
+        category = "refactor"
+    elif _CONV_CHORE_RE.match(t):
+        category = "chore"
+    elif _CONV_FEAT_RE.match(t):
+        category = "feat"
+    elif br_low.startswith(("fix/", "bugfix/")):
+        category = "fix"
+    elif br_low.startswith(("refactor/", "perf/")):
+        category = "refactor"
+    elif br_low.startswith(("chore/", "ci/", "build/", "deps/")):
+        category = "chore"
+    elif _KO_FIX_RE.search(t):
+        category = "fix"
+    elif _KO_REFACTOR_RE.search(t):
+        category = "refactor"
+    elif br_low.startswith(("feat/", "feature/")) or _KO_FEAT_RE.search(t):
+        category = "feat"
+    else:
+        category = "other"
+
+    tickets: list[str] = []
+    seen_t: set[str] = set()
+    for m in _TICKET_TITLE_RE.finditer(t):
+        tok = m.group(1).upper()
+        prefix = tok.split("-", 1)[0]
+        if prefix in _TICKET_EXCLUDE_PREFIXES or tok in seen_t:
+            continue
+        seen_t.add(tok)
+        tickets.append(tok)
+        if len(tickets) >= 3:
+            break
+    if len(tickets) < 3 and br:
+        for m in _TICKET_BRANCH_RE.finditer(br):
+            tok = m.group(1).upper()
+            prefix = tok.split("-", 1)[0]
+            if prefix in _TICKET_EXCLUDE_PREFIXES or tok in seen_t:
+                continue
+            seen_t.add(tok)
+            tickets.append(tok)
+            if len(tickets) >= 3:
+                break
+
+    related_prs: list[int] = []
+    seen_p: set[int] = {int(pr_number or 0)}
+    for m in _PR_REF_RE.finditer(t):
+        num = int(m.group(1))
+        if num not in seen_p:
+            seen_p.add(num)
+            related_prs.append(num)
+            if len(related_prs) >= 3:
+                break
+
+    tier_l = (tier or "").strip().lower()
+    rsigs = list(risk_signals or [])
+    if tier_l in ("large_security", "security") or any("security" in s or "auth" in s for s in rsigs):
+        risk = "security"
+    elif partial_review or tier_l == "large":
+        risk = "large"
+    elif tier_l in ("light", "standard"):
+        risk = "quick"
+    else:
+        risk = "normal"
+
+    return {
+        "category": category,
+        "tickets": tickets,
+        "primary_ticket": tickets[0] if tickets else "",
+        "related_prs": related_prs,
+        "risk": risk,
+    }

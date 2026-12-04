@@ -65,12 +65,12 @@ def _deferred_non_blocking_findings(c, repo: str, pr: int, head: str, meta: dict
     ).fetchall()
 
 
-def _flush_deferred_as_comment(c, card, policy: dict, deferred_nb: list, reason: str):
+def _flush_deferred_as_comment(c, card, policy: dict, deferred_nb: list, reason: str,
+                               deferred_large_notice: str = ""):
     """M1: when an Approve review is skipped (e.g. already approved externally on GitHub),
-    flush deferred non-blocking findings as a normal PR comment so feedback is not lost."""
-    if not deferred_nb:
+    flush deferred non-blocking findings / large-PR notice as a normal PR comment so feedback is not lost."""
+    if not deferred_nb and not deferred_large_notice:
         return
-    import json
     repo, pr, head = card["repo"], card["pr_number"], card["head_sha"] or ""
     meta = json.loads(card["payload"]) if card["payload"] else {}
     comment_policy = policy.get("comment_policy", "global")
@@ -81,6 +81,7 @@ def _flush_deferred_as_comment(c, card, policy: dict, deferred_nb: list, reason:
     body = commenter.render_hybrid_bundle(
         targets, deferred_nb, repo=repo, head_sha=head, meta=meta,
         mention=True, force=False, lgtm_ready=True,
+        large_pr_notice=deferred_large_notice,
     )
     fps = [f["fp"] for f in deferred_nb]
     if silent:
@@ -139,6 +140,7 @@ def _build_hybrid_approve_body(c, card) -> str:
         (repo, pr),
     ).fetchone()["n"]
     deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head, meta)
+    deferred_large_notice = (meta.get("deferred_large_notice") or "").strip()
     non_blocking_cur = c.execute(
         """SELECT COUNT(*) n FROM findings
            WHERE repo=? AND pr_number=? AND head_sha=? AND status='posted'
@@ -147,7 +149,7 @@ def _build_hybrid_approve_body(c, card) -> str:
         (repo, pr, head),
     ).fetchone()["n"]
 
-    has_comments = (len(deferred_nb) + non_blocking_cur) > 0
+    has_comments = (len(deferred_nb) + non_blocking_cur) > 0 or bool(deferred_large_notice)
     heading = f"🤖 {head} 기준 LGTM with comments" if has_comments else f"🤖 {head} 기준 LGTM"
 
     # Line 1: - 검토:
@@ -181,7 +183,13 @@ def _build_hybrid_approve_body(c, card) -> str:
 
     # Line 3: - 미검증:
     unverified_bits = ["테스트 실행 및 실기기·실서버 런타임 동작"]
+    omitted_code = [p for p in (meta.get("omitted_code_files") or []) if p]
     omitted_td = len(meta.get("omitted_test_doc_files") or [])
+    if omitted_code:
+        om_names = [f"`{os.path.basename(p)}`" for p in omitted_code[:3]]
+        om_extra = len(omitted_code) - len(om_names)
+        om_str = ", ".join(om_names) + (f" 외 {om_extra}개" if om_extra > 0 else "")
+        unverified_bits.append(f"diff 예산으로 미검토된 프로덕션 파일 {len(omitted_code)}개({om_str})")
     if waived_cur:
         unverified_bits.append(f"면제된 미검토 파일 {len(waived_cur)}개")
     if omitted_td:
@@ -193,17 +201,45 @@ def _build_hybrid_approve_body(c, card) -> str:
     unverified_line = f"- 미검증: {', '.join(unverified_bits)}."
 
     lines = [heading, "", review_line, confirm_line, unverified_line]
-    if deferred_nb:
+    if deferred_large_notice or deferred_nb:
         lines.append("")
-        for f in deferred_nb:
-            lines.append(commenter._hybrid_non_blocking_item(f, repo, head))
+    if deferred_large_notice:
+        clean_notice = deferred_large_notice.replace(commenter.LARGE_PR_NOTICE_MARKER, "").strip()
+        clean_notice = clean_notice.lstrip("> ").strip()
+        lines.append(f"- **[비차단] PR 규모 안내**: {clean_notice}\n{commenter.LARGE_PR_NOTICE_MARKER}")
+    for f in deferred_nb:
+        lines.append(commenter._hybrid_non_blocking_item(f, repo, head))
     return "\n".join(lines)
+
+
+def _archive_older_done_cards(c, repo: str, pr: int, keep_card_id: int):
+    """Ensure only the latest done card per PR remains in the merge-waiting lane."""
+    rows = c.execute(
+        "SELECT id, key, head_sha FROM cards WHERE repo=? AND pr_number=? AND status='done' AND id != ?",
+        (repo, pr, keep_card_id),
+    ).fetchall()
+    for r in rows:
+        db.set_status(c, r["id"], "archived")
+        db.log_event(c, "done_superseded", r["key"], {"replaced_by": keep_card_id})
+
+
+def _attach_merge_status(c, card_id: int, info: dict | None):
+    ms = ghclient.merge_status_from_pr_info(info)
+    if ms:
+        db.merge_payload(c, card_id, {"merge_status": ms})
+
+
+def preview_approve_body(c, card) -> str:
+    """Return the exact approval comment body that will be posted when approved (0-LLM)."""
+    policy = profiles.policy_from_card(card)
+    if profiles.pipeline_of(card, policy) == "hybrid":
+        return _build_hybrid_approve_body(c, card)
+    return "🤖 LGTM — Lookout 자동 리뷰 통과 후 검수자 승인."
 
 
 def create_gate(c, review_card):
     """Create the blocked approve card after an LGTM review, archive the review card.
     머지/닫힘 또는 stale head면 게이트를 만들지 않고 그냥 archive."""
-    import json
     current = c.execute("SELECT status FROM cards WHERE id=?", (review_card["id"],)).fetchone()
     if not current or current["status"] != "lgtm":
         return
@@ -223,7 +259,9 @@ def create_gate(c, review_card):
     # 본인 PR은 self-approve 불가 → 게이트 없이 'done'(완료·머지대기)으로. 머지되면
     # monitor/poller가 archive. (이전엔 archived로 바로 사라졌음)
     if (info.get("author") or {}).get("login") == ghclient.my_login():
+        _attach_merge_status(c, review_card["id"], info)
         db.set_status(c, review_card["id"], "done")
+        _archive_older_done_cards(c, repo, pr, review_card["id"])
         db.log_event(c, "lgtm_own_pr", review_card["key"], {"note": "본인 PR — 리뷰 통과, 머지 대기"})
         return
     # payload comes off the DB row as a JSON string; parse so upsert re-encodes once
@@ -318,12 +356,18 @@ def _process_gate_locked(c, card):
     import json as _json
     card_meta = _json.loads(card["payload"]) if card["payload"] else {}
     deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head, card_meta) if is_hybrid else []
+    deferred_large_notice = (card_meta.get("deferred_large_notice") or "").strip() if is_hybrid else ""
 
     # 내가 이미 approve 한 경우에만 skip. (남이 승인했어도 내 명의로는 approve)
     if ghclient.my_approved(repo, pr, head):
-        if deferred_nb:
-            _flush_deferred_as_comment(c, card, policy, deferred_nb, reason="approve_already_by_me")
+        if deferred_nb or deferred_large_notice:
+            _flush_deferred_as_comment(
+                c, card, policy, deferred_nb, reason="approve_already_by_me",
+                deferred_large_notice=deferred_large_notice,
+            )
+        _attach_merge_status(c, card["id"], info)
         db.set_status(c, card["id"], "done")
+        _archive_older_done_cards(c, repo, pr, card["id"])
         db.log_event(c, "approve_already_by_me", card["key"], {"head": head})
         return
 
@@ -333,10 +377,7 @@ def _process_gate_locked(c, card):
         db.log_event(c, "approve_checks_failing_proceed", card["key"],
                      {"note": "CI 실패하지만 사람이 승인 결정 → 진행"})
 
-    if is_hybrid:
-        body = _build_hybrid_approve_body(c, card)
-    else:
-        body = "🤖 LGTM — Lookout 자동 리뷰 통과 후 검수자 승인."
+    body = preview_approve_body(c, card)
     if CFG["dry_run_approve"]:
         for f in deferred_nb:
             db.set_finding_status(c, f["id"], "posted", comment_id="DRYRUN")
@@ -346,4 +387,6 @@ def _process_gate_locked(c, card):
         for f in deferred_nb:
             db.set_finding_status(c, f["id"], "posted", comment_id="APPROVED")
         db.log_event(c, "approve_done", card["key"], {"body": body})
+    _attach_merge_status(c, card["id"], info)
     db.set_status(c, card["id"], "done")
+    _archive_older_done_cards(c, repo, pr, card["id"])
