@@ -1642,9 +1642,6 @@ button.stop:hover{background:var(--bad);color:#1a0608}
 .ichip.clr{background:transparent;border-color:transparent;color:var(--muted);padding:3px 6px;font-size:11px}
 .ichip.clr:hover{color:var(--ink);border-color:transparent}
 .idiv{width:1px;height:16px;background:var(--line);margin:0 2px;flex:0 0 auto}
-.idist{margin-left:auto;display:inline-flex;align-items:center;gap:8px;font-size:11px;color:var(--muted);white-space:nowrap}
-.idist-bar{width:96px;height:6px;border-radius:4px;overflow:hidden;display:flex;background:var(--line);gap:1px}
-.idist-seg{height:100%;min-width:3px}
 .ckind{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:5px}
 .kcat{font-size:10.5px;font-weight:650;padding:1.5px 6px;border-radius:5px;display:inline-flex;align-items:center;gap:3px;line-height:1.35;white-space:nowrap}
 .kticket{font-family:ui-monospace,Menlo,monospace;font-size:10.5px;font-weight:600;padding:1.5px 6px;border-radius:5px;
@@ -2239,22 +2236,6 @@ function renderInsightBar(){
   if(hasFilter){
     h+=`<button type="button" class="ichip clr" onclick="clearPrFilters()">초기화</button>`;
   }
-
-  // Right-aligned category distribution mini-bar
-  const total=base.length;
-  const shown=viewData().length;
-  const segs=[];
-  const distTip=[];
-  PR_CAT_ORDER.forEach(k=>{
-    const n=catCounts[k]||0;
-    if(!n)return;
-    const m=PR_CAT_META[k];
-    const pct=Math.round((n/total)*100);
-    segs.push(`<span class="idist-seg" style="flex:${n};background:${m.c}"></span>`);
-    distTip.push(`${m.ic} ${m.s} ${n}건 (${pct}%)`);
-  });
-  const countTxt=hasFilter?`<b>${shown}</b>/${total}건`:`${total}건 분포`;
-  h+=`<span class="idist" title="${escA(distTip.join(' · '))}"><span>${countTxt}</span><span class="idist-bar">${segs.join('')}</span></span>`;
   bar.innerHTML=h;
 }
 function viewFeedbackData(){return REPO==='all'?FEEDBACK:FEEDBACK.filter(f=>f.repo===REPO);}
