@@ -505,6 +505,16 @@ def set_status(c, card_id: int, status: str, blocked=None, assignee=None):
         )
 
 
+def set_status_if_active(c, card_id: int, status: str) -> bool:
+    """Transition a card only if it has not been concurrently archived or completed
+    (e.g. Fast Loop monitor superseded a stale head or operator stopped the review)."""
+    cur = c.execute(
+        "UPDATE cards SET status=?, updated_at=? WHERE id=? AND status NOT IN ('archived', 'done')",
+        (status, now(), card_id),
+    )
+    return cur.rowcount > 0
+
+
 def gate(c, card, to_status: str, blocked=None, event: str = None, detail=None) -> bool:
     """사람 게이트 전이 — 현재 상태를 조건에 넣어 한 번에 바꾼다(CAS).
 
@@ -692,11 +702,16 @@ def open_findings_count(c, repo, pr) -> int:
 
 
 def open_blocking_findings_count(c, repo, pr) -> int:
-    """차단(blocking) 등급이거나 라벨이 없는 레거시(NULL) 열린 지적 수."""
+    """차단(blocking) 등급이거나 라벨이 없는 레거시(NULL) 열린 지적 수.
+
+    다른 인스턴스가 이미 게시해 중복 억제한 항목(comment_id='exists')은
+    내 인스턴스의 리마인드·LGTM 차단 대상에서 제외한다.
+    """
     row = c.execute(
         "SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=? "
         "AND status IN ('posted','confirmed','unresolved') "
-        "AND COALESCE(blocking_level, 'blocking') = 'blocking'",
+        "AND COALESCE(blocking_level, 'blocking') = 'blocking' "
+        "AND COALESCE(comment_id, '') != 'exists'",
         (repo, pr),
     ).fetchone()
     return int(row["n"] if row else 0)
@@ -714,7 +729,8 @@ def pending_blocking_decision_findings(c, repo, pr):
     return c.execute(
         """SELECT * FROM findings WHERE repo=? AND pr_number=?
            AND status IN ('dismiss_pending','defer_pending')
-           AND COALESCE(blocking_level, 'blocking') = 'blocking'""",
+           AND COALESCE(blocking_level, 'blocking') = 'blocking'
+           AND COALESCE(comment_id, '') != 'exists'""",
         (repo, pr),
     ).fetchall()
 
@@ -805,7 +821,7 @@ def lgtm_blockers(c, card, *, stale_head: bool = False) -> list[str]:
         blockers.append("slot_failed")
     if meta.get("pathway_audit_invalid"):
         blockers.append("audit_invalid")
-    if meta.get("partial_review"):
+    if meta.get("partial_review") and config.CFG.get("partial_review_blocks_lgtm", False):
         overridden = bool(st and st.get("partial_review_overridden"))
         ov_head = (st or {}).get("partial_review_overridden_head") or ""
         if not (overridden and (not ov_head or ov_head == card_head)):

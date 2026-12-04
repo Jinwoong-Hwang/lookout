@@ -14,9 +14,24 @@ from .config import CFG
 
 BOT_PREFIX = "🤖 "
 FEEDBACK_SENTINEL = "리뷰가 도움이 되었나요?"
+FEEDBACK_SCHEMA_PREFIX = "<!-- hermes:feedback-schema "
 LARGE_PR_NOTICE_MARKER = "<!-- hermes:large-pr-notice -->"
 CIRCUIT_BREAKER_MARKER = "<!-- hermes:circuit-breaker -->"
 _BLOCKING_LABELS = {"blocking": "[차단]", "non_blocking": "[비차단]", "nit": "[nit]"}
+
+
+def _feedback_schema_marker(reviewer_login: str = "") -> str:
+    """Machine-readable opt-in feedback schema attached ONLY to blocking review comments.
+
+    Contains pure schema metadata (no imperative instructions) so opting-in author agents
+    know the exact hidden reply tag format without any prompt-injection risk or UI noise.
+    """
+    rev = (reviewer_login or "").strip()
+    rev_attr = f' reviewer="{rev}"' if rev else ""
+    return (
+        f'<!-- hermes:feedback-schema{rev_attr} verdicts="effective|excessive" '
+        f"tag='<!-- lookout:fb{rev_attr} rule=\"<rule>\" verdict=\"effective|excessive\" reason=\"...\" -->' -->"
+    )
 
 
 def _feedback_footer(subject: str) -> str:
@@ -194,6 +209,11 @@ def _hybrid_circuit_breaker_banner(meta: dict, fresh_blocking_files: set[str] | 
 COVERAGE_STATUS_MARKER = "<!-- hermes:coverage-status -->"
 
 
+def _details_section(summary: str, items: list[str]) -> str:
+    body = "\n".join(items)
+    return f"<details>\n<summary>{summary}</summary>\n\n{body}\n\n</details>"
+
+
 def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
     omitted = meta.get("omitted_code_files") or []
     omitted_td = meta.get("omitted_test_doc_files") or []
@@ -211,13 +231,22 @@ def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
                 f" 외 {len(first_look) - 8}개" if len(first_look) > 8 else ""
             )
             lines.append(f"- 이번 턴 첫 검토(소진): {fl_md}")
-        if omitted:
-            om_md = ", ".join(f"`{p}`" for p in omitted[:8]) + (
-                f" 외 {len(omitted) - 8}개" if len(omitted) > 8 else ""
+        if omitted or oversize:
+            rem_items = [f"- `{p}`" for p in omitted[:30]]
+            if len(omitted) > 30:
+                rem_items.append(f"- 외 {len(omitted) - 30}개")
+            if oversize:
+                rem_items.append(
+                    "- 단일 파일 예산 초과(oversize, 운영자 확인 필요): "
+                    + ", ".join(f"`{p}`" for p in oversize[:5])
+                )
+            summary = (
+                f"잔여 미검토 프로덕션 파일 ({len(omitted)}개)"
+                if omitted
+                else f"단일 파일 예산 초과 ({len(oversize)}개)"
             )
-            lines.append(f"- 잔여 미검토 프로덕션 파일({len(omitted)}개): {om_md}")
-        if oversize:
-            lines.append(f"- 단일 파일 예산 초과(oversize, 운영자 확인 필요): " + ", ".join(f"`{p}`" for p in oversize[:5]))
+            lines.append("")
+            lines.append(_details_section(summary, rem_items))
         lines.append(COVERAGE_STATUS_MARKER)
         return "\n".join(lines)
 
@@ -225,27 +254,37 @@ def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
         return ""
     gpolicy = guidelines.load_policy()
     if omitted:
-        omitted_md = (
-            "\n- 미검토 파일: " + ", ".join(f"`{p}`" for p in omitted[:10])
-            + (f" 외 {len(omitted) - 10}개" if len(omitted) > 10 else "")
-        )
+        detail_items = [f"- `{p}`" for p in omitted[:30]]
+        if len(omitted) > 30:
+            detail_items.append(f"- 외 {len(omitted) - 30}개")
         if oversize:
-            omitted_md += "\n- 단일 파일 예산 초과(oversize): " + ", ".join(f"`{p}`" for p in oversize[:5])
+            detail_items.append(
+                "- 단일 파일 예산 초과(oversize): " + ", ".join(f"`{p}`" for p in oversize[:5])
+            )
         if omitted_td:
-            omitted_md += f"\n- 함께 생략된 테스트·문서 파일: {len(omitted_td)}개"
-        return f"> {gpolicy['comment_intros']['large_pr_notice']}{omitted_md}\n{LARGE_PR_NOTICE_MARKER}"
-    if omitted_td:
-        td_md = (
-            "\n- 생략된 테스트·문서 파일: " + ", ".join(f"`{p}`" for p in omitted_td[:10])
-            + (f" 외 {len(omitted_td) - 10}개" if len(omitted_td) > 10 else "")
+            detail_items.append(f"- 함께 생략된 테스트·문서 파일: {len(omitted_td)}개")
+        summary = f"미검토 파일 목록 ({len(omitted)}개)"
+        if omitted_td:
+            summary += f" · 생략된 테스트·문서 ({len(omitted_td)}개)"
+        return (
+            f"> {gpolicy['comment_intros']['large_pr_notice']}\n\n"
+            f"{_details_section(summary, detail_items)}\n"
+            f"{LARGE_PR_NOTICE_MARKER}"
         )
+    if omitted_td:
+        td_items = [f"- `{p}`" for p in omitted_td[:30]]
+        if len(omitted_td) > 30:
+            td_items.append(f"- 외 {len(omitted_td) - 30}개")
         return (
             "> 변경 규모가 커서 가능하면 기능 단위로 분할을 권장합니다. "
-            f"(프로덕션 코드 파일은 전수 검토했고, 테스트·문서 파일 {len(omitted_td)}개는 diff 예산으로 생략했습니다.)"
-            f"{td_md}\n{LARGE_PR_NOTICE_MARKER}"
+            "변경 파일이 많으면 일부 파일이 자동 리뷰 대상에서 제외될 수 있습니다. "
+            f"(프로덕션 코드 파일은 전수 검토했고, 테스트·문서 파일 {len(omitted_td)}개는 diff 예산으로 생략했습니다.)\n\n"
+            f"{_details_section(f'생략된 테스트·문서 파일 목록 ({len(omitted_td)}개)', td_items)}\n"
+            f"{LARGE_PR_NOTICE_MARKER}"
         )
     return (
         "> 변경 규모가 커서 가능하면 기능 단위로 분할을 권장합니다. "
+        "변경 파일이 많으면 일부 파일이 자동 리뷰 대상에서 제외될 수 있습니다. "
         f"(이번 턴에서는 코드 파일 전수 검토를 완료했습니다.)\n{LARGE_PR_NOTICE_MARKER}"
     )
 
@@ -390,6 +429,7 @@ def render_hybrid_bundle(
     feedback_subject: str = "",
     large_pr_notice: str = "",
     circuit_breaker_banner: str = "",
+    reviewer_login: str = "",
 ) -> str:
     """Clean pio-aligned hybrid comment format: 🤖 prefix, SHA permalinks, compact non-blocking, 1-line unverified note."""
     blocking_rows = [f for f in findings if _is_blocking_row(f)]
@@ -433,8 +473,9 @@ def render_hybrid_bundle(
         limit_line = "정적 코드 검토 기준이며 테스트·실기기 실행은 미검증입니다."
     blocks.append(limit_line)
 
-    if feedback_subject and findings:
-        blocks += ["", _feedback_footer(feedback_subject)]
+    # Hidden opt-in feedback schema ONLY on comments containing blocking findings (never LGTM / non-blocking-only).
+    if has_blocking:
+        blocks.append(_feedback_schema_marker(reviewer_login))
     return "\n".join(blocks).rstrip()
 
 
@@ -610,6 +651,12 @@ def process(c, card):
     targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent)
     if hybrid:
         lgtm_ready = (not has_blocking) and (not db.lgtm_blockers(c, card))
+        rev_login = ""
+        if has_blocking and not silent:
+            try:
+                rev_login = ghclient.my_login() or ""
+            except Exception:  # noqa: BLE001
+                rev_login = ""
         body = render_hybrid_bundle(
             targets, fresh,
             repo=repo, head_sha=card["head_sha"] or "", meta=meta,
@@ -617,6 +664,7 @@ def process(c, card):
             feedback_subject=_feedback_subject(policy, posted_bodies),
             large_pr_notice=large_notice,
             circuit_breaker_banner=cb_banner,
+            reviewer_login=rev_login,
         )
     else:
         body = render_bundle(targets, fresh, mention=mention, intro=intro,
@@ -700,19 +748,25 @@ def process(c, card):
             is_own_pr = bool(meta.get("author")) and meta.get("author") == ghclient.my_login()
         except Exception:  # noqa: BLE001 - best-effort check
             is_own_pr = False
-    # H1 + M2: dry_run_comments / silent 정책이거나 large_pr_notice가 있으면 defer하지 않고 정상 경로 사용
+    # H1: dry_run_comments / silent 정책이면 defer하지 않고 정상 경로 사용.
+    # 규모 이슈(large_pr_notice)는 비차단이므로 통합 Approve 본문에 함께 언급하기 위해 defer한다.
     defer_to_approve = bool(
         hybrid and lgtm_ready and policy.get("approval_allowed")
         and not is_own_pr and not force
         and not silent and not effective_dry_run
-        and not large_notice and bool(fresh)
+        and (bool(fresh) or bool(large_notice))
     )
     if defer_to_approve:
-        # 1번 통합 Approve + M3: defer된 정확한 finding id 집합을 payload에 기록해 approver로 전달한다.
+        # 1번 통합 Approve + M3: defer된 정확한 finding id 집합과 large_pr_notice를 payload에 기록해 approver로 전달한다.
         meta["deferred_finding_ids"] = [int(f["id"]) for f in fresh]
+        if large_notice:
+            meta["deferred_large_notice"] = large_notice
+        else:
+            meta.pop("deferred_large_notice", None)
         c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
                   (json.dumps(meta, ensure_ascii=False), db.now(), card["id"]))
-        db.log_event(c, "comment_deferred_to_approve", card["key"], {"fps": fps, "count": len(fresh)})
+        db.log_event(c, "comment_deferred_to_approve", card["key"],
+                     {"fps": fps, "count": len(fresh), "has_large_notice": bool(large_notice)})
     elif silent:
         for f in fresh:
             db.set_finding_status(c, f["id"], "posted", comment_id="SILENT")
@@ -725,7 +779,7 @@ def process(c, card):
         out = ghclient.pr_comment(repo, pr, body)
         for f in fresh:
             db.set_finding_status(c, f["id"], "posted", comment_id=out or "posted")
-        db.log_event(c, "comment_posted", card["key"], {"fps": fps, "url": out})
+        db.log_event(c, "comment_posted", card["key"], {"fps": fps, "url": out, "body": body})
         actually_posted = True
 
     if hybrid:
@@ -798,6 +852,12 @@ def publish_dryrun(c, card) -> bool:
     targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
     if hybrid:
         lgtm_ready = (not has_blocking) and (not db.lgtm_blockers(c, card))
+        rev_login = ""
+        if has_blocking:
+            try:
+                rev_login = ghclient.my_login() or ""
+            except Exception:  # noqa: BLE001
+                rev_login = ""
         body = render_hybrid_bundle(
             targets, fresh,
             repo=repo, head_sha=card["head_sha"] or "", meta=meta,
@@ -805,6 +865,7 @@ def publish_dryrun(c, card) -> bool:
             feedback_subject=_feedback_subject(policy, posted_bodies),
             large_pr_notice=large_notice,
             circuit_breaker_banner=cb_banner,
+            reviewer_login=rev_login,
         )
     else:
         body = render_bundle(targets, fresh, mention=mention, intro=intro,

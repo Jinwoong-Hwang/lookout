@@ -163,6 +163,7 @@ class HybridIntegrationTest(unittest.TestCase):
                 m_llm.assert_not_called()  # unchanged diff + nit skipped closure = 0 LLM calls!
 
     def test_dashboard_dismiss_respects_partial_review_and_override_unlocks_lgtm(self):
+        config.CFG["partial_review_blocks_lgtm"] = True
         repo, pr, h1 = "zigbang/ceo-client", 502, "3" * 40
         with db.connect() as c:
             card = self._create_hybrid_card(
