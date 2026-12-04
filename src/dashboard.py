@@ -1639,8 +1639,8 @@ button.stop:hover{background:var(--bad);color:#1a0608}
 .ichip:hover{border-color:var(--accent);color:var(--ink);filter:none}
 .ichip.on{background:var(--btn-accent-bg);color:var(--btn-accent-fg);border-color:var(--btn-accent-bd);font-weight:700}
 .ichip.tkt{background:rgba(56,189,248,.14);border-color:rgba(56,189,248,.42);color:var(--ink);font-family:ui-monospace,Menlo,monospace}
-.ichip.clr{background:transparent;border-color:transparent;color:var(--muted);padding:3px 6px;font-size:11px}
-.ichip.clr:hover{color:var(--ink);border-color:transparent}
+.ichip.clr{background:transparent;border-color:var(--line);color:var(--muted);width:26px;height:26px;padding:0;border-radius:8px;justify-content:center}
+.ichip.clr:hover{color:var(--ink);border-color:var(--accent);background:var(--panel2)}
 .idiv{width:1px;height:16px;background:var(--line);margin:0 2px;flex:0 0 auto}
 .ckind{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:5px}
 .kcat{font-size:10.5px;font-weight:650;padding:1.5px 6px;border-radius:5px;display:inline-flex;align-items:center;gap:3px;line-height:1.35;white-space:nowrap}
@@ -1650,6 +1650,7 @@ button.stop:hover{background:var(--bad);color:#1a0608}
 .krel{font-family:ui-monospace,Menlo,monospace;font-size:10.5px;font-weight:600;padding:1.5px 6px;border-radius:5px;
   background:var(--panel);border:1px solid var(--line);color:var(--accent);text-decoration:none;line-height:1.35;white-space:nowrap}
 .krel:hover{border-color:var(--accent);text-decoration:underline}
+.ckind .kticket,.ckind .krel{cursor:inherit;pointer-events:none}
 .minsight{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px}
 .chip{font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--panel2);color:var(--muted);
   border-radius:20px;padding:5px 12px;cursor:pointer;display:flex;align-items:center;gap:6px}
@@ -1674,7 +1675,7 @@ background:transparent;border:none;border-radius:6px;opacity:.45;margin:-1px -3p
 .modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:720px;width:100%;max-height:86vh;overflow:auto;padding:22px 24px}
 .modal.mflex{display:flex;flex-direction:column;overflow:hidden;padding:0}
 .modal.mflex .mhead{flex:0 0 auto;padding:20px 24px 14px;margin-bottom:0;border-bottom:1px solid var(--line)}
-.modal.mflex .mbody{flex:1 1 auto;min-height:0;overflow-y:auto;padding:16px 24px}
+.modal.mflex .mbody{flex:1 1 auto;min-height:0;overflow-y:auto;padding:16px 24px 20px}
 .modal.mflex .mfoot{flex:0 0 auto;margin-top:0;padding:14px 24px 18px;border-top:1px solid var(--line);background:var(--panel)}
 .modal h3{margin:0;font-size:17px;line-height:1.45;font-weight:750;color:var(--ink)}
 .mhead{padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:16px}
@@ -2234,7 +2235,7 @@ function renderInsightBar(){
   }
   const hasFilter=(PR_CAT!=='all'||PR_RISK!=='all'||Boolean(PR_TICKET));
   if(hasFilter){
-    h+=`<button type="button" class="ichip clr" onclick="clearPrFilters()">초기화</button>`;
+    h+=`<button type="button" class="ichip clr" onclick="clearPrFilters()" title="필터 초기화" aria-label="필터 초기화"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.013 3H2l8 9.46V19l4 2v-8.54l.9-1.055"/><path d="m22 3-5 5"/><path d="m17 3 5 5"/></svg></button>`;
   }
   bar.innerHTML=h;
 }
@@ -3054,17 +3055,17 @@ function tile(c){
     +(engText?`<span class="cmeta-sep">·</span><span class="cmeta-e${engAuto?' auto':''}" title="${escA(engTip)}">${esc(engText)}</span>`:'')
     +`</div>`;
 
-  // Compact PR classification row: category badge + clickable ticket + related PR link
+  // Compact PR classification row (read-only badges on cards to avoid mis-clicks; interactive in detail modal)
   let kindHtml='';
   if(c.insights){
     const ins=c.insights;
     const cm=prCatMeta(ins.category);
     const kbits=[`<span class="kcat" style="${pill(cm.c)}" title="${escA(cm.l)}">${cm.ic} ${cm.s}</span>`];
     if(ins.primary_ticket)
-      kbits.push(`<button type="button" class="kticket" onclick="setPrTicket(event,'${escA(ins.primary_ticket)}')" title="같은 티켓 PR 모아보기">${esc(ins.primary_ticket)}</button>`);
+      kbits.push(`<span class="kticket">${esc(ins.primary_ticket)}</span>`);
     if(Array.isArray(ins.related_prs)&&ins.related_prs.length&&c.repo){
       const rpr=ins.related_prs[0];
-      kbits.push(`<a class="krel" href="https://github.com/${escA(c.repo)}/pull/${rpr}" target="_blank" onclick="event.stopPropagation()" title="연관 PR #${rpr} 열기">🔗 #${rpr}</a>`);
+      kbits.push(`<span class="krel">🔗 #${rpr}</span>`);
     }
     kindHtml=`<div class="ckind">${kbits.join('')}</div>`;
   }
@@ -3117,13 +3118,17 @@ function tile(c){
   const turns=Math.max(Number(c.prior_reviews)||0, Number(c.roundtrip_count)||0);
   const rStats=[];
   if(c.closure){
+    const clAcc=c.closure.accepted!==undefined?c.closure.accepted:(c.closure.dismissed||0);
+    const clWdr=c.closure.withdrawn||0;
     const clBits=[];
     if(c.closure.resolved)clBits.push(`<span style="color:var(--good);font-weight:700">✓</span>${c.closure.resolved}`);
+    if(clAcc)clBits.push(`🤝${clAcc}`);
+    if(clWdr)clBits.push(`↩️${clWdr}`);
     if(c.closure.deferred)clBits.push(`📌${c.closure.deferred}`);
     if(c.closure.unresolved)clBits.push(`⚠️${c.closure.unresolved}`);
     if(c.closure.pending)clBits.push(`👀${c.closure.pending}`);
     if(clBits.length){
-      const clTip=`해결 ${c.closure.resolved||0} · 답변 수용 ${c.closure.accepted||0} · 철회 ${c.closure.withdrawn||0} · 추후 반영 ${c.closure.deferred||0} · 미해결 ${c.closure.unresolved||0} · 확인 대기 ${c.closure.pending||0}`;
+      const clTip=`해결 ${c.closure.resolved||0} · 답변 수용 ${clAcc} · 철회 ${clWdr} · 추후 반영 ${c.closure.deferred||0} · 미해결 ${c.closure.unresolved||0} · 확인 대기 ${c.closure.pending||0}`;
       rStats.push(`<span class="cstat-g" title="${escA(clTip)}">${clBits.join(' ')}</span>`);
     }
   }
@@ -3625,8 +3630,8 @@ function openModal(c){
     if(c.error)body+=`<div class="msec"><div class="lbl">참고 / 안내</div><div class="msec-box err"><div class="pre">${esc(c.error)}</div></div></div>`;
     const cached=TRIAGE_BRIEF_CACHE[c.id+':'+(c.head||'')]||null;
     body+=`<div id="triageBriefBody" data-card-id="${c.id}">${renderTriageBriefBody(c,cached)}</div>`;
-    m.className='modal';
-    m.innerHTML=`${html}${body}`;
+    m.className='modal mflex';
+    m.innerHTML=`${html}<div class="mbody">${body}</div>`;
     document.getElementById('ov').classList.add('show');
     if(!cached)loadTriageBrief(c.id,false);
     return;
@@ -3851,8 +3856,8 @@ function openModal(c){
     </div>`;
   }
 
-  m.className='modal';
-  m.innerHTML=`${html}${bodyHtml}`;
+  m.className='modal mflex';
+  m.innerHTML=`${html}<div class="mbody">${bodyHtml}</div>`;
   document.getElementById('ov').classList.add('show');
   pendingCommentFetches.forEach(([elId,repo,url])=>loadCommentBody(elId,repo,url));
 }
