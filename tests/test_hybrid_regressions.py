@@ -2187,6 +2187,330 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertTrue(len(ap["models"]) == 2)
         self.assertIn("+", ap["short_label"])
 
+    def test_auto_pool_registration_swrr_ratio_and_agy_neon_models(self):
+        """Claude is default; Codex/Agy are opt-in; SWRR enforces exact 6:3:1 ratio and agy neon models."""
+        from src import dashboard
+
+        all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
+        with db.connect() as c:
+            # 1) Default pool: only claude enabled (codex & agy opt-in)
+            dflt = engines.auto_pool(c)
+            self.assertTrue(dflt["claude"]["enabled"])
+            self.assertFalse(dflt["codex"]["enabled"])
+            self.assertFalse(dflt["agy"]["enabled"])
+            gpolicy = guidelines.load_policy()
+            # Multi-agent with only claude registered -> 1 slot (never uses unregistered codex/agy)
+            revs_default = engines.auto_reviewers_for_tier(
+                c, gpolicy, "multi_agent", commit_state=False, availability_fn=lambda: all_ready,
+            )
+            self.assertEqual([r["engine"] for r in revs_default], ["claude"])
+
+            # 2) Register all 3 engines with codex:6, claude:3, agy:1
+            saved = engines.save_auto_pool(c, {
+                "claude": {"enabled": True, "weight": 3},
+                "codex": {"enabled": True, "weight": 6},
+                "agy": {"enabled": True, "weight": 1},
+            })
+            self.assertIsNotNone(saved)
+            picks = [
+                engines.pick_auto_engine(c, commit_state=True, availability_fn=lambda: all_ready)
+                for _ in range(10)
+            ]
+            self.assertEqual(picks.count("codex"), 6)
+            self.assertEqual(picks.count("claude"), 3)
+            self.assertEqual(picks.count("agy"), 1)
+
+            # 3) Agy models include gemini-4-neon-high & gemini-4-neon-medium; tier scales high vs medium
+            agy_list = engines.agy_models()
+            self.assertIn("gemini-4-neon-high", agy_list)
+            self.assertIn("gemini-4-neon-medium", agy_list)
+            engines.save_review_defaults(c, {
+                "engine": "auto",
+                "claude": {"model": "claude-opus-5-5", "effort": "high"},
+                "codex": {"model": "latest", "effort": "high"},
+                "agy": {"model": "gemini-4-neon-high", "effort": ""},
+            })
+            s_deep = engines.resolve_auto_slot(c, "agy", tier="deep_single")
+            s_std = engines.resolve_auto_slot(c, "agy", tier="standard")
+            s_ver = engines.resolve_auto_slot(c, "agy", stage="verify")
+            self.assertEqual(s_deep["model"], "gemini-4-neon-high")
+            self.assertEqual(s_deep["effort"], "")
+            self.assertEqual(s_std["model"], "gemini-4-neon-medium")
+            self.assertEqual(s_ver["model"], "gemini-4-neon-medium")
+
+        # 4) Dashboard API exposes pool + agy models and saves both
+        rd = dashboard.build_review_defaults()
+        self.assertIn("pool", rd)
+        self.assertIn("gemini-4-neon-high", rd["options"]["agy"]["models"])
+        self.assertIn("gemini-4-neon-medium", rd["options"]["agy"]["models"])
+
+    def test_superset_wrapper_stripped_and_stale_head_creates_replacement_card(self):
+        """config strips ~/.superset/bin; stale reviewer & commenter supersede into a new-head card."""
+        # 1) Superset wrapper dir stripped from PATH
+        dirty_path = "/home/testuser/.superset/bin:/home/testuser/.superset-beta/bin:/usr/local/bin:/usr/bin"
+        cleaned = config._clean_path(dirty_path)
+        for seg in cleaned.split(":"):
+            self.assertNotIn(".superset", seg)
+
+        # 2) reviewer.process on stale head of OPEN PR archives old card and creates new-head card
+        from src import router
+        repo, pr, h1, h2 = "zigbang/zigbang-skills", 698, "1" * 40, "2" * 40
+        new_pr_info = {
+            "number": pr, "state": "OPEN", "isDraft": False,
+            "headRefOid": h2, "baseRefName": "main", "headRefName": "feat/x",
+            "title": "feat: skills", "author": {"login": "dev"}, "assignees": [],
+            "url": f"https://github.com/{repo}/pull/{pr}", "files": [],
+        }
+        with db.connect() as c:
+            old_id = db.upsert_card(
+                c, f"pr-auto-review:{repo}#{pr}:review:{h1}", "review", repo, pr, "intake", h1, "main",
+                payload={"review_pipeline": "hybrid"},
+            )
+            old_card = c.execute("SELECT * FROM cards WHERE id=?", (old_id,)).fetchone()
+            with mock.patch.object(router, "WATCH_AUTHORS", set()), \
+                 mock.patch.object(ghclient, "pr_view", return_value=new_pr_info):
+                reviewer.process(c, old_card)
+            self.assertEqual(
+                c.execute("SELECT status FROM cards WHERE id=?", (old_id,)).fetchone()["status"],
+                "archived",
+            )
+            new_row = c.execute(
+                "SELECT * FROM cards WHERE kind='review' AND repo=? AND pr_number=? AND head_sha=?",
+                (repo, pr, h2),
+            ).fetchone()
+            self.assertIsNotNone(new_row)
+
+        # 3) commenter.process on stale non-blocking LGTM-ready card supersedes instead of leaving ghost 'commented'
+        repo2, pr2, h3, h4 = "zigbang/zigbang-client", 10555, "3" * 40, "4" * 40
+        new_pr2_info = {
+            "number": pr2, "state": "OPEN", "isDraft": False,
+            "headRefOid": h4, "baseRefName": "main", "headRefName": "feat/y",
+            "title": "chore: bump", "author": {"login": "dev"}, "assignees": [],
+            "url": f"https://github.com/{repo2}/pull/{pr2}", "files": [],
+        }
+        with db.connect() as c:
+            c_old = db.upsert_card(
+                c, f"pr-auto-review:{repo2}#{pr2}:review:{h3}", "review", repo2, pr2, "commenting", h3, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev"},
+            )
+            db.upsert_finding(
+                c, c_old, repo2, pr2, h3, f"{repo2}#{pr2}:a.yml:nb1",
+                "비차단 참고", json.dumps({"problem": "p", "fix": "f"}),
+                "a.yml", "10", "low", "high", status="confirmed", blocking_level="non_blocking",
+            )
+            card_row = c.execute("SELECT * FROM cards WHERE id=?", (c_old,)).fetchone()
+            with mock.patch.object(router, "WATCH_AUTHORS", set()), \
+                 mock.patch.object(ghclient, "pr_view", return_value=new_pr2_info), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment") as m_comment:
+                commenter.process(c, card_row)
+            m_comment.assert_not_called()
+            self.assertEqual(
+                c.execute("SELECT status FROM cards WHERE id=?", (c_old,)).fetchone()["status"],
+                "archived",
+            )
+            rep = c.execute(
+                "SELECT * FROM cards WHERE kind='review' AND repo=? AND pr_number=? AND head_sha=?",
+                (repo2, pr2, h4),
+            ).fetchone()
+            self.assertIsNotNone(rep)
+
+    def test_claude_review_fixes_c1_h1_h2_h3_m1_m2_m3_m4_l8_and_triage_dedupe(self):
+        """Regression suite covering Claude Opus 5.5 bug review findings C1/H1/H2/H3/M1-M4/L8 and #698."""
+        from src import dashboard, handler, router
+
+        # C1: auto_reviewers_fn returning [] on non-sync tier raises ModelUnavailableError
+        gpolicy = guidelines.load_policy()
+        diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ a/src/a.ts\n@@ -1 +1,2 @@\n+export const x = 1;\n"
+        with self.assertRaises(guidelines.ModelUnavailableError):
+            handler.plan_review(
+                gpolicy, repo="zigbang/ceo-client", pr_number=950, title="feat: x", author="dev",
+                base_ref="main", head_ref="feat/x", head_sha="a" * 40, raw_diff=diff,
+                auto_reviewers_fn=lambda t: [],
+            )
+
+        # C1 + H3: is_review_mode_ready & default_engine & do_action enforce registration
+        only_codex_ready = {
+            "claude": {"installed": True, "logged_in": False, "ready": False},
+            "codex": {"installed": True, "logged_in": True, "ready": True},
+            "agy": {"installed": False, "logged_in": False, "ready": False},
+        }
+        all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
+        with db.connect() as c:
+            engines.save_auto_pool(c, {
+                "claude": {"enabled": True, "weight": 3},
+                "codex": {"enabled": False, "weight": 6},
+                "agy": {"enabled": False, "weight": 1},
+            })
+            engines.save_review_defaults(c, {"engine": "codex"})
+            c_id = db.upsert_card(
+                c, "rev:zigbang/ceo-client#951:" + "b" * 40, "review",
+                "zigbang/ceo-client", 951, "triage", "b" * 40, "main",
+                payload={"review_pipeline": "hybrid"},
+            )
+            with mock.patch.object(engines, "availability", return_value=only_codex_ready):
+                # claude is registered but down; codex is ready but unregistered -> auto NOT ready!
+                self.assertFalse(engines.is_review_mode_ready("auto", c=c))
+                self.assertFalse(engines.is_review_mode_ready("codex", c=c))
+            with mock.patch.object(engines, "availability", return_value=all_ready), \
+                 mock.patch.object(dashboard, "kick_tick"):
+                self.assertEqual(engines.default_engine(c), "claude")
+                self.assertFalse(dashboard.do_action("start", c_id, "codex"))
+                self.assertTrue(dashboard.do_action("start", c_id, "auto"))
+
+        # H1: dry_run_comments=True + dry_run_approve=False MUST NOT leak deferred finding into pr_approve
+        config.CFG["dry_run_comments"] = True
+        config.CFG["dry_run_approve"] = False
+        repo, pr, h1 = "zigbang/ceo-client", 952, "c" * 40
+        pr_info = {
+            "state": "OPEN", "isDraft": False, "headRefOid": h1, "author": {"login": "dev"},
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        with db.connect() as c:
+            rev_id = db.upsert_card(
+                c, f"rev:{repo}#{pr}:{h1}", "review", repo, pr, "commenting", h1, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev"},
+            )
+            db.upsert_finding(
+                c, rev_id, repo, pr, h1, f"{repo}#{pr}:a.ts:nb-h1", "비차단 H1",
+                json.dumps({"problem": "secret dryrun", "fix": "fix"}), "a.ts", "1",
+                "low", "high", status="confirmed", blocking_level="non_blocking",
+            )
+            rev_row = c.execute("SELECT * FROM cards WHERE id=?", (rev_id,)).fetchone()
+            approved_bodies = []
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "my_approved", return_value=False), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment") as m_comment, \
+                 mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b: approved_bodies.append(b)), \
+                 mock.patch("src.approver._notify_gate"):
+                commenter.process(c, rev_row)
+                m_comment.assert_not_called()
+                rev_row = c.execute("SELECT * FROM cards WHERE id=?", (rev_id,)).fetchone()
+                self.assertEqual(rev_row["status"], "lgtm")
+                approver.create_gate(c, rev_row)
+                ap = c.execute("SELECT * FROM cards WHERE kind='approve' AND pr_number=?", (pr,)).fetchone()
+                db.gate(c, ap, "approving", blocked=0)
+                ap = c.execute("SELECT * FROM cards WHERE id=?", (ap["id"],)).fetchone()
+                approver.process_gate(c, ap)
+            self.assertEqual(len(approved_bodies), 1)
+            self.assertNotIn("secret dryrun", approved_bodies[0])
+            self.assertNotIn("LGTM with comments", approved_bodies[0])
+
+        # H2: rereview with engine=None preserves card's own engine (auto), never forces claude
+        with db.connect() as c:
+            engines.save_auto_pool(c, {
+                "claude": {"enabled": True, "weight": 3},
+                "codex": {"enabled": True, "weight": 6},
+                "agy": {"enabled": True, "weight": 1},
+            })
+            rr_src = db.upsert_card(
+                c, f"rev:{repo}#953:{h1}", "review", repo, 953, "commented", h1, "main",
+                payload={"review_pipeline": "hybrid"},
+            )
+            db.set_engine(c, rr_src, "auto")
+            with mock.patch.object(engines, "availability", return_value=all_ready), \
+                 mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(dashboard, "kick_tick"):
+                self.assertTrue(dashboard.do_action("rereview", rr_src, None))
+            rr_new = c.execute(
+                "SELECT engine, payload FROM cards WHERE pr_number=953 AND status='intake'",
+            ).fetchone()
+            self.assertEqual(rr_new["engine"], "auto")
+            self.assertEqual(json.loads(rr_new["payload"])["review_mode"], "auto")
+
+        # M1 + M3: reattached finding from old head is captured via deferred_finding_ids AND flushed on approve_already_by_me
+        config.CFG["dry_run_comments"] = False
+        config.CFG["dry_run_approve"] = False
+        h_old, h_new = "d" * 40, "e" * 40
+        pr_info_new = {**pr_info, "headRefOid": h_new}
+        with db.connect() as c:
+            rev2 = db.upsert_card(
+                c, f"rev:{repo}#954:{h_new}", "review", repo, 954, "commenting", h_new, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev"},
+            )
+            # Reattached finding still carries h_old!
+            db.upsert_finding(
+                c, rev2, repo, 954, h_old, f"{repo}#954:a.ts:reattached", "회수된 비차단",
+                json.dumps({"problem": "reattached issue", "fix": "fix"}), "a.ts", "5",
+                "low", "high", status="confirmed", blocking_level="non_blocking",
+            )
+            flushed = []
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info_new), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "my_approved", return_value=True), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment", side_effect=lambda r, p, b: flushed.append(b) or "https://gh/c1"), \
+                 mock.patch("src.approver._notify_gate"):
+                commenter.process(c, c.execute("SELECT * FROM cards WHERE id=?", (rev2,)).fetchone())
+                approver.create_gate(c, c.execute("SELECT * FROM cards WHERE id=?", (rev2,)).fetchone())
+                ap2 = c.execute("SELECT * FROM cards WHERE kind='approve' AND pr_number=954").fetchone()
+                db.gate(c, ap2, "approving", blocked=0)
+                approver.process_gate(c, c.execute("SELECT * FROM cards WHERE id=?", (ap2["id"],)).fetchone())
+            self.assertEqual(len(flushed), 1)
+            self.assertIn("회수된 비차단", flushed[0])
+
+        # M4: stale-head early return completes review_attempts as partial_failed (not running)
+        with db.connect() as c:
+            rev3_key = f"rev:{repo}#955:{h_old}"
+            rev3 = db.upsert_card(
+                c, rev3_key, "review", repo, 955, "commenting", h_old, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev"},
+            )
+            db.reserve_attempt(c, rev3_key, rev3, repo, 955, h_old)
+            db.upsert_finding(
+                c, rev3, repo, 955, h_old, f"{repo}#955:a.ts:nb-stale", "stale nb",
+                json.dumps({"problem": "p", "fix": "f"}), "a.ts", "1",
+                "low", "high", status="confirmed", blocking_level="non_blocking",
+            )
+            with mock.patch.object(router, "WATCH_AUTHORS", set()), \
+                 mock.patch.object(ghclient, "pr_view", return_value={**pr_info_new, "number": 955, "baseRefName": "main", "headRefName": "x", "title": "t", "assignees": [], "url": "u", "files": []}), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]):
+                commenter.process(c, c.execute("SELECT * FROM cards WHERE id=?", (rev3,)).fetchone())
+            att = c.execute("SELECT status FROM review_attempts WHERE attempt_id=?", (rev3_key,)).fetchone()
+            self.assertEqual(att["status"], "partial_failed")
+            # N1: superseded finding must NOT be marked 'rejected' (false positive in ledger)
+            f_sup = c.execute("SELECT status, comment_id FROM findings WHERE card_id=?", (rev3,)).fetchone()
+            self.assertEqual((f_sup["status"], f_sup["comment_id"]), ("superseded", "SUPERSEDED"))
+            from src import ledger
+            led_rows = ledger.rows(c, repo, 955)
+            self.assertEqual(led_rows[0]["state"], "이전 커밋에서 미게시(재확인 필요)")
+            self.assertNotIn("오탐", led_rows[0]["state"])
+
+        # N2: broken policy.json must NOT crash dashboard.build_board()
+        with mock.patch.object(guidelines, "load_policy", side_effect=guidelines.GuidelineError("broken")):
+            board_res = dashboard.build_board()
+            self.assertIsInstance(board_res, list)
+
+        # L8: failed approve card retry returns to approve_blocked
+        with db.connect() as c:
+            ap_fail = db.upsert_card(
+                c, f"ap:{repo}#956:{h1}", "approve", repo, 956, "failed", h1, "main",
+                payload={"review_pipeline": "hybrid"},
+            )
+            self.assertTrue(dashboard.do_action("retry", ap_fail))
+            ap_after = c.execute("SELECT status, blocked FROM cards WHERE id=?", (ap_fail,)).fetchone()
+            self.assertEqual((ap_after["status"], ap_after["blocked"]), ("approve_blocked", 1))
+
+        # #698 dedupe: router.ensure_pr_cards archives older triage card immediately
+        with db.connect() as c:
+            old_t = db.upsert_card(
+                c, f"pr-auto-review:{repo}#957:review:{h_old}", "review", repo, 957, "triage", h_old, "main",
+                payload={"review_pipeline": "hybrid"},
+            )
+            with mock.patch.object(router, "WATCH_AUTHORS", set()), \
+                 mock.patch.object(ghclient, "pr_view", return_value={
+                     "number": 957, "state": "OPEN", "isDraft": False,
+                     "headRefOid": h_new, "baseRefName": "main", "headRefName": "feat",
+                     "title": "t", "author": {"login": "dev"}, "assignees": [], "url": "u", "files": [],
+                 }):
+                router.ensure_pr_cards(c, repo, 957, source="poll")
+            self.assertEqual(
+                c.execute("SELECT status FROM cards WHERE id=?", (old_t,)).fetchone()["status"],
+                "archived",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

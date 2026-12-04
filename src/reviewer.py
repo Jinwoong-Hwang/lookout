@@ -23,11 +23,16 @@ DEFERRED = {"deferred", "defer_pending"}
 CLOSURE_DIFF_CHARS = 4000
 
 
-def _is_stale(card) -> bool:
+def _stale_check(card) -> tuple[bool, dict | None]:
     info = ghclient.pr_view(card["repo"], card["pr_number"])
     if info.get("state") != "OPEN":
-        return True
-    return info["headRefOid"] != card["head_sha"]
+        return True, info
+    return info["headRefOid"] != card["head_sha"], info
+
+
+def _is_stale(card) -> bool:
+    stale, _ = _stale_check(card)
+    return stale
 
 
 def _actionable_conf(policy: dict) -> set[str]:
@@ -356,11 +361,31 @@ def refresh_author_decisions(c, card):
             res_cl = guidelines.resolve_slot_model(
                 stage_cfg, explicit_engine=single_eng, repo_policy=repo_policy,
             )
+        elif engines.is_auto_pool_configured(c) or (card["engine"] or "") == engines.AUTO_ENGINE:
+            auto_cl = engines.auto_stage_slot(c, "closure", commit_state=True, repo_policy=repo_policy)
+            if not auto_cl:
+                raise guidelines.ModelUnavailableError(
+                    "no registered and ready engine available for closure stage",
+                    engine="auto", model="", effort="", reason="no_registered_ready_engine",
+                )
+            res_cl = guidelines.resolve_slot_model(
+                auto_cl, explicit_engine=auto_cl["engine"], repo_policy=repo_policy,
+            )
         else:
             res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
         engine = res_cl["resolved"]["engine"]
         opts = {"model": res_cl["resolved"]["model"] or None, "effort": res_cl["resolved"]["effort"] or None}
         file_hashes = prdiff.file_diff_hashes(diff)
+    elif engine == engines.AUTO_ENGINE:
+        # M5: legacy/doc card with engine='auto' must resolve to a concrete registered+ready engine
+        real_eng = engines.pick_auto_engine(c, commit_state=True, repo_policy=repo_policy)
+        if not real_eng:
+            raise guidelines.ModelUnavailableError(
+                "no registered and ready engine available for legacy closure",
+                engine="auto", model="", effort="", reason="no_registered_ready_engine",
+            )
+        engine = real_eng
+        opts = engines.resolve(engines.review_defaults(c), engine)
     wt = None
     try:
         if hybrid:
@@ -437,6 +462,11 @@ def _process_hybrid(c, card, repo_policy: dict):
         single_engine_opts = engines.stamp(c, card)
     elif (card["engine"] or "") == engines.AUTO_ENGINE:
         engines.stamp(c, card)
+    use_auto_pool = (
+        not single_engine
+        and not explicit_engine
+        and (engines.is_auto_pool_configured(c) or (card["engine"] or "") == engines.AUTO_ENGINE)
+    )
     force_full_scan = meta.get("source") in ("manual-rereview", "rereview")
     drain_mode = meta.get("source") == "coverage-drain"
 
@@ -465,6 +495,11 @@ def _process_hybrid(c, card, repo_policy: dict):
                     roundtrip_count=roundtrip_count,
                     open_blocking_count=len(open_blocking_rows),
                 )
+                # L1: lazy callable so cached/skipped review_lens never advances AUTO_RR_STATE
+                lens_override = (
+                    (lambda: engines.auto_stage_slot(c, "review_lens", commit_state=True, repo_policy=repo_policy))
+                    if use_auto_pool else None
+                )
                 review_lens = handler.prepare_review_lens(
                     gpolicy,
                     repo=repo,
@@ -478,6 +513,7 @@ def _process_hybrid(c, card, repo_policy: dict):
                     repo_policy=repo_policy,
                     single_engine=single_engine,
                     single_engine_opts=single_engine_opts,
+                    stage_cfg_override=lens_override,
                 )
                 if review_lens.get("status") == "fallback":
                     db.log_event(c, "review_lens_fallback", card["key"], {"error": review_lens.get("error", "")})
@@ -496,6 +532,27 @@ def _process_hybrid(c, card, repo_policy: dict):
         if (is_first_turn and review_lens.get("status") in ("generated", "cached"))
         else None
     )
+
+    # L2: pin auto-picked slot configs on first plan of an attempt so retries reuse cached slot outputs
+    def _pick_or_reuse_auto_reviewers(tier_name: str) -> list[dict]:
+        pinned = meta.get("pinned_auto_slots")
+        if (
+            isinstance(pinned, dict)
+            and pinned.get("tier") == tier_name
+            and isinstance(pinned.get("reviewers"), list)
+            and pinned["reviewers"]
+        ):
+            reg = set(engines.registered_engines(c))
+            avail = engines.availability()
+            if all(r.get("engine") in reg and avail.get(r.get("engine"), {}).get("ready") for r in pinned["reviewers"]):
+                return list(pinned["reviewers"])
+        picked = engines.auto_reviewers_for_tier(
+            c, gpolicy, tier_name, commit_state=True, repo_policy=repo_policy,
+        )
+        if picked:
+            meta["pinned_auto_slots"] = {"tier": tier_name, "reviewers": picked}
+            _save_payload(c, card["id"], meta)
+        return picked
 
     plan, slot_prompts = handler.plan_review(
         gpolicy,
@@ -522,6 +579,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         explicit_engine=explicit_engine,
         single_engine=single_engine,
         single_engine_opts=single_engine_opts,
+        auto_reviewers_fn=(_pick_or_reuse_auto_reviewers if use_auto_pool else None),
         repo_policy=repo_policy,
         force_full_scan=force_full_scan,
     )
@@ -543,6 +601,18 @@ def _process_hybrid(c, card, repo_policy: dict):
     meta["head_ref"] = head_ref
     meta["hybrid_attempt_seq"] = seq
     meta["hybrid_tier"] = plan["tier"]
+    meta["slot_reduced"] = bool(plan.get("slot_reduced"))
+    if meta["slot_reduced"]:
+        db.log_event(c, "hybrid_slot_reduced", card["key"], {
+            "tier": plan["tier"],
+            "actual_slots": len(plan.get("reviewers") or []),
+            "expected_slots": len((gpolicy["tiers"].get(plan["tier"]) or {}).get("reviewers") or []),
+        })
+    meta["hybrid_reviewer_engines"] = [
+        (r.get("resolved") or {}).get("engine", "")
+        for r in (plan.get("reviewers") or [])
+        if (r.get("resolved") or {}).get("engine")
+    ]
     meta["partial_review"] = bool(plan["partial_review"])
     meta["omitted_code_files"] = list(plan.get("omitted_code_files") or [])
     meta["omitted_test_doc_files"] = list(plan.get("omitted_test_doc_files") or [])
@@ -575,6 +645,21 @@ def _process_hybrid(c, card, repo_policy: dict):
             }
             res_cl = guidelines.resolve_slot_model(
                 cl_stage_cfg, explicit_engine=single_engine, repo_policy=repo_policy,
+            )
+        elif use_auto_pool:
+            auto_cl = engines.auto_stage_slot(
+                c, "closure",
+                prefer_exclude=set(meta.get("hybrid_reviewer_engines") or []),
+                commit_state=True,
+                repo_policy=repo_policy,
+            )
+            if not auto_cl:
+                raise guidelines.ModelUnavailableError(
+                    "no registered and ready engine available for closure stage",
+                    engine="auto", model="", effort="", reason="no_registered_ready_engine",
+                )
+            res_cl = guidelines.resolve_slot_model(
+                auto_cl, explicit_engine=auto_cl["engine"], repo_policy=repo_policy,
             )
         else:
             res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
@@ -653,6 +738,10 @@ def _process_hybrid(c, card, repo_policy: dict):
         previous_file_hashes=prev_hashes,
         post_approval_changed_hunks=post_approval_changed_hunks,
         repo_policy=repo_policy,
+        merge_stage_cfg_override=(
+            (lambda: engines.auto_stage_slot(c, "merge", commit_state=True, repo_policy=repo_policy))
+            if use_auto_pool else None
+        ),
     )
     review_store.write_turn_json(repo, pr, seq, "synthesis.json", syn)
 
@@ -803,15 +892,35 @@ def _process_hybrid(c, card, repo_policy: dict):
 def process(c, card):
     repo, pr, head = card["repo"], card["pr_number"], card["head_sha"]
     policy = profiles.policy_from_card(card)
-    if _is_stale(card):
+    stale, stale_info = _stale_check(card)
+    if stale:
         db.set_status(c, card["id"], "archived")
-        db.log_event(c, "review_stale_skipped", card["key"], {"head": head})
+        new_head = (stale_info or {}).get("headRefOid") or ""
+        pr_state = (stale_info or {}).get("state") or ""
+        db.log_event(c, "review_stale_skipped", card["key"],
+                     {"head": head, "new_head": new_head, "state": pr_state})
+        if pr_state == "OPEN" and not (stale_info or {}).get("isDraft"):
+            from . import router
+            try:
+                router.ensure_pr_cards(c, repo, pr, source="review-superseded")
+            except Exception as exc:  # noqa: BLE001 - best-effort replacement card
+                db.log_event(c, "review_superseded_refresh_error", card["key"], {"error": str(exc)[:200]})
         return
 
     db.set_status(c, card["id"], "reviewing")
     if _is_hybrid_card(card, policy):
         _process_hybrid(c, card, policy)
         return
+    # M5: legacy/doc cards with engine='auto' resolve to a concrete registered+ready engine before stamping
+    if (card["engine"] or "") == engines.AUTO_ENGINE:
+        real_eng = engines.pick_auto_engine(c, commit_state=True, repo_policy=policy)
+        if not real_eng:
+            raise guidelines.ModelUnavailableError(
+                "no registered and ready engine available for legacy/doc review",
+                engine="auto", model="", effort="", reason="no_registered_ready_engine",
+            )
+        db.set_engine(c, card["id"], real_eng)
+        card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
     opts = engines.stamp(c, card)  # 지금 기본값의 모델 · effort — 이 카드의 검증까지 같은 값
     raw_diff = prdiff.fetch(c, card)
     diff, manifest = prdiff.pack_logged(c, card, raw_diff)

@@ -231,6 +231,7 @@ def prepare_review_lens(
     run_json_fn: Callable | None = None,
     single_engine: str | None = None,
     single_engine_opts: dict | None = None,
+    stage_cfg_override: dict | Callable[[], dict | None] | None = None,
 ) -> dict:
     """Generate or reuse cached 1st-turn pre-review perspective brief (Review Lens).
 
@@ -260,6 +261,7 @@ def prepare_review_lens(
     stage_cfg = (policy.get("stages") or {}).get("review_lens")
     if not stage_cfg:
         return {"status": "skipped", "llm_calls": 0, "bullets": []}
+    explicit_stage_eng = None
     if single_engine:
         opts_in = single_engine_opts or {}
         stage_cfg = {
@@ -268,12 +270,19 @@ def prepare_review_lens(
             "model": opts_in.get("model") or "",
             "effort": opts_in.get("effort") or "",
         }
+        explicit_stage_eng = single_engine
+    elif stage_cfg_override is not None:
+        resolved_override = stage_cfg_override() if callable(stage_cfg_override) else stage_cfg_override
+        if not resolved_override:
+            return {"status": "fallback", "error": "no registered/ready engine for review_lens", "llm_calls": 0, "bullets": []}
+        stage_cfg = dict(resolved_override)
+        explicit_stage_eng = stage_cfg.get("engine") or None
 
     runner = run_json_fn or engines.run_json
     try:
         res = guidelines.resolve_slot_model(
             stage_cfg,
-            explicit_engine=single_engine or None,
+            explicit_engine=explicit_stage_eng,
             repo_policy=repo_policy,
         )
         eng = res["resolved"]["engine"]
@@ -346,6 +355,7 @@ def plan_review(
     explicit_engine: str | None = None,
     single_engine: str | None = None,
     single_engine_opts: dict | None = None,
+    auto_reviewers_fn: Callable[[str], list[dict]] | None = None,
     repo_policy: dict | None = None,
     force_full_scan: bool = False,
     guidelines_dir: str | None = None,
@@ -553,7 +563,9 @@ def plan_review(
     else:
         skip_new_exploration = (len(included_files) == 0 and bool(oversize_files))
 
+    slot_reduced = False
     if tier != "sync" and not skip_new_exploration:
+        base_reviewers = list(tier_cfg.get("reviewers") or [])
         if single_engine:
             opts_in = single_engine_opts or {}
             target_reviewers = [{
@@ -562,12 +574,23 @@ def plan_review(
                 "model": opts_in.get("model") or "",
                 "effort": opts_in.get("effort") or "",
             }]
+        elif auto_reviewers_fn is not None and not explicit_engine:
+            target_reviewers = list(auto_reviewers_fn(tier) or [])
+            # C1: never plan 0 reviewers for a non-sync active review tier
+            if base_reviewers and not target_reviewers:
+                raise guidelines.ModelUnavailableError(
+                    "no registered and ready engine available for auto review",
+                    engine="auto", model="", effort="", reason="no_registered_ready_engine",
+                )
+            slot_reduced = len(target_reviewers) < len(base_reviewers)
         else:
-            target_reviewers = list(tier_cfg.get("reviewers") or [])
+            target_reviewers = base_reviewers
         for rev_cfg in target_reviewers:
             slot = rev_cfg["slot"]
             if single_engine:
                 override = single_engine
+            elif auto_reviewers_fn is not None and not explicit_engine:
+                override = rev_cfg.get("engine") or None
             else:
                 # Explicit replay --engine override applies only to single-slot or primary slot
                 override = explicit_engine if (explicit_engine and (len(target_reviewers) == 1 or slot.startswith("primary"))) else None
@@ -627,6 +650,7 @@ def plan_review(
         "tier": tier,
         "tier_reason": meta["tier_reason"],
         "mode": tier_cfg.get("mode", "single_slot"),
+        "slot_reduced": slot_reduced,
         "types": meta["types"],
         "risk_signals": meta["risk_signals"],
         "is_followup_turn": is_followup_turn,
@@ -939,6 +963,7 @@ def synthesize_review(
     run_json_fn: Callable | None = None,
     availability_fn: Callable[[], dict] | None = None,
     codex_models_fn: Callable[[], list] | None = None,
+    merge_stage_cfg_override: dict | Callable[[], dict | None] | None = None,
 ) -> dict:
     """Apply deterministic filtering, R1-R5 demotion, closed_by_decision protection,
     and conditional 1-call multi-slot merge (0 LLM calls unless cross-slot overlap pairs exist).
@@ -1088,9 +1113,21 @@ def synthesize_review(
     dropped_indices: set[int] = set()
 
     if overlap_pairs:
-        merge_spec = policy["stages"]["merge"]
+        if merge_stage_cfg_override is not None:
+            resolved_merge = merge_stage_cfg_override() if callable(merge_stage_cfg_override) else merge_stage_cfg_override
+            if not resolved_merge:
+                raise guidelines.ModelUnavailableError(
+                    "no registered and ready engine available for merge stage",
+                    engine="auto", model="", effort="", reason="no_registered_ready_engine",
+                )
+            merge_spec = dict(resolved_merge)
+            merge_explicit = merge_spec.get("engine")
+        else:
+            merge_spec = policy["stages"]["merge"]
+            merge_explicit = None
         res_merge = guidelines.resolve_slot_model(
             merge_spec,
+            explicit_engine=merge_explicit,
             repo_policy=repo_policy,
             availability_fn=availability_fn,
             codex_models_fn=codex_models_fn,

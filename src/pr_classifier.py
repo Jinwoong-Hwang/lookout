@@ -313,12 +313,30 @@ def _short_model_name(engine: str, model: str) -> str:
     return m or engine
 
 
+def format_reviewer_preview(reviewers: list[dict]) -> tuple[str, list[str]]:
+    """Build (short_label, full_models_list) from resolved reviewer slot specs."""
+    models: list[str] = []
+    short_parts: list[str] = []
+    for rev in reviewers:
+        eng = rev.get("engine") or ""
+        mod = rev.get("model") or ""
+        eff = rev.get("effort") or ""
+        models.append(f"{mod or eng} ({eff})" if eff else (mod or eng))
+        short_parts.append(_short_model_name(eng, mod))
+    if not reviewers:
+        return "사람확인(0-LLM)", []
+    if len(reviewers) == 1:
+        return short_parts[0], models
+    return "+".join(short_parts), models
+
+
 def preview_auto_plan(
     policy: dict,
     *,
     repo: str,
     pr_number: int,
     info: dict,
+    reviewers_override_fn=None,
 ) -> dict | None:
     """0-LLM, 0-extra-API-call deterministic Auto-mode preview for Triage cards.
 
@@ -341,22 +359,12 @@ def preview_auto_plan(
         files_override=files,
     )
     tier = meta["tier"]
-    tier_cfg = (policy.get("tiers") or {}).get(tier) or {}
-    reviewers = list(tier_cfg.get("reviewers") or [])
-    models = []
-    short_parts = []
-    for rev in reviewers:
-        eng = rev.get("engine") or ""
-        mod = rev.get("model") or ""
-        eff = rev.get("effort") or ""
-        models.append(f"{mod or eng} ({eff})" if eff else (mod or eng))
-        short_parts.append(_short_model_name(eng, mod))
-    if not reviewers:
-        short_label = "사람확인(0-LLM)"
-    elif len(reviewers) == 1:
-        short_label = short_parts[0]
+    if reviewers_override_fn is not None:
+        reviewers = list(reviewers_override_fn(tier) or [])
     else:
-        short_label = "+".join(short_parts)
+        tier_cfg = (policy.get("tiers") or {}).get(tier) or {}
+        reviewers = list(tier_cfg.get("reviewers") or [])
+    short_label, models = format_reviewer_preview(reviewers)
 
     bits = [f"변경 {meta['changed_files_count']}파일 (+{meta['additions']}/-{meta['deletions']})"]
     if meta["risk_signals"]:

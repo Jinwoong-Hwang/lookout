@@ -19,6 +19,7 @@ from . import ghclient
 PHRASE = {
     "resolved": "고쳐짐",
     "rejected": "검증에서 기각(오탐)",
+    "superseded": "이전 커밋에서 미게시(재확인 필요)",
     "posted": "열려 있음", "confirmed": "열려 있음", "unresolved": "열려 있음",
     "pending_verify": "검증 중",
     "dismissed": "작성자: 의도적 (수용됨)",

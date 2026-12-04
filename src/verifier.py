@@ -96,13 +96,42 @@ def process(c, card):
             res_v = guidelines.resolve_slot_model(
                 v_cfg, explicit_engine=single_eng, repo_policy=policy,
             )
+        elif engines.is_auto_pool_configured(c) or (card["engine"] or "") == engines.AUTO_ENGINE:
+            try:
+                v_meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+            except ValueError:
+                v_meta = {}
+            rev_engs = set(v_meta.get("hybrid_reviewer_engines") or []) if isinstance(v_meta, dict) else set()
+            auto_v = engines.auto_stage_slot(
+                c, "verify", prefer_exclude=rev_engs, commit_state=True, repo_policy=policy,
+            )
+            if not auto_v:
+                raise guidelines.ModelUnavailableError(
+                    "no registered and ready engine available for verify stage",
+                    engine="auto", model="", effort="", reason="no_registered_ready_engine",
+                )
+            res_v = guidelines.resolve_slot_model(
+                auto_v, explicit_engine=auto_v["engine"], repo_policy=policy,
+            )
         else:
             res_v = guidelines.resolve_slot_model(gpolicy["stages"]["verify"], repo_policy=policy)
         engine = res_v["resolved"]["engine"]
         opts = {"model": res_v["resolved"]["model"] or None, "effort": res_v["resolved"]["effort"] or None}
     else:
         engine = card["engine"] or "claude"
-        opts = engines.run_opts(c, card)  # 리뷰를 시작할 때 찍힌 모델 · effort
+        if engine == engines.AUTO_ENGINE:
+            real_eng = engines.pick_auto_engine(c, commit_state=True, repo_policy=policy)
+            if not real_eng:
+                raise guidelines.ModelUnavailableError(
+                    "no registered and ready engine available for legacy verify",
+                    engine="auto", model="", effort="", reason="no_registered_ready_engine",
+                )
+            db.set_engine(c, card["id"], real_eng)
+            card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            engine = real_eng
+            opts = engines.stamp(c, card)
+        else:
+            opts = engines.run_opts(c, card)  # 리뷰를 시작할 때 찍힌 모델 · effort
     wt = None
     try:
         if hybrid:

@@ -64,8 +64,13 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
     auto_preview = None
     if isinstance(info.get("files"), list):
         try:
+            gpolicy = guidelines.load_policy()
+            rev_fn = (
+                (lambda t: engines.auto_reviewers_for_tier(c, gpolicy, t, commit_state=False))
+                if engines.is_auto_pool_configured(c) else None
+            )
             auto_preview = pr_classifier.preview_auto_plan(
-                guidelines.load_policy(), repo=repo, pr_number=pr, info=info,
+                gpolicy, repo=repo, pr_number=pr, info=info, reviewers_override_fn=rev_fn,
             )
         except Exception:  # noqa: BLE001 - preview is best-effort UX metadata
             auto_preview = None
@@ -73,13 +78,20 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
     if existing_rev is None:
         status = _initial_status(repo, db.get_auto_review(c, author))
         engine = engines.default_engine(c)
+        repo_pol = profiles.policy_for_repo(repo)
+        pipeline = config.CFG.get("review_pipeline", "legacy")
+        # M5: legacy/doc cards must not be assigned 'auto'; resolve to a concrete engine
+        if engine == engines.AUTO_ENGINE and (pipeline != "hybrid" or repo_pol.get("profile_type") == "doc"):
+            concrete = engines.pick_auto_engine(c, commit_state=False, repo_policy=repo_pol)
+            if concrete:
+                engine = concrete
         review_mode = "auto" if engine == engines.AUTO_ENGINE else "single"
         rev_payload = {
             "title": info.get("title"), "url": info.get("url"),
             "author": author, "assignees": assignees, "source": source,
             "head_ref": info.get("headRefName") or "",
-            "review_policy": profiles.policy_for_repo(repo),
-            "review_pipeline": config.CFG.get("review_pipeline", "legacy"),
+            "review_policy": repo_pol,
+            "review_pipeline": pipeline,
             "review_mode": review_mode,
         }
         if auto_preview is not None:
@@ -90,6 +102,16 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
             payload=rev_payload,
         )
         db.set_engine(c, review_id, engine)
+        # #698 중복 방지: 새 커밋 review 카드가 생성되면 같은 PR의 구 커밋 triage 카드를 즉시 archive한다.
+        old_triages = c.execute(
+            """SELECT id, key, head_sha FROM cards
+               WHERE repo=? AND pr_number=? AND kind='review'
+                 AND status='triage' AND head_sha != ?""",
+            (repo, pr, head),
+        ).fetchall()
+        for ot in old_triages:
+            db.set_status(c, ot["id"], "archived")
+            db.log_event(c, "triage_superseded", ot["key"], {"old": ot["head_sha"], "new": head})
         db.log_event(c, "review_card_created", vkey,
                      {"head": head, "source": source, "status": status,
                       "engine": engine})
@@ -168,8 +190,8 @@ def create_rereview(c, source_card_id: int, engine: str):
             return _rereview_refused(c, source, source_card_id, "changed_under_us",
                                      pr_head=info.get("headRefOid"))
 
-        src_meta = json.loads(source["payload"] or "{}") if source["payload"] else {}
-        review_mode = "auto" if engine == engines.AUTO_ENGINE else (src_meta.get("review_mode") or "single")
+        # L7: review_mode is always derived consistently from the chosen engine
+        review_mode = "auto" if engine == engines.AUTO_ENGINE else "single"
         payload = {
             "title": info.get("title"), "url": info.get("url"),
             "author": (info.get("author") or {}).get("login", ""),
@@ -236,8 +258,8 @@ def create_coverage_drain(c, source_card_id, engine):
             c.execute("ROLLBACK")
             return None
 
-        src_meta = json.loads(source["payload"] or "{}") if source["payload"] else {}
-        review_mode = "auto" if engine == engines.AUTO_ENGINE else (src_meta.get("review_mode") or "auto")
+        # L7: review_mode is always derived consistently from the chosen engine
+        review_mode = "auto" if engine == engines.AUTO_ENGINE else "single"
         payload = {
             "title": info.get("title"), "url": info.get("url"),
             "author": (info.get("author") or {}).get("login", ""),

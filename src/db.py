@@ -309,6 +309,8 @@ def _migrate_auto_review_from_config(c):
 
 
 REVIEW_DEFAULTS = "review_defaults"
+AUTO_POOL = "auto_agent_pool"
+AUTO_RR_STATE = "auto_rr_state"
 
 
 def review_defaults_from_config(cfg=None) -> dict:

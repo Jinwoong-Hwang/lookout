@@ -84,11 +84,28 @@ def _quota_notify_due(c, engine: str) -> bool:
     return True
 
 
+def _clear_pinned_auto_slots(c, card_id: int):
+    """N4: clear pinned auto slots when returning a card to triage due to quota/model unavailability."""
+    import json
+    row = c.execute("SELECT payload FROM cards WHERE id=?", (card_id,)).fetchone()
+    if not row or not row["payload"]:
+        return
+    try:
+        meta = json.loads(row["payload"])
+    except ValueError:
+        return
+    if isinstance(meta, dict) and "pinned_auto_slots" in meta:
+        meta.pop("pinned_auto_slots", None)
+        c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                  (json.dumps(meta, ensure_ascii=False), db.now(), card_id))
+
+
 def _requeue_quota(c, card, label, msg, engine_override: str | None = None):
     """엔진 토큰/쿼터 소진 — 실패가 아니라 '지금은 못 돎'. 재시도 예산을 태우지 않고
     대기목록(triage)으로 되돌리고 사람에게 알린다."""
     engine = engine_override or card["engine"] or "claude"
     hint = engines.quota_retry_hint(msg)
+    _clear_pinned_auto_slots(c, card["id"])
     db.set_status(c, card["id"], "triage")
     db.log_event(c, "review_quota_paused", card["key"],
                  {"stage": label, "engine": engine, "retry_at": hint, "error": msg[:300]})
@@ -109,6 +126,7 @@ def _process_one(fn, card, label, kwargs=None):
     except Exception as exc:  # noqa: BLE001
         with db.connect() as c:
             if label in RETRYABLE_STAGES and isinstance(exc, guidelines.ModelUnavailableError):
+                _clear_pinned_auto_slots(c, card["id"])
                 db.set_status(c, card["id"], "triage")
                 db.log_event(c, "review_model_unavailable", card["key"],
                              {"stage": label, "engine": exc.engine, "model": exc.model,
@@ -131,22 +149,21 @@ def _process_one(fn, card, label, kwargs=None):
             db.log_event(c, "stage_error", card["key"],
                          {"stage": label, "trace": traceback.format_exc()[-800:]})
             if label in RETRYABLE_STAGES:
-                current = c.execute("SELECT status FROM cards WHERE id=?", (card["id"],)).fetchone()
+                current = c.execute("SELECT id, key, status, blocked FROM cards WHERE id=?", (card["id"],)).fetchone()
                 if current and current["status"] not in TERMINAL_STATUSES:
                     fails = c.execute(
                         "SELECT COUNT(*) n FROM events WHERE key=? AND type='stage_error'"
                         " AND json_extract(detail,'$.stage')=? AND ts > ?",
                         (card["key"], label, db.now() - 1800),
                     ).fetchone()["n"]
+                    # L3: CAS transition via db.gate so concurrent async approve ('done') is never overwritten
                     if fails >= MAX_STAGE_RETRIES:
-                        # archived로 보내면 대시보드에서 그냥 사라져 이유를 알 수 없다.
-                        # failed 레인에 남겨 사유를 보여주고 수동 재시도를 받는다.
-                        db.set_status(c, card["id"], "failed")
-                        db.log_event(c, "review_gave_up", card["key"],
-                                     {"stage": label, "fails": fails,
-                                      "error": _last_error_line()})
+                        if db.gate(c, current, "failed"):
+                            db.log_event(c, "review_gave_up", card["key"],
+                                         {"stage": label, "fails": fails,
+                                          "error": _last_error_line()})
                     else:
-                        db.set_status(c, card["id"], card["status"], blocked=card["blocked"])
+                        db.gate(c, current, card["status"], blocked=card["blocked"])
 
 
 def _stage(statuses, fn, label, kind=None):

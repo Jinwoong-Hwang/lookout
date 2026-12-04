@@ -450,7 +450,7 @@ def _hybrid_intro(fresh: list, *, force: bool, has_blocking: bool) -> str:
     return intros["non_blocking_only"]
 
 
-def _hybrid_terminal(c, card, repo_policy: dict, *, blocking_posted: bool):
+def _hybrid_terminal(c, card, repo_policy: dict, *, blocking_posted: bool, pr_info: dict | None = None):
     """Unified commenter terminal transition for hybrid cards (M1, S9, S13)."""
     repo, pr = card["repo"], card["pr_number"]
     refreshed = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
@@ -494,13 +494,15 @@ def _hybrid_terminal(c, card, repo_policy: dict, *, blocking_posted: bool):
 
     # S9: check if PR head moved while this card was in flight -> stale_head blocks LGTM
     stale_head = False
-    try:
-        info = ghclient.pr_view(repo, pr)
-        cur_head = (info or {}).get("headRefOid") or ""
-        if cur_head and cur_head != refreshed["head_sha"]:
-            stale_head = True
-    except ghclient.GhError:
-        pass
+    info = pr_info
+    if info is None:
+        try:
+            info = ghclient.pr_view(repo, pr)
+        except ghclient.GhError:
+            info = None
+    cur_head = (info or {}).get("headRefOid") or ""
+    if cur_head and cur_head != refreshed["head_sha"]:
+        stale_head = True
 
     blockers = db.lgtm_blockers(c, refreshed, stale_head=stale_head)
     if not blockers:
@@ -626,18 +628,90 @@ def process(c, card):
         review_store.write_turn_text(repo, pr, int(meta["hybrid_attempt_seq"]), "comment-draft.md", body + "\n")
     fps = [f["fp"] for f in fresh]
     actually_posted = False
+    pr_info = None
+    pr_open = True
+    stale_head_now = False
+    if hybrid and lgtm_ready and not force:
+        try:
+            pr_info = ghclient.pr_view(repo, pr)
+            if isinstance(pr_info, dict):
+                if pr_info.get("state") and pr_info.get("state") != "OPEN":
+                    pr_open = False
+                cur_h = pr_info.get("headRefOid") or ""
+                if cur_h and cur_h != (card["head_sha"] or ""):
+                    stale_head_now = True
+        except ghclient.GhError:
+            pr_info = None
+
+    # 비차단만 있는 LGTM with comments 카드가 리뷰 도중 새 커밋/머지로 stale 된 경우:
+    # 댓글도 승인도 없는 유령 'commented' 카드를 남기지 않고 attempt를 마감 + archive + 새 커밋 카드 생성 (M4).
+    if hybrid and lgtm_ready and not force and (not pr_open or stale_head_now):
+        att = c.execute(
+            "SELECT seq, head_sha, tier, policy_version, guidelines_hash, file_diff_hashes, included_file_hashes, manifest_path "
+            "FROM review_attempts WHERE attempt_id=?",
+            (card["key"],),
+        ).fetchone()
+        hashes = json.loads(att["file_diff_hashes"] or "{}") if att and att["file_diff_hashes"] else {}
+        inc_hashes = json.loads(att["included_file_hashes"] or "{}") if att and att["included_file_hashes"] else {}
+        mpath = (att["manifest_path"] if att else "") or ""
+        seq = att["seq"] if att else meta.get("hybrid_attempt_seq")
+        if seq:
+            mpath = review_store.finalize_turn_manifest(repo, pr, int(seq), {
+                "attempt_id": card["key"],
+                "head_sha": (att["head_sha"] if att else card["head_sha"]) or "",
+                "tier": (att["tier"] if att else meta.get("hybrid_tier")) or "",
+                "policy_version": (att["policy_version"] if att else 1) or 1,
+                "guidelines_hash": (att["guidelines_hash"] if att else "") or "",
+                "file_diff_hashes": hashes,
+                "included_files": sorted(inc_hashes.keys()),
+                "pending_before": list(meta.get("pending_before") or []),
+                "pending_after": list(meta.get("omitted_code_files") or []),
+                "oversize_files": list(meta.get("oversize_files") or []),
+                "status": "partial_failed",
+                "blocking_posted": False,
+            })
+        db.complete_attempt(
+            c, card["key"], file_diff_hashes=hashes, included_file_hashes=inc_hashes,
+            merge_coverage=False, blocking_posted=False,
+            manifest_path=mpath or "", status="partial_failed",
+        )
+        for f in fresh:
+            db.set_finding_status(c, f["id"], "superseded", comment_id="SUPERSEDED")
+        db.set_status(c, card["id"], "archived")
+        review_store.project_state_md(c, repo, pr)
+        db.log_event(
+            c,
+            "comment_stale_head_superseded" if stale_head_now else "comment_pr_closed_skipped",
+            card["key"],
+            {"head": card["head_sha"], "new_head": (pr_info or {}).get("headRefOid") or "",
+             "state": (pr_info or {}).get("state") or "", "fps": fps},
+        )
+        if pr_open and stale_head_now and not (pr_info or {}).get("isDraft"):
+            from . import router
+            try:
+                router.ensure_pr_cards(c, repo, pr, source="comment-superseded")
+            except Exception as exc:  # noqa: BLE001 - best-effort replacement card
+                db.log_event(c, "comment_superseded_refresh_error", card["key"], {"error": str(exc)[:200]})
+        return
+
     is_own_pr = False
     if hybrid and lgtm_ready and policy.get("approval_allowed"):
         try:
             is_own_pr = bool(meta.get("author")) and meta.get("author") == ghclient.my_login()
         except Exception:  # noqa: BLE001 - best-effort check
             is_own_pr = False
+    # H1 + M2: dry_run_comments / silent 정책이거나 large_pr_notice가 있으면 defer하지 않고 정상 경로 사용
     defer_to_approve = bool(
-        hybrid and lgtm_ready and policy.get("approval_allowed") and not is_own_pr and not force
+        hybrid and lgtm_ready and policy.get("approval_allowed")
+        and not is_own_pr and not force
+        and not silent and not effective_dry_run
+        and not large_notice and bool(fresh)
     )
     if defer_to_approve:
-        # 1번 통합 Approve: 비차단만 있는 LGTM with comments는 일반 댓글로 먼저 올리지 않고
-        # 승인 게이트(approve_blocked)에서 운영자가 승인할 때 Approve 리뷰 1개로 통합 게시한다.
+        # 1번 통합 Approve + M3: defer된 정확한 finding id 집합을 payload에 기록해 approver로 전달한다.
+        meta["deferred_finding_ids"] = [int(f["id"]) for f in fresh]
+        c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                  (json.dumps(meta, ensure_ascii=False), db.now(), card["id"]))
         db.log_event(c, "comment_deferred_to_approve", card["key"], {"fps": fps, "count": len(fresh)})
     elif silent:
         for f in fresh:
@@ -676,7 +750,7 @@ def process(c, card):
         count_for_roundtrip = has_roundtrip_blocking and (
             actually_posted or bool(CFG.get("count_dryrun_roundtrip", False))
         )
-        _hybrid_terminal(c, card, policy, blocking_posted=count_for_roundtrip)
+        _hybrid_terminal(c, card, policy, blocking_posted=count_for_roundtrip, pr_info=pr_info)
     else:
         db.set_status(c, card["id"], "commented")
 

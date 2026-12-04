@@ -3,13 +3,51 @@ import json
 import os
 import shutil
 
-# extra dirs to search when launchd's limited PATH misses a user-installed CLI
+# extra dirs to search when launchd's limited PATH misses a user-installed CLI.
+# ~/.superset/bin wrappers are intentionally excluded: headless runners invoking
+# mise shims while ~/.superset/bin is on PATH can recurse infinitely (fork EAGAIN).
 _BIN_DIRS = [
     os.path.expanduser("~/.local/bin"),
-    os.path.expanduser("~/.superset/bin"),
     os.path.expanduser("~/.local/share/mise/shims"),
     "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
 ]
+
+
+def _is_superset_bin_dir(path_entry: str) -> bool:
+    p = os.path.normpath(os.path.expanduser(path_entry or ""))
+    base = os.path.basename(p)
+    parent = os.path.basename(os.path.dirname(p))
+    return base == "bin" and (parent == ".superset" or parent.startswith(".superset-"))
+
+
+def _user_path_without_superset(raw_path: str) -> str:
+    """Keep user PATH order intact while stripping Superset wrapper dirs (L5)."""
+    seen = set()
+    out = []
+    for d in [x for x in (raw_path or "").split(":") if x]:
+        if _is_superset_bin_dir(d):
+            continue
+        norm = os.path.normpath(d)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append(d)
+    return ":".join(out)
+
+
+def _clean_path(raw_path: str) -> str:
+    """Prepend _BIN_DIRS, strip Superset TUI wrapper dirs, and deduplicate preserving order."""
+    seen = set()
+    out = []
+    for d in list(_BIN_DIRS) + [x for x in (raw_path or "").split(":") if x]:
+        if _is_superset_bin_dir(d):
+            continue
+        norm = os.path.normpath(d)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append(d)
+    return ":".join(out)
 
 
 def _load_env_file(path: str) -> dict:
@@ -45,7 +83,7 @@ def subprocess_env() -> dict:
     """
     env = dict(os.environ)
     env.update(_load_env_file(CFG.get("env_file", "~/.config/lookout/env")))
-    env["PATH"] = ":".join(_BIN_DIRS) + ":" + env.get("PATH", "")
+    env["PATH"] = _clean_path(env.get("PATH", ""))
     # `gh` accepts either variable; mirror one to the other so launchd/Codex can
     # use a single private token file without relying on macOS keychain state.
     if env.get("GH_TOKEN") and not env.get("GITHUB_TOKEN"):
@@ -68,9 +106,12 @@ def resolve_bin(name: str) -> str:
     """
     if os.path.isabs(name):
         return name
-    found = shutil.which(name)
-    if found:
-        return found
+    # L5: preserve user PATH priority (stripping Superset wrappers), fall back to _BIN_DIRS
+    user_p = _user_path_without_superset(os.environ.get("PATH", ""))
+    if user_p:
+        found = shutil.which(name, path=user_p)
+        if found:
+            return found
     for d in _BIN_DIRS:
         cand = os.path.join(d, name)
         if os.path.isfile(cand) and os.access(cand, os.X_OK):

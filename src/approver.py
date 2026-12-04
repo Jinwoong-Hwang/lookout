@@ -38,8 +38,24 @@ def _approve_lock():
                 fd.close()
 
 
-def _deferred_non_blocking_findings(c, repo: str, pr: int, head: str) -> list:
-    """Non-blocking/nit findings on this head deferred from commenter into the unified Approve review."""
+def _deferred_non_blocking_findings(c, repo: str, pr: int, head: str, meta: dict | None = None) -> list:
+    """Non-blocking/nit findings deferred from commenter into the unified Approve review (M3).
+
+    Prefers explicit `meta['deferred_finding_ids']` (handles findings reattached across heads),
+    falling back to `(repo, pr, head)` only for legacy/test cards without that field.
+    """
+    if isinstance(meta, dict) and "deferred_finding_ids" in meta:
+        ids = [int(x) for x in (meta.get("deferred_finding_ids") or []) if str(x).isdigit()]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        return c.execute(
+            f"""SELECT * FROM findings
+                WHERE id IN ({placeholders}) AND status='confirmed'
+                  AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
+                ORDER BY id""",
+            tuple(ids),
+        ).fetchall()
     return c.execute(
         """SELECT * FROM findings
            WHERE repo=? AND pr_number=? AND head_sha=? AND status='confirmed'
@@ -47,6 +63,39 @@ def _deferred_non_blocking_findings(c, repo: str, pr: int, head: str) -> list:
            ORDER BY id""",
         (repo, pr, head),
     ).fetchall()
+
+
+def _flush_deferred_as_comment(c, card, policy: dict, deferred_nb: list, reason: str):
+    """M1: when an Approve review is skipped (e.g. already approved externally on GitHub),
+    flush deferred non-blocking findings as a normal PR comment so feedback is not lost."""
+    if not deferred_nb:
+        return
+    import json
+    repo, pr, head = card["repo"], card["pr_number"], card["head_sha"] or ""
+    meta = json.loads(card["payload"]) if card["payload"] else {}
+    comment_policy = policy.get("comment_policy", "global")
+    silent = comment_policy == "silent"
+    # N5: align with commenter.py dry-run precedence
+    effective_dry_run = bool(CFG["dry_run_comments"]) or comment_policy == "dry_run"
+    targets = commenter._resolve_mention_targets(repo, pr, meta, fetch=not silent)
+    body = commenter.render_hybrid_bundle(
+        targets, deferred_nb, repo=repo, head_sha=head, meta=meta,
+        mention=True, force=False, lgtm_ready=True,
+    )
+    fps = [f["fp"] for f in deferred_nb]
+    if silent:
+        for f in deferred_nb:
+            db.set_finding_status(c, f["id"], "posted", comment_id="SILENT")
+        db.log_event(c, "deferred_flushed_silent", card["key"], {"reason": reason, "fps": fps})
+    elif effective_dry_run:
+        for f in deferred_nb:
+            db.set_finding_status(c, f["id"], "posted", comment_id="DRYRUN")
+        db.log_event(c, "deferred_flushed_dryrun", card["key"], {"reason": reason, "fps": fps})
+    else:
+        out = ghclient.pr_comment(repo, pr, body)
+        for f in deferred_nb:
+            db.set_finding_status(c, f["id"], "posted", comment_id=out or "posted")
+        db.log_event(c, "deferred_flushed_comment", card["key"], {"reason": reason, "fps": fps, "url": out})
 
 
 def _build_hybrid_approve_body(c, card) -> str:
@@ -89,7 +138,7 @@ def _build_hybrid_approve_body(c, card) -> str:
              AND COALESCE(blocking_level, 'blocking') IN ('', 'blocking')""",
         (repo, pr),
     ).fetchone()["n"]
-    deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head)
+    deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head, meta)
     non_blocking_cur = c.execute(
         """SELECT COUNT(*) n FROM findings
            WHERE repo=? AND pr_number=? AND head_sha=? AND status='posted'
@@ -139,6 +188,8 @@ def _build_hybrid_approve_body(c, card) -> str:
         unverified_bits.append(f"diff 예산으로 생략된 테스트·문서 {omitted_td}개")
     if meta.get("sync_human_check"):
         unverified_bits.append("sync PR 병합 영향(검수자 확인으로 해제)")
+    if meta.get("slot_reduced"):
+        unverified_bits.append("단일 등록 에이전트로 2-슬롯 교차 검토 축소")
     unverified_line = f"- 미검증: {', '.join(unverified_bits)}."
 
     lines = [heading, "", review_line, confirm_line, unverified_line]
@@ -263,8 +314,15 @@ def _process_gate_locked(c, card):
             router.ensure_pr_cards(c, repo, pr, source="approve-superseded")
         return
 
+    is_hybrid = profiles.pipeline_of(card, policy) == "hybrid"
+    import json as _json
+    card_meta = _json.loads(card["payload"]) if card["payload"] else {}
+    deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head, card_meta) if is_hybrid else []
+
     # 내가 이미 approve 한 경우에만 skip. (남이 승인했어도 내 명의로는 approve)
     if ghclient.my_approved(repo, pr, head):
+        if deferred_nb:
+            _flush_deferred_as_comment(c, card, policy, deferred_nb, reason="approve_already_by_me")
         db.set_status(c, card["id"], "done")
         db.log_event(c, "approve_already_by_me", card["key"], {"head": head})
         return
@@ -275,8 +333,6 @@ def _process_gate_locked(c, card):
         db.log_event(c, "approve_checks_failing_proceed", card["key"],
                      {"note": "CI 실패하지만 사람이 승인 결정 → 진행"})
 
-    is_hybrid = profiles.pipeline_of(card, policy) == "hybrid"
-    deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head) if is_hybrid else []
     if is_hybrid:
         body = _build_hybrid_approve_body(c, card)
     else:

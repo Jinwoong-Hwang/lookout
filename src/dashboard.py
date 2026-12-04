@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (approver, commenter, config, db, engines, feedback, ghclient,
-               poller, profiles, recap, review_store, router, worktree)
+               guidelines, poller, pr_classifier, profiles, recap, review_store, router, worktree)
 from .config import CFG
 
 
@@ -61,6 +61,13 @@ def build_board():
             " ORDER BY updated_at DESC"
         ).fetchall()
         out = []
+        pool_configured = engines.is_auto_pool_configured(c)
+        gpolicy_cached = None
+        if pool_configured:
+            try:
+                gpolicy_cached = guidelines.load_policy()
+            except Exception:  # noqa: BLE001 - N2: never break /api/board on policy.json error
+                gpolicy_cached = None
         for card in cards:
             meta = json.loads(card["payload"]) if card["payload"] else {}
             if isinstance(meta, str):  # tolerate legacy double-encoded payloads
@@ -154,11 +161,31 @@ def build_board():
                 err = "경로 감사 실패 · 승인 차단: " + str(detail.get("error") or "감사 결과를 확인할 수 없습니다")[:300]
             pr_st = db.get_pr_review_state(c, card["repo"], card["pr_number"]) or {}
             blockers = db.lgtm_blockers(c, card) if card["kind"] == "review" else []
+            auto_preview = meta.get("auto_preview")
+            if (
+                card["status"] == "triage"
+                and isinstance(auto_preview, dict)
+                and auto_preview.get("tier")
+                and pool_configured
+                and gpolicy_cached is not None
+            ):
+                try:
+                    revs = engines.auto_reviewers_for_tier(c, gpolicy_cached, auto_preview["tier"], commit_state=False)
+                    if revs:
+                        s_lbl, s_mods = pr_classifier.format_reviewer_preview(revs)
+                        auto_preview = {
+                            **auto_preview,
+                            "short_label": s_lbl,
+                            "models": s_mods,
+                            "slots": len(revs),
+                        }
+                except Exception:  # noqa: BLE001 - best-effort live preview
+                    pass
             out.append({
                 "pathway_audit_invalid": bool(meta.get("pathway_audit_invalid")),
                 "pipeline": profiles.pipeline_of(card),
                 "hybrid_tier": meta.get("hybrid_tier") or "",
-                "auto_preview": meta.get("auto_preview"),
+                "auto_preview": auto_preview,
                 "lgtm_blockers": blockers,
                 "partial_review": bool(meta.get("partial_review")),
                 "sync_human_check": bool(meta.get("sync_human_check")),
@@ -207,6 +234,8 @@ def kick_approve_async(card_id: int):
                     card = c.execute("SELECT key FROM cards WHERE id=?", (card_id,)).fetchone()
                     if card:
                         db.log_event(c, "approve_async_error", card["key"], {"error": str(exc)[:300]})
+                        db.log_event(c, "stage_error", card["key"],
+                                     {"stage": "approver", "async": True, "trace": str(exc)[:500]})
             except Exception:
                 pass
     threading.Thread(target=_run, name=f"approve-{card_id}", daemon=True).start()
@@ -224,12 +253,13 @@ def do_action(action, card_id, engine=None):
             return False
         if action == "start" and card["kind"] == "review" and card["status"] == "triage":
             chosen_engine = engine if engine in engines.REVIEW_MODES else "claude"
-            if not engines.is_review_mode_ready(chosen_engine):  # 로그인/설치 안 된 엔진으로 시작 차단
+            if not engines.is_review_mode_ready(chosen_engine, c=c):  # 미등록/미로그인 엔진 차단 (C1 + H3)
                 db.log_event(c, "operator_start_blocked", card["key"], {"engine": chosen_engine})
                 return False
             review_mode = "auto" if chosen_engine == engines.AUTO_ENGINE else "single"
             meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
             meta["review_mode"] = review_mode
+            meta.pop("pinned_auto_slots", None)  # N4: fresh manual start re-picks via SWRR
             c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
                       (json.dumps(meta, ensure_ascii=False), db.now(), card["id"]))
             db.set_engine(c, card["id"], chosen_engine)
@@ -241,10 +271,15 @@ def do_action(action, card_id, engine=None):
             db.set_status(c, card["id"], "archived")
             db.log_event(c, "operator_ignore", card["key"])
         elif action == "retry" and card["status"] == "failed":
-            db.set_status(c, card["id"], "intake")
-            db.log_event(c, "operator_retry", card["key"],
-                         {"engine": card["engine"], "to": "intake"})
-            kick = True
+            # L8: failed approve cards return to approve_blocked (intake is not processed for kind='approve')
+            if card["kind"] == "approve":
+                db.set_status(c, card["id"], "approve_blocked", blocked=1)
+                db.log_event(c, "operator_retry", card["key"], {"to": "approve_blocked"})
+            else:
+                db.set_status(c, card["id"], "intake")
+                db.log_event(c, "operator_retry", card["key"],
+                             {"engine": card["engine"], "to": "intake"})
+                kick = True
         elif action == "unblock" and card["kind"] == "approve" and card["status"] == "approve_blocked":
             if not db.gate(c, card, "approving", blocked=0, event="operator_unblock"):
                 return False
@@ -253,6 +288,7 @@ def do_action(action, card_id, engine=None):
             if not commenter.publish_dryrun(c, card):
                 return False
         elif action == "rereview":
+            # H2: default to card's own engine (or prior review card's engine); only override when explicitly passed
             chosen_engine = (engine if engine in engines.REVIEW_MODES
                              else (card["engine"] if card["kind"] == "review" else None))
             if not chosen_engine:
@@ -263,7 +299,7 @@ def do_action(action, card_id, engine=None):
                     (card["repo"], card["pr_number"], card["head_sha"]),
                 ).fetchone()
                 chosen_engine = prior["engine"] if prior and prior["engine"] else engines.default_engine(c)
-            if not engines.is_review_mode_ready(chosen_engine):
+            if not engines.is_review_mode_ready(chosen_engine, c=c):
                 db.log_event(c, "operator_rereview_blocked", card["key"],
                              {"engine": chosen_engine})
                 return False
@@ -321,7 +357,7 @@ def do_action(action, card_id, engine=None):
         elif action == "drain_coverage" and card["kind"] == "review" and card["status"] == "commented":
             chosen_engine = (card["engine"] if card["engine"] in engines.REVIEW_MODES
                              else (engine if engine in engines.REVIEW_MODES else engines.default_engine(c)))
-            if not engines.is_review_mode_ready(chosen_engine):
+            if not engines.is_review_mode_ready(chosen_engine, c=c):
                 db.log_event(c, "operator_drain_blocked", card["key"], {"engine": chosen_engine})
                 return False
             if not router.create_coverage_drain(c, card["id"], chosen_engine):
@@ -433,11 +469,14 @@ def build_authors():
 
 
 def build_review_defaults():
-    """⚙ 자동 리뷰 기본값 — 저장된 값, 그게 지금 실제로 무엇으로 풀리는지, 고를 수 있는 목록."""
+    """⚙ 자동 리뷰 기본값 — 저장된 값, 등록/비율 풀, 실제 해석 모델, 선택 목록."""
     with db.connect() as c:
         d = engines.review_defaults(c)
+        pool = engines.auto_pool(c)
     codex_listed = engines.codex_models()
+    agy_listed = engines.agy_models()
     return {**d,
+            "pool": pool,
             "resolved": {e: engines.resolve(d, e) for e in engines.REVIEW_MODES},
             "options": {
                 "claude": {"models": list(engines.CLAUDE_MODELS),
@@ -445,18 +484,33 @@ def build_review_defaults():
                 "codex": {"models": codex_listed,
                           "efforts": list(engines.CODEX_EFFORTS),
                           "config": engines.codex_config_default()},
-                "agy": {"models": [], "efforts": list(engines.AGY_EFFORTS)},
+                "agy": {"models": agy_listed, "efforts": list(engines.AGY_EFFORTS)},
             }}
 
 
 def do_review_defaults(data):
     """⚙ 저장. 다음에 시작하는 리뷰부터 적용된다 — 돌고 있는 리뷰는 시작할 때 찍힌 모델로 끝난다."""
+    pool_in = data.get("pool") if isinstance(data, dict) else None
     with db.connect() as c:
         before = engines.review_defaults(c)
+        before_pool = engines.auto_pool(c)
+        effective_pool = before_pool
+        if pool_in is not None:
+            clean_pool = engines.normalize_auto_pool(pool_in, strict=True)
+            if clean_pool is None:
+                return False
+            effective_pool = clean_pool
+        # L6: check single-engine default against effective pool (when pool provided or already configured)
+        req_eng = data.get("engine") if isinstance(data, dict) else None
+        if (pool_in is not None or engines.is_auto_pool_configured(c)) and req_eng in engines.ENGINES:
+            if not effective_pool.get(req_eng, {}).get("enabled"):
+                return False
         saved = engines.save_review_defaults(c, data)
         if saved is None:
             return False
-        db.log_event(c, "operator_review_defaults", None, {"from": before, "to": saved})
+        saved_pool = engines.save_auto_pool(c, pool_in) if pool_in is not None else before_pool
+        db.log_event(c, "operator_review_defaults", None,
+                     {"from": before, "to": saved, "pool_from": before_pool, "pool_to": saved_pool})
     return True
 
 
@@ -817,6 +871,15 @@ button.rdbtn .warn{color:var(--warn)}
 .rdeng .rdin{margin-top:6px;font-family:ui-monospace,Menlo,monospace}
 .rdeng .rdnow{margin:8px 0 0 26px;font-size:11.5px;color:var(--dim)}
 .rdeng .rdnow.dirty{color:var(--warn)}
+.rdpool{display:flex;align-items:center;gap:10px;margin:8px 0 0 26px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.rdpool label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:var(--ink)}
+.rdpool input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px;margin:0}
+.rdpool .rdw{display:inline-flex;align-items:center;gap:5px;margin-left:auto}
+.rdpool .rdw input[type=number]{width:56px;font:inherit;font-size:12.5px;color:var(--ink);background:var(--bg);
+  border:1px solid var(--line);border-radius:7px;padding:3px 6px;text-align:center}
+.rdpool .rdpct{font-size:11.5px;color:var(--accent);font-weight:700;min-width:36px;text-align:right}
+.rdeng.unreg{opacity:.72}
+.rdeng.unreg .rdfields{opacity:.55;pointer-events:none}
 .rdfoot{display:flex;align-items:center;gap:8px;margin-top:16px;flex-wrap:wrap}
 .rdfoot .rdhint{font-size:12px;color:var(--muted);flex:1 1 260px}
 .rdfoot .rdbtns{display:flex;gap:8px;margin-left:auto}
@@ -1061,8 +1124,12 @@ let DATA=[];let FEEDBACK=[];let ISSUES=[];let AUTHORS=[];let VIEW='lane';let REP
 let LANE_SCROLL={};
 // 엔진 가용성 — 초기엔 낙관적(true)으로 두고 /api/engines 응답으로 갱신
 let ENGINES={claude:{installed:true,logged_in:true,ready:true},codex:{installed:true,logged_in:true,ready:true},agy:{installed:true,logged_in:true,ready:true}};
+function engRegistered(e){
+  if(e==='auto')return true;
+  if(!RD||!RD.pool||!RD.pool[e])return e==='claude';
+  return !!RD.pool[e].enabled;}
 function engReady(e){
-  if(e==='auto')return ['claude','codex','agy'].some(x=>ENGINES&&ENGINES[x]&&ENGINES[x].ready);
+  if(e==='auto')return ['claude','codex','agy'].some(x=>engRegistered(x)&&ENGINES&&ENGINES[x]&&ENGINES[x].ready);
   return !!(ENGINES&&ENGINES[e]&&ENGINES[e].ready);}
 let RD=null;       // /api/review-defaults — 자동 리뷰 기본값
 let RD_DRAFT=null; // ⚙ 창을 연 동안 고치는 값 — 5초 새로고침이 덮지 않는다
@@ -1165,53 +1232,97 @@ function rdModelOpts(e,cur){
       ...o.models.map(m=>[m.slug,m.slug])];
     if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+' (목록에 없음)']);
     return opts;}
-  // claude 는 목록에서, agy 는 목록이 없어 기본(빈 값) 아니면 직접 입력
-  const opts=e==='agy'?[['','agy 기본']]:RD.options[e].models.map(m=>[m,m]);
+  // claude · agy 모델 목록 + 직접 입력
+  const opts=e==='agy'
+    ?[['','agy 기본'],...(RD.options.agy.models||[]).map(m=>[m,m])]
+    :RD.options[e].models.map(m=>[m,m]);
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur]);
   return [...opts,['__custom','직접 입력…']];}
 function rdEffortOpts(e,model){
   const list=e==='codex'?rdCodexEfforts(model):RD.options[e].efforts;
   const base=e==='codex'?RD.options.codex.config.effort:'';
   return [['',e==='codex'?('기본'+(base?` (${base})`:'')):'모델 기본'],...list.map(x=>[x,x])];}
-function rdSaved(){return {engine:RD.engine,claude:RD.claude,codex:RD.codex,agy:RD.agy};}
+function rdDefaultPool(){return {claude:{enabled:true,weight:3},codex:{enabled:false,weight:6},agy:{enabled:false,weight:1}};}
+function rdSaved(){return {engine:RD.engine,claude:RD.claude,codex:RD.codex,agy:RD.agy,pool:RD.pool||rdDefaultPool()};}
 function rdDirty(){return JSON.stringify(RD_DRAFT)!==JSON.stringify(rdSaved());}
+function rdPoolTotal(pool){return ['claude','codex','agy'].reduce((s,e)=>s+(pool[e]&&pool[e].enabled?Math.max(0,Number(pool[e].weight)||0):0),0);}
+function rdPoolSummary(pool){
+  const tot=rdPoolTotal(pool);
+  if(!tot)return '등록된 에이전트 없음';
+  return ['codex','claude','agy'].filter(e=>pool[e]&&pool[e].enabled&&Number(pool[e].weight)>0)
+    .map(e=>`${ENG_NAME[e]} ${Math.round(Number(pool[e].weight)*100/tot)}%`).join(' · ');}
 function openReviewDefaults(){
   if(!RD||!RD.options){showToast('설정을 불러오는 중입니다 — 잠시 뒤 다시 눌러 주세요',false);return;}
   RD_DRAFT=JSON.parse(JSON.stringify(rdSaved()));
+  // L6: 마이그레이션된 단일 기본 엔진이 미등록 상태면 저장이 막히지 않도록 auto로 보정
+  if(RD_DRAFT.engine!=='auto'&&RD_DRAFT.pool&&RD_DRAFT.pool[RD_DRAFT.engine]&&!RD_DRAFT.pool[RD_DRAFT.engine].enabled)
+    RD_DRAFT.engine='auto';
   RD_CUSTOM={};
   renderRd();document.getElementById('ov').classList.add('show');}
-// 엔진 카드 — 라디오가 '자동 리뷰에 쓸 엔진', 아래 칸은 그 엔진을 쓸 때의 모델 · effort.
-// (위에 엔진 버튼을 따로 두면 탭처럼 보여서, 누른 엔진 아래에 다른 엔진 설정이 들어간 것처럼 읽혔다)
-function rdNow(e){const d=RD_DRAFT[e];
+// 엔진 카드 — 등록 토글 + Auto 비율 + 모델 · effort.
+function rdNow(e){const d=RD_DRAFT[e];const p=RD_DRAFT.pool[e]||{enabled:e==='claude',weight:1};
+  if(!p.enabled)return '미등록 — Auto 모드 및 드롭다운에서 사용하지 않음';
   return RD[e].model===d.model&&RD[e].effort===d.effort
     ?`실제로 돌 모델: ${esc(rdLabel(e,RD.resolved[e]))}`:'바뀜 — 저장하면 다음 리뷰부터 적용';}
 function rdCard(e){const d=RD_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
+  const p=(d.pool&&d.pool[e])||{enabled:e==='claude',weight:1};
+  const reg=!!p.enabled;
+  const tot=rdPoolTotal(d.pool||rdDefaultPool());
+  const pct=reg&&tot?Math.round((Number(p.weight)||0)*100/tot):0;
   const sel=(k,opts,v)=>`<select onchange="rdSet('${e}.${k}',this.value)">`
     +opts.map(([val,t])=>`<option value="${escA(val)}"${val===v?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
   const tag=on?'<span class="rdtag">자동 리뷰에 사용</span>'
-    :(ok?'':`<span class="rdstate">${esc(engReason(e))}</span>`);
-  return `<div class="rdeng${on?' on':''}${ok?'':' off'}">
-    <label class="rdhead"><input type="radio" name="rdeng"${on?' checked':''}${ok?'':' disabled'} onchange="rdSet('engine','${e}')">
+    :(ok?(reg?'':'<span class="rdstate">미등록 (옵션)</span>'):`<span class="rdstate">${esc(engReason(e))}</span>`);
+  const roleHint=e==='claude'?'기본 에이전트':'사용자 옵션';
+  return `<div class="rdeng${on?' on':''}${ok?'':' off'}${reg?'':' unreg'}">
+    <label class="rdhead"><input type="radio" name="rdeng"${on?' checked':''}${ok&&reg?'':' disabled'} onchange="rdSet('engine','${e}')">
       <span class="rdname">${ENG_NAME[e]}</span>${tag}</label>
+    <div class="rdpool">
+      <label><input type="checkbox"${reg?' checked':''} onchange="rdPoolToggle('${e}',this.checked)">사용 등록 (${roleHint})</label>
+      <span class="rdw">비율 <input type="number" min="1" max="100" value="${Number(p.weight)||1}"${reg?'':' disabled'} oninput="rdPoolWeight('${e}',this.value)" onblur="this.value=RD_DRAFT.pool['${e}'].weight"><span class="rdpct" id="rdpct-${e}">${reg?pct+'%':'0%'}</span></span>
+    </div>
     <div class="rdfields">
       <label>모델${sel('model',rdModelOpts(e,cur.model),RD_CUSTOM[e]?'__custom':cur.model)}${RD_CUSTOM[e]
         ?`<input class="rdin" value="${escA(cur.model)}" placeholder="${e==='claude'?'예: claude-opus-5-5':'모델 이름'}" spellcheck="false" oninput="rdTyped('${e}',this.value)">`:''}</label>
       <label>effort${sel('effort',rdEffortOpts(e,cur.model),cur.effort)}</label>
     </div>
     <div class="rdnow${rdNow(e).startsWith('바뀜')?' dirty':''}" id="rdnow-${e}">${rdNow(e)}</div></div>`;}
-function rdAutoCard(){const d=RD_DRAFT,on=d.engine==='auto',ok=engReady('auto');
+function rdAutoCard(){const d=RD_DRAFT,on=d.engine==='auto';
+  const pool=d.pool||rdDefaultPool();
+  const ok=['claude','codex','agy'].some(x=>pool[x]&&pool[x].enabled&&ENGINES&&ENGINES[x]&&ENGINES[x].ready);
   const tag=on?'<span class="rdtag">자동 리뷰에 사용</span>'
-    :(ok?'':`<span class="rdstate">${esc(engReason('auto'))}</span>`);
+    :(ok?'':`<span class="rdstate">사용 가능한 등록 에이전트 없음</span>`);
   return `<div class="rdeng${on?' on':''}${ok?'':' off'}">
     <label class="rdhead"><input type="radio" name="rdeng"${on?' checked':''}${ok?'':' disabled'} onchange="rdSet('engine','auto')">
       <span class="rdname">⚡ Auto (하이브리드)</span>${tag}</label>
-    <div class="rdnow">PR 규모·위험도 티어에 따라 최적 모델(단일/멀티슬롯)을 자동 선택합니다.</div></div>`;}
+    <div class="rdnow">등록된 에이전트 비율대로 균형 배정: <b id="rdPoolSum">${esc(rdPoolSummary(pool))}</b> (미등록 에이전트는 미사용)</div></div>`;}
+function rdPoolToggle(e,checked){
+  const pool=RD_DRAFT.pool;
+  if(!checked){
+    const others=['claude','codex','agy'].filter(x=>x!==e&&pool[x]&&pool[x].enabled);
+    if(!others.length){showToast('최소 1개 에이전트는 등록되어 있어야 합니다',false);renderRd();return;}
+    if(RD_DRAFT.engine===e)RD_DRAFT.engine='auto';
+  }
+  pool[e].enabled=!!checked;
+  if(checked&&(!pool[e].weight||Number(pool[e].weight)<1))pool[e].weight=1;
+  renderRd();}
+function rdPoolWeight(e,v){
+  const n=Math.max(1,Math.min(100,parseInt(v,10)||1));
+  RD_DRAFT.pool[e].weight=n;
+  const tot=rdPoolTotal(RD_DRAFT.pool);
+  ['claude','codex','agy'].forEach(x=>{
+    const el=document.getElementById('rdpct-'+x);
+    if(el){const p=RD_DRAFT.pool[x];el.textContent=(p&&p.enabled&&tot)?Math.round((Number(p.weight)||0)*100/tot)+'%':'0%';}
+  });
+  const sum=document.getElementById('rdPoolSum');
+  if(sum)sum.textContent=rdPoolSummary(RD_DRAFT.pool);
+  const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
 function renderRd(){
   const m=document.getElementById('modal');
   m.className='modal rdmodal';
-  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🤖 자동 리뷰 기본값</h3>
-    <div class="rdlead">새 PR · 새 커밋을 자동 리뷰할 방식을 고릅니다. <b>Auto</b>는 PR 티어별 자동 모델 선택(하이브리드),
-      특정 엔진을 고르면 그 엔진의 단일 모델로만 리뷰합니다.</div>
+  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🤖 자동 리뷰 · 에이전트 설정</h3>
+    <div class="rdlead"><b>Claude</b>는 기본 에이전트이며 <b>Codex · Agy</b>는 선택 등록할 수 있습니다.
+      <b>Auto</b> 모드에서는 등록된 에이전트만 아래 비율(가중치)대로 균형 있게 배정합니다.</div>
     ${rdAutoCard()}
     ${RD_ENGINES.map(rdCard).join('')}
     <div class="rdfoot"><span class="rdhint">저장하면 다음에 시작하는 리뷰부터 적용됩니다. 이미 돌고 있는 리뷰는 시작할 때의 모델로 끝납니다.</span>
@@ -1232,9 +1343,9 @@ function rdTyped(e,v){RD_DRAFT[e].model=v.trim();
 async function saveRd(e){e.stopPropagation();
   let j={};
   try{const r=await fetch('/api/review-defaults',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(RD_DRAFT)});j=await r.json();}catch(err){}
-  if(!j.ok){showToast('저장하지 못했습니다 — 모델 이름을 확인하세요',false);return;}
+  if(!j.ok){showToast('저장하지 못했습니다 — 등록된 에이전트·모델 이름·비율(1~100)을 확인하세요',false);return;}
   try{RD=await (await fetch('/api/review-defaults')).json();}catch(err){}
-  renderRdBtn();closeM();
+  renderRdBtn();closeM();load();
   showToast('저장됨 — 다음 리뷰부터 '+esc(rdLabel(RD.engine,RD.resolved[RD.engine])),false);}
 // Triage 카드의 Split Button — 기본 1클릭은 Auto(하이브리드), ▾ 드롭다운에서 단일 엔진(Claude/Codex/Agy) 직접 선택
 let SPLIT_OPEN_ID=null;
@@ -1256,7 +1367,7 @@ function toggleSplit(e,id){
   const card=DATA.find(x=>x.id===id);
   const ap=card&&card.auto_preview;
   const autoSub=ap?`${ap.tier} · ${ap.short_label} (예상)`:'하이브리드 · 티어별 자동';
-  const ready=['claude','codex','agy'].filter(engReady);
+  const ready=['claude','codex','agy'].filter(x=>engRegistered(x)&&engReady(x));
   const sub=eng=>{const o=RD&&RD.resolved&&RD.resolved[eng];
     return o?[o.model||`${eng} 기본`,o.effort].filter(Boolean).join(' · '):`${eng} 단일`;};
   m.innerHTML=`<button class="sm-item" onclick="pickSplit(event,${id},'auto')">
@@ -1277,7 +1388,7 @@ function toggleSplit(e,id){
 document.addEventListener('click',()=>closeSplitMenu());
 document.addEventListener('keydown',ev=>{if(ev.key==='Escape')closeSplitMenu();});
 function reviewButtons(id,ap){
-  const ready=['claude','codex','agy'].filter(engReady);
+  const ready=['claude','codex','agy'].filter(x=>engRegistered(x)&&engReady(x));
   if(!ready.length)
     return `<div class="engnote">⚠️ 리뷰 엔진 미설정 — <code>claude</code>, <code>codex</code> 또는 <code>agy</code> CLI 로그인이 필요합니다.</div>`;
   const autoTip=ap
@@ -1319,7 +1430,13 @@ function typingInBoard(){
   return !!(board&&board.contains(a));
 }
 function render(){
-  if(typingInBoard()||SPLIT_OPEN_ID!==null)return; // 입력 중·드롭다운 열림 중에는 보드를 건드리지 않는다
+  if(typingInBoard())return;
+  if(SPLIT_OPEN_ID!==null){
+    // L9: 드롭다운 대상 카드가 더 이상 triage가 아니면 자동 닫고 보드 갱신 재개
+    const cur=DATA.find(x=>x.id===SPLIT_OPEN_ID);
+    if(cur&&cur.status==='triage')return;
+    closeSplitMenu();
+  }
   return render_();
 }
 function render_(){VIEW==='feedback'?renderFeedback():VIEW==='author'?renderByAuthor()
@@ -1479,7 +1596,7 @@ function rcsTyped(e,v){RCS_DRAFT[e].model=v.trim();const b=document.getElementBy
 async function saveRcs(e){e.stopPropagation();
   let j={};
   try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({...RCS_DRAFT,action:'settings'})});j=await r.json();}catch(err){}
-  if(!j.ok){showToast('저장하지 못했습니다 — 모델 이름을 확인하세요',false);return;}
+  if(!j.ok){showToast('저장하지 못했습니다 — 등록된 에이전트·모델 이름·비율(1~100)을 확인하세요',false);return;}
   try{RECAP=await (await fetch('/api/recap')).json();}catch(err){}
   closeM();if(VIEW==='recap')renderRecap();
   showToast('저장됨 — 다음 요약부터 '+esc(RECAP.engine||''),false);}
@@ -1908,7 +2025,7 @@ const ACT_MSG={start:'리뷰 시작 — 곧 분석을 시작합니다 ⏳',rerev
 async function act(e,action,id,engine){e.stopPropagation();
   showToast(ACT_MSG[action]||'처리됨', action!=='ignore');
   let j={};
-  try{const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action,card_id:id,engine:engine||'claude'})});j=await r.json();}catch(err){}
+  try{const body=engine?{action,card_id:id,engine}:{action,card_id:id};const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(body)});j=await r.json();}catch(err){}
   if(['start','rereview','drain_coverage','override_partial_review','override_sync_human_check'].includes(action)&&j&&j.ok===false)
     showToast(action==='rereview'||action==='drain_coverage'?'요청을 시작할 수 없습니다 — PR/head 상태를 확인하세요':action==='start'?'시작할 수 없습니다 — '+(engine?engReason(engine)||'엔진 상태 확인':'엔진 상태 확인'):'상태를 변경할 수 없습니다 — 카드 상태를 확인하세요',false);
   closeM();load();}
