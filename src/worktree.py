@@ -33,10 +33,15 @@ def _slug(repo: str) -> str:
     return repo.replace("/", "__")
 
 
-def kill_review_process(repo: str, pr: int):
+def kill_review_process(repo: str, pr: int, head_sha: str | None = None):
     """이 PR의 진행 중 리뷰(claude/codex/agy) 프로세스를 강제 종료.
-    워커는 worktree(`<slug>__pr<pr>__…`)를 --add-dir/-C 로 넘기므로 그 경로로 매칭."""
-    pattern = f"{_slug(repo)}__pr{pr}__"
+    워커는 worktree(`<slug>__pr<pr>__<head[:8]>…`)를 --add-dir/-C 로 넘기므로 그 경로로 매칭.
+    `head_sha`가 주어지면 해당 구 커밋 head의 프로세스만 종료해 새 커밋 리뷰를 건드리지 않는다."""
+    head_prefix = (head_sha or "").strip()[:8]
+    if head_prefix:
+        pattern = f"{_slug(repo)}__pr{pr}__{head_prefix}"
+    else:
+        pattern = f"{_slug(repo)}__pr{pr}__"
     subprocess.run(["pkill", "-f", pattern], capture_output=True)
 
 

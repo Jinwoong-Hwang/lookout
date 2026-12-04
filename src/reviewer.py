@@ -6,9 +6,10 @@ fresh review card for the new head).
 import hashlib
 import json as _json
 import re
+import time
 
-from . import (db, doc_planner, engines, ghclient, guidelines, handler, keys, ledger,
-               pathway_auditor, pr_classifier, prdiff, profiles, prompt_tpl, review_store, worktree)
+from . import (db, doc_planner, engines, feedback, ghclient, guidelines, handler, keys, ledger,
+               pathway_auditor, pr_classifier, prdiff, profiles, progress, prompt_tpl, review_store, worktree)
 from .config import CFG
 
 ACTIONABLE_SEVERITY_DOC = {"blocking", "should-fix"}
@@ -47,6 +48,15 @@ def _payload(card) -> dict:
 
 
 def _save_payload(c, card_id: int, meta: dict):
+    if "progress" not in meta:
+        row = c.execute("SELECT payload FROM cards WHERE id=?", (card_id,)).fetchone()
+        if row and row["payload"]:
+            try:
+                cur = _json.loads(row["payload"])
+                if isinstance(cur, dict) and "progress" in cur:
+                    meta = {**meta, "progress": cur["progress"]}
+            except ValueError:
+                pass
     c.execute("UPDATE cards SET payload=? WHERE id=?",
               (_json.dumps(meta, ensure_ascii=False), card_id))
 
@@ -450,6 +460,11 @@ def _process_hybrid(c, card, repo_policy: dict):
     try:
         author_identity = ghclient.pr_author_identity(repo, pr)
         author_replies = ghclient.collect_author_replies(repo, pr, author_identity)
+        if author_replies:
+            try:
+                feedback.ingest_from_replies(c, repo, pr, author_replies, pr_info=pr_info)
+            except Exception:  # noqa: BLE001 - feedback ingest must never block review
+                pass
     except ghclient.GhError as e:
         author_identity, author_replies = {}, []
         db.log_event(c, "closure_context_error", card["key"], {"error": str(e)})
@@ -500,6 +515,10 @@ def _process_hybrid(c, card, repo_policy: dict):
                     (lambda: engines.auto_stage_slot(c, "review_lens", commit_state=True, repo_policy=repo_policy))
                     if use_auto_pool else None
                 )
+                t_lens = time.time()
+                progress.update_card_progress(c, card["id"], {
+                    "phase": "lens", "phase_started_at": t_lens, "tier": pre_meta["tier"],
+                })
                 review_lens = handler.prepare_review_lens(
                     gpolicy,
                     repo=repo,
@@ -515,6 +534,8 @@ def _process_hybrid(c, card, repo_policy: dict):
                     single_engine_opts=single_engine_opts,
                     stage_cfg_override=lens_override,
                 )
+                if review_lens.get("status") == "generated":
+                    progress.record_stage_timing(c, card["key"], "lens", time.time() - t_lens, tier=pre_meta["tier"])
                 if review_lens.get("status") == "fallback":
                     db.log_event(c, "review_lens_fallback", card["key"], {"error": review_lens.get("error", "")})
                 elif review_lens.get("status") in ("generated", "cached"):
@@ -690,7 +711,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         db.complete_attempt(c, card["key"], file_diff_hashes=current_hashes,
                             merge_coverage=False, blocking_posted=False, manifest_path=mpath, status="completed")
         review_store.project_state_md(c, repo, pr)
-        db.set_status(c, card["id"], "commented")
+        db.set_status_if_active(c, card["id"], "commented")
         db.log_event(c, "hybrid_sync_human_check", card["key"], {"reason": plan["tier_reason"]})
         return
 
@@ -702,11 +723,62 @@ def _process_hybrid(c, card, repo_policy: dict):
         pf for pf in priors
         if not (plan["converge_deep"] and pf in open_blocking_rows)
     ]
-    judged |= _run_hybrid_closure(pre_closure_targets, "closure")
+    planned_slots = {}
+    for rev in (plan.get("reviewers") or []):
+        sname = rev["slot"]
+        rres = rev.get("resolved") or {}
+        planned_slots[sname] = {
+            "engine": rres.get("engine") or "",
+            "model": rres.get("model") or "",
+            "prompt_chars": len(slot_prompts.get(sname) or ""),
+            "status": "pending",
+        }
+    if pre_closure_targets:
+        t_cl = time.time()
+        progress.update_card_progress(c, card["id"], {
+            "phase": "closure", "phase_started_at": t_cl,
+            "tier": plan["tier"], "has_closure": True,
+            "closure_items": len(pre_closure_targets), "slots": planned_slots,
+        })
+        judged |= _run_hybrid_closure(pre_closure_targets, "closure")
+        progress.record_stage_timing(
+            c, card["key"], "closure", time.time() - t_cl,
+            tier=plan["tier"], items=len(pre_closure_targets),
+        )
+    else:
+        judged |= _run_hybrid_closure(pre_closure_targets, "closure")
+
+    t_slots = time.time()
+    progress.update_card_progress(c, card["id"], {
+        "phase": "slots", "phase_started_at": t_slots,
+        "tier": plan["tier"], "has_closure": bool(pre_closure_targets),
+        "closure_items": len(pre_closure_targets), "slots": planned_slots,
+    })
+
+    def _on_slot_event(sname: str, ev: str, info: dict):
+        if ev == "running":
+            progress.update_slot_progress_threadsafe(
+                card["id"], card["key"], sname,
+                {"status": "running", "started_at": info.get("started_at", time.time())},
+            )
+        elif ev == "done":
+            timing = None if info.get("cached") else {
+                "elapsed_sec": info.get("elapsed_sec", 0.1),
+                "engine": info.get("engine", ""),
+                "model": info.get("model", ""),
+                "tier": plan["tier"],
+                "prompt_chars": info.get("prompt_chars", 0),
+            }
+            progress.update_slot_progress_threadsafe(
+                card["id"], card["key"], sname,
+                {"status": "done", "elapsed_sec": round(float(info.get("elapsed_sec") or 0.0), 2)},
+                timing=timing,
+            )
 
     try:
         slot_outputs = handler.run_review_slots(
             plan, slot_prompts, attempt_id=card["key"], seq=seq,
+            on_slot_event=_on_slot_event,
         )
     except Exception:
         meta["slot_failed"] = True
@@ -715,6 +787,11 @@ def _process_hybrid(c, card, repo_policy: dict):
                             merge_coverage=False, blocking_posted=False, status="partial_failed")
         review_store.project_state_md(c, repo, pr)
         raise
+
+    t_merge = time.time()
+    progress.update_card_progress(c, card["id"], {
+        "phase": "merge", "phase_started_at": t_merge,
+    })
 
     # M4: Compute exact hunk-level diff since approved head for R5
     post_approval_changed_hunks = None
@@ -743,6 +820,8 @@ def _process_hybrid(c, card, repo_policy: dict):
             if use_auto_pool else None
         ),
     )
+    if len(planned_slots) >= 2:
+        progress.record_stage_timing(c, card["key"], "merge", time.time() - t_merge, tier=plan["tier"])
     review_store.write_turn_json(repo, pr, seq, "synthesis.json", syn)
 
     # Apply converge-deep dual-slot verdicts strictly to injected open_blocking_rows (F4 + M3 + N2)
@@ -854,11 +933,11 @@ def _process_hybrid(c, card, repo_policy: dict):
 
     if to_verify:
         # S13: manifest.json is written LAST when the attempt finishes in commenter._hybrid_terminal
-        db.set_status(c, card["id"], "verifying")
+        db.set_status_if_active(c, card["id"], "verifying")
         db.log_event(c, "hybrid_review_findings", card["key"],
                      {"tier": plan["tier"], "to_verify": to_verify, "counts": syn["counts"]})
     elif unresolved_blocking or needs_large_notice:
-        db.set_status(c, card["id"], "commenting")
+        db.set_status_if_active(c, card["id"], "commenting")
     else:
         mpath = review_store.finalize_turn_manifest(repo, pr, seq, {
             "attempt_id": card["key"], "head_sha": head, "tier": plan["tier"],
@@ -881,11 +960,11 @@ def _process_hybrid(c, card, repo_policy: dict):
         )
         review_store.project_state_md(c, repo, pr)
         if blockers:
-            db.set_status(c, card["id"], "commented")
+            db.set_status_if_active(c, card["id"], "commented")
             db.log_event(c, "hybrid_review_blocked_lgtm", card["key"], {"blockers": blockers})
         else:
             terminal = repo_policy["no_finding_terminal"]
-            db.set_status(c, card["id"], terminal)
+            db.set_status_if_active(c, card["id"], terminal)
             db.log_event(c, "review_lgtm", card["key"], {"tier": plan["tier"], "terminal": terminal})
 
 
@@ -907,7 +986,13 @@ def process(c, card):
                 db.log_event(c, "review_superseded_refresh_error", card["key"], {"error": str(exc)[:200]})
         return
 
-    db.set_status(c, card["id"], "reviewing")
+    if not db.set_status_if_active(c, card["id"], "reviewing"):
+        return
+    t_rev_start = time.time()
+    progress.update_card_progress(c, card["id"], {
+        "stage": "reviewing", "phase": "prep",
+        "started_at": t_rev_start, "phase_started_at": t_rev_start,
+    }, replace=True)
     if _is_hybrid_card(card, policy):
         _process_hybrid(c, card, policy)
         return
@@ -931,6 +1016,11 @@ def process(c, card):
     try:
         author_identity = ghclient.pr_author_identity(repo, pr)
         author_replies = ghclient.collect_author_replies(repo, pr, author_identity)
+        if author_replies:
+            try:
+                feedback.ingest_from_replies(c, repo, pr, author_replies, pr_info=pr_info)
+            except Exception:  # noqa: BLE001 - feedback ingest must never block review
+                pass
     except ghclient.GhError as e:
         author_identity, author_replies = {}, []
         db.log_event(c, "closure_context_error", card["key"], {"error": str(e)})
@@ -983,7 +1073,24 @@ def process(c, card):
                 CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
                 AUTHOR_NOTES=author_notes, MAX_FINDINGS=policy["max_findings"],
             )
+        t_leg = time.time()
+        progress.update_card_progress(c, card["id"], {
+            "phase": "slots", "phase_started_at": t_leg,
+            "slots": {"primary": {
+                "engine": engine, "model": (opts or {}).get("model") or "",
+                "prompt_chars": len(prompt), "status": "running", "started_at": t_leg,
+            }},
+        })
         result = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+        progress.record_stage_timing(
+            c, card["key"], "review_slot", time.time() - t_leg,
+            engine=engine, model=(opts or {}).get("model") or "",
+            prompt_chars=len(prompt), slot="primary",
+        )
+        progress.update_card_progress(c, card["id"], {
+            "phase": "merge", "phase_started_at": time.time(),
+            "slots": {"primary": {"status": "done", "elapsed_sec": round(time.time() - t_leg, 2)}},
+        })
         audit_result = {"findings": []}
         meta.pop("pathway_audit_invalid", None)
         if (not is_doc and CFG.get("pathway_audit_enabled", True)
@@ -1049,11 +1156,11 @@ def process(c, card):
                 db.reattach_finding(c, pf["id"], card["id"], "unresolved")
             for pf in decisions:
                 db.reattach_finding(c, pf["id"], card["id"], pf["status"])
-            db.set_status(c, card["id"], "commented")
+            db.set_status_if_active(c, card["id"], "commented")
             db.log_event(c, "doc_summary_blocked", card["key"],
                          {"unresolved": len(blockers), "pending_decisions": len(decisions)})
             return
-        db.set_status(c, card["id"], policy["no_finding_terminal"])
+        db.set_status_if_active(c, card["id"], policy["no_finding_terminal"])
         return
 
     repeat_finding = False
@@ -1119,26 +1226,26 @@ def process(c, card):
     # 없다" 고 선언하는 것은 별개인데, 한 변수로 둬서 조용히 넘어간 미해결 지적이
     # 있어도 카드가 lgtm 으로 갔다(셀프 리뷰 지적).
     if to_verify:
-        db.set_status(c, card["id"], "verifying")
+        db.set_status_if_active(c, card["id"], "verifying")
         db.log_event(c, "review_findings", card["key"],
                      {"count": to_verify, "unresolved": len(unresolved),
                       "pending_decisions": len(pending), "engine": engine})
     elif all_unresolved:
-        db.set_status(c, card["id"], "commenting")
+        db.set_status_if_active(c, card["id"], "commenting")
     elif db.open_findings_count(c, repo, pr):
         # 재판정을 건너뛴 지적이 posted 로 남아 있다 — 조용히 두되 LGTM 은 막는다
-        db.set_status(c, card["id"], "commented")
+        db.set_status_if_active(c, card["id"], "commented")
         db.log_event(c, "review_open_findings_block_lgtm", card["key"],
                      {"count": db.open_findings_count(c, repo, pr)})
     elif meta.get("pathway_audit_invalid"):
-        db.set_status(c, card["id"], "commented")
+        db.set_status_if_active(c, card["id"], "commented")
     elif pending:
-        db.set_status(c, card["id"], "commented")
+        db.set_status_if_active(c, card["id"], "commented")
         db.log_event(c, "review_author_decision_pending", card["key"],
                      {"count": len(pending)})
     else:
         terminal = policy["no_finding_terminal"]
-        db.set_status(c, card["id"], terminal)
+        db.set_status_if_active(c, card["id"], terminal)
         event_type = "review_doc_no_findings" if is_doc else "review_lgtm"
         db.log_event(c, event_type, card["key"],
                      {"summary": result.get("summary"), "engine": engine, "terminal": terminal})

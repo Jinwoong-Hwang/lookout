@@ -4,8 +4,9 @@ Only verifier-confirmed findings advance to commenting.
 """
 import json
 import re
+import time
 
-from . import db, engines, ghclient, guidelines, ledger, prdiff, profiles, prompt_tpl, worktree
+from . import db, engines, ghclient, guidelines, ledger, prdiff, profiles, progress, prompt_tpl, worktree
 
 # finding 하나만 재검증하므로 리뷰보다 적은 예산으로 충분
 VERIFY_DIFF_CHARS = 40000
@@ -63,7 +64,7 @@ def process(c, card):
         if hybrid:
             # M1 & S12: always hand off to commenter so _hybrid_terminal runs
             # complete_attempt, manifest finalization, posting of confirmed rows, and lgtm_blockers.
-            db.set_status(c, card["id"], "commenting")
+            db.set_status_if_active(c, card["id"], "commenting")
             return
         decision_pending = db.pending_decision_findings(c, repo, pr)
         if audit_invalid or decision_pending or db.open_findings_count(c, repo, pr):
@@ -71,7 +72,7 @@ def process(c, card):
         else:
             terminal = (policy["no_confirmed_terminal"]
                         if policy.get("profile_type") == "doc" else "commenting")
-        db.set_status(c, card["id"], terminal)
+        db.set_status_if_active(c, card["id"], terminal)
         return
 
     raw_diff = prdiff.fetch(c, card)
@@ -133,12 +134,26 @@ def process(c, card):
         else:
             opts = engines.run_opts(c, card)  # 리뷰를 시작할 때 찍힌 모델 · effort
     wt = None
+    t_ver_start = time.time()
+    item_durs: list[float] = []
+    progress.update_card_progress(c, card["id"], {
+        "stage": "verifying", "phase": "verify",
+        "started_at": t_ver_start, "item_started_at": t_ver_start,
+        "done": 0, "total": len(pending),
+        "engine": engine, "model": (opts or {}).get("model") or "",
+        "item_durs": [],
+    }, replace=True)
     try:
         if hybrid:
             wt = worktree.make_worktree(repo, pr, head, engine, attempt_id=card["key"], slot="verify")
         else:
             wt = worktree.make_worktree(repo, pr, head, engine)
-        for f in pending:
+        for idx, f in enumerate(pending):
+            t_item = time.time()
+            progress.update_card_progress(c, card["id"], {
+                "done": idx, "total": len(pending),
+                "item_started_at": t_item, "current_file": f["file"] or "",
+            })
             # 판정할 지적의 파일은 예산과 무관하게 넣는다. 안 그러면 정작 그 파일이
             # 빠진 채로 판정한다 — #10066 실측: diff 537KB/81파일에 예산 40,000 이라
             # 10개만 들어갔고 검증한 3건의 파일이 **전부** 빠져 있었다. closure 는
@@ -250,6 +265,16 @@ def process(c, card):
                          {"fp": f["fp"], "confirmed": verdict.get("confirmed"),
                           "demoted": demoted, "veto_rule": veto_rule,
                           "reason": verdict.get("reason")})
+            item_elapsed = max(0.1, time.time() - t_item)
+            item_durs.append(round(item_elapsed, 2))
+            progress.record_stage_timing(
+                c, card["key"], "verify", item_elapsed,
+                engine=engine, model=(opts or {}).get("model") or "",
+            )
+            progress.update_card_progress(c, card["id"], {
+                "done": idx + 1, "total": len(pending),
+                "item_started_at": time.time(), "item_durs": item_durs[-20:],
+            })
     finally:
         if wt:
             worktree.remove_worktree(repo, wt)
@@ -258,7 +283,7 @@ def process(c, card):
     if hybrid:
         # M1: hybrid verifier never decides terminal directly; commenter._hybrid_terminal
         # owns complete_attempt, manifest finalization, large_pr_notice, and lgtm_blockers.
-        db.set_status(c, card["id"], "commenting")
+        db.set_status_if_active(c, card["id"], "commenting")
         return
     decision_pending = db.pending_decision_findings(c, repo, pr)
     if confirmed:
@@ -269,4 +294,4 @@ def process(c, card):
         terminal = "commented"
     else:
         terminal = policy["no_confirmed_terminal"]
-    db.set_status(c, card["id"], terminal)
+    db.set_status_if_active(c, card["id"], terminal)

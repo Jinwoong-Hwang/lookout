@@ -17,6 +17,7 @@ import json
 import re
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
@@ -204,11 +205,11 @@ def format_review_lens_bullets(lens: dict | None) -> list[str]:
         return []
     out: list[str] = []
     for item in (lens.get("claims_to_verify") or [])[:4]:
-        s = str(item or "").strip()[:220]
+        s = str(item or "").strip()
         if s:
             out.append(f"[주장 역검증] {s}")
     for item in (lens.get("unmentioned_changes") or [])[:4]:
-        s = str(item or "").strip()[:220]
+        s = str(item or "").strip()
         if s:
             out.append(f"[본문 미언급 변경] {s}")
     return out
@@ -692,6 +693,7 @@ def run_review_slots(
     remove_worktree_fn: Callable = None,
     run_json_fn: Callable = None,
     max_concurrent_llm_calls: int | None = None,
+    on_slot_event: Callable | None = None,
 ) -> dict[str, dict]:
     """Execute each planned reviewer slot in its own isolated worktree with exact cache reuse.
 
@@ -711,24 +713,42 @@ def run_review_slots(
     pr = plan["pr_number"]
     head_sha = plan["head_sha"]
 
+    def _emit_slot(slot: str, event: str, info: dict):
+        if on_slot_event is None:
+            return
+        try:
+            on_slot_event(slot, event, info)
+        except Exception:  # noqa: BLE001 - progress hooks must never fail a review
+            pass
+
     def _run_one(rev: dict) -> tuple[str, dict]:
         slot = rev["slot"]
         resolved = rev["resolved"]
         eng, model, effort = resolved["engine"], resolved["model"], resolved["effort"]
         psha = rev["prompt_sha256"]
+        pchars = len(slot_prompts.get(slot) or "")
 
         cached = review_store.load_cached_slot_result(
             repo, pr, seq, slot,
             prompt_sha256=psha, engine=eng, model=model, effort=effort, root=reviews_root,
         )
         if cached is not None:
+            _emit_slot(slot, "done", {
+                "engine": eng, "model": model, "prompt_chars": pchars,
+                "elapsed_sec": 0.0, "cached": True,
+            })
             return slot, cached
 
         wt = None
+        t_start = time.time()
         try:
             wt = mk_wt(repo, pr, head_sha, eng, attempt_id=attempt_id, slot=slot)
             limiter_ctx = sem if sem is not None else engines.llm_call_slot()
             with limiter_ctx:
+                t_start = time.time()
+                _emit_slot(slot, "running", {
+                    "engine": eng, "model": model, "prompt_chars": pchars, "started_at": t_start,
+                })
                 raw = call_llm(
                     slot_prompts[slot],
                     engine=eng,
@@ -737,6 +757,7 @@ def run_review_slots(
                     model=model or None,
                     effort=effort or None,
                 )
+            elapsed_s = max(0.1, time.time() - t_start)
             if not isinstance(raw, dict) or not isinstance(raw.get("findings", []), list):
                 raise ValueError(f"invalid reviewer JSON structure from slot {slot}")
             review_store.save_slot_result(
@@ -744,6 +765,10 @@ def run_review_slots(
                 prompt_sha256=psha, engine=eng, model=model, effort=effort,
                 output=raw, root=reviews_root,
             )
+            _emit_slot(slot, "done", {
+                "engine": eng, "model": model, "prompt_chars": pchars,
+                "elapsed_sec": elapsed_s, "cached": False,
+            })
             return slot, raw
         except Exception as exc:
             msg = str(exc)
