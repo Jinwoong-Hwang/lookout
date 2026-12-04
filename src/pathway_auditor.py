@@ -57,28 +57,157 @@ def should_run(diff: str) -> bool:
     return False
 
 
+def _format_structured_item(item: dict) -> str:
+    """Convert a structured dict item (e.g. evidence object) into a readable string."""
+    file_part = str(item.get("file") or item.get("path") or "").strip()
+    line_part = str(item.get("line") or item.get("lines") or "").strip()
+    detail_part = ""
+    for key in ("expression", "code", "snippet", "detail", "symbol", "text", "note"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            detail_part = val.strip()
+            break
+    if file_part:
+        loc = f"{file_part}:{line_part}" if line_part else file_part
+        return f"{loc} — {detail_part}" if detail_part else loc
+    if detail_part:
+        return detail_part
+    parts = [f"{k}={v}" for k, v in item.items() if isinstance(v, (str, int, float)) and str(v).strip()]
+    return ", ".join(parts)
+
+
+def _normalize_str_list(value, *, split_arrows: bool = False) -> list[str]:
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if split_arrows:
+            return [part.strip() for part in re.split(r"\s*(?:->|→)\s*", text) if part.strip()]
+        return [text]
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    out.append(text)
+            elif isinstance(item, dict):
+                text = _format_structured_item(item)
+                if text:
+                    out.append(text)
+        return out
+    return []
+
+
+def _normalize_sink(row: dict, field: str) -> str | None:
+    if field not in row:
+        return None
+    val = row[field]
+    if val is None:
+        return "none"
+    if isinstance(val, str):
+        return val.strip() or "none"
+    if isinstance(val, list):
+        items = _normalize_str_list(val)
+        return ", ".join(items) if items else "none"
+    return None
+
+
+def _normalize_bool(value) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return None
+
+
 def validate_result(result: dict) -> dict:
     """Fail closed when the focused pass did not prove which paths it checked."""
     coverage = result.get("coverage") if isinstance(result, dict) else None
     if not isinstance(coverage, list) or not coverage:
         raise ValueError("pathway audit coverage must be a non-empty list")
-    required_text = ("outcome", "entry_point", "trigger", "success_sink", "failure_sink")
-    valid_rows = all(
-        isinstance(row, dict)
-        and all(isinstance(row.get(field), str) and row[field].strip()
-                for field in required_text)
-        and isinstance(row.get("handler_chain"), list) and row["handler_chain"]
-        and all(isinstance(step, str) and step.strip() for step in row["handler_chain"])
-        and isinstance(row.get("evidence"), list) and row["evidence"]
-        and all(isinstance(item, str) and item.strip() for item in row["evidence"])
-        and isinstance(row.get("covered_by_change"), bool)
-        for row in coverage
-    )
-    if not valid_rows:
-        raise ValueError("pathway audit coverage rows are incomplete")
-    if not isinstance(result.get("findings", []), list):
+    required_text = ("outcome", "entry_point", "trigger")
+    sink_fields = ("success_sink", "failure_sink")
+    normalized_coverage: list[dict] = []
+    problems: list[str] = []
+
+    for idx, row in enumerate(coverage):
+        if not isinstance(row, dict):
+            problems.append(f"row {idx}: not an object")
+            continue
+        bad_fields: list[str] = []
+        norm_row = dict(row)
+
+        for field in required_text:
+            val = row.get(field)
+            if isinstance(val, str) and val.strip():
+                norm_row[field] = val.strip()
+            else:
+                bad_fields.append(field)
+
+        for field in sink_fields:
+            sink = _normalize_sink(row, field)
+            if sink is not None:
+                norm_row[field] = sink
+            else:
+                bad_fields.append(field)
+
+        handler_chain = _normalize_str_list(row.get("handler_chain"), split_arrows=True)
+        if handler_chain:
+            norm_row["handler_chain"] = handler_chain
+        else:
+            bad_fields.append("handler_chain")
+
+        evidence = _normalize_str_list(row.get("evidence"))
+        if evidence:
+            norm_row["evidence"] = evidence
+        else:
+            bad_fields.append("evidence")
+
+        covered = _normalize_bool(row.get("covered_by_change"))
+        if covered is not None:
+            norm_row["covered_by_change"] = covered
+        else:
+            bad_fields.append("covered_by_change")
+
+        if bad_fields:
+            problems.append(f"row {idx}: {', '.join(bad_fields)}")
+        else:
+            normalized_coverage.append(norm_row)
+
+    if problems:
+        detail = "; ".join(problems[:3])
+        if len(problems) > 3:
+            detail += f"; +{len(problems) - 3} more"
+        raise ValueError(f"pathway audit coverage rows are incomplete ({detail})")
+    findings = result.get("findings", [])
+    if not isinstance(findings, list):
         raise ValueError("pathway audit findings must be a list")
-    return result
+    return {**result, "coverage": normalized_coverage, "findings": findings}
+
+
+def build_repair_prompt(previous_result: dict, error: str) -> str:
+    """Build a focused schema-repair prompt for an almost-valid pathway audit JSON."""
+    import json
+    return (
+        "Your previous pathway audit JSON failed schema validation.\n"
+        f"Validation error: {error}\n\n"
+        "Fix ONLY the invalid or missing fields in `coverage` using the actual code in the worktree, "
+        "and return the complete JSON object with `coverage` and `findings`.\n"
+        "Requirements for every `coverage` row:\n"
+        "- `outcome`, `entry_point`, `trigger`, `success_sink`, `failure_sink`: non-empty strings "
+        "(use \"none\" if a path genuinely has no failure or success sink; never omit or use null).\n"
+        "- `handler_chain`: non-empty JSON array of non-empty strings.\n"
+        "- `evidence`: non-empty JSON array of non-empty strings (\"file:line — expression\").\n"
+        "- `covered_by_change`: JSON boolean (`true` or `false`).\n\n"
+        "Previous JSON:\n"
+        f"{json.dumps(previous_result, ensure_ascii=False)}\n\n"
+        "Return JSON only."
+    )
 
 
 def _finding_key(finding: dict) -> tuple[str, str]:

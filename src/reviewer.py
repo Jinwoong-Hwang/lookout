@@ -362,21 +362,35 @@ def process(c, card):
                 MAX_FINDINGS=min(3, int(policy["max_findings"])),
             )
             db.log_event(c, "pathway_audit_started", card["key"], {"engine": engine})
+            repaired = False
             try:
-                audit_result = pathway_auditor.validate_result(
-                    engines.run_json(audit_prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
-                )
+                raw_audit = engines.run_json(audit_prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+                try:
+                    audit_result = pathway_auditor.validate_result(raw_audit)
+                except ValueError as ve:
+                    if not (isinstance(raw_audit, dict)
+                            and isinstance(raw_audit.get("coverage"), list)
+                            and raw_audit["coverage"]):
+                        raise
+                    repair_prompt = pathway_auditor.build_repair_prompt(raw_audit, str(ve))
+                    audit_result = pathway_auditor.validate_result(
+                        engines.run_json(repair_prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+                    )
+                    repaired = True
             except Exception as e:  # Audit failure must preserve the primary review and block LGTM.
                 if engines.is_quota_error(str(e)):
                     raise
                 meta["pathway_audit_invalid"] = True
                 db.log_event(c, "pathway_audit_invalid", card["key"], {"error": str(e)})
             else:
-                db.log_event(c, "pathway_audit_completed", card["key"], {
+                detail = {
                     "engine": engine,
                     "coverage": len(audit_result.get("coverage") or []),
                     "findings": len(audit_result.get("findings") or []),
-                })
+                }
+                if repaired:
+                    detail["repaired"] = True
+                db.log_event(c, "pathway_audit_completed", card["key"], detail)
         _save_payload(c, card["id"], meta)
     finally:
         if wt:

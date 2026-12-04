@@ -205,9 +205,45 @@ class PathwayAuditorMergeTest(unittest.TestCase):
             pathway_auditor.validate_result({"findings": []})
 
     def test_partial_coverage_row_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "coverage rows"):
+        with self.assertRaisesRegex(ValueError, r"coverage rows.*row 0:.*outcome"):
             pathway_auditor.validate_result({
                 "coverage": [{"entry_point": "src/Chat.tsx:onPress", "evidence": ["line 1"]}],
+                "findings": [],
+            })
+
+    def test_benign_llm_formatting_in_coverage_rows_is_normalized(self):
+        validated = pathway_auditor.validate_result({
+            "coverage": [{
+                "outcome": "toggle app notifications",
+                "entry_point": "src/Settings.tsx:onToggle",
+                "trigger": "tap switch",
+                "handler_chain": "onToggle -> bridge.setEnabled → native.apply",
+                "success_sink": ["state updated", "native synced"],
+                "failure_sink": None,
+                "covered_by_change": "true",
+                "evidence": [{"file": "src/Settings.tsx", "line": 42, "expression": "bridge.setEnabled(next)"}],
+            }],
+            "findings": [],
+        })
+        row = validated["coverage"][0]
+        self.assertEqual(row["handler_chain"], ["onToggle", "bridge.setEnabled", "native.apply"])
+        self.assertEqual(row["success_sink"], "state updated, native synced")
+        self.assertEqual(row["failure_sink"], "none")
+        self.assertIs(row["covered_by_change"], True)
+        self.assertEqual(row["evidence"], ["src/Settings.tsx:42 — bridge.setEnabled(next)"])
+
+    def test_missing_sink_key_or_non_boolean_covered_by_change_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, r"row 0:.*failure_sink.*covered_by_change"):
+            pathway_auditor.validate_result({
+                "coverage": [{
+                    "outcome": "toggle",
+                    "entry_point": "src/Settings.tsx:onToggle",
+                    "trigger": "tap",
+                    "handler_chain": ["onToggle"],
+                    "success_sink": "updated",
+                    "covered_by_change": "partial",
+                    "evidence": ["src/Settings.tsx:1 — onToggle()"],
+                }],
                 "findings": [],
             })
 
@@ -455,6 +491,63 @@ class PathwayAuditorIntegrationTest(unittest.TestCase):
     def test_engine_failure_without_primary_findings_blocks_lgtm(self):
         card = self._run_failed_audit({"findings": []}, RuntimeError("audit failed"))
         self.assertEqual(card["status"], "commented")
+
+    def test_incomplete_coverage_rows_trigger_one_shot_repair_and_reach_lgtm(self):
+        broken_audit = {
+            "coverage": [{"entry_point": "src/app.ts:onClick", "evidence": ["src/app.ts:1 send"]}],
+            "findings": [],
+        }
+        repaired_audit = self._clean_audit()
+        card = self.c.execute("SELECT * FROM cards WHERE id=?", (self.card_id,)).fetchone()
+        with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "headRefOid": card["head_sha"]}), \
+                mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "author"}), \
+                mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                mock.patch.object(ledger, "build", return_value=("", "")), \
+                mock.patch.object(prdiff, "fetch", return_value="diff --git a/src/app.ts b/src/app.ts\n+onClick={send}"), \
+                mock.patch.object(prdiff, "pack_logged", return_value=("DIFF", "MANIFEST")), \
+                mock.patch.object(worktree, "make_worktree", return_value="/tmp/wt"), \
+                mock.patch.object(worktree, "remove_worktree"), \
+                mock.patch.object(prompt_tpl, "render", side_effect=lambda name, **_kw: name), \
+                mock.patch.object(reviewer.engines, "run_json", side_effect=[
+                    {"findings": []}, broken_audit, repaired_audit
+                ]) as run_json, \
+                mock.patch.dict(reviewer.CFG, {"pathway_audit_enabled": True}):
+            reviewer.process(self.c, card)
+
+        self.assertEqual(run_json.call_count, 3)
+        self.assertIn("row 0:", run_json.call_args_list[2].args[0])
+        updated = self.c.execute("SELECT status FROM cards WHERE id=?", (self.card_id,)).fetchone()
+        self.assertEqual(updated["status"], "lgtm")
+        event = self.c.execute("SELECT detail FROM events WHERE type='pathway_audit_completed'").fetchone()
+        self.assertIsNotNone(event)
+        self.assertIn('"repaired": true', event["detail"])
+
+    def test_failed_one_shot_repair_still_blocks_lgtm_with_detailed_error(self):
+        broken_audit = {
+            "coverage": [{"entry_point": "src/app.ts:onClick", "evidence": ["src/app.ts:1 send"]}],
+            "findings": [],
+        }
+        card = self.c.execute("SELECT * FROM cards WHERE id=?", (self.card_id,)).fetchone()
+        with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "headRefOid": card["head_sha"]}), \
+                mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "author"}), \
+                mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                mock.patch.object(ledger, "build", return_value=("", "")), \
+                mock.patch.object(prdiff, "fetch", return_value="diff --git a/src/app.ts b/src/app.ts\n+onClick={send}"), \
+                mock.patch.object(prdiff, "pack_logged", return_value=("DIFF", "MANIFEST")), \
+                mock.patch.object(worktree, "make_worktree", return_value="/tmp/wt"), \
+                mock.patch.object(worktree, "remove_worktree"), \
+                mock.patch.object(prompt_tpl, "render", side_effect=lambda name, **_kw: name), \
+                mock.patch.object(reviewer.engines, "run_json", side_effect=[
+                    {"findings": []}, broken_audit, broken_audit
+                ]), \
+                mock.patch.dict(reviewer.CFG, {"pathway_audit_enabled": True}):
+            reviewer.process(self.c, card)
+
+        updated = self.c.execute("SELECT status FROM cards WHERE id=?", (self.card_id,)).fetchone()
+        self.assertEqual(updated["status"], "commented")
+        event = self.c.execute("SELECT detail FROM events WHERE type='pathway_audit_invalid'").fetchone()
+        self.assertIsNotNone(event)
+        self.assertIn("row 0:", event["detail"])
 
 
 if __name__ == "__main__":

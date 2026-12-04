@@ -229,6 +229,20 @@ class AgyError(RuntimeError):
     pass
 
 
+_HEADLESS_PERMISSION_MARKER = "headless mode cannot prompt for"
+_PERMISSION_RETRY_NOTE = (
+    "\n\n[System note: Your previous turn aborted because a shell command required "
+    "interactive approval in headless mode. Do NOT run `git diff`, `git log`, `rg`, "
+    "`find`, or any shell command containing unquoted special characters like `[id]` "
+    "or `~`. Use `read_file` to inspect files directly, and only use simple `grep`, "
+    "`ls`, or `git ls-files` on plain directory paths.]"
+)
+
+
+def _is_headless_permission_error(message: str) -> bool:
+    return _HEADLESS_PERMISSION_MARKER in (message or "").lower()
+
+
 # glog 정보 줄이나 스택트레이스 프레임은 걷어내고 실제 실패 원인이 남는 뒤쪽을 보존한다.
 # Wraps: 줄에는 ResourceExhausted 등 실제 원인 메시지가 담기므로 제거하지 않는다.
 _NOISE_PREFIXES = (
@@ -333,6 +347,27 @@ def _extract_result(stdout: str, stderr: str = "") -> str:
     return stdout
 
 
+def _run_once(args: list[str], prompt: str, cwd: str | None, timeout: int | None) -> str:
+    ndjson_in = json.dumps(
+        {"event": "user", "message": {"content": prompt}},
+        ensure_ascii=False,
+    ) + "\n"
+    proc = subprocess.run(
+        args,
+        cwd=cwd,
+        input=ndjson_in,
+        capture_output=True,
+        text=True,
+        timeout=timeout or RUN_TIMEOUT,
+        env=_subprocess_env(),
+    )
+    if proc.returncode != 0:
+        parts = [p for p in (_extract_stdout_error(proc.stdout), _clean_stderr(proc.stderr)) if p]
+        detail = " | ".join(parts)[-500:] if parts else _clean_stderr(proc.stdout)
+        raise AgyError(f"agy failed (rc={proc.returncode}): {detail}")
+    return _extract_result(proc.stdout, proc.stderr)
+
+
 def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
         model: str = None, effort: str = None) -> str:
     """Run agy headless in read-only mode, returning the assistant's final text."""
@@ -356,21 +391,11 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
     if target_dir:
         args += ["--add-dir", target_dir]
 
-    ndjson_in = json.dumps(
-        {"event": "user", "message": {"content": prompt}},
-        ensure_ascii=False,
-    ) + "\n"
-    proc = subprocess.run(
-        args,
-        cwd=cwd,
-        input=ndjson_in,
-        capture_output=True,
-        text=True,
-        timeout=timeout or RUN_TIMEOUT,
-        env=_subprocess_env(),
-    )
-    if proc.returncode != 0:
-        parts = [p for p in (_extract_stdout_error(proc.stdout), _clean_stderr(proc.stderr)) if p]
-        detail = " | ".join(parts)[-500:] if parts else _clean_stderr(proc.stdout)
-        raise AgyError(f"agy failed (rc={proc.returncode}): {detail}")
-    return _extract_result(proc.stdout, proc.stderr)
+    try:
+        return _run_once(args, prompt, cwd, timeout)
+    except AgyError as e:
+        if not _is_headless_permission_error(str(e)):
+            raise
+        # `[id]`/`~` 같은 쉘 메타문자 때문에 deny 룰 prefix 매칭이 비활성화돼 ask로
+        # 빠지면 headless 턴이 즉시 중단된다. read_file 사용 안내를 덧붙여 1회 재시도한다.
+        return _run_once(args, prompt + _PERMISSION_RETRY_NOTE, cwd, timeout)
