@@ -345,7 +345,19 @@ def refresh_author_decisions(c, card):
     file_hashes = None
     if hybrid:
         gpolicy = guidelines.load_policy()
-        res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
+        single_eng, single_opts = engines.single_engine_spec(c, card)
+        if single_eng:
+            stage_cfg = {
+                "slot": "closure",
+                "engine": single_eng,
+                "model": (single_opts or {}).get("model") or "",
+                "effort": (single_opts or {}).get("effort") or "",
+            }
+            res_cl = guidelines.resolve_slot_model(
+                stage_cfg, explicit_engine=single_eng, repo_policy=repo_policy,
+            )
+        else:
+            res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
         engine = res_cl["resolved"]["engine"]
         opts = {"model": res_cl["resolved"]["model"] or None, "effort": res_cl["resolved"]["effort"] or None}
         file_hashes = prdiff.file_diff_hashes(diff)
@@ -419,6 +431,12 @@ def _process_hybrid(c, card, repo_policy: dict):
     prior_findings_text, author_notes = ledger.build(c, repo, pr, author_replies)
 
     explicit_engine = meta.get("replay_engine") or None
+    single_engine, single_engine_opts = (None, None)
+    if not explicit_engine and meta.get("review_mode") == "single" and (card["engine"] or "") in engines.ENGINES:
+        single_engine = card["engine"]
+        single_engine_opts = engines.stamp(c, card)
+    elif (card["engine"] or "") == engines.AUTO_ENGINE:
+        engines.stamp(c, card)
     force_full_scan = meta.get("source") in ("manual-rereview", "rereview")
     drain_mode = meta.get("source") == "coverage-drain"
 
@@ -458,6 +476,8 @@ def _process_hybrid(c, card, repo_policy: dict):
                     changed_files=pre_meta["changed_files"],
                     risk_signals=pre_meta["risk_signals"],
                     repo_policy=repo_policy,
+                    single_engine=single_engine,
+                    single_engine_opts=single_engine_opts,
                 )
                 if review_lens.get("status") == "fallback":
                     db.log_event(c, "review_lens_fallback", card["key"], {"error": review_lens.get("error", "")})
@@ -500,6 +520,8 @@ def _process_hybrid(c, card, repo_policy: dict):
         open_blocking_findings=[dict(r) for r in open_blocking_rows],
         open_blocking_count=len(open_blocking_rows),
         explicit_engine=explicit_engine,
+        single_engine=single_engine,
+        single_engine_opts=single_engine_opts,
         repo_policy=repo_policy,
         force_full_scan=force_full_scan,
     )
@@ -544,7 +566,18 @@ def _process_hybrid(c, card, repo_policy: dict):
         ]
         if not filtered:
             return set()
-        res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
+        if single_engine:
+            cl_stage_cfg = {
+                "slot": "closure",
+                "engine": single_engine,
+                "model": (single_engine_opts or {}).get("model") or "",
+                "effort": (single_engine_opts or {}).get("effort") or "",
+            }
+            res_cl = guidelines.resolve_slot_model(
+                cl_stage_cfg, explicit_engine=single_engine, repo_policy=repo_policy,
+            )
+        else:
+            res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
         cl_eng = res_cl["resolved"]["engine"]
         cl_opts = {"model": res_cl["resolved"]["model"] or None, "effort": res_cl["resolved"]["effort"] or None}
         wt_cl = None

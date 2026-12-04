@@ -626,7 +626,20 @@ def process(c, card):
         review_store.write_turn_text(repo, pr, int(meta["hybrid_attempt_seq"]), "comment-draft.md", body + "\n")
     fps = [f["fp"] for f in fresh]
     actually_posted = False
-    if silent:
+    is_own_pr = False
+    if hybrid and lgtm_ready and policy.get("approval_allowed"):
+        try:
+            is_own_pr = bool(meta.get("author")) and meta.get("author") == ghclient.my_login()
+        except Exception:  # noqa: BLE001 - best-effort check
+            is_own_pr = False
+    defer_to_approve = bool(
+        hybrid and lgtm_ready and policy.get("approval_allowed") and not is_own_pr and not force
+    )
+    if defer_to_approve:
+        # 1번 통합 Approve: 비차단만 있는 LGTM with comments는 일반 댓글로 먼저 올리지 않고
+        # 승인 게이트(approve_blocked)에서 운영자가 승인할 때 Approve 리뷰 1개로 통합 게시한다.
+        db.log_event(c, "comment_deferred_to_approve", card["key"], {"fps": fps, "count": len(fresh)})
+    elif silent:
         for f in fresh:
             db.set_finding_status(c, f["id"], "posted", comment_id="SILENT")
         db.log_event(c, "comment_silent", card["key"], {"fps": fps, "body": body})

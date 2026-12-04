@@ -85,7 +85,19 @@ def process(c, card):
     conversation = ghclient.pr_conversation(repo, pr) if is_doc else ""
     if hybrid:
         gpolicy = guidelines.load_policy()
-        res_v = guidelines.resolve_slot_model(gpolicy["stages"]["verify"], repo_policy=policy)
+        single_eng, single_opts = engines.single_engine_spec(c, card)
+        if single_eng:
+            v_cfg = {
+                "slot": "verify",
+                "engine": single_eng,
+                "model": (single_opts or {}).get("model") or "",
+                "effort": (single_opts or {}).get("effort") or "",
+            }
+            res_v = guidelines.resolve_slot_model(
+                v_cfg, explicit_engine=single_eng, repo_policy=policy,
+            )
+        else:
+            res_v = guidelines.resolve_slot_model(gpolicy["stages"]["verify"], repo_policy=policy)
         engine = res_v["resolved"]["engine"]
         opts = {"model": res_v["resolved"]["model"] or None, "effort": res_v["resolved"]["effort"] or None}
     else:

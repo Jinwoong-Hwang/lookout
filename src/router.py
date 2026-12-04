@@ -9,7 +9,7 @@ Drains the inbox and turns webhook events into Kanban cards:
 """
 import json
 
-from . import config, db, engines, ghclient, keys, profiles, slack_names
+from . import config, db, engines, ghclient, guidelines, keys, pr_classifier, profiles, slack_names
 
 CFG = config.CFG
 ALLOWLIST = set(CFG["allowlist"])
@@ -61,22 +61,47 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
 
     # review card (per head). New head -> new key -> fresh review.
     vkey = keys.review_key(repo, pr, head)
-    if db.get_card(c, vkey) is None:
+    auto_preview = None
+    if isinstance(info.get("files"), list):
+        try:
+            auto_preview = pr_classifier.preview_auto_plan(
+                guidelines.load_policy(), repo=repo, pr_number=pr, info=info,
+            )
+        except Exception:  # noqa: BLE001 - preview is best-effort UX metadata
+            auto_preview = None
+    existing_rev = db.get_card(c, vkey)
+    if existing_rev is None:
         status = _initial_status(repo, db.get_auto_review(c, author))
         engine = engines.default_engine(c)
+        review_mode = "auto" if engine == engines.AUTO_ENGINE else "single"
+        rev_payload = {
+            "title": info.get("title"), "url": info.get("url"),
+            "author": author, "assignees": assignees, "source": source,
+            "head_ref": info.get("headRefName") or "",
+            "review_policy": profiles.policy_for_repo(repo),
+            "review_pipeline": config.CFG.get("review_pipeline", "legacy"),
+            "review_mode": review_mode,
+        }
+        if auto_preview is not None:
+            rev_payload["auto_preview"] = auto_preview
         review_id = db.upsert_card(
             c, vkey, "review", repo, pr, status=status, head_sha=head,
             base_sha=info.get("baseRefName"),
-            payload={"title": info.get("title"), "url": info.get("url"),
-                     "author": author, "assignees": assignees, "source": source,
-                     "head_ref": info.get("headRefName") or "",
-                     "review_policy": profiles.policy_for_repo(repo),
-                     "review_pipeline": config.CFG.get("review_pipeline", "legacy")},
+            payload=rev_payload,
         )
         db.set_engine(c, review_id, engine)
         db.log_event(c, "review_card_created", vkey,
                      {"head": head, "source": source, "status": status,
                       "engine": engine})
+    elif auto_preview is not None and existing_rev["status"] == "triage":
+        try:
+            emeta = json.loads(existing_rev["payload"] or "{}") if existing_rev["payload"] else {}
+        except ValueError:
+            emeta = {}
+        if isinstance(emeta, dict) and not emeta.get("auto_preview"):
+            emeta["auto_preview"] = auto_preview
+            c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                      (json.dumps(emeta, ensure_ascii=False), db.now(), existing_rev["id"]))
     db.mark_seen_head(c, repo, pr, head)
     return root_id
 
@@ -143,6 +168,8 @@ def create_rereview(c, source_card_id: int, engine: str):
             return _rereview_refused(c, source, source_card_id, "changed_under_us",
                                      pr_head=info.get("headRefOid"))
 
+        src_meta = json.loads(source["payload"] or "{}") if source["payload"] else {}
+        review_mode = "auto" if engine == engines.AUTO_ENGINE else (src_meta.get("review_mode") or "single")
         payload = {
             "title": info.get("title"), "url": info.get("url"),
             "author": (info.get("author") or {}).get("login", ""),
@@ -151,6 +178,7 @@ def create_rereview(c, source_card_id: int, engine: str):
             "source": "manual-rereview",
             "review_policy": profiles.policy_for_repo(source["repo"]),
             "review_pipeline": config.CFG.get("review_pipeline", "legacy"),
+            "review_mode": review_mode,
         }
         target_id = db.upsert_card(
             c, target_key, "review", source["repo"], source["pr_number"],
@@ -208,6 +236,8 @@ def create_coverage_drain(c, source_card_id, engine):
             c.execute("ROLLBACK")
             return None
 
+        src_meta = json.loads(source["payload"] or "{}") if source["payload"] else {}
+        review_mode = "auto" if engine == engines.AUTO_ENGINE else (src_meta.get("review_mode") or "auto")
         payload = {
             "title": info.get("title"), "url": info.get("url"),
             "author": (info.get("author") or {}).get("login", ""),
@@ -216,6 +246,7 @@ def create_coverage_drain(c, source_card_id, engine):
             "source": "coverage-drain",
             "review_policy": profiles.policy_for_repo(source["repo"]),
             "review_pipeline": "hybrid",
+            "review_mode": review_mode,
         }
         target_id = db.upsert_card(
             c, target_key, "review", source["repo"], source["pr_number"],

@@ -4,11 +4,49 @@ An approve card is created BLOCKED. It does nothing until the operator unblocks
 it (`hermes unblock <id>`), which flips it to 'approving'. Even then, approval
 only fires after re-resolving head + checks. Approval is NEVER automatic.
 """
+from contextlib import contextmanager
+import fcntl
 import json
 import os
+import threading
 
-from . import db, ghclient, keys, notify, profiles, router
-from .config import CFG
+from . import commenter, db, ghclient, keys, notify, profiles, router
+from .config import CFG, path as cfg_path
+
+_APPROVE_THREAD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _approve_lock():
+    """Serialize process_gate across dashboard async unblock and tick without blocking on tick.lock."""
+    db_path = CFG.get("db_path") or ""
+    if not db_path or db_path == ":memory:":
+        with _APPROVE_THREAD_LOCK:
+            yield
+        return
+    lock_path = cfg_path(os.path.join(os.path.dirname(db_path), "approve.lock"))
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    with _APPROVE_THREAD_LOCK:
+        fd = open(lock_path, "w")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                fd.close()
+
+
+def _deferred_non_blocking_findings(c, repo: str, pr: int, head: str) -> list:
+    """Non-blocking/nit findings on this head deferred from commenter into the unified Approve review."""
+    return c.execute(
+        """SELECT * FROM findings
+           WHERE repo=? AND pr_number=? AND head_sha=? AND status='confirmed'
+             AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
+           ORDER BY id""",
+        (repo, pr, head),
+    ).fetchall()
 
 
 def _build_hybrid_approve_body(c, card) -> str:
@@ -51,6 +89,7 @@ def _build_hybrid_approve_body(c, card) -> str:
              AND COALESCE(blocking_level, 'blocking') IN ('', 'blocking')""",
         (repo, pr),
     ).fetchone()["n"]
+    deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head)
     non_blocking_cur = c.execute(
         """SELECT COUNT(*) n FROM findings
            WHERE repo=? AND pr_number=? AND head_sha=? AND status='posted'
@@ -59,7 +98,8 @@ def _build_hybrid_approve_body(c, card) -> str:
         (repo, pr, head),
     ).fetchone()["n"]
 
-    heading = f"🤖 {head} 기준 LGTM with comments" if non_blocking_cur > 0 else f"🤖 {head} 기준 LGTM"
+    has_comments = (len(deferred_nb) + non_blocking_cur) > 0
+    heading = f"🤖 {head} 기준 LGTM with comments" if has_comments else f"🤖 {head} 기준 LGTM"
 
     # Line 1: - 검토:
     if cur_hashes:
@@ -83,6 +123,8 @@ def _build_hybrid_approve_body(c, card) -> str:
         confirm_bits.append(f"기존 차단 지적 {resolved_blocking}건 해소")
     if decided_blocking:
         confirm_bits.append(f"작성자 결정 {decided_blocking}건 수용")
+    if deferred_nb:
+        confirm_bits.append(f"참고용 비차단 {len(deferred_nb)}건 아래 기재")
     if non_blocking_cur:
         confirm_bits.append(f"참고용 비차단 {non_blocking_cur}건은 리뷰 댓글에 남김")
     suffix = f" ({', '.join(confirm_bits)})" if confirm_bits else ""
@@ -99,7 +141,12 @@ def _build_hybrid_approve_body(c, card) -> str:
         unverified_bits.append("sync PR 병합 영향(검수자 확인으로 해제)")
     unverified_line = f"- 미검증: {', '.join(unverified_bits)}."
 
-    return "\n".join([heading, "", review_line, confirm_line, unverified_line])
+    lines = [heading, "", review_line, confirm_line, unverified_line]
+    if deferred_nb:
+        lines.append("")
+        for f in deferred_nb:
+            lines.append(commenter._hybrid_non_blocking_item(f, repo, head))
+    return "\n".join(lines)
 
 
 def create_gate(c, review_card):
@@ -190,6 +237,11 @@ def _checks_ok(info) -> bool:
 
 def process_gate(c, card):
     """Only runs once operator unblocked the card (status='approving')."""
+    with _approve_lock():
+        _process_gate_locked(c, card)
+
+
+def _process_gate_locked(c, card):
     current = c.execute("SELECT status FROM cards WHERE id=?", (card["id"],)).fetchone()
     if not current or current["status"] != "approving":
         return
@@ -223,13 +275,19 @@ def process_gate(c, card):
         db.log_event(c, "approve_checks_failing_proceed", card["key"],
                      {"note": "CI 실패하지만 사람이 승인 결정 → 진행"})
 
-    if profiles.pipeline_of(card, policy) == "hybrid":
+    is_hybrid = profiles.pipeline_of(card, policy) == "hybrid"
+    deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head) if is_hybrid else []
+    if is_hybrid:
         body = _build_hybrid_approve_body(c, card)
     else:
         body = "🤖 LGTM — Lookout 자동 리뷰 통과 후 검수자 승인."
     if CFG["dry_run_approve"]:
+        for f in deferred_nb:
+            db.set_finding_status(c, f["id"], "posted", comment_id="DRYRUN")
         db.log_event(c, "approve_dryrun", card["key"], {"would_approve": True, "body": body})
     else:
         ghclient.pr_approve(repo, pr, body)
+        for f in deferred_nb:
+            db.set_finding_status(c, f["id"], "posted", comment_id="APPROVED")
         db.log_event(c, "approve_done", card["key"], {"body": body})
     db.set_status(c, card["id"], "done")

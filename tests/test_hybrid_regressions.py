@@ -1983,6 +1983,210 @@ class HybridRegressionsTest(unittest.TestCase):
             body_pure = approver._build_hybrid_approve_body(c, ap_card)
             self.assertTrue(body_pure.startswith(f"🤖 {h1} 기준 LGTM\n"))
 
+    def test_unblock_approves_async_immediately_without_waiting_for_tick(self):
+        import time
+        from src import approver
+
+        repo, pr, h1 = "zigbang/ceo-client", 742, "e" * 40
+        config.CFG["dry_run_approve"] = False
+        with db.connect() as c:
+            ap_id = db.upsert_card(
+                c, f"approve:{repo}#{pr}:{h1}", "approve", repo, pr, "approve_blocked", h1, "main",
+                blocked=1, payload={"review_pipeline": "hybrid"},
+            )
+        approved_calls = []
+        pr_info = {"state": "OPEN", "isDraft": False, "headRefOid": h1, "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}
+        with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+             mock.patch.object(ghclient, "my_approved", return_value=False), \
+             mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b: approved_calls.append((r, p, b))), \
+             mock.patch.object(dashboard, "kick_tick") as mock_kick:
+            self.assertTrue(dashboard.do_action("unblock", ap_id))
+            # Duplicate unblock on already-approving/done card must be rejected by CAS gate
+            self.assertFalse(dashboard.do_action("unblock", ap_id))
+            # Wait briefly for daemon thread to finish (typically <50ms in test)
+            for _ in range(40):
+                with db.connect() as c:
+                    st = c.execute("SELECT status FROM cards WHERE id=?", (ap_id,)).fetchone()["status"]
+                if st == "done":
+                    break
+                time.sleep(0.05)
+        self.assertEqual(st, "done")
+        self.assertEqual(len(approved_calls), 1)
+        self.assertTrue(approved_calls[0][2].startswith(f"🤖 {h1} 기준 LGTM\n"))
+        mock_kick.assert_not_called()
+
+    def test_auto_mode_vs_single_engine_start_and_plan_pinning(self):
+        """dashboard start('auto') uses hybrid multi-slot; start('codex') pins single engine only."""
+        from src import dashboard, handler
+
+        repo, h1 = "zigbang/ceo-client", "f" * 40
+        with db.connect() as c:
+            c_auto = db.upsert_card(
+                c, f"rev:{repo}#801:{h1}", "review", repo, 801, "triage", h1, "main",
+                payload={"review_pipeline": "hybrid"},
+            )
+            c_codex = db.upsert_card(
+                c, f"rev:{repo}#802:{h1}", "review", repo, 802, "triage", h1, "main",
+                payload={"review_pipeline": "hybrid"},
+            )
+        all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
+        with mock.patch.object(engines, "availability", return_value=all_ready), \
+             mock.patch.object(dashboard, "kick_tick"):
+            self.assertTrue(dashboard.do_action("start", c_auto, "auto"))
+            self.assertTrue(dashboard.do_action("start", c_codex, "codex"))
+            # Review defaults also accept 'auto'
+            with db.connect() as c:
+                saved = engines.save_review_defaults(c, {
+                    "engine": "auto",
+                    "claude": {"model": "claude-opus-5-5", "effort": "high"},
+                    "codex": {"model": "latest", "effort": "high"},
+                    "agy": {"model": "", "effort": ""},
+                })
+                self.assertIsNotNone(saved)
+                self.assertEqual(engines.default_engine(c), "auto")
+
+        with db.connect() as c:
+            r_auto = c.execute("SELECT engine, status, payload FROM cards WHERE id=?", (c_auto,)).fetchone()
+            r_codex = c.execute("SELECT engine, status, payload FROM cards WHERE id=?", (c_codex,)).fetchone()
+        self.assertEqual(r_auto["engine"], "auto")
+        self.assertEqual(json.loads(r_auto["payload"])["review_mode"], "auto")
+        self.assertEqual(r_codex["engine"], "codex")
+        self.assertEqual(json.loads(r_codex["payload"])["review_mode"], "single")
+
+        # Multi-agent security PR: auto mode gets 2 slots; single_engine='codex' gets ONLY 1 codex slot
+        gpolicy = guidelines.load_policy()
+        sec_diff = "\n".join([
+            "diff --git a/src/auth/token.ts b/src/auth/token.ts",
+            "--- a/src/auth/token.ts",
+            "+++ b/src/auth/token.ts",
+            "@@ -1,2 +1,10 @@",
+            "+export function verifyToken(t: string) { return t.length > 0; }",
+        ] + [f"+const line{i} = {i};" for i in range(60)])
+        fake_codex = [
+            {"slug": "gpt-6.2-sol", "efforts": ["low", "medium", "high"]},
+            {"slug": "gpt-5.4", "efforts": ["low", "medium", "high"]},
+        ]
+
+        plan_auto, _ = handler.plan_review(
+            gpolicy, repo=repo, pr_number=801, title="auth token check", author="dev",
+            base_ref="main", head_ref="feat/auth", head_sha=h1, raw_diff=sec_diff,
+            availability_fn=lambda: all_ready, codex_models_fn=lambda: fake_codex,
+        )
+        self.assertEqual(len(plan_auto["reviewers"]), 2)
+
+        plan_single, _ = handler.plan_review(
+            gpolicy, repo=repo, pr_number=802, title="auth token check", author="dev",
+            base_ref="main", head_ref="feat/auth", head_sha=h1, raw_diff=sec_diff,
+            single_engine="codex", single_engine_opts={"model": "gpt-5.4", "effort": "high"},
+            availability_fn=lambda: all_ready, codex_models_fn=lambda: fake_codex,
+        )
+        self.assertEqual(len(plan_single["reviewers"]), 1)
+        self.assertEqual(plan_single["reviewers"][0]["resolved"]["engine"], "codex")
+        self.assertEqual(plan_single["reviewers"][0]["resolved"]["model"], "gpt-5.4")
+        self.assertEqual(plan_single["reviewers"][0]["resolved"]["effort"], "high")
+
+    def test_unified_lgtm_with_comments_defers_comment_into_single_approve_review(self):
+        """1번 통합 Approve: LGTM with comments skips separate pr_comment and includes non-blocking items in pr_approve."""
+        from src import dashboard
+
+        repo, pr, h1 = "zigbang/zigbang-client", 901, "9" * 40
+        config.CFG["dry_run_comments"] = False
+        config.CFG["dry_run_approve"] = False
+        with db.connect() as c:
+            rev_id = db.upsert_card(
+                c, f"rev:{repo}#{pr}:{h1}", "review", repo, pr, "commenting", h1, "main",
+                payload={"review_pipeline": "hybrid", "author": "breadceo", "hybrid_tier": "deep_single"},
+            )
+            db.upsert_finding(
+                c, rev_id, repo, pr, h1, f"{repo}#{pr}:src/Card.tsx:nonblk-rule",
+                "비차단 레이아웃 참고",
+                json.dumps({"problem": "재마운트 시 높이가 0에서 129px로 펼쳐집니다.", "fix": "초기 높이 유지"}),
+                "src/Card.tsx", "42", "low", "high", status="confirmed",
+                blocking_level="non_blocking",
+            )
+            rev_card = c.execute("SELECT * FROM cards WHERE id=?", (rev_id,)).fetchone()
+
+            pr_info = {
+                "state": "OPEN", "isDraft": False, "headRefOid": h1,
+                "author": {"login": "breadceo"},
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            }
+            approved_bodies = []
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "my_approved", return_value=False), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment") as m_comment, \
+                 mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b: approved_bodies.append(b)), \
+                 mock.patch("src.approver._notify_gate"):
+                # 1) commenter defers non-blocking finding (0 pr_comment calls) and marks card lgtm
+                commenter.process(c, rev_card)
+                m_comment.assert_not_called()
+                rev_after = c.execute("SELECT status FROM cards WHERE id=?", (rev_id,)).fetchone()
+                self.assertEqual(rev_after["status"], "lgtm")
+
+                # 2) create_gate creates approve_blocked card
+                rev_full = c.execute("SELECT * FROM cards WHERE id=?", (rev_id,)).fetchone()
+                approver.create_gate(c, rev_full)
+                ap_card = c.execute(
+                    "SELECT * FROM cards WHERE kind='approve' AND repo=? AND pr_number=? AND head_sha=?",
+                    (repo, pr, h1),
+                ).fetchone()
+                self.assertIsNotNone(ap_card)
+                self.assertEqual(ap_card["status"], "approve_blocked")
+
+                # 3) approve_blocked card surfaces deferred non-blocking finding on dashboard
+                c.commit()
+                board = dashboard.build_board()
+                ap_item = next(x for x in board if x["id"] == ap_card["id"])
+                self.assertEqual(len(ap_item["findings"]), 1)
+                self.assertEqual(ap_item["findings"][0]["title"], "비차단 레이아웃 참고")
+
+                # 4) operator unblocks -> approver posts 1 unified Approve review containing the non-blocking item
+                db.gate(c, ap_card, "approving", blocked=0, event="operator_unblock")
+                ap_card = c.execute("SELECT * FROM cards WHERE id=?", (ap_card["id"],)).fetchone()
+                approver.process_gate(c, ap_card)
+
+            self.assertEqual(len(approved_bodies), 1)
+            body = approved_bodies[0]
+            self.assertTrue(body.startswith(f"🤖 {h1} 기준 LGTM with comments"))
+            self.assertIn("참고용 비차단 1건 아래 기재", body)
+            self.assertIn("[비차단] 비차단 레이아웃 참고", body)
+            self.assertIn(f"<!-- hermes:fp={repo}#{pr}:src/Card.tsx:nonblk-rule -->", body)
+            f_row = c.execute("SELECT status, comment_id FROM findings WHERE card_id=?", (rev_id,)).fetchone()
+            self.assertEqual(f_row["status"], "posted")
+            self.assertEqual(f_row["comment_id"], "APPROVED")
+
+    def test_triage_card_attaches_deterministic_auto_preview(self):
+        """router.ensure_pr_cards attaches 0-LLM auto_preview from pr_view['files'] and dashboard exposes it."""
+        from src import dashboard, router
+
+        repo, pr, h1 = "zigbang/ceo-client", 905, "a" * 40
+        pr_info = {
+            "number": pr, "state": "OPEN", "isDraft": False,
+            "headRefOid": h1, "baseRefName": "main", "headRefName": "fix/auth-token",
+            "title": "fix(auth): sanitize token query",
+            "author": {"login": "lilly-house"}, "assignees": [],
+            "url": f"https://github.com/{repo}/pull/{pr}",
+            "files": [
+                {"path": "apps/CeoWeb/lib/auth/token.ts", "additions": 40, "deletions": 10},
+                {"path": "apps/CeoWeb/lib/sentry.ts", "additions": 25, "deletions": 5},
+            ],
+        }
+        with db.connect() as c, \
+             mock.patch.object(ghclient, "pr_view", return_value=pr_info):
+            router.ensure_pr_cards(c, repo, pr, source="poll")
+            c.commit()
+        board = dashboard.build_board()
+        card = next(x for x in board if x["kind"] == "review" and x["pr"] == pr)
+        ap = card.get("auto_preview")
+        self.assertIsNotNone(ap)
+        self.assertEqual(ap["tier"], "multi_agent")
+        self.assertEqual(ap["slots"], 2)
+        self.assertEqual(ap["files"], 2)
+        self.assertTrue(len(ap["models"]) == 2)
+        self.assertIn("+", ap["short_label"])
+
 
 if __name__ == "__main__":
     unittest.main()

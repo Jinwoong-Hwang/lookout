@@ -229,6 +229,8 @@ def prepare_review_lens(
     reviews_root: str | None = None,
     guidelines_dir: str | None = None,
     run_json_fn: Callable | None = None,
+    single_engine: str | None = None,
+    single_engine_opts: dict | None = None,
 ) -> dict:
     """Generate or reuse cached 1st-turn pre-review perspective brief (Review Lens).
 
@@ -258,10 +260,22 @@ def prepare_review_lens(
     stage_cfg = (policy.get("stages") or {}).get("review_lens")
     if not stage_cfg:
         return {"status": "skipped", "llm_calls": 0, "bullets": []}
+    if single_engine:
+        opts_in = single_engine_opts or {}
+        stage_cfg = {
+            "slot": "review_lens",
+            "engine": single_engine,
+            "model": opts_in.get("model") or "",
+            "effort": opts_in.get("effort") or "",
+        }
 
     runner = run_json_fn or engines.run_json
     try:
-        res = guidelines.resolve_slot_model(stage_cfg, repo_policy=repo_policy)
+        res = guidelines.resolve_slot_model(
+            stage_cfg,
+            explicit_engine=single_engine or None,
+            repo_policy=repo_policy,
+        )
         eng = res["resolved"]["engine"]
         opts = {"model": res["resolved"]["model"] or None, "effort": res["resolved"]["effort"] or None}
         files_text = "\n".join(f"- {p}" for p in sorted_files[:80])
@@ -330,6 +344,8 @@ def plan_review(
     open_blocking_findings: list[dict] | None = None,
     open_blocking_count: int = 0,
     explicit_engine: str | None = None,
+    single_engine: str | None = None,
+    single_engine_opts: dict | None = None,
     repo_policy: dict | None = None,
     force_full_scan: bool = False,
     guidelines_dir: str | None = None,
@@ -538,10 +554,23 @@ def plan_review(
         skip_new_exploration = (len(included_files) == 0 and bool(oversize_files))
 
     if tier != "sync" and not skip_new_exploration:
-        for rev_cfg in tier_cfg.get("reviewers") or []:
+        if single_engine:
+            opts_in = single_engine_opts or {}
+            target_reviewers = [{
+                "slot": "primary",
+                "engine": single_engine,
+                "model": opts_in.get("model") or "",
+                "effort": opts_in.get("effort") or "",
+            }]
+        else:
+            target_reviewers = list(tier_cfg.get("reviewers") or [])
+        for rev_cfg in target_reviewers:
             slot = rev_cfg["slot"]
-            # Explicit replay --engine override applies only to single-slot or primary slot
-            override = explicit_engine if (explicit_engine and (len(tier_cfg["reviewers"]) == 1 or slot.startswith("primary"))) else None
+            if single_engine:
+                override = single_engine
+            else:
+                # Explicit replay --engine override applies only to single-slot or primary slot
+                override = explicit_engine if (explicit_engine and (len(target_reviewers) == 1 or slot.startswith("primary"))) else None
             res = guidelines.resolve_slot_model(
                 rev_cfg,
                 explicit_engine=override,

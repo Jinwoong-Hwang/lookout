@@ -13,11 +13,12 @@ import datetime
 import hashlib
 import io
 import ipaddress
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (commenter, config, db, engines, feedback, ghclient, poller, profiles,
-               recap, review_store, router, worktree)
+from . import (approver, commenter, config, db, engines, feedback, ghclient,
+               poller, profiles, recap, review_store, router, worktree)
 from .config import CFG
 
 
@@ -65,7 +66,17 @@ def build_board():
             if isinstance(meta, str):  # tolerate legacy double-encoded payloads
                 meta = json.loads(meta)
             findings = []
-            for f in db.findings_for_card(c, card["id"]):
+            f_rows = db.findings_for_card(c, card["id"])
+            if not f_rows and card["kind"] == "approve" and card["head_sha"]:
+                f_rows = c.execute(
+                    """SELECT * FROM findings
+                       WHERE repo=? AND pr_number=? AND head_sha=?
+                         AND status IN ('confirmed', 'posted')
+                         AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
+                       ORDER BY id""",
+                    (card["repo"], card["pr_number"], card["head_sha"]),
+                ).fetchall()
+            for f in f_rows:
                 detail = json.loads(f["body"]) if f["body"] else {}
                 findings.append({
                     "id": f["id"], "status": f["status"], "severity": f["severity"],
@@ -147,6 +158,7 @@ def build_board():
                 "pathway_audit_invalid": bool(meta.get("pathway_audit_invalid")),
                 "pipeline": profiles.pipeline_of(card),
                 "hybrid_tier": meta.get("hybrid_tier") or "",
+                "auto_preview": meta.get("auto_preview"),
                 "lgtm_blockers": blockers,
                 "partial_review": bool(meta.get("partial_review")),
                 "sync_human_check": bool(meta.get("sync_human_check")),
@@ -180,22 +192,50 @@ def build_board():
 ACTIVE_REVIEW = ("intake", "reviewing", "verifying", "commenting")
 
 
-def do_action(action, card_id, engine="claude"):
-    if engine not in engines.ENGINES:
-        engine = "claude"
+def kick_approve_async(card_id: int):
+    """Run approver.process_gate in a background daemon thread immediately on unblock,
+    independent of tick.lock so approvals finish in ~1-2s even during long review waves."""
+    def _run():
+        try:
+            with db.connect() as c:
+                card = c.execute("SELECT * FROM cards WHERE id=?", (card_id,)).fetchone()
+                if card and card["kind"] == "approve" and card["status"] == "approving":
+                    approver.process_gate(c, card)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                with db.connect() as c:
+                    card = c.execute("SELECT key FROM cards WHERE id=?", (card_id,)).fetchone()
+                    if card:
+                        db.log_event(c, "approve_async_error", card["key"], {"error": str(exc)[:300]})
+            except Exception:
+                pass
+    threading.Thread(target=_run, name=f"approve-{card_id}", daemon=True).start()
+
+
+def do_action(action, card_id, engine=None):
+    if engine not in engines.REVIEW_MODES:
+        engine = None
     kick = False
+    approve_card_id = None
     stop_target = None
     with db.connect() as c:
         card = c.execute("SELECT * FROM cards WHERE id=?", (card_id,)).fetchone()
         if not card:
             return False
         if action == "start" and card["kind"] == "review" and card["status"] == "triage":
-            if not engines.is_ready(engine):  # 로그인/설치 안 된 엔진으로 시작 차단
-                db.log_event(c, "operator_start_blocked", card["key"], {"engine": engine})
+            chosen_engine = engine if engine in engines.REVIEW_MODES else "claude"
+            if not engines.is_review_mode_ready(chosen_engine):  # 로그인/설치 안 된 엔진으로 시작 차단
+                db.log_event(c, "operator_start_blocked", card["key"], {"engine": chosen_engine})
                 return False
-            db.set_engine(c, card["id"], engine)
+            review_mode = "auto" if chosen_engine == engines.AUTO_ENGINE else "single"
+            meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+            meta["review_mode"] = review_mode
+            c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                      (json.dumps(meta, ensure_ascii=False), db.now(), card["id"]))
+            db.set_engine(c, card["id"], chosen_engine)
             db.set_status(c, card["id"], "intake")
-            db.log_event(c, "operator_start", card["key"], {"engine": engine})
+            db.log_event(c, "operator_start", card["key"],
+                         {"engine": chosen_engine, "review_mode": review_mode})
             kick = True
         elif action == "ignore":
             db.set_status(c, card["id"], "archived")
@@ -205,15 +245,16 @@ def do_action(action, card_id, engine="claude"):
             db.log_event(c, "operator_retry", card["key"],
                          {"engine": card["engine"], "to": "intake"})
             kick = True
-        elif action == "unblock" and card["kind"] == "approve":
-            db.set_status(c, card["id"], "approving", blocked=0)
-            db.log_event(c, "operator_unblock", card["key"])
-            kick = True
+        elif action == "unblock" and card["kind"] == "approve" and card["status"] == "approve_blocked":
+            if not db.gate(c, card, "approving", blocked=0, event="operator_unblock"):
+                return False
+            approve_card_id = card["id"]
         elif action == "publish_dryrun" and card["kind"] == "review":
             if not commenter.publish_dryrun(c, card):
                 return False
         elif action == "rereview":
-            chosen_engine = card["engine"] if card["kind"] == "review" else None
+            chosen_engine = (engine if engine in engines.REVIEW_MODES
+                             else (card["engine"] if card["kind"] == "review" else None))
             if not chosen_engine:
                 prior = c.execute(
                     """SELECT engine FROM cards
@@ -222,7 +263,7 @@ def do_action(action, card_id, engine="claude"):
                     (card["repo"], card["pr_number"], card["head_sha"]),
                 ).fetchone()
                 chosen_engine = prior["engine"] if prior and prior["engine"] else engines.default_engine(c)
-            if not engines.is_ready(chosen_engine):
+            if not engines.is_review_mode_ready(chosen_engine):
                 db.log_event(c, "operator_rereview_blocked", card["key"],
                              {"engine": chosen_engine})
                 return False
@@ -278,9 +319,9 @@ def do_action(action, card_id, engine="claude"):
             if profiles.pipeline_of(fresh) == "hybrid":
                 review_store.project_state_md(c, fresh["repo"], fresh["pr_number"])
         elif action == "drain_coverage" and card["kind"] == "review" and card["status"] == "commented":
-            chosen_engine = (card["engine"] if card["engine"] in engines.ENGINES
-                             else (engine if engine in engines.ENGINES else engines.default_engine(c)))
-            if not engines.is_ready(chosen_engine):
+            chosen_engine = (card["engine"] if card["engine"] in engines.REVIEW_MODES
+                             else (engine if engine in engines.REVIEW_MODES else engines.default_engine(c)))
+            if not engines.is_review_mode_ready(chosen_engine):
                 db.log_event(c, "operator_drain_blocked", card["key"], {"engine": chosen_engine})
                 return False
             if not router.create_coverage_drain(c, card["id"], chosen_engine):
@@ -314,6 +355,8 @@ def do_action(action, card_id, engine="claude"):
             return False
     if stop_target:
         worktree.kill_review_process(*stop_target)  # 진행 중 LLM 프로세스 강제 종료
+    if approve_card_id is not None:
+        kick_approve_async(approve_card_id)
     if kick:
         kick_tick()
     return True
@@ -395,7 +438,7 @@ def build_review_defaults():
         d = engines.review_defaults(c)
     codex_listed = engines.codex_models()
     return {**d,
-            "resolved": {e: engines.resolve(d, e) for e in engines.ENGINES},
+            "resolved": {e: engines.resolve(d, e) for e in engines.REVIEW_MODES},
             "options": {
                 "claude": {"models": list(engines.CLAUDE_MODELS),
                            "efforts": list(engines.CLAUDE_EFFORTS)},
@@ -784,6 +827,26 @@ button.rdbtn .warn{color:var(--warn)}
 @media (max-width:960px){button.rdbtn b{display:none}#sub{display:none}}
 .rev{display:flex;flex-wrap:wrap;gap:7px;margin-top:11px}
 .rev button{flex:1 1 auto}
+.splitbtn{display:flex;width:100%;align-items:stretch}
+.splitbtn .split-main{flex:1 1 auto;border-top-right-radius:0;border-bottom-right-radius:0;
+  background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);color:var(--btn-accent-fg);
+  font-weight:700;text-align:center}
+.splitbtn .split-toggle{flex:0 0 34px;border-top-left-radius:0;border-bottom-left-radius:0;
+  border-left:none;padding:0;background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);
+  color:var(--btn-accent-fg);font-size:12px;font-weight:700}
+.splitbtn .split-main:hover,.splitbtn .split-toggle:hover{filter:brightness(1.06)}
+.splitmenu{position:fixed;z-index:200;min-width:220px;max-width:270px;background:var(--panel);
+  border:1px solid var(--line);border-radius:11px;padding:5px;box-shadow:0 12px 32px var(--shadow);
+  display:none;flex-direction:column;gap:2px}
+.splitmenu.show{display:flex}
+.splitmenu .sm-item{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  width:100%;border:none;background:transparent;border-radius:8px;padding:7px 10px;
+  text-align:left;cursor:pointer;color:var(--ink);font-size:12.5px}
+.splitmenu .sm-item:hover{background:var(--panel2)}
+.splitmenu .sm-name{font-weight:700;white-space:nowrap}
+.splitmenu .sm-sub{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.splitmenu .sm-sep{height:1px;background:var(--line);margin:3px 4px}
+.pill.auto-pill{background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);color:var(--btn-accent-fg);font-weight:650}
 .rev button:disabled{background:var(--panel);border-color:var(--line);color:var(--dim);filter:none;cursor:not-allowed}
 .engnote{margin-top:11px;font-size:11.5px;color:var(--warn);line-height:1.45;
   background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.32);border-radius:9px;padding:8px 10px}
@@ -998,11 +1061,15 @@ let DATA=[];let FEEDBACK=[];let ISSUES=[];let AUTHORS=[];let VIEW='lane';let REP
 let LANE_SCROLL={};
 // 엔진 가용성 — 초기엔 낙관적(true)으로 두고 /api/engines 응답으로 갱신
 let ENGINES={claude:{installed:true,logged_in:true,ready:true},codex:{installed:true,logged_in:true,ready:true},agy:{installed:true,logged_in:true,ready:true}};
-function engReady(e){return !!(ENGINES&&ENGINES[e]&&ENGINES[e].ready);}
+function engReady(e){
+  if(e==='auto')return ['claude','codex','agy'].some(x=>ENGINES&&ENGINES[x]&&ENGINES[x].ready);
+  return !!(ENGINES&&ENGINES[e]&&ENGINES[e].ready);}
 let RD=null;       // /api/review-defaults — 자동 리뷰 기본값
 let RD_DRAFT=null; // ⚙ 창을 연 동안 고치는 값 — 5초 새로고침이 덮지 않는다
 let RD_CUSTOM={};  // 엔진별 모델 직접 입력 칸 — prompt() 는 Lookout.app(WKWebView)에서 안 뜬다
-function engReason(e){const s=ENGINES&&ENGINES[e];
+function engReason(e){
+  if(e==='auto')return engReady('auto')?'':'사용 가능한 리뷰 엔진 없음';
+  const s=ENGINES&&ENGINES[e];
   if(!s)return '상태 확인 중';
   if(!s.installed)return e+' CLI 미설치';
   if(!s.logged_in)return e+' 로그인 필요';
@@ -1074,9 +1141,11 @@ async function load(){
   render();
   if(SHOW_MENTIONS)loadMentions();
 }
-const ENG_NAME={claude:'Claude',codex:'Codex',agy:'Agy'};
+const ENG_NAME={auto:'Auto',claude:'Claude',codex:'Codex',agy:'Agy'};
 const RD_ENGINES=['codex','claude','agy'];
-function rdLabel(e,o){return [ENG_NAME[e]||e,(o&&o.model)||`${e} 기본`,o&&o.effort].filter(Boolean).join(' · ');}
+function rdLabel(e,o){
+  if(e==='auto')return '⚡ Auto · 티어별 자동';
+  return [ENG_NAME[e]||e,(o&&o.model)||`${e} 기본`,o&&o.effort].filter(Boolean).join(' · ');}
 // 헤더 버튼 — 자동 리뷰가 지금 무엇으로 도는지. 고른 엔진을 못 쓰면 ⚠ (준비된 다른 엔진으로 돈다)
 function renderRdBtn(){const b=document.getElementById('rdBtn');if(!b||!RD||!RD.resolved)return;
   const e=RD.engine,ok=engReady(e);
@@ -1130,12 +1199,20 @@ function rdCard(e){const d=RD_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
       <label>effort${sel('effort',rdEffortOpts(e,cur.model),cur.effort)}</label>
     </div>
     <div class="rdnow${rdNow(e).startsWith('바뀜')?' dirty':''}" id="rdnow-${e}">${rdNow(e)}</div></div>`;}
+function rdAutoCard(){const d=RD_DRAFT,on=d.engine==='auto',ok=engReady('auto');
+  const tag=on?'<span class="rdtag">자동 리뷰에 사용</span>'
+    :(ok?'':`<span class="rdstate">${esc(engReason('auto'))}</span>`);
+  return `<div class="rdeng${on?' on':''}${ok?'':' off'}">
+    <label class="rdhead"><input type="radio" name="rdeng"${on?' checked':''}${ok?'':' disabled'} onchange="rdSet('engine','auto')">
+      <span class="rdname">⚡ Auto (하이브리드)</span>${tag}</label>
+    <div class="rdnow">PR 규모·위험도 티어에 따라 최적 모델(단일/멀티슬롯)을 자동 선택합니다.</div></div>`;}
 function renderRd(){
   const m=document.getElementById('modal');
   m.className='modal rdmodal';
   m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🤖 자동 리뷰 기본값</h3>
-    <div class="rdlead">새 PR · 새 커밋을 자동 리뷰할 엔진을 하나 고르고, 엔진마다 쓸 모델과 effort 를 정합니다.
-      Triage 카드에서 리뷰 버튼을 누르면 그 엔진의 모델로 돕니다.</div>
+    <div class="rdlead">새 PR · 새 커밋을 자동 리뷰할 방식을 고릅니다. <b>Auto</b>는 PR 티어별 자동 모델 선택(하이브리드),
+      특정 엔진을 고르면 그 엔진의 단일 모델로만 리뷰합니다.</div>
+    ${rdAutoCard()}
     ${RD_ENGINES.map(rdCard).join('')}
     <div class="rdfoot"><span class="rdhint">저장하면 다음에 시작하는 리뷰부터 적용됩니다. 이미 돌고 있는 리뷰는 시작할 때의 모델로 끝납니다.</span>
       <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rdSave"${rdDirty()?'':' disabled'} onclick="saveRd(event)">저장</button></span></div>`;}
@@ -1159,15 +1236,57 @@ async function saveRd(e){e.stopPropagation();
   try{RD=await (await fetch('/api/review-defaults')).json();}catch(err){}
   renderRdBtn();closeM();
   showToast('저장됨 — 다음 리뷰부터 '+esc(rdLabel(RD.engine,RD.resolved[RD.engine])),false);}
-// Triage 카드의 리뷰 버튼 — 지금 쓸 수 있는 엔진만 한 줄로. 못 쓰는 엔진까지 비활성 버튼으로 늘어놓으면
-// 카드마다 줄이 하나 더 생긴다(엔진 상태는 🤖 자동 리뷰 창에서 본다)
-function reviewButtons(id){
+// Triage 카드의 Split Button — 기본 1클릭은 Auto(하이브리드), ▾ 드롭다운에서 단일 엔진(Claude/Codex/Agy) 직접 선택
+let SPLIT_OPEN_ID=null;
+function ensureSplitMenu(){
+  let m=document.getElementById('splitMenu');
+  if(!m){m=document.createElement('div');m.id='splitMenu';m.className='splitmenu';document.body.appendChild(m);}
+  return m;
+}
+function closeSplitMenu(){
+  const m=document.getElementById('splitMenu');
+  if(m){m.classList.remove('show');m.innerHTML='';}
+  SPLIT_OPEN_ID=null;
+}
+function pickSplit(e,id,eng){e.stopPropagation();closeSplitMenu();act(e,'start',id,eng);}
+function toggleSplit(e,id){
+  e.stopPropagation();
+  const m=ensureSplitMenu();
+  if(SPLIT_OPEN_ID===id&&m.classList.contains('show')){closeSplitMenu();return;}
+  const card=DATA.find(x=>x.id===id);
+  const ap=card&&card.auto_preview;
+  const autoSub=ap?`${ap.tier} · ${ap.short_label} (예상)`:'하이브리드 · 티어별 자동';
+  const ready=['claude','codex','agy'].filter(engReady);
+  const sub=eng=>{const o=RD&&RD.resolved&&RD.resolved[eng];
+    return o?[o.model||`${eng} 기본`,o.effort].filter(Boolean).join(' · '):`${eng} 단일`;};
+  m.innerHTML=`<button class="sm-item" onclick="pickSplit(event,${id},'auto')">
+      <span class="sm-name">⚡ Auto</span><span class="sm-sub">${esc(autoSub)}</span></button>
+    <div class="sm-sep"></div>`
+    +ready.map(eng=>`<button class="sm-item" onclick="pickSplit(event,${id},'${eng}')">
+      <span class="sm-name">${ENG_NAME[eng]}</span><span class="sm-sub">${esc(sub(eng))}</span></button>`).join('');
+  m.classList.add('show');
+  const rect=e.currentTarget.closest('.splitbtn').getBoundingClientRect();
+  const mw=m.offsetWidth||230,mh=m.offsetHeight||160;
+  let left=Math.min(rect.right-mw,window.innerWidth-mw-10);
+  if(left<10)left=10;
+  let top=rect.bottom+6;
+  if(top+mh>window.innerHeight-10)top=Math.max(10,rect.top-mh-6);
+  m.style.left=left+'px';m.style.top=top+'px';
+  SPLIT_OPEN_ID=id;
+}
+document.addEventListener('click',()=>closeSplitMenu());
+document.addEventListener('keydown',ev=>{if(ev.key==='Escape')closeSplitMenu();});
+function reviewButtons(id,ap){
   const ready=['claude','codex','agy'].filter(engReady);
   if(!ready.length)
     return `<div class="engnote">⚠️ 리뷰 엔진 미설정 — <code>claude</code>, <code>codex</code> 또는 <code>agy</code> CLI 로그인이 필요합니다.</div>`;
-  return '<div class="rev"><span class="revl">리뷰</span>'+ready.map(e=>
-    `<button class="${e}" title="${escA(RD&&RD.resolved?rdLabel(e,RD.resolved[e])+' 로 리뷰':ENG_NAME[e]+' 로 리뷰')}" onclick="act(event,'start',${id},'${e}')">${ENG_NAME[e]}</button>`
-  ).join('')+'</div>';
+  const autoTip=ap
+    ?`Auto 예상: ${ap.tier} — ${(ap.models||[]).join(' + ')||ap.short_label} (${ap.reason||''})`
+    :'Auto (하이브리드) — PR 티어별 최적 모델 자동 선택';
+  return `<div class="rev"><div class="splitbtn">
+    <button class="split-main" title="${escA(autoTip)}" onclick="act(event,'start',${id},'auto')">⚡ Auto 리뷰</button>
+    <button class="split-toggle" title="단일 모델 직접 선택 (Claude · Codex · Agy)" onclick="toggleSplit(event,${id})">▾</button>
+  </div></div>`;
 }
 async function loadMentions(){
   const r=await fetch('/api/mentions');const M=await r.json();
@@ -1200,7 +1319,7 @@ function typingInBoard(){
   return !!(board&&board.contains(a));
 }
 function render(){
-  if(typingInBoard())return;          // 입력 중에는 보드를 건드리지 않는다
+  if(typingInBoard()||SPLIT_OPEN_ID!==null)return; // 입력 중·드롭다운 열림 중에는 보드를 건드리지 않는다
   return render_();
 }
 function render_(){VIEW==='feedback'?renderFeedback():VIEW==='author'?renderByAuthor()
@@ -1630,7 +1749,7 @@ function tile(c){
   const dots=c.findings.map(f=>`<span class="dot ${f.severity||'low'}"></span>`).join('');
   let btns='', xbtn='';
   if(c.status==='triage'){
-    btns=reviewButtons(c.id);
+    btns=reviewButtons(c.id,c.auto_preview);
     xbtn=`<button class="xbtn" title="목록에서 제외" onclick="ignoreCard(event,${c.id})">✕</button>`;
   }
   if(c.status==='failed'){
@@ -1654,7 +1773,12 @@ function tile(c){
   const sm=smeta(c.status);
   el.style.borderLeftColor=stripe(sm.c);
   const statusPill=`<span class="statuspill" style="${pill(sm.c)}">${c.pathway_audit_invalid&&c.status==='commented'?'⚠️ 경로 감사 실패 · 승인 차단':sm.ko}</span>`;
-  const enginePill=(c.status!=='triage')?`<span class="pill" title="${escA(rdLabel(c.engine,c))}">${esc(c.model?[c.model,c.effort].filter(Boolean).join(' · '):c.engine)}</span>`:'';
+  const ap=c.auto_preview;
+  const enginePill=(c.status!=='triage')
+    ?(c.engine==='auto'
+      ?`<span class="pill auto-pill" title="Auto (하이브리드) — PR 티어별 최적 모델 자동 선택">⚡ auto</span>`
+      :`<span class="pill" title="${escA(rdLabel(c.engine,c))}">${esc(c.model?[c.model,c.effort].filter(Boolean).join(' · '):c.engine)}</span>`)
+    :(ap?`<span class="pill auto-pill" title="${escA('Auto 예상: '+ap.tier+' — '+((ap.models||[]).join(' + ')||ap.short_label)+' ('+(ap.reason||'')+') · diff 본문 확인 후 상향될 수 있음')}">⚡ ${esc(ap.tier)} · ${esc(ap.short_label)}</span>`:'');
   const tierPill=(c.pipeline==='hybrid'&&c.hybrid_tier)?`<span class="pill" title="hybrid tier">${esc(c.hybrid_tier)}</span>`:'';
   const blkPills=[];
   if(c.status==='commented'&&blk.includes('partial_review'))
@@ -1907,7 +2031,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/action":
             ok = do_action(data.get("action"), int(data.get("card_id", 0)),
-                           data.get("engine", "claude"))
+                           data.get("engine"))
         elif self.path == "/api/finding-action":
             ok = do_finding_action(data.get("action"), int(data.get("finding_id", 0)))
         elif self.path == "/api/mention-action":

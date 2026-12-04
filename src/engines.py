@@ -12,6 +12,8 @@ import time
 from . import agy_runner, claude_runner, codex_runner, config, db
 
 ENGINES = ("claude", "codex", "agy")
+AUTO_ENGINE = "auto"
+REVIEW_MODES = (AUTO_ENGINE, *ENGINES)
 
 
 class EngineError(RuntimeError):
@@ -258,6 +260,14 @@ def _clean(v) -> str:
     return v.strip() if isinstance(v, str) else ""
 
 
+def is_review_mode_ready(engine: str) -> bool:
+    """'auto' is ready when at least one CLI engine is ready; single engines check is_ready()."""
+    if engine == AUTO_ENGINE:
+        avail = availability()
+        return any(avail.get(e, {}).get("ready") for e in ENGINES)
+    return is_ready(engine)
+
+
 def normalize_defaults(data, strict: bool = False):
     """{engine, <엔진>:{model,effort} …} 로 다듬는다. 빈 모델은 Claude 만 config 값으로 채우고
     codex · agy 는 '그 CLI 기본' 이라는 뜻으로 둔다.
@@ -265,7 +275,7 @@ def normalize_defaults(data, strict: bool = False):
     data = data if isinstance(data, dict) else {}
     bad = False
     engine = data.get("engine")
-    if engine not in ENGINES:
+    if engine not in REVIEW_MODES:
         bad, engine = True, "claude"
     out = {"engine": engine}
     for eng in ENGINES:
@@ -306,6 +316,8 @@ def save_review_defaults(c, data):
 def resolve(defaults: dict, engine: str) -> dict:
     """설정값을 실제로 넘길 {model, effort} 로 푼다 — 'latest' 는 목록 1순위, 빈 codex 모델 ·
     effort 는 ~/.codex/config.toml 값. 고른 effort 를 그 모델이 지원하지 않으면 모델 기본으로."""
+    if engine == AUTO_ENGINE:
+        return {"model": "티어별 자동", "effort": ""}
     part = (defaults or {}).get(engine) or {}
     model, effort = part.get("model") or "", part.get("effort") or ""
     if engine == "claude":
@@ -330,6 +342,10 @@ def stamp(c, card) -> dict:
     """리뷰를 시작하는 순간의 기본값으로 이 카드의 모델 · effort 를 정해 찍는다.
     같은 카드를 다시 리뷰하면(재시도 · 대기열 복귀) 그때의 기본값으로 다시 찍힌다."""
     engine = card["engine"] or "claude"
+    if engine == AUTO_ENGINE:
+        db.set_run_opts(c, card["id"], "", "")
+        db.log_event(c, "review_engine", card["key"], {"engine": AUTO_ENGINE, "model": "", "effort": ""})
+        return {"model": "", "effort": ""}
     opts = resolve(review_defaults(c), engine)
     db.set_run_opts(c, card["id"], opts["model"], opts["effort"])
     db.log_event(c, "review_engine", card["key"], {"engine": engine, **opts})
@@ -338,19 +354,39 @@ def stamp(c, card) -> dict:
 
 def run_opts(c, card) -> dict:
     """이 카드가 엔진에 넘길 {model, effort}. 찍힌 값이 있으면 그것, 없으면(이 기능 전 카드) 지금 기본값."""
+    if (card["engine"] or "") == AUTO_ENGINE:
+        return {"model": "", "effort": ""}
     if "model" in card.keys() and card["model"] is not None:
         return {"model": card["model"], "effort": card["effort"] or ""}
     return resolve(review_defaults(c), card["engine"] or "claude")
 
 
+def single_engine_spec(c, card, meta: dict | None = None) -> tuple[str | None, dict | None]:
+    """Return (engine, opts) when a hybrid card explicitly pinned a single engine
+    (review_mode == 'single' and engine in ENGINES), else (None, None) for auto mode."""
+    if meta is None:
+        try:
+            meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+        except ValueError:
+            meta = {}
+    eng = (card["engine"] or "").strip()
+    if meta.get("review_mode") == "single" and eng in ENGINES:
+        return eng, run_opts(c, card)
+    return None, None
+
+
 def default_engine(c) -> str:
     """Engine for automatic review cards.
 
-    Prefer the ready engine chosen in the dashboard. Otherwise pick the first
-    ready engine so installs where that runner is unavailable still schedule reviews.
+    Prefer the ready engine (or 'auto' when any engine is ready) chosen in the dashboard.
+    Otherwise pick the first ready engine so installs where that runner is unavailable still schedule reviews.
     """
     configured = review_defaults(c)["engine"]
     avail = availability()
+    if configured == AUTO_ENGINE:
+        if any(avail.get(e, {}).get("ready") for e in ENGINES):
+            return AUTO_ENGINE
+        return configured
     if avail.get(configured, {}).get("ready"):
         return configured
     ready = [e for e in ENGINES if avail.get(e, {}).get("ready")]

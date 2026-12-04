@@ -247,9 +247,11 @@ def _wave(statuses, fn, label, kind=None):
 
 
 def _fast_stages():
-    """빠른(LLM 없는) 단계 — 게이트 생성/댓글 게시/승인. 자주 돌려도 가벼움."""
-    _stage(["lgtm"], approver.create_gate, "create_gate", kind="review")
+    """빠른(LLM 없는) 단계 — 댓글 게시 → 게이트 생성 → 승인 순으로 한 번에 흘려보냄.
+    hybrid LGTM with comments 는 commenter가 commenting → lgtm 으로 전이하므로
+    commenter 다음에 create_gate 를 실행해야 카드가 lgtm 레인에 1웨이브 멈추지 않는다."""
     _stage(["commenting"], commenter.process, "commenter", kind="review")
+    _stage(["lgtm"], approver.create_gate, "create_gate", kind="review")
     _stage(["approving"], approver.process_gate, "approver", kind="approve")
 
 

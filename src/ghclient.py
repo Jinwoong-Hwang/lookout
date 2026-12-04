@@ -47,7 +47,7 @@ def _run(args, check=True):
 
 def pr_view(repo: str, pr: int) -> dict:
     """Authoritative fresh head/base/state. Never trust webhook payload head."""
-    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,reviewDecision,reviews,statusCheckRollup"
+    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,reviewDecision,reviews,statusCheckRollup,files"
     proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields])
     return json.loads(proc.stdout)
 

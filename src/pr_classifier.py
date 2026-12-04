@@ -106,9 +106,22 @@ def classify_pr(
     open_blocking_count: int = 0,
     packed_omitted_code_files: int = 0,
     data_complete: bool = True,
+    files_override: list[dict] | None = None,
 ) -> dict:
     """Extract PR metadata, multi-label types, risk signals, priority file order, and tier."""
-    chunks = prdiff.split_by_file(raw_diff or "")
+    if files_override is not None and not (raw_diff or ""):
+        chunks = [
+            (
+                str(f.get("path") or ""),
+                "",
+                int(f.get("additions") or 0),
+                int(f.get("deletions") or 0),
+            )
+            for f in files_override
+            if isinstance(f, dict) and f.get("path")
+        ]
+    else:
+        chunks = prdiff.split_by_file(raw_diff or "")
     exclude_globs = policy.get("exclude_globs") or []
 
     included_entries = []
@@ -290,4 +303,72 @@ def classify_pr(
         "tier": tier,
         "tier_reason": tier_reason,
         "focus_points": focus_points,
+    }
+
+
+def _short_model_name(engine: str, model: str) -> str:
+    m = (model or "").strip()
+    if m.startswith("claude-"):
+        return m[len("claude-"):]
+    return m or engine
+
+
+def preview_auto_plan(
+    policy: dict,
+    *,
+    repo: str,
+    pr_number: int,
+    info: dict,
+) -> dict | None:
+    """0-LLM, 0-extra-API-call deterministic Auto-mode preview for Triage cards.
+
+    Uses `info['files']` (from `gh pr view --json ...,files`), title, and branch refs.
+    Returns None if `files` metadata is absent (e.g. legacy mock/minimal pr_view).
+    """
+    files = info.get("files")
+    if not isinstance(files, list):
+        return None
+    meta = classify_pr(
+        policy,
+        repo=repo,
+        pr_number=pr_number,
+        title=info.get("title") or "",
+        author=(info.get("author") or {}).get("login", "") if isinstance(info.get("author"), dict) else "",
+        base_ref=info.get("baseRefName") or "",
+        head_ref=info.get("headRefName") or "",
+        head_sha=info.get("headRefOid") or "",
+        raw_diff="",
+        files_override=files,
+    )
+    tier = meta["tier"]
+    tier_cfg = (policy.get("tiers") or {}).get(tier) or {}
+    reviewers = list(tier_cfg.get("reviewers") or [])
+    models = []
+    short_parts = []
+    for rev in reviewers:
+        eng = rev.get("engine") or ""
+        mod = rev.get("model") or ""
+        eff = rev.get("effort") or ""
+        models.append(f"{mod or eng} ({eff})" if eff else (mod or eng))
+        short_parts.append(_short_model_name(eng, mod))
+    if not reviewers:
+        short_label = "사람확인(0-LLM)"
+    elif len(reviewers) == 1:
+        short_label = short_parts[0]
+    else:
+        short_label = "+".join(short_parts)
+
+    bits = [f"변경 {meta['changed_files_count']}파일 (+{meta['additions']}/-{meta['deletions']})"]
+    if meta["risk_signals"]:
+        bits.append(f"리스크: {', '.join(meta['risk_signals'])}")
+    return {
+        "tier": tier,
+        "short_label": short_label,
+        "models": models,
+        "slots": len(reviewers),
+        "files": meta["changed_files_count"],
+        "additions": meta["additions"],
+        "deletions": meta["deletions"],
+        "risk_signals": meta["risk_signals"],
+        "reason": " · ".join(bits),
     }
