@@ -549,6 +549,7 @@ class HybridRegressionsTest(unittest.TestCase):
 
     # ── S4 + S16 + S6 + S7 + S11 ──────────────────────────────────────────────
     def test_s4_override_guard_per_head_and_s16_sync_closure_and_override(self):
+        config.CFG["partial_review_blocks_lgtm"] = True
         repo, pr, h1, h2 = "zigbang/ceo-client", 612, "4" * 40, "5" * 40
         with db.connect() as c:
             card = self._create_card(c, repo, pr, h1, extra_payload={"partial_review": True})
@@ -1602,6 +1603,7 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertTrue(plan4["converge_deep"])
 
     def test_s16_dashboard_ui_blockers_drain_and_nit4_publish_dryrun(self):
+        config.CFG["partial_review_blocks_lgtm"] = True
         repo, pr, h1 = "zigbang/ceo-client", 731, "c" * 40
         with db.connect() as c:
             c1 = self._create_card(c, repo, pr, h1, extra_payload={
@@ -1754,6 +1756,7 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertEqual(wt_list.count("worktree "), 1)
 
     def test_s16_m4_m5_drain_engine_preservation_cas_race_and_nit4_positive_cb(self):
+        config.CFG["partial_review_blocks_lgtm"] = True
         repo, pr, h1 = "zigbang/ceo-client", 733, "d" * 40
         pr_open = {
             "state": "OPEN", "isDraft": False, "headRefOid": h1, "title": "t", "url": "u",
@@ -1985,7 +1988,6 @@ class HybridRegressionsTest(unittest.TestCase):
 
     def test_unblock_approves_async_immediately_without_waiting_for_tick(self):
         import time
-        from src import approver
 
         repo, pr, h1 = "zigbang/ceo-client", 742, "e" * 40
         config.CFG["dry_run_approve"] = False
@@ -2510,6 +2512,727 @@ class HybridRegressionsTest(unittest.TestCase):
                 c.execute("SELECT status FROM cards WHERE id=?", (old_t,)).fetchone()["status"],
                 "archived",
             )
+
+    def test_card_centric_pipeline_nonblocking_large_pr_notice_and_triage_followup_badge(self):
+        """Fast PR completes end-to-end without waiting on slow PR; large/partial PR is non-blocking with explicit notice; triage shows follow-up badge."""
+        import threading
+        from src import dashboard, tick
+
+        # 1) Card-centric pipeline: fast card finishes intake -> verifying -> commenting -> lgtm -> approve_blocked
+        #    while slow card is STILL blocked inside reviewer.process!
+        slow_entered = threading.Event()
+        release_slow = threading.Event()
+        fast_reached_gate = threading.Event()
+        repo, h_fast, h_slow = "zigbang/ceo-client", "1" * 40, "2" * 40
+        with db.connect() as c:
+            id_slow = db.upsert_card(c, f"rev:{repo}#960:{h_slow}", "review", repo, 960, "intake", h_slow, "main", payload={"review_pipeline": "hybrid"})
+            id_fast = db.upsert_card(c, f"rev:{repo}#961:{h_fast}", "review", repo, 961, "intake", h_fast, "main", payload={"review_pipeline": "hybrid"})
+
+        def fake_reviewer(c, card):
+            if card["id"] == id_slow:
+                slow_entered.set()
+                release_slow.wait(timeout=5)
+                db.set_status(c, card["id"], "commented")
+            else:
+                db.set_status(c, card["id"], "verifying")
+
+        def fake_verifier(c, card):
+            db.set_status(c, card["id"], "commenting")
+
+        def fake_commenter(c, card):
+            db.set_status(c, card["id"], "lgtm")
+
+        def fake_create_gate(c, card):
+            db.set_status(c, card["id"], "archived")
+            fast_reached_gate.set()
+            # Assert slow card hasn't been released yet -> zero stage barrier!
+            self.assertFalse(release_slow.is_set())
+            release_slow.set()
+
+        fast_lock = os.path.join(self.tmp.name, "fast.lock")
+        with mock.patch.object(tick, "FAST_LOCK_PATH", fast_lock), \
+             mock.patch.object(tick, "MAX_CONCURRENT", 2), \
+             mock.patch.object(tick.reviewer, "process", side_effect=fake_reviewer), \
+             mock.patch.object(tick.verifier, "process", side_effect=fake_verifier), \
+             mock.patch.object(tick.commenter, "process", side_effect=fake_commenter), \
+             mock.patch.object(tick.approver, "create_gate", side_effect=fake_create_gate):
+            tick._run_review_pipeline()
+        self.assertTrue(slow_entered.is_set())
+        self.assertTrue(fast_reached_gate.is_set())
+
+        # 2) Large/partial review is non-blocking by default, moves to approve_blocked, and mentions scale + omitted files in Approve body
+        config.CFG["dry_run_comments"] = False
+        config.CFG["dry_run_approve"] = False
+        config.CFG.pop("partial_review_blocks_lgtm", None)
+        h_big = "3" * 40
+        pr_info = {
+            "state": "OPEN", "isDraft": False, "headRefOid": h_big, "author": {"login": "dev"},
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        with db.connect() as c:
+            big_id = db.upsert_card(
+                c, f"rev:{repo}#962:{h_big}", "review", repo, 962, "commenting", h_big, "main",
+                payload={
+                    "review_pipeline": "hybrid", "author": "dev", "hybrid_tier": "large",
+                    "partial_review": True, "omitted_code_files": ["src/big1.ts", "src/big2.ts"],
+                },
+            )
+            approved_bodies = []
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "my_approved", return_value=False), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment") as m_comment, \
+                 mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b: approved_bodies.append(b)), \
+                 mock.patch("src.approver._notify_gate"):
+                commenter.process(c, c.execute("SELECT * FROM cards WHERE id=?", (big_id,)).fetchone())
+                m_comment.assert_not_called()
+                self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (big_id,)).fetchone()["status"], "lgtm")
+                approver.create_gate(c, c.execute("SELECT * FROM cards WHERE id=?", (big_id,)).fetchone())
+                ap = c.execute("SELECT * FROM cards WHERE kind='approve' AND pr_number=962").fetchone()
+                self.assertEqual(ap["status"], "approve_blocked")
+                db.gate(c, ap, "approving", blocked=0)
+                approver.process_gate(c, c.execute("SELECT * FROM cards WHERE id=?", (ap["id"],)).fetchone())
+            self.assertEqual(len(approved_bodies), 1)
+            body = approved_bodies[0]
+            self.assertTrue(body.startswith(f"🤖 {h_big} 기준 LGTM with comments"))
+            self.assertIn("[비차단] PR 규모 안내", body)
+            self.assertIn("diff 예산으로 미검토된 프로덕션 파일 2개", body)
+            self.assertIn(commenter.LARGE_PR_NOTICE_MARKER, body)
+
+        # 3) Triage follow-up badge distinguishes existing PR follow-up commit vs brand-new PR
+        with db.connect() as c:
+            # PR 963: brand-new PR (0 prior reviews)
+            c_new = db.upsert_card(c, f"rev:{repo}#963:{h_fast}", "review", repo, 963, "triage", h_fast, "main", payload={"review_pipeline": "hybrid"})
+            # PR 964: 1 prior completed attempt + 1 open blocking finding
+            prev_key = f"rev:{repo}#964:{h_fast}"
+            prev_id = db.upsert_card(c, prev_key, "review", repo, 964, "archived", h_fast, "main", payload={"review_pipeline": "hybrid"})
+            db.reserve_attempt(c, prev_key, prev_id, repo, 964, h_fast)
+            db.complete_attempt(c, prev_key, file_diff_hashes={}, included_file_hashes={}, status="completed")
+            db.upsert_finding(
+                c, prev_id, repo, 964, h_fast, f"{repo}#964:a.ts:blk", "열린 차단",
+                json.dumps({"problem": "p", "fix": "f"}), "a.ts", "1", "high", "high",
+                status="posted", blocking_level="blocking",
+            )
+            c_fu = db.upsert_card(c, f"rev:{repo}#964:{h_slow}", "review", repo, 964, "triage", h_slow, "main", payload={"review_pipeline": "hybrid"})
+            c.commit()
+        board = dashboard.build_board()
+        b_new = next(x for x in board if x["id"] == c_new)
+        b_fu = next(x for x in board if x["id"] == c_fu)
+        self.assertEqual((b_new["prior_reviews"], b_new["open_blocking"]), (0, 0))
+        self.assertEqual((b_fu["prior_reviews"], b_fu["open_blocking"]), (1, 1))
+
+    def test_fast_slow_loop_isolation_archived_guard_and_code_change_drain(self):
+        """Option 1: Fast Loop (fast.lock) runs unblocked while Slow Loop holds tick.lock,
+        archived active cards are never resurrected, stop_on_code_change drains cleanly,
+        and dashboard._fast_sync_once wakes slow worker only when tick.lock is free."""
+        import fcntl
+        from src import dashboard, tick
+
+        repo = "zigbang/ceo-client"
+        h_lgtm, h_merged, h_active = "a" * 40, "b" * 40, "c" * 40
+        slow_lock_path = os.path.join(self.tmp.name, "tick.lock")
+        fast_lock_path = os.path.join(self.tmp.name, "fast.lock")
+
+        with db.connect() as c:
+            c_lgtm = db.upsert_card(
+                c, f"rev:{repo}#970:{h_lgtm}", "review", repo, 970, "lgtm", h_lgtm, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev"},
+            )
+            c_root = db.upsert_card(
+                c, f"root:{repo}#971", "root", repo, 971, "monitoring", h_merged, "main",
+                payload={"author": "dev"},
+            )
+            c_done = db.upsert_card(
+                c, f"approve:{repo}#971:{h_merged}", "approve", repo, 971, "done", h_merged, "main",
+                payload={"author": "dev"},
+            )
+            c_active = db.upsert_card(
+                c, f"rev:{repo}#972:{h_active}", "review", repo, 972, "reviewing", h_active, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev"},
+            )
+            c.commit()
+
+        pr_states_map = {
+            (repo, 971): {"state": "MERGED", "isDraft": False, "headRefOid": h_merged},
+            (repo, 972): {"state": "OPEN", "isDraft": False, "headRefOid": "d" * 40},  # new commit superseded!
+        }
+        pr_view_open = {"state": "OPEN", "isDraft": False, "headRefOid": h_lgtm, "author": {"login": "dev"}}
+
+        # 1) Hold slow tick.lock externally to simulate a 15-minute LLM review in progress
+        slow_fd = open(slow_lock_path, "w")
+        fcntl.flock(slow_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with mock.patch.object(tick, "LOCK_PATH", slow_lock_path), \
+                 mock.patch.object(tick, "FAST_LOCK_PATH", fast_lock_path), \
+                 mock.patch.object(tick.router, "drain", return_value=0), \
+                 mock.patch.object(tick.ghclient, "pr_states", return_value=pr_states_map), \
+                 mock.patch.object(tick.ghclient, "pr_view", return_value=pr_view_open), \
+                 mock.patch.object(tick.ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch("src.approver._notify_gate"), \
+                 mock.patch.object(tick.feedback, "snapshot_pr"), \
+                 mock.patch.object(dashboard, "kick_tick") as m_kick:
+                # Slow lock is busy -> is_slow_busy() must be True and main() runs Fast Loop without blocking
+                self.assertTrue(tick.is_slow_busy())
+                tick.main(["--fast"])
+
+                # dashboard._fast_sync_once must NOT kick slow worker while tick.lock is held
+                with db.connect() as c:
+                    c_wait = db.upsert_card(
+                        c, f"rev:{repo}#973:{h_lgtm}", "review", repo, 973, "intake", h_lgtm, "main",
+                        payload={"review_pipeline": "hybrid"},
+                    )
+                    c.commit()
+                dashboard._fast_sync_once()
+                m_kick.assert_not_called()
+
+            with db.connect() as c:
+                # PR #970 moved lgtm -> approve_blocked despite tick.lock being held!
+                self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (c_lgtm,)).fetchone()["status"], "archived")
+                ap = c.execute("SELECT status FROM cards WHERE kind='approve' AND pr_number=970").fetchone()
+                self.assertIsNotNone(ap)
+                self.assertEqual(ap["status"], "approve_blocked")
+                # PR #971 (MERGED) archived both root and done cards despite tick.lock being held!
+                self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (c_root,)).fetchone()["status"], "archived")
+                self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (c_done,)).fetchone()["status"], "archived")
+                # PR #972 (new head commit) archived active reviewing card; slow worker finishing must NOT resurrect it!
+                self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (c_active,)).fetchone()["status"], "archived")
+                self.assertFalse(db.set_status_if_active(c, c_active, "verifying"))
+                self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (c_active,)).fetchone()["status"], "archived")
+        finally:
+            fcntl.flock(slow_fd, fcntl.LOCK_UN)
+            slow_fd.close()
+
+        # 2) Once tick.lock is released, dashboard._fast_sync_once wakes slow worker for queued intake card
+        with mock.patch.object(tick, "LOCK_PATH", slow_lock_path), \
+             mock.patch.object(tick, "FAST_LOCK_PATH", fast_lock_path), \
+             mock.patch.object(tick, "run_fast_once", return_value=True), \
+             mock.patch.object(dashboard, "kick_tick") as m_kick:
+            self.assertFalse(tick.is_slow_busy())
+            self.assertTrue(tick.has_pending_slow_work())
+            dashboard._fast_sync_once()
+            m_kick.assert_called_once_with("slow")
+
+        # 3) _run_review_pipeline(stop_on_code_change=True) drains in-flight card and skips remaining cards after code edit
+        with db.connect() as c:
+            c_second = db.upsert_card(
+                c, f"rev:{repo}#974:{h_lgtm}", "review", repo, 974, "intake", h_lgtm, "main",
+                payload={"review_pipeline": "hybrid"},
+            )
+            c.commit()
+        processed_ids = []
+        mtime_seq = iter([100.0, 100.0, 200.0, 200.0])
+
+        def fake_rev_one(c, card):
+            processed_ids.append(card["id"])
+            db.set_status_if_active(c, card["id"], "commented")
+
+        with mock.patch.object(tick, "MAX_CONCURRENT", 1), \
+             mock.patch.object(tick, "FAST_LOCK_PATH", fast_lock_path), \
+             mock.patch.object(tick, "_src_mtime_snapshot", side_effect=lambda: next(mtime_seq, 200.0)), \
+             mock.patch.object(tick.reviewer, "process", side_effect=fake_rev_one):
+            tick._run_review_pipeline(stop_on_code_change=True)
+        self.assertEqual(processed_ids, [c_wait])
+        with db.connect() as c:
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (c_second,)).fetchone()["status"], "intake")
+
+    def test_free_slot_dynamic_pickup_and_stale_active_kill_with_replacement(self):
+        """1) _run_review_pipeline picks up newly clicked intake cards into free slots without waiting
+        for the first slow card to finish; 2) monitor kills obsolete head LLM and immediately creates
+        replacement triage card; 3) _process_one logs review_cancelled_stale (not stage_error) on archived kill."""
+        import threading
+        from src import monitor, tick, worktree
+
+        repo = "zigbang/ceo-client"
+        h1, h2 = "1" * 40, "2" * 40
+        fast_lock_path = os.path.join(self.tmp.name, "fast2.lock")
+
+        # 1) Dynamic free-slot pickup: card #981 enters first (1/2 slots), card #982 arrives mid-flight
+        with db.connect() as c:
+            c1 = db.upsert_card(c, f"rev:{repo}#981:{h1}", "review", repo, 981, "intake", h1, "main",
+                                payload={"review_pipeline": "hybrid"})
+            c.commit()
+
+        c1_entered = threading.Event()
+        c2_finished = threading.Event()
+
+        def fake_rev(c, card):
+            if card["pr_number"] == 981:
+                c1_entered.set()
+                # Must NOT deadlock: #982 must be picked up into the 2nd free slot and finish while #981 waits!
+                self.assertTrue(c2_finished.wait(timeout=3.0), "newly arrived intake card was not picked up into free slot")
+                db.set_status_if_active(c, card["id"], "commented")
+            else:
+                db.set_status_if_active(c, card["id"], "commented")
+                c2_finished.set()
+
+        def enqueue_second():
+            self.assertTrue(c1_entered.wait(timeout=3.0))
+            with db.connect() as c:
+                db.upsert_card(c, f"rev:{repo}#982:{h1}", "review", repo, 982, "intake", h1, "main",
+                               payload={"review_pipeline": "hybrid"})
+                c.commit()
+
+        t_add = threading.Thread(target=enqueue_second, daemon=True)
+        t_add.start()
+        with mock.patch.object(tick, "MAX_CONCURRENT", 2), \
+             mock.patch.object(tick, "SLOT_POLL_INTERVAL", 0.05), \
+             mock.patch.object(tick, "FAST_LOCK_PATH", fast_lock_path), \
+             mock.patch.object(tick.reviewer, "process", side_effect=fake_rev):
+            tick._run_review_pipeline()
+        t_add.join(timeout=2.0)
+        self.assertTrue(c2_finished.is_set())
+
+        # 2) worktree.kill_review_process supports head-scoped pattern
+        pkill_cmds = []
+        with mock.patch.object(worktree.subprocess, "run", side_effect=lambda cmd, **kw: pkill_cmds.append(cmd)):
+            worktree.kill_review_process(repo, 983, head_sha="abcdef1234567890")
+            worktree.kill_review_process(repo, 983)
+        self.assertEqual(pkill_cmds[0], ["pkill", "-f", "zigbang__ceo-client__pr983__abcdef12"])
+        self.assertEqual(pkill_cmds[1], ["pkill", "-f", "zigbang__ceo-client__pr983__"])
+
+        # 3) monitor.process_active_stale kills old head, marks running attempt superseded, and creates replacement triage card
+        old_key = f"rev:{repo}#984:{h1}"
+        with db.connect() as c:
+            c_old = db.upsert_card(c, old_key, "review", repo, 984, "reviewing", h1, "main",
+                                   payload={"review_pipeline": "hybrid", "author": "dev"})
+            db.reserve_attempt(c, old_key, c_old, repo, 984, h1)
+            old_card = c.execute("SELECT * FROM cards WHERE id=?", (c_old,)).fetchone()
+            pr_new_info = {
+                "state": "OPEN", "isDraft": False, "headRefOid": h2, "baseRefName": "main",
+                "headRefName": "feat/next", "title": "Next commit", "url": "https://example/984",
+                "author": {"login": "dev"}, "assignees": [],
+            }
+            with mock.patch.object(monitor.worktree, "kill_review_process") as m_kill, \
+                 mock.patch.object(monitor.router, "WATCH_AUTHORS", set()), \
+                 mock.patch.object(ghclient, "pr_view", return_value=pr_new_info):
+                monitor.process_active_stale(c, old_card, info=pr_new_info)
+            m_kill.assert_called_once_with(repo, 984, head_sha=h1)
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (c_old,)).fetchone()["status"], "archived")
+            self.assertEqual(c.execute("SELECT status FROM review_attempts WHERE attempt_id=?", (old_key,)).fetchone()["status"], "superseded")
+            c_new = c.execute("SELECT status, head_sha FROM cards WHERE repo=? AND pr_number=984 AND kind='review' AND head_sha=?", (repo, h2)).fetchone()
+            self.assertIsNotNone(c_new)
+            self.assertEqual(c_new["status"], "triage")
+
+            # 4) monitor.process_root on MERGED PR also kills active reviewing card's LLM
+            m_key = f"rev:{repo}#985:{h1}"
+            r_id = db.upsert_card(c, f"root:{repo}#985", "root", repo, 985, "monitoring", h1, "main", payload={})
+            c_m = db.upsert_card(c, m_key, "review", repo, 985, "reviewing", h1, "main", payload={"review_pipeline": "hybrid"})
+            db.reserve_attempt(c, m_key, c_m, repo, 985, h1)
+            root_card = c.execute("SELECT * FROM cards WHERE id=?", (r_id,)).fetchone()
+            with mock.patch.object(monitor.worktree, "kill_review_process") as m_kill2, \
+                 mock.patch.object(monitor.feedback, "snapshot_pr"):
+                monitor.process_root(c, root_card, info={"state": "MERGED", "headRefOid": h1})
+            m_kill2.assert_called_once_with(repo, 985, head_sha=h1)
+            self.assertEqual(c.execute("SELECT status FROM review_attempts WHERE attempt_id=?", (m_key,)).fetchone()["status"], "superseded")
+            c.commit()
+
+        # 5) _process_one records review_cancelled_stale (NOT stage_error) when killed archived card raises
+        with db.connect() as c:
+            killed_card = c.execute("SELECT * FROM cards WHERE id=?", (c_old,)).fetchone()
+        tick._process_one(lambda _c, _card: (_ for _ in ()).throw(RuntimeError("killed by SIGTERM")), killed_card, "reviewer")
+        with db.connect() as c:
+            ev_types = [r["type"] for r in c.execute("SELECT type FROM events WHERE key=?", (old_key,)).fetchall()]
+            self.assertIn("review_cancelled_stale", ev_types)
+            self.assertNotIn("stage_error", ev_types)
+
+    def test_progress_estimation_empirical_bayes_and_dashboard_exposure(self):
+        """Progress bar data is emitted ONLY for reviewing/verifying cards, uses parallel max(slot) ETA
+        with Empirical-Bayes calibration, adapts online during verifying, and handles overrun honestly."""
+        from src import dashboard, progress
+
+        repo = "zigbang/ceo-client"
+        h1 = "9" * 40
+        now_t = 1_800_000_000.0
+
+        with db.connect() as c:
+            # Seed historical stage_timing samples for codex/gpt-6.2-sol (sm bucket: ~100s) and verify (~60s)
+            for sec in (90.0, 100.0, 110.0, 105.0):
+                progress.record_stage_timing(
+                    c, f"seed:rev:{sec}", "review_slot", sec,
+                    engine="codex", model="gpt-6.2-sol", tier="multi_agent", prompt_chars=12_000, slot="primary",
+                )
+            for sec in (55.0, 60.0, 65.0):
+                progress.record_stage_timing(
+                    c, f"seed:ver:{sec}", "verify", sec,
+                    engine="claude", model="claude-opus-5-5",
+                )
+
+            c_triage = db.upsert_card(c, f"rev:{repo}#991:{h1}", "review", repo, 991, "triage", h1, "main", payload={})
+            c_intake = db.upsert_card(c, f"rev:{repo}#992:{h1}", "review", repo, 992, "intake", h1, "main", payload={})
+            c_rev = db.upsert_card(
+                c, f"rev:{repo}#993:{h1}", "review", repo, 993, "reviewing", h1, "main",
+                payload={
+                    "review_pipeline": "hybrid", "hybrid_tier": "multi_agent",
+                    "progress": {
+                        "stage": "reviewing", "phase": "slots",
+                        "started_at": now_t - 120.0, "phase_started_at": now_t - 100.0,
+                        "tier": "multi_agent", "has_closure": False,
+                        "slots": {
+                            "primary": {"engine": "codex", "model": "gpt-6.2-sol", "prompt_chars": 12_000, "status": "done", "elapsed_sec": 95.0},
+                            "secondary": {"engine": "claude", "model": "claude-opus-5-5", "prompt_chars": 12_000, "status": "running", "started_at": now_t - 100.0},
+                        },
+                    },
+                },
+            )
+            c_ver = db.upsert_card(
+                c, f"rev:{repo}#994:{h1}", "review", repo, 994, "verifying", h1, "main",
+                payload={
+                    "review_pipeline": "hybrid",
+                    "progress": {
+                        "stage": "verifying", "phase": "verify",
+                        "started_at": now_t - 200.0, "item_started_at": now_t - 30.0,
+                        "done": 2, "total": 4, "engine": "claude", "model": "claude-opus-5-5",
+                        "item_durs": [80.0, 90.0], "current_file": "src/a.ts",
+                    },
+                },
+            )
+            # 2 confirmed + 2 pending_verify findings on c_ver
+            for idx, st in enumerate(("confirmed", "confirmed", "pending_verify", "pending_verify")):
+                db.upsert_finding(
+                    c, c_ver, repo, 994, h1, f"{repo}#994:src/f{idx}.ts:r{idx}",
+                    f"t{idx}", "{}", f"src/f{idx}.ts", "1", "high", "high", status=st,
+                )
+            c.commit()
+
+            stats = progress.load_timing_stats(c)
+            rev_row = c.execute("SELECT * FROM cards WHERE id=?", (c_rev,)).fetchone()
+            ver_row = c.execute("SELECT * FROM cards WHERE id=?", (c_ver,)).fetchone()
+            p_rev = progress.compute_card_progress(c, rev_row, json.loads(rev_row["payload"]), stats, now_ts=now_t)
+            p_ver = progress.compute_card_progress(c, ver_row, json.loads(ver_row["payload"]), stats, now_ts=now_t)
+
+            # Reviewing: 1/2 slots done -> pct clearly > 50 and <= 92, overrun=False, slots breakdown present
+            self.assertEqual(p_rev["stage"], "reviewing")
+            self.assertEqual((p_rev["done"], p_rev["total"]), (1, 2))
+            self.assertGreater(p_rev["pct"], 50)
+            self.assertLessEqual(p_rev["pct"], 92)
+            self.assertFalse(p_rev["overrun"])
+            self.assertEqual(len(p_rev["slots"]), 2)
+            self.assertIn("실측 보정", p_rev["basis"])
+
+            # Reviewing overrun: far past expected -> pct still capped <= 95 and overrun=True, remaining=0
+            p_rev_over = progress.compute_card_progress(c, rev_row, json.loads(rev_row["payload"]), stats, now_ts=now_t + 1200.0)
+            self.assertTrue(p_rev_over["overrun"])
+            self.assertLessEqual(p_rev_over["pct"], 95)
+
+            # Verifying: 2/4 done + 30s into 3rd item (online adapted ~72s/item) -> pct between 55 and 72
+            self.assertEqual(p_ver["stage"], "verifying")
+            self.assertEqual((p_ver["done"], p_ver["total"]), (2, 4))
+            self.assertGreaterEqual(p_ver["pct"], 55)
+            self.assertLessEqual(p_ver["pct"], 75)
+            self.assertGreater(p_ver["est_remaining_sec"], 60)
+            self.assertIn("현재 카드 실측 2건", p_ver["basis"])
+
+        board = dashboard.build_board()
+        by_id = {x["id"]: x for x in board}
+        self.assertIsNone(by_id[c_triage]["progress"])
+        self.assertIsNone(by_id[c_intake]["progress"])
+        self.assertIsNotNone(by_id[c_rev]["progress"])
+        self.assertIsNotNone(by_id[c_ver]["progress"])
+
+    def test_dashboard_settings_poll_interval_ui_refresh_and_last_poll_reset(self):
+        """Settings API validates 1..30 min poll interval and 5/10/20/30s UI refresh,
+        tick.poll_interval_minutes reads DB override, and refresh_poll resets last_poll."""
+        from src import dashboard, tick
+
+        s0 = dashboard.build_settings()
+        self.assertEqual(s0["poller_interval_minutes"], 5)
+        self.assertEqual(s0["ui_refresh_seconds"], 5)
+        self.assertEqual(s0["ui_refresh_options"], [5, 10, 20, 30])
+
+        # Reject out-of-range or invalid values
+        self.assertFalse(dashboard.do_settings({"poller_interval_minutes": 0, "ui_refresh_seconds": 5}))
+        self.assertFalse(dashboard.do_settings({"poller_interval_minutes": 31, "ui_refresh_seconds": 5}))
+        self.assertFalse(dashboard.do_settings({"poller_interval_minutes": 5, "ui_refresh_seconds": 15}))
+        self.assertFalse(dashboard.do_settings({"poller_interval_minutes": True, "ui_refresh_seconds": 5}))
+
+        # Valid save updates both DB settings and tick.poll_interval_minutes()
+        self.assertTrue(dashboard.do_settings({"poller_interval_minutes": 12, "ui_refresh_seconds": 20}))
+        s1 = dashboard.build_settings()
+        self.assertEqual(s1["poller_interval_minutes"], 12)
+        self.assertEqual(s1["ui_refresh_seconds"], 20)
+        self.assertEqual(tick.poll_interval_minutes(), 12)
+
+        # Manual refresh_poll updates last_poll so PR countdown resets immediately
+        with mock.patch.object(dashboard.poller, "poll"), \
+             mock.patch.object(dashboard.tick, "run_fast_once", return_value=True):
+            dashboard.refresh_poll("review")
+        s2 = dashboard.build_settings()
+        self.assertGreater(s2["last_poll"], 0.0)
+
+    def test_structured_agent_feedback_schema_parser_checkpoints_and_ack_lifecycle(self):
+        """Blocking-only schema marker, multi-reviewer safe hidden tag parser,
+        Checkpoint A/B/C deduped sync, and operator ack/reopen + default filter behavior."""
+        from src import commenter, dashboard, feedback
+
+        repo, pr, h1 = "zigbang/ceo-client", 996, "f" * 40
+        f_blk = {
+            "fp": f"{repo}#{pr}:src/auth/token.ts:null-token-crash",
+            "file": "src/auth/token.ts", "line": "42",
+            "title": "토큰 null 역참조", "blocking_level": "blocking",
+            "body": json.dumps({"problem": "null 체크 누락", "fix": "가드 추가"}, ensure_ascii=False),
+        }
+        f_nb = {
+            "fp": f"{repo}#{pr}:src/auth/token.ts:minor-log",
+            "file": "src/auth/token.ts", "line": "50",
+            "title": "로그 메시지 정리", "blocking_level": "non_blocking",
+            "body": json.dumps({"problem": "참고용"}, ensure_ascii=False),
+        }
+
+        # 1. Schema marker attached ONLY on blocking findings; visible survey footer removed
+        blk_md = commenter.render_hybrid_bundle(
+            ["dev"], [f_blk], repo=repo, head_sha=h1, meta={}, reviewer_login="lovejaco",
+        )
+        self.assertIn('<!-- hermes:feedback-schema reviewer="lovejaco" verdicts="effective|excessive"', blk_md)
+        self.assertNotIn("도움이 되었나요?", blk_md)
+
+        nb_md = commenter.render_hybrid_bundle(
+            ["dev"], [f_nb], repo=repo, head_sha=h1, meta={}, reviewer_login="lovejaco", lgtm_ready=True,
+        )
+        self.assertNotIn("hermes:feedback-schema", nb_md)
+        self.assertNotIn("도움이 되었나요?", nb_md)
+
+        # 2. Parser: hidden tag + text fallback + multi-reviewer isolation
+        reply_body = "\n".join([
+            "수정 반영했습니다.",
+            '<!-- lookout:fb reviewer="lovejaco" rule="null-token-crash" verdict="effective" reason="실제 런타임 NPE 방지" -->',
+            '<!-- lookout:fb reviewer="breadceo" rule="null-token-crash" verdict="excessive" reason="다른 리뷰어 태그 무시" -->',
+            "[fb:minor-log] false_positive - dev 환경 전용 로그",
+            "[fb:unowned-rule] excessive - 남의 규칙은 reviewer 없으면 무시",
+        ])
+        parsed = feedback.parse_structured_feedback(
+            reply_body, my_login="lovejaco", my_rules={"null-token-crash", "minor-log"},
+        )
+        self.assertEqual(len(parsed), 2)
+        by_rule = {x["rule"]: x for x in parsed}
+        self.assertEqual(by_rule["null-token-crash"]["verdict"], "effective")
+        self.assertEqual(by_rule["minor-log"]["verdict"], "excessive")
+        self.assertNotIn("unowned-rule", by_rule)
+
+        # 3. Checkpoint A (ingest_from_replies): 0 extra API calls -> live snapshot -> ack -> reopen on new signal
+        comment_url = f"https://github.com/{repo}/pull/{pr}#issuecomment-777001"
+        with db.connect() as c:
+            cid = db.upsert_card(
+                c, f"rev:{repo}#{pr}:{h1}", "review", repo, pr, "commented", h1, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev", "title": "auth fix"},
+            )
+            db.upsert_finding(
+                c, cid, repo, pr, h1, f_blk["fp"], f_blk["title"], f_blk["body"],
+                f_blk["file"], f_blk["line"], "high", "high", status="posted", blocking_level="blocking",
+            )
+            c.execute("UPDATE findings SET comment_id=? WHERE card_id=?", (comment_url, cid))
+            # Zero-feedback card on another PR to verify has_feedback=False / unread=False
+            cid_zero = db.upsert_card(
+                c, f"rev:{repo}#997:{h1}", "review", repo, 997, "done", h1, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev", "title": "zero fb"},
+            )
+            c.execute(
+                """INSERT INTO review_feedback_snapshots(
+                     card_id, repo, pr_number, head_sha, profile_type, snapshot_type,
+                     comment_id, comment_url, reactions, author_replies, outcome, created_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (cid_zero, repo, 997, h1, "code", "pr_closed", "888001", "", "{}", "[]", '{"state":"MERGED"}', db.now()),
+            )
+            c.commit()
+
+            with mock.patch.object(ghclient, "my_login", return_value="lovejaco"):
+                cnt = feedback.ingest_from_replies(
+                    c, repo, pr,
+                    [{"id": "r1", "url": "https://github.com/r1", "created_at": "2026-12-04T10:00:00Z", "body": reply_body}],
+                )
+            self.assertEqual(cnt, 1)  # only null-token-crash is in findings for this PR
+
+        rows = dashboard.build_feedback()
+        fb_map = {r["pr"]: r for r in rows}
+        self.assertFalse(fb_map[997]["has_feedback"])
+        self.assertFalse(fb_map[997]["unread"])
+        r996 = fb_map[996]
+        self.assertTrue(r996["has_feedback"])
+        self.assertTrue(r996["unread"])
+        self.assertFalse(r996["acknowledged"])
+        self.assertEqual(r996["effective"], 1)
+        self.assertEqual(r996["excessive"], 0)
+        self.assertEqual(r996["agent_feedback"][0]["rule"], "null-token-crash")
+        # Privacy contract still holds on default build_feedback
+        self.assertNotIn("author_replies", r996)
+
+        # Operator acknowledges -> unread becomes False
+        self.assertTrue(dashboard.do_feedback_action("ack", r996["id"]))
+        r996_ack = next(r for r in dashboard.build_feedback() if r["pr"] == 996)
+        self.assertTrue(r996_ack["acknowledged"])
+        self.assertFalse(r996_ack["unread"])
+
+        # Re-ingesting identical signal preserves acknowledged=True
+        with db.connect() as c, mock.patch.object(ghclient, "my_login", return_value="lovejaco"):
+            feedback.ingest_from_replies(
+                c, repo, pr,
+                [{"id": "r1", "url": "https://github.com/r1", "created_at": "2026-12-04T10:00:00Z", "body": reply_body}],
+            )
+        r996_same = next(r for r in dashboard.build_feedback() if r["pr"] == 996)
+        self.assertTrue(r996_same["acknowledged"])
+        self.assertFalse(r996_same["unread"])
+
+        # Checkpoint C (pr_closed) upgrades live -> pr_closed with NEW signal (+1 reaction) -> auto-reopens unread & leaves NO duplicate row!
+        gh_comments = [
+            {"id": 777001, "user": "lovejaco", "html_url": comment_url, "created_at": "2026-12-04T09:00:00Z", "body": blk_md},
+            {"id": 777002, "user": "dev", "html_url": "https://github.com/r1", "created_at": "2026-12-04T10:00:00Z", "body": reply_body},
+        ]
+        with db.connect() as c, \
+             mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+             mock.patch.object(ghclient, "issue_comments", return_value=gh_comments), \
+             mock.patch.object(ghclient, "comment_reactions", return_value={"+1": 1, "-1": 0, "confused": 0, "total_count": 1}):
+            snapped = feedback.snapshot_pr(c, repo, pr, "pr_closed", pr_info={"state": "MERGED", "headRefOid": h1, "author": {"login": "dev"}})
+            self.assertEqual(snapped, 1)
+            raw_rows = c.execute("SELECT snapshot_type FROM review_feedback_snapshots WHERE pr_number=?", (pr,)).fetchall()
+            self.assertEqual([r["snapshot_type"] for r in raw_rows], ["pr_closed"])
+
+        r996_closed = [r for r in dashboard.build_feedback() if r["pr"] == 996]
+        self.assertEqual(len(r996_closed), 1)
+        self.assertEqual(r996_closed[0]["up"], 1)
+        self.assertFalse(r996_closed[0]["acknowledged"])
+        self.assertTrue(r996_closed[0]["unread"])
+        self.assertIn("openFeedbackPromptModal(", dashboard.HTML)
+        self.assertIn("fbAction(", dashboard.HTML)
+
+    def test_exists_finding_does_not_deadlock_lgtm_and_finding_action_reports_remaining_blockers(self):
+        """A duplicate-suppressed finding (comment_id='exists') must NOT block LGTM,
+        and do_finding_action_detail reports remaining open blockers vs LGTM transition."""
+        from src import dashboard
+
+        repo, pr, h1 = "zigbang/ceo-client", 998, "e" * 40
+        with db.connect() as c:
+            cid = db.upsert_card(
+                c, f"rev:{repo}#{pr}:{h1}", "review", repo, pr, "commented", h1, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev", "title": "exists test"},
+            )
+            # 1) Finding already posted by another instance (comment_id='exists')
+            db.upsert_finding(
+                c, cid, repo, pr, h1, f"{repo}#{pr}:src/a.ts:dup-other", "남이 올린 차단",
+                "{}", "src/a.ts", "10", "high", "high", status="posted", blocking_level="blocking",
+            )
+            c.execute("UPDATE findings SET comment_id='exists' WHERE fp=?", (f"{repo}#{pr}:src/a.ts:dup-other",))
+            # 2) Our own defer_pending blocking finding
+            db.upsert_finding(
+                c, cid, repo, pr, h1, f"{repo}#{pr}:src/a.ts:mine-defer", "내 후속 대기 차단",
+                "{}", "src/a.ts", "20", "high", "high", status="defer_pending", blocking_level="blocking",
+            )
+            # 3) Our own posted blocking finding
+            db.upsert_finding(
+                c, cid, repo, pr, h1, f"{repo}#{pr}:src/a.ts:mine-posted", "내 열린 차단",
+                "{}", "src/a.ts", "30", "high", "high", status="posted", blocking_level="blocking",
+            )
+            f_defer = c.execute("SELECT id FROM findings WHERE fp=?", (f"{repo}#{pr}:src/a.ts:mine-defer",)).fetchone()["id"]
+            f_posted = c.execute("SELECT id FROM findings WHERE fp=?", (f"{repo}#{pr}:src/a.ts:mine-posted",)).fetchone()["id"]
+            c.commit()
+
+        pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h1}
+        with mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
+             mock.patch.object(dashboard, "_kick_fast_stages") as mock_kick:
+            # Accept defer_pending while mine-posted is still open -> stays commented, reports remaining_open_blocking=1 (NOT 2!)
+            r1 = dashboard.do_finding_action_detail("accept_author_decision", f_defer)
+            self.assertTrue(r1["ok"])
+            self.assertFalse(r1["transitioned"])
+            self.assertEqual(r1["remaining_open_blocking"], 1)
+            self.assertEqual(r1["remaining_blockers"], ["open_blocking"])
+            mock_kick.assert_not_called()
+
+            # Dismiss our last posted blocking finding -> transitions to lgtm even though 'exists' finding is still posted!
+            r2 = dashboard.do_finding_action_detail("operator_dismiss", f_posted)
+            self.assertTrue(r2["ok"])
+            self.assertTrue(r2["transitioned"])
+            self.assertEqual(r2["remaining_open_blocking"], 0)
+            self.assertEqual(r2["remaining_blockers"], [])
+            mock_kick.assert_called_once()
+
+        with db.connect() as c:
+            st = c.execute("SELECT status FROM cards WHERE id=?", (cid,)).fetchone()["status"]
+        self.assertEqual(st, "lgtm")
+
+    def test_triage_brief_zero_llm_overview_eta_cache_and_followup_delta(self):
+        """build_triage_brief returns human_check signals, empirical ETA, cleaned PR overview,
+        cached review_lens reuse, and follow-up compare delta + open blocking (excluding 'exists')."""
+        from src import dashboard, review_store
+
+        repo, pr = "zigbang/ceo-client", 999
+        h1, h2 = "1" * 40, "2" * 40
+        dashboard._TRIAGE_BRIEF_CACHE.clear()
+        with db.connect() as c:
+            c1 = db.upsert_card(
+                c, f"rev:{repo}#{pr}:{h1}", "review", repo, pr, "archived", h1, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev", "title": "auth refactor"},
+            )
+            db.reserve_attempt(c, f"rev:{repo}#{pr}:{h1}", c1, repo, pr, h1)
+            db.complete_attempt(
+                c, f"rev:{repo}#{pr}:{h1}",
+                file_diff_hashes={"src/auth/token.ts": "ha"},
+                included_file_hashes={"src/auth/token.ts": "ha"},
+                status="completed",
+            )
+            # 1 own open blocking + 1 'exists' duplicate (must be excluded)
+            db.upsert_finding(
+                c, c1, repo, pr, h1, f"{repo}#{pr}:src/auth/token.ts:r-open", "토큰 만료 분기 누락",
+                "{}", "src/auth/token.ts", "42", "high", "high", status="posted", blocking_level="blocking",
+            )
+            db.upsert_finding(
+                c, c1, repo, pr, h1, f"{repo}#{pr}:src/auth/token.ts:r-dup", "남이 올린 항목",
+                "{}", "src/auth/token.ts", "99", "high", "high", status="posted", blocking_level="blocking",
+            )
+            c.execute("UPDATE findings SET comment_id='exists' WHERE fp=?", (f"{repo}#{pr}:src/auth/token.ts:r-dup",))
+            c2 = db.upsert_card(
+                c, f"rev:{repo}#{pr}:{h2}", "review", repo, pr, "triage", h2, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev", "title": "auth refactor", "url": f"https://github.com/{repo}/pull/{pr}"},
+            )
+            c.commit()
+
+        fake_brief = {
+            "number": pr, "title": "auth refactor", "url": f"https://github.com/{repo}/pull/{pr}",
+            "body": "<!-- hidden template -->\n로그인 세션 만료 시 재발급 흐름을 정리합니다.\n- 401 재시도 루프 차단\n- Sentry 에러 필터링\n- 추가 라인 4\n- 추가 라인 5\n| 영역 | 변경 |\n| --- | --- |\n| auth | guard |",
+            "headRefOid": h2, "baseRefName": "main", "headRefName": "fix/auth",
+            "additions": 920, "deletions": 140, "changedFiles": 35,
+            "commits": [
+                {"oid": h1, "messageHeadline": "feat: initial auth", "authors": [{"login": "dev"}]},
+                {"oid": h2, "messageHeadline": "fix: guard expired token", "authors": [{"login": "dev"}]},
+            ],
+            "files": [{"path": f"src/auth/f{i}.ts", "additions": 26, "deletions": 4} for i in range(35)],
+        }
+        fake_cmp = {
+            "ahead_by": 1,
+            "commits": [{"sha": h2[:10], "title": "fix: guard expired token", "author": "dev"}],
+            "total_files": 2, "total_additions": 30, "total_deletions": 5,
+            "files": [{"path": "src/auth/token.ts", "status": "modified", "additions": 30, "deletions": 5}],
+            "html_url": f"https://github.com/{repo}/compare/{h1[:10]}...{h2[:10]}",
+        }
+        fake_lens = {
+            "claims_to_verify": ["세션 만료 시 401 무한 재시도 여부 확인"],
+            "unmentioned_changes": ["인증 토큰 저장소 키 변경"],
+        }
+
+        with mock.patch.object(ghclient, "pr_brief", return_value=fake_brief) as m_brief, \
+             mock.patch.object(ghclient, "compare_commits", return_value=fake_cmp) as m_cmp, \
+             mock.patch.object(review_store, "load_review_lens", return_value=fake_lens):
+            b1 = dashboard.build_triage_brief(c2)
+            # Second call hits per-(card_id, head_sha) cache -> zero extra gh calls
+            b2 = dashboard.build_triage_brief(c2)
+
+        self.assertEqual(m_brief.call_count, 1)
+        self.assertEqual(m_cmp.call_count, 1)
+        self.assertEqual(b1, b2)
+        self.assertTrue(b1["human_check"]["recommended"])
+        self.assertEqual(b1["human_check"]["level"], "high")
+        self.assertTrue(b1["forecast"]["est_sec"] > 0)
+        self.assertIn("약 ~", b1["forecast"]["est_label"])
+        self.assertNotIn("hidden template", b1["overview"]["body_excerpt"])
+        self.assertTrue(b1["overview"]["body_truncated"])
+        self.assertEqual(b1["overview"]["commits_count"], 2)
+        self.assertTrue(b1["overview"]["lens_cached"])
+        self.assertEqual(b1["followup"]["turns"], 1)
+        self.assertEqual(b1["followup"]["delta_commits_count"], 1)
+        self.assertEqual(len(b1["followup"]["open_blocking"]), 1)
+        self.assertEqual(b1["followup"]["open_blocking"][0]["title"], "토큰 만료 분기 누락")
+        self.assertIn("/files", b1["links"]["files_url"])
+        self.assertIn("/compare/", b1["links"]["compare_url"])
+        self.assertIn("renderTriageBriefBody(", dashboard.HTML)
+        self.assertIn("loadTriageBrief(", dashboard.HTML)
 
 
 if __name__ == "__main__":

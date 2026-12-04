@@ -14,19 +14,34 @@ import hashlib
 import io
 import ipaddress
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (approver, commenter, config, db, engines, feedback, ghclient,
-               guidelines, poller, pr_classifier, profiles, recap, review_store, router, worktree)
+               guidelines, handler, poller, pr_classifier, profiles, progress, recap, review_store, router, tick, worktree)
 from .config import CFG
 
 
-def kick_tick():
-    """클릭 즉시 tick을 깨워 리뷰/승인이 바로 시작되게 함 (5분 주기 대기 회피).
-    이미 도는 tick이 있으면 flock 때문에 새 프로세스는 즉시 종료(무해)."""
+def _kick_fast_stages():
+    """Run `--fast-stages` via kick_tick while preserving 0-arg lambda mocks in legacy tests."""
     try:
-        subprocess.Popen([os.sys.executable, "-m", "src.tick"],
+        kick_tick("fast-stages")
+    except TypeError:
+        kick_tick()
+
+
+def kick_tick(mode: str = ""):
+    """클릭 즉시 tick을 깨워 리뷰/승인이 바로 시작되게 함 (5분 주기 대기 회피).
+    - mode="" (기본): Fast Loop (fast.lock) + Slow Loop (tick.lock) 시도.
+    - mode="fast": Fast Loop만 실행 (tick.lock 무관).
+    - mode="fast-stages": commenting->lgtm->approve_blocked만 실행 (blocking=True, tick.lock 무관).
+    - mode="slow": Slow Loop만 실행 (tick.lock)."""
+    cmd = [os.sys.executable, "-m", "src.tick"]
+    if mode in ("fast", "fast-stages", "slow"):
+        cmd.append(f"--{mode}")
+    try:
+        subprocess.Popen(cmd,
                          cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
@@ -39,17 +54,13 @@ WRITE_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in
                        CFG.get("dashboard_write_networks", ["127.0.0.0/8", "::1/128"]))
 
 LANES = [
-    ("triage", "📥 Triage (리뷰 대기)"),
-    ("intake", "⏳ 시작됨"),
-    ("reviewing", "🔍 리뷰 중"),
-    ("verifying", "🧪 검증 중"),
-    ("commenting", "✍️ 댓글 작성"),
-    ("commented", "💬 댓글 완료"),
-    ("lgtm", "✅ LGTM"),
-    ("approve_blocked", "🔒 승인 대기"),
-    ("approving", "🚀 승인 중"),
-    ("done", "🏁 완료 · 머지 대기"),
-    ("failed", "⚠️ 실패 (재시도 필요)"),
+    ("triage", "📥 리뷰 대상", ["triage"], False),
+    ("intake", "⏳ 대기열", ["intake"], False),
+    ("reviewing", "🔍 리뷰 진행", ["reviewing", "verifying", "commenting", "lgtm"], False),
+    ("commented", "💬 피드백 완료", ["commented"], False),
+    ("approve_blocked", "🔒 승인 대기", ["approve_blocked", "approving"], False),
+    ("done", "🏁 머지 대기", ["done"], False),
+    ("failed", "⚠️ 실패", ["failed"], False),
 ]
 
 def build_board():
@@ -60,7 +71,38 @@ def build_board():
             "SELECT * FROM cards WHERE kind NOT IN ('root','issue') AND status!='archived'"
             " ORDER BY updated_at DESC"
         ).fetchall()
+        # 머지 대기(done) 레인에 같은 PR 의 구형 커밋 카드가 중복 노출되지 않게 최신 1건만 유지
+        active_pr_heads = {
+            (r["repo"], r["pr_number"]): (r["head_sha"] or "")
+            for r in cards if r["status"] != "done"
+        }
+        seen_done_prs: set[tuple[str, int]] = set()
+        deduped_cards = []
+        for r in cards:
+            if r["status"] == "done":
+                prk = (r["repo"], r["pr_number"])
+                if prk in seen_done_prs:
+                    continue
+                if prk in active_pr_heads and active_pr_heads[prk] and r["head_sha"] and active_pr_heads[prk] != r["head_sha"]:
+                    continue
+                seen_done_prs.add(prk)
+            deduped_cards.append(r)
+        cards = deduped_cards
+        done_keys = [card["key"] for card in cards if card["status"] == "done"]
+        done_event_by_key: dict[str, tuple[str, float]] = {}
+        if done_keys:
+            ph = ",".join("?" for _ in done_keys)
+            for r in c.execute(
+                f"""SELECT key, type, ts FROM events
+                    WHERE key IN ({ph})
+                      AND type IN ('approve_done','approve_already_by_me','approve_dryrun','lgtm_own_pr','approve_skipped_policy')
+                    ORDER BY id DESC""",
+                tuple(done_keys),
+            ).fetchall():
+                if r["key"] not in done_event_by_key:
+                    done_event_by_key[r["key"]] = (r["type"], float(r["ts"] or 0))
         out = []
+        timing_stats = progress.load_timing_stats(c)
         pool_configured = engines.is_auto_pool_configured(c)
         gpolicy_cached = None
         if pool_configured:
@@ -68,6 +110,60 @@ def build_board():
                 gpolicy_cached = guidelines.load_policy()
             except Exception:  # noqa: BLE001 - N2: never break /api/board on policy.json error
                 gpolicy_cached = None
+        attempt_counts = {
+            (r["repo"], r["pr_number"]): int(r["n"])
+            for r in c.execute(
+                "SELECT repo, pr_number, COUNT(*) n FROM review_attempts WHERE status='completed' GROUP BY repo, pr_number"
+            ).fetchall()
+        }
+        legacy_review_counts = {
+            (r["repo"], r["pr_number"]): int(r["n"])
+            for r in c.execute(
+                "SELECT repo, pr_number, COUNT(*) n FROM cards WHERE (kind='review' AND status IN ('commented','lgtm','done')) OR kind='approve' GROUP BY repo, pr_number"
+            ).fetchall()
+        }
+        open_blocking_counts = {
+            (r["repo"], r["pr_number"]): int(r["n"])
+            for r in c.execute(
+                "SELECT repo, pr_number, COUNT(*) n FROM findings "
+                "WHERE status IN ('posted','confirmed','unresolved') "
+                "AND COALESCE(blocking_level, 'blocking') = 'blocking' "
+                "AND COALESCE(comment_id, '') != 'exists' "
+                "GROUP BY repo, pr_number"
+            ).fetchall()
+        }
+        closure_history_by_pr: dict[tuple[str, int], list[dict]] = {}
+        dismissed_split_by_pr: dict[tuple[str, int], list[int]] = {}  # [accepted, withdrawn]
+        active_prs = {(card["repo"], card["pr_number"]) for card in cards}
+        if active_prs:
+            for r in c.execute(
+                """SELECT id, repo, pr_number, title, file, line, status,
+                          decision_kind, decision_evidence, decision_follow_up
+                   FROM findings
+                   WHERE status IN ('dismissed', 'deferred', 'resolved')
+                   ORDER BY id DESC"""
+            ).fetchall():
+                k = (r["repo"], r["pr_number"])
+                if k not in active_prs:
+                    continue
+                if r["status"] == "dismissed":
+                    sp = dismissed_split_by_pr.setdefault(k, [0, 0])
+                    if (r["decision_evidence"] or "").strip() == "operator override":
+                        sp[1] += 1
+                    else:
+                        sp[0] += 1
+                bucket = closure_history_by_pr.setdefault(k, [])
+                if len(bucket) < 20:
+                    bucket.append({
+                        "id": int(r["id"]),
+                        "title": r["title"] or "",
+                        "file": r["file"] or "",
+                        "line": r["line"] or "",
+                        "status": r["status"] or "",
+                        "decision_kind": r["decision_kind"] or "",
+                        "decision_evidence": (r["decision_evidence"] or "")[:240],
+                        "decision_follow_up": (r["decision_follow_up"] or "")[:160],
+                    })
         for card in cards:
             meta = json.loads(card["payload"]) if card["payload"] else {}
             if isinstance(meta, str):  # tolerate legacy double-encoded payloads
@@ -120,6 +216,23 @@ def build_board():
             for e in ev:
                 d = json.loads(e["detail"]) if e["detail"] else {}
                 comments.append({"type": e["type"], "body": d.get("body", ""), "url": d.get("url", "")})
+            approve_comment = ""
+            if card["kind"] == "approve":
+                if card["status"] == "done":
+                    aev = c.execute(
+                        "SELECT detail FROM events WHERE key=? AND type IN ('approve_done','approve_dryrun') ORDER BY id DESC LIMIT 1",
+                        (card["key"],),
+                    ).fetchone()
+                    if aev and aev["detail"]:
+                        try:
+                            approve_comment = (json.loads(aev["detail"]).get("body") or "").strip()
+                        except ValueError:
+                            approve_comment = ""
+                if not approve_comment:
+                    try:
+                        approve_comment = approver.preview_approve_body(c, card)
+                    except Exception:  # noqa: BLE001 - tolerate minimal test schemas
+                        approve_comment = ""
             dryrun_pending = c.execute(
                 "SELECT 1 FROM findings WHERE card_id=? AND comment_id='DRYRUN' LIMIT 1",
                 (card["id"],),
@@ -181,11 +294,46 @@ def build_board():
                         }
                 except Exception:  # noqa: BLE001 - best-effort live preview
                     pass
+            pr_key = (card["repo"], card["pr_number"])
+            prior_reviews = attempt_counts.get(pr_key, 0) or legacy_review_counts.get(pr_key, 0)
+            open_blocking_n = open_blocking_counts.get(pr_key, 0)
+            card_progress = progress.compute_card_progress(c, card, meta, timing_stats)
+            done_mode = ""
+            approved_at = 0
+            if card["status"] == "done":
+                ev_type, ev_ts = done_event_by_key.get(card["key"], ("", 0.0))
+                if ev_type == "lgtm_own_pr":
+                    done_mode = "own_pr"
+                elif ev_type == "approve_dryrun":
+                    done_mode = "dryrun"
+                elif ev_type == "approve_skipped_policy":
+                    done_mode = "policy_skip"
+                else:
+                    done_mode = "approved"
+                approved_at = int(ev_ts or card["updated_at"] or 0)
+            merge_status = meta.get("merge_status") if isinstance(meta.get("merge_status"), dict) else None
+            ap_tier = (auto_preview.get("tier") if isinstance(auto_preview, dict) else "") or ""
+            ap_risks = (auto_preview.get("risk_signals") if isinstance(auto_preview, dict) else None)
+            rp_type = (meta.get("review_policy") or {}).get("profile_type") if isinstance(meta.get("review_policy"), dict) else ""
+            insights = pr_classifier.extract_pr_insights(
+                title=meta.get("title") or "",
+                head_ref=meta.get("head_ref") or "",
+                pr_number=card["pr_number"],
+                tier=meta.get("hybrid_tier") or ap_tier,
+                profile_type=rp_type or "",
+                partial_review=bool(meta.get("partial_review")),
+                sync_human_check=bool(meta.get("sync_human_check")),
+                risk_signals=ap_risks,
+            )
             out.append({
                 "pathway_audit_invalid": bool(meta.get("pathway_audit_invalid")),
+                "progress": card_progress,
                 "pipeline": profiles.pipeline_of(card),
                 "hybrid_tier": meta.get("hybrid_tier") or "",
                 "auto_preview": auto_preview,
+                "insights": insights,
+                "prior_reviews": int(prior_reviews),
+                "open_blocking": int(open_blocking_n),
                 "lgtm_blockers": blockers,
                 "partial_review": bool(meta.get("partial_review")),
                 "sync_human_check": bool(meta.get("sync_human_check")),
@@ -203,14 +351,21 @@ def build_board():
                 "title": meta.get("title", ""), "url": meta.get("url", ""),
                 "author": meta.get("author", ""),
                 "findings": findings, "comments": comments,
+                "approve_comment": approve_comment,
+                "done_mode": done_mode,
+                "approved_at": approved_at,
+                "merge_status": merge_status,
                 "dryrun_pending": dryrun_pending,
                 "feedback": feedback.latest_for_card(c, card["id"]),
                 "quiet": quiet,
                 "closure": {"resolved": clo.get("resolved", 0),
                             "dismissed": clo.get("dismissed", 0),
+                            "accepted": dismissed_split_by_pr.get(pr_key, [0, 0])[0],
+                            "withdrawn": dismissed_split_by_pr.get(pr_key, [0, 0])[1],
                             "deferred": clo.get("deferred", 0),
                             "unresolved": clo.get("unresolved", 0),
                             "pending": clo.get("dismiss_pending", 0) + clo.get("defer_pending", 0)},
+                "closure_history": closure_history_by_pr.get(pr_key, []),
                 "error": err,
             })
         return out
@@ -245,6 +400,7 @@ def do_action(action, card_id, engine=None):
     if engine not in engines.REVIEW_MODES:
         engine = None
     kick = False
+    kick_mode = ""
     approve_card_id = None
     stop_target = None
     with db.connect() as c:
@@ -352,6 +508,7 @@ def do_action(action, card_id, engine=None):
                         and info.get("headRefOid") == fresh["head_sha"]):
                     if db.gate(c, fresh, profiles.policy_from_card(fresh)["no_finding_terminal"]):
                         kick = True
+                        kick_mode = "fast-stages"
             if profiles.pipeline_of(fresh) == "hybrid":
                 review_store.project_state_md(c, fresh["repo"], fresh["pr_number"])
         elif action == "drain_coverage" and card["kind"] == "review" and card["status"] == "commented":
@@ -385,6 +542,7 @@ def do_action(action, card_id, engine=None):
                         and info.get("headRefOid") == fresh["head_sha"]):
                     if db.gate(c, fresh, profiles.policy_from_card(fresh)["no_finding_terminal"]):
                         kick = True
+                        kick_mode = "fast-stages"
             if profiles.pipeline_of(fresh) == "hybrid":
                 review_store.project_state_md(c, fresh["repo"], fresh["pr_number"])
         else:
@@ -394,23 +552,31 @@ def do_action(action, card_id, engine=None):
     if approve_card_id is not None:
         kick_approve_async(approve_card_id)
     if kick:
-        kick_tick()
+        if kick_mode == "fast-stages":
+            _kick_fast_stages()
+        elif kick_mode:
+            kick_tick(kick_mode)
+        else:
+            kick_tick()
     return True
 
 
-def do_finding_action(action, finding_id):
+def do_finding_action_detail(action, finding_id) -> dict:
     if action not in {"accept_author_decision", "operator_dismiss"}:
-        return False
+        return {"ok": False}
     kick = False
+    remaining_blockers: list[str] = []
+    remaining_open_blocking = 0
+    stale_head = False
     with db.connect() as c:
         finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
         allowed = ({"dismiss_pending", "defer_pending"} if action == "accept_author_decision"
                    else {"posted", "confirmed", "unresolved", "dismiss_pending", "defer_pending"})
         if not finding or finding["status"] not in allowed:
-            return False
+            return {"ok": False}
         card = c.execute("SELECT * FROM cards WHERE id=?", (finding["card_id"],)).fetchone()
         if not card or card["kind"] != "review" or card["status"] != "commented":
-            return False
+            return {"ok": False}
         accepted = ("deferred" if action == "accept_author_decision"
                     and finding["status"] == "defer_pending" else "dismissed")
         if action == "operator_dismiss":
@@ -433,17 +599,31 @@ def do_finding_action(action, finding_id):
                       "comment_id": finding["decision_comment_id"],
                       "manual_override": action == "operator_dismiss"})
         meta = json.loads(card["payload"] or "{}")
-        if not db.lgtm_blockers(c, card):
+        remaining_blockers = db.lgtm_blockers(c, card)
+        remaining_open_blocking = db.open_blocking_findings_count(c, finding["repo"], finding["pr_number"])
+        if not remaining_blockers:
             info = ghclient.pr_view(finding["repo"], finding["pr_number"])
             if (info.get("state") == "OPEN" and not info.get("isDraft")
                     and info.get("headRefOid") == card["head_sha"]):
                 db.set_status(c, card["id"], profiles.policy_from_card(card)["no_finding_terminal"])
                 kick = True
+            elif info.get("headRefOid") and info.get("headRefOid") != card["head_sha"]:
+                stale_head = True
         if meta.get("review_pipeline") == "hybrid":
             review_store.project_state_md(c, finding["repo"], finding["pr_number"])
     if kick:
-        kick_tick()
-    return True
+        _kick_fast_stages()
+    return {
+        "ok": True,
+        "transitioned": kick,
+        "remaining_blockers": remaining_blockers,
+        "remaining_open_blocking": remaining_open_blocking,
+        "stale_head": stale_head,
+    }
+
+
+def do_finding_action(action, finding_id):
+    return bool(do_finding_action_detail(action, finding_id).get("ok"))
 
 
 AUTHOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]/]{0,63}$")
@@ -514,6 +694,68 @@ def do_review_defaults(data):
     return True
 
 
+UI_REFRESH_OPTIONS = (5, 10, 20, 30)
+
+
+def build_settings():
+    """⚙ 일반 설정 — PR 갱신 주기(1~30분) · 브라우저 화면 새로고침(5/10/20/30초) · 마지막 폴링 시각."""
+    with db.connect() as c:
+        poll_min = tick.poll_interval_minutes(c)
+        raw_ui = db.get_meta(c, "ui_refresh_seconds")
+        try:
+            ui_sec = int(raw_ui) if raw_ui is not None else 5
+        except (TypeError, ValueError):
+            ui_sec = 5
+        if ui_sec not in UI_REFRESH_OPTIONS:
+            ui_sec = 5
+        try:
+            last_poll = float(db.get_meta(c, "last_poll", "0") or 0)
+        except (TypeError, ValueError):
+            last_poll = 0.0
+        try:
+            poll_started = float(db.get_meta(c, "poll_started_at", "0") or 0)
+        except (TypeError, ValueError):
+            poll_started = 0.0
+    now_ts = time.time()
+    return {
+        "poller_interval_minutes": poll_min,
+        "ui_refresh_seconds": ui_sec,
+        "ui_refresh_options": list(UI_REFRESH_OPTIONS),
+        "last_poll": last_poll,
+        "polling": bool(poll_started > 0 and (now_ts - poll_started) < 180),
+        "server_ts": now_ts,
+    }
+
+
+def do_settings(data):
+    """⚙ 일반 설정 저장 — PR 폴링 주기(1~30분) 및 브라우저 새로고침 주기(5/10/20/30초)."""
+    if not isinstance(data, dict):
+        return False
+    poll_in = data.get("poller_interval_minutes")
+    ui_in = data.get("ui_refresh_seconds")
+    if isinstance(poll_in, bool) or isinstance(ui_in, bool):
+        return False
+    try:
+        poll_min = int(poll_in)
+        ui_sec = int(ui_in)
+    except (TypeError, ValueError):
+        return False
+    if not (1 <= poll_min <= 30) or ui_sec not in UI_REFRESH_OPTIONS:
+        return False
+    with db.connect() as c:
+        before = {
+            "poller_interval_minutes": tick.poll_interval_minutes(c),
+            "ui_refresh_seconds": int(db.get_meta(c, "ui_refresh_seconds", "5") or 5),
+        }
+        db.set_meta(c, "poller_interval_minutes", str(poll_min))
+        db.set_meta(c, "ui_refresh_seconds", str(ui_sec))
+        db.log_event(c, "operator_dashboard_settings", None, {
+            "from": before,
+            "to": {"poller_interval_minutes": poll_min, "ui_refresh_seconds": ui_sec},
+        })
+    return True
+
+
 def do_author_setting(login, enabled):
     """사람별 자동 리뷰 on/off. 새로 만들어지는 카드(새 PR·새 커밋)부터 적용된다 —
     지금 Triage 에 있는 카드는 건드리지 않는다. 켜는 순간 쌓여 있던 리뷰가 한꺼번에
@@ -524,6 +766,313 @@ def do_author_setting(login, enabled):
         db.set_auto_review(c, login, enabled)
         db.log_event(c, "operator_auto_review", None, {"login": login, "auto_review": enabled})
     return True
+
+
+_TRIAGE_BRIEF_CACHE: dict[tuple[int, str], tuple[float, dict]] = {}
+_TRIAGE_BRIEF_TTL = 600.0
+_COMMENT_BODY_CACHE: dict[tuple[str, str], str] = {}
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+
+def fetch_comment_body(repo: str, url: str) -> dict:
+    """0-LLM on-demand fetch + cache for legacy `comment_posted` rows missing `body` in DB."""
+    if not repo or "/" not in repo:
+        return {"ok": False, "body": ""}
+    m = re.search(r"issuecomment-(\d+)", str(url or ""))
+    if not m:
+        return {"ok": False, "body": ""}
+    cid = m.group(1)
+    key = (repo, cid)
+    if key in _COMMENT_BODY_CACHE:
+        return {"ok": True, "body": _COMMENT_BODY_CACHE[key]}
+    try:
+        body = ghclient.issue_comment_body(repo, cid)
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "body": ""}
+    if body:
+        _COMMENT_BODY_CACHE[key] = body
+    return {"ok": bool(body), "body": body}
+
+
+def _clean_pr_body(raw: str) -> tuple[str, str, bool]:
+    """Strip HTML comments and noise from PR body; return (excerpt, full_clean, truncated)."""
+    text = _HTML_COMMENT_RE.sub("", raw or "")
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    cleaned_lines: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            if cleaned_lines and cleaned_lines[-1] != "":
+                cleaned_lines.append("")
+            continue
+        cleaned_lines.append(s)
+    while cleaned_lines and cleaned_lines[-1] == "":
+        cleaned_lines.pop()
+    full_text = "\n".join(cleaned_lines)[:3000]
+    if not full_text:
+        return "", "", False
+    # Build generous excerpt: up to 8 meaningful lines / 650 chars, stopping before a GFM pipe table if we already have prose
+    non_empty = [ln for ln in cleaned_lines if ln]
+    ex_lines: list[str] = []
+    for ln in non_empty:
+        if ln.startswith("|") and ex_lines:
+            break
+        ex_lines.append(ln)
+        if len(ex_lines) >= 8:
+            break
+    excerpt = "\n".join(ex_lines)
+    truncated = len(ex_lines) < len(non_empty) or len(excerpt) > 650
+    if len(excerpt) > 650:
+        excerpt = excerpt[:647].rstrip() + "…"
+    return excerpt, full_text, truncated
+
+
+def _top_areas_from_files(files: list[dict], limit: int = 4) -> list[dict]:
+    counts: dict[str, int] = {}
+    for f in files or []:
+        p = str((f.get("path") if isinstance(f, dict) else f) or "").strip()
+        if not p:
+            continue
+        parts = p.split("/")
+        area = "/".join(parts[:2]) if len(parts) >= 3 else (parts[0] if len(parts) >= 2 else "(root)")
+        counts[area] = counts.get(area, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return [{"area": a, "count": n} for a, n in ranked]
+
+
+def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | None:
+    """0-LLM on-demand briefing for a triage card modal (cached per card_id + head_sha)."""
+    with db.connect() as c:
+        card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+        if not card:
+            return None
+        repo, pr = card["repo"], int(card["pr_number"])
+        head = card["head_sha"] or ""
+        cache_key = (int(card["id"]), head)
+        if not force_refresh:
+            cached = _TRIAGE_BRIEF_CACHE.get(cache_key)
+            if cached and (time.time() - cached[0]) < _TRIAGE_BRIEF_TTL:
+                return cached[1]
+
+        meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+        pr_st = db.get_pr_review_state(c, repo, pr) or {}
+        prev_head = pr_st.get("last_completed_head") or ""
+        turns = int(c.execute(
+            "SELECT COUNT(*) n FROM review_attempts WHERE repo=? AND pr_number=? AND status='completed'",
+            (repo, pr),
+        ).fetchone()["n"])
+        if not turns:
+            turns = int(c.execute(
+                "SELECT COUNT(*) n FROM cards WHERE repo=? AND pr_number=? AND ((kind='review' AND status IN ('commented','lgtm','done')) OR kind='approve')",
+                (repo, pr),
+            ).fetchone()["n"])
+        if not prev_head and turns > 0:
+            prev_row = c.execute(
+                "SELECT head_sha FROM review_attempts WHERE repo=? AND pr_number=? AND status='completed' ORDER BY seq DESC LIMIT 1",
+                (repo, pr),
+            ).fetchone()
+            if prev_row:
+                prev_head = prev_row["head_sha"] or ""
+
+        open_blocking_rows = c.execute(
+            """SELECT id, title, file, line, status, head_sha
+               FROM findings
+               WHERE repo=? AND pr_number=?
+                 AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending')
+                 AND COALESCE(blocking_level, 'blocking') = 'blocking'
+                 AND COALESCE(comment_id, '') != 'exists'
+               ORDER BY id DESC LIMIT 10""",
+            (repo, pr),
+        ).fetchall()
+        timing_stats = progress.load_timing_stats(c)
+        gpolicy = guidelines.load_policy()
+        auto_preview = meta.get("auto_preview") if isinstance(meta.get("auto_preview"), dict) else None
+        use_pool = engines.is_auto_pool_configured(c)
+        rev_fn = (
+            (lambda t: engines.auto_reviewers_for_tier(c, gpolicy, t, commit_state=False))
+            if use_pool else None
+        )
+
+    # Fetch 0-LLM GitHub metadata on demand (graceful fallback on GhError)
+    gh_error = ""
+    brief_raw: dict = {}
+    try:
+        brief_raw = ghclient.pr_brief(repo, pr) or {}
+    except Exception as exc:  # noqa: BLE001
+        gh_error = str(exc)
+
+    files_list = brief_raw.get("files") if isinstance(brief_raw.get("files"), list) else []
+    if brief_raw and files_list:
+        try:
+            fresh_preview = pr_classifier.preview_auto_plan(
+                gpolicy, repo=repo, pr_number=pr, info=brief_raw, reviewers_override_fn=rev_fn,
+            )
+            if fresh_preview:
+                auto_preview = fresh_preview
+        except Exception:  # noqa: BLE001
+            pass
+
+    ap = auto_preview or {}
+    tier = ap.get("tier") or meta.get("hybrid_tier") or "standard"
+    models = list(ap.get("models") or [])
+    files_count = int(brief_raw.get("changedFiles") or ap.get("files") or len(files_list) or 0)
+    additions = int(brief_raw.get("additions") if brief_raw.get("additions") is not None else (ap.get("additions") or 0))
+    deletions = int(brief_raw.get("deletions") if brief_raw.get("deletions") is not None else (ap.get("deletions") or 0))
+    changed_lines = additions + deletions
+    risk_signals = list(ap.get("risk_signals") or [])
+
+    # Commits from pr_brief (most recent first)
+    raw_commits = brief_raw.get("commits") if isinstance(brief_raw.get("commits"), list) else []
+    commits = []
+    for cm in reversed(raw_commits):
+        if not isinstance(cm, dict):
+            continue
+        oid = str(cm.get("oid") or "")[:10]
+        headline = str(cm.get("messageHeadline") or "").strip()
+        if not headline:
+            headline = str(cm.get("messageBody") or "").splitlines()[0].strip() if cm.get("messageBody") else ""
+        authors = cm.get("authors") or []
+        c_author = ""
+        if isinstance(authors, list) and authors:
+            a0 = authors[0] if isinstance(authors[0], dict) else {}
+            c_author = a0.get("login") or a0.get("name") or ""
+        commits.append({"sha": oid, "title": headline[:140], "author": c_author})
+    commits_count = len(raw_commits)
+
+    excerpt, full_body, body_truncated = _clean_pr_body(brief_raw.get("body") or "")
+
+    # Reuse cached review_lens bullets if available (0 LLM calls!)
+    focus_points: list[str] = []
+    lens_cached = False
+    try:
+        cached_lens = review_store.load_review_lens(repo, pr)
+        if cached_lens:
+            bullets = handler.format_review_lens_bullets(cached_lens)
+            if bullets:
+                focus_points.extend(bullets[:6])
+                lens_cached = True
+    except Exception:  # noqa: BLE001
+        pass
+    if not focus_points and files_list:
+        try:
+            cls_meta = pr_classifier.classify_pr(
+                gpolicy, repo=repo, pr_number=pr,
+                title=brief_raw.get("title") or meta.get("title") or "",
+                author=meta.get("author") or "",
+                base_ref=brief_raw.get("baseRefName") or "",
+                head_ref=brief_raw.get("headRefName") or meta.get("head_ref") or "",
+                head_sha=head, raw_diff="", files_override=files_list,
+                roundtrip_count=int(pr_st.get("roundtrip_count") or 0),
+                open_blocking_count=len(open_blocking_rows),
+            )
+            focus_points = list(cls_meta.get("focus_points") or [])[:5]
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Follow-up delta since previous reviewed head (0-LLM GitHub compare)
+    followup = None
+    compare_url = ""
+    if turns > 0 or prev_head or open_blocking_rows:
+        comp: dict = {}
+        if prev_head and head and prev_head != head:
+            try:
+                comp = ghclient.compare_commits(repo, prev_head, head) or {}
+            except Exception:  # noqa: BLE001
+                comp = {}
+            compare_url = comp.get("html_url") or f"https://github.com/{repo}/compare/{prev_head[:10]}...{head[:10]}"
+        followup = {
+            "turns": turns,
+            "prev_head": prev_head[:10] if prev_head else "",
+            "head_changed": bool(prev_head and head and prev_head != head),
+            "compare_url": compare_url,
+            "delta_commits_count": int(comp.get("ahead_by") or len(comp.get("commits") or [])),
+            "delta_commits": list(comp.get("commits") or [])[:6],
+            "delta_files_count": int(comp.get("total_files") or 0),
+            "delta_additions": int(comp.get("total_additions") or 0),
+            "delta_deletions": int(comp.get("total_deletions") or 0),
+            "delta_files": list(comp.get("files") or [])[:8],
+            "open_blocking": [
+                {
+                    "id": int(r["id"]),
+                    "title": r["title"] or "",
+                    "file": r["file"] or "",
+                    "line": r["line"] or "",
+                    "status": r["status"] or "",
+                }
+                for r in open_blocking_rows
+            ],
+        }
+
+    # Empirical duration estimate
+    dur = progress.estimate_triage_duration(
+        timing_stats, tier, models=models, changed_lines=changed_lines,
+        is_followup=turns > 0, open_blocking=len(open_blocking_rows),
+    )
+
+    # Human pre-inspection recommendation signals
+    hc_reasons: list[str] = []
+    if tier == "sync":
+        hc_reasons.append("Sync/릴리즈 PR (자동 승인 차단)")
+    if files_count >= 30 or changed_lines >= 800:
+        hc_reasons.append(f"대형 변경 ({files_count}파일, +{additions}/-{deletions})")
+    if risk_signals:
+        hc_reasons.append(f"민감 경로 감지 ({', '.join(risk_signals)})")
+    if open_blocking_rows:
+        hc_reasons.append(f"이전 회차 미해결 차단 {len(open_blocking_rows)}건")
+    if turns >= 3 or int(pr_st.get("roundtrip_count") or 0) >= 2:
+        hc_reasons.append(f"반복 리뷰 진행 중 ({turns}회차)")
+
+    level = "low"
+    if tier == "sync" or len(hc_reasons) >= 2 or bool(open_blocking_rows) or bool(risk_signals):
+        level = "high" if (tier == "sync" or len(hc_reasons) >= 2) else "medium"
+    elif hc_reasons:
+        level = "medium"
+
+    pr_url = brief_raw.get("url") or meta.get("url") or f"https://github.com/{repo}/pull/{pr}"
+    res = {
+        "card_id": int(card["id"]),
+        "head": head[:10],
+        "human_check": {
+            "recommended": bool(hc_reasons),
+            "level": level,
+            "reasons": hc_reasons,
+        },
+        "forecast": {
+            "tier": tier,
+            "short_label": ap.get("short_label") or "",
+            "models": models,
+            "slots": int(ap.get("slots") or len(models) or 1),
+            "reason": ap.get("reason") or (f"변경 {files_count}파일 (+{additions}/-{deletions})" if files_count else ""),
+            "est_sec": dur["est_sec"],
+            "est_label": dur["label"],
+            "est_basis": dur["basis"],
+        },
+        "overview": {
+            "body_excerpt": excerpt,
+            "body_full": full_body,
+            "body_truncated": body_truncated,
+            "commits_count": commits_count,
+            "commits": commits[:10],
+            "files_count": files_count,
+            "additions": additions,
+            "deletions": deletions,
+            "top_areas": _top_areas_from_files(files_list),
+            "risk_signals": risk_signals,
+            "focus_points": focus_points,
+            "lens_cached": lens_cached,
+        },
+        "followup": followup,
+        "links": {
+            "pr_url": pr_url,
+            "files_url": f"{pr_url}/files",
+            "commits_url": f"{pr_url}/commits",
+            "compare_url": compare_url,
+        },
+        "gh_error": gh_error,
+    }
+    if not gh_error:
+        _TRIAGE_BRIEF_CACHE[cache_key] = (time.time(), res)
+    return res
 
 
 def build_issues():
@@ -570,10 +1119,20 @@ def refresh_poll(scope: str = "review"):
             before = len(db.cards_in(c, [poller.ISSUE_OPEN], kind="issue"))
             poller.poll_issues(c)
             after = len(db.cards_in(c, [poller.ISSUE_OPEN], kind="issue"))
-        else:
-            before = len(db.cards_in(c, ["triage"], kind="review"))
-            poller.poll(c)
-            after = len(db.cards_in(c, ["triage"], kind="review"))
+            return {"added": max(0, after - before), "total": after}
+        before = len(db.cards_in(c, ["triage"], kind="review"))
+        poller.poll(c)
+        try:
+            feedback.sync_open_feedback(c, limit=10)
+        except Exception:  # noqa: BLE001 - best-effort live feedback sync
+            pass
+        db.set_meta(c, "last_poll", str(time.time()))
+    try:
+        tick.run_fast_once(include_poll=False, include_monitor=True, blocking=False)
+    except Exception:  # noqa: BLE001
+        pass
+    with db.connect() as c:
+        after = len(db.cards_in(c, ["triage"], kind="review"))
     return {"added": max(0, after - before), "total": after}
 
 
@@ -609,6 +1168,23 @@ def _feedback_row(r, include_private=False):
     payload = json.loads(r["payload"]) if r["payload"] else {}
     if isinstance(payload, str):
         payload = json.loads(payload)
+    up = int(reactions.get("+1") or 0)
+    down = int(reactions.get("-1") or 0)
+    confused = int(reactions.get("confused") or 0)
+    raw_af = outcome.get("agent_feedback") if isinstance(outcome.get("agent_feedback"), list) else []
+    agent_fb = [
+        {
+            "rule": str(x.get("rule") or ""),
+            "verdict": str(x.get("verdict") or ""),
+            "reason": str(x.get("reason") or ""),
+            "url": str(x.get("url") or ""),
+        }
+        for x in raw_af if isinstance(x, dict) and x.get("rule") and x.get("verdict")
+    ]
+    effective = sum(1 for x in agent_fb if x["verdict"] == "effective")
+    excessive = sum(1 for x in agent_fb if x["verdict"] == "excessive")
+    has_feedback = bool(up or down or confused or replies or effective or excessive)
+    acknowledged = bool(outcome.get("acknowledged"))
     out = {
         "id": r["id"], "repo": r["repo"], "pr": r["pr_number"],
         "card_id": r["card_id"], "profile": r["profile_type"],
@@ -616,16 +1192,22 @@ def _feedback_row(r, include_private=False):
         "title": payload.get("title", ""), "comment_url": r["comment_url"],
         "created_at": r["created_at"],
         "reactions": {
-            "+1": int(reactions.get("+1") or 0),
-            "-1": int(reactions.get("-1") or 0),
-            "confused": int(reactions.get("confused") or 0),
+            "+1": up,
+            "-1": down,
+            "confused": confused,
             "total_count": int(reactions.get("total_count") or 0),
         },
-        "up": int(reactions.get("+1") or 0),
-        "down": int(reactions.get("-1") or 0),
-        "confused": int(reactions.get("confused") or 0),
+        "up": up,
+        "down": down,
+        "confused": confused,
         "replies": len(replies),
-        "needs_inspection": bool(int(reactions.get("-1") or 0) or int(reactions.get("confused") or 0) or replies),
+        "effective": effective,
+        "excessive": excessive,
+        "agent_feedback": agent_fb,
+        "has_feedback": has_feedback,
+        "acknowledged": acknowledged,
+        "unread": bool(has_feedback and not acknowledged),
+        "needs_inspection": bool(down or confused or replies or excessive),
     }
     if include_private:
         out["author_replies"] = [
@@ -672,9 +1254,49 @@ def build_feedback(params=None, include_private=False):
                {clause}
                ORDER BY s.created_at DESC, s.id DESC
                LIMIT ?""",
-            (*vals, limit),
+            (*vals, limit * 2),
         ).fetchall()
-        return [_feedback_row(r, include_private=include_private) for r in rows]
+        out = []
+        seen = set()
+        for r in rows:
+            dedupe_key = (r["card_id"], r["comment_id"])
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            out.append(_feedback_row(r, include_private=include_private))
+            if len(out) >= limit:
+                break
+        return out
+
+
+def do_feedback_action(action, snapshot_id):
+    """Operator ack/unack (read state) for a feedback snapshot."""
+    if action not in ("ack", "unack"):
+        return False
+    with db.connect() as c:
+        row = c.execute(
+            "SELECT id, outcome FROM review_feedback_snapshots WHERE id=?",
+            (int(snapshot_id),),
+        ).fetchone()
+        if not row:
+            return False
+        try:
+            outcome = json.loads(row["outcome"] or "{}") if row["outcome"] else {}
+            if not isinstance(outcome, dict):
+                outcome = {}
+        except ValueError:
+            outcome = {}
+        if action == "ack":
+            outcome["acknowledged"] = True
+            outcome["ack_at"] = db.now()
+        else:
+            outcome.pop("acknowledged", None)
+            outcome.pop("ack_at", None)
+        c.execute(
+            "UPDATE review_feedback_snapshots SET outcome=? WHERE id=?",
+            (json.dumps(outcome, ensure_ascii=False), int(snapshot_id)),
+        )
+    return True
 
 
 def build_feedback_detail(snapshot_id):
@@ -790,29 +1412,66 @@ html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font-size:14px;line-height:1.5;
 font-family:-apple-system,BlinkMacSystemFont,"Pretendard",Roboto,sans-serif;-webkit-font-smoothing:antialiased;
 display:flex;flex-direction:column;overflow:hidden}
-header{position:sticky;top:0;z-index:20;padding:13px 22px;display:flex;align-items:center;gap:12px;
-background:var(--header-bg);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+header{position:sticky;top:0;z-index:20;padding:10px 20px;display:flex;align-items:center;gap:10px;
+background:var(--header-bg);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.hdr-left,.hdr-right{display:flex;align-items:center;gap:8px;min-width:0}
+.hdr-right{margin-left:auto}
+.hdr-sep{width:1px;height:18px;background:var(--line);flex:0 0 auto;margin:0 2px}
+.hdr-btn{height:31px;padding:0 11px;border-radius:9px;font-size:12.5px;font-weight:600;
+  display:inline-flex;align-items:center;gap:6px;background:var(--panel);border:1px solid var(--line);
+  color:var(--ink);transition:border-color .14s,background .14s,color .14s}
+.hdr-btn:hover{border-color:var(--accent);background:var(--panel2);filter:none}
+.hdr-btn svg,.iconbtn svg{width:15px;height:15px;flex:0 0 auto;display:block}
+.hdr-poll svg{width:17px;height:17px}
+.hdr-poll .ring-bg{stroke:var(--line);opacity:.65}
+.hdr-poll .ring-fg{stroke:var(--accent);transform:rotate(-90deg);transform-origin:12px 12px;transition:stroke-dashoffset .85s linear}
+.hdr-poll .ring-ico{stroke:currentColor;transform-origin:12px 12px}
+.hdr-poll.busy .ring-ico{animation:sp .85s linear infinite;stroke:var(--accent)}
+.hdr-poll.busy .ring-fg{opacity:.35}
+@media (prefers-reduced-motion:reduce){.hdr-poll .ring-fg{transition:none}.hdr-poll.busy .ring-ico{animation:none}}
+.iconbtn{width:31px;height:31px;padding:0;border-radius:9px;display:inline-flex;align-items:center;
+  justify-content:center;background:var(--panel);border:1px solid var(--line);color:var(--muted);
+  flex:0 0 auto;transition:border-color .14s,background .14s,color .14s}
+.iconbtn:hover{border-color:var(--accent);background:var(--panel2);color:var(--ink);filter:none}
+.set-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px}
+.set-row select{font:inherit;font-size:13px;color:var(--ink);background:var(--bg);
+  border:1px solid var(--line);border-radius:8px;padding:6px 10px;min-width:110px}
+.set-pills{display:flex;gap:6px;flex-wrap:wrap}
+.set-pill{font-size:12px;font-weight:600;padding:5px 11px;border-radius:8px;
+  background:var(--bg);border:1px solid var(--line);color:var(--muted)}
+.set-pill:hover{border-color:var(--accent);color:var(--ink);filter:none}
+.set-pill.on{background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);color:var(--btn-accent-fg);font-weight:700}
+.set-link{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 h1{font-size:17px;margin:0;font-weight:750;letter-spacing:-.01em}
 .sub{color:var(--muted);font-size:12.5px}
 .shell{flex:1 1 auto;min-height:0;display:flex}
-.side{flex:0 0 194px;min-width:0;border-right:1px solid var(--line);background:var(--panel);
-  padding:12px 10px 18px;display:flex;flex-direction:column;gap:2px;overflow-y:auto}
-.side .grp{font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--dim);
-  padding:12px 11px 5px;font-weight:700}
-.side button{width:100%;text-align:left;border:none;background:transparent;color:var(--muted);
-  padding:8px 11px;border-radius:9px;font:inherit;font-size:13px;display:flex;
-  align-items:center;justify-content:space-between;gap:8px}
-.side button:hover{background:var(--panel2);color:var(--ink)}
+.side{flex:0 0 202px;min-width:0;border-right:1px solid var(--line);background:var(--panel);
+  padding:0;display:flex;flex-direction:column;overflow:hidden}
+.side-head{flex:0 0 52px;height:52px;padding:0 21px;display:flex;align-items:center;
+  border-bottom:1px solid var(--line);font-size:11px;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--accent);font-weight:750}
+.side-nav{flex:1 1 auto;min-height:0;overflow-y:auto;padding:18px 10px 20px;
+  display:flex;flex-direction:column;gap:3px}
+.side .grp{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--accent);
+  margin-top:12px;padding:14px 11px 6px;border-top:1px solid var(--line);font-weight:750}
+.side button{width:100%;height:36px;text-align:left;border:none;background:transparent;color:var(--muted);
+  padding:0 11px;border-radius:9px;font:inherit;font-size:13px;display:flex;
+  align-items:center;justify-content:space-between;gap:8px;transition:background .12s,color .12s}
+.side button .nav-l{display:inline-flex;align-items:center;gap:9px;min-width:0;white-space:nowrap}
+.side button svg{width:15px;height:15px;flex:0 0 auto;opacity:.78;display:block}
+.side button:hover{background:var(--panel2);color:var(--ink);filter:none}
+.side button:hover svg,.side button.active svg{opacity:1}
 .side button.active{background:var(--btn-accent-bg);color:var(--btn-accent-fg);font-weight:700}
-.side .cnt{background:var(--panel2);border-radius:20px;padding:1px 8px;font-size:11px;color:var(--muted)}
+.side .cnt{background:var(--panel2);border-radius:20px;padding:1px 8px;min-width:24px;text-align:center;
+  font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
 .side button.active .cnt{background:rgba(0,0,0,.14);color:inherit}
 .main{flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column}
 @media (max-width:860px){
   .shell{flex-direction:column}
-  .side{flex:0 0 auto;flex-direction:row;flex-wrap:wrap;border-right:none;
-    border-bottom:1px solid var(--line);padding:8px 10px}
-  .side .grp{display:none}
-  .side button{width:auto}
+  .side{flex:0 0 auto;border-right:none;border-bottom:1px solid var(--line)}
+  .side-head,.side .grp{display:none}
+  .side-nav{flex-direction:row;flex-wrap:wrap;padding:8px 10px;gap:4px}
+  .side button{width:auto;height:32px}
 }
 .board{flex:1 1 auto;min-height:0;display:flex;gap:12px;padding:18px;overflow-x:auto;overflow-y:hidden;align-items:stretch}
 .board.stack{display:block;overflow-y:auto;overflow-x:hidden}
@@ -820,40 +1479,87 @@ h1{font-size:17px;margin:0;font-weight:750;letter-spacing:-.01em}
 .toggle button.active{background:var(--btn-accent-bg);color:var(--btn-accent-fg);border-color:var(--btn-accent-bd);font-weight:650}
 .sec{margin:0 0 16px}
 .sec h2{font-size:14px;margin:0 0 10px;padding-bottom:7px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center}
-.sec .cards{display:flex;flex-direction:row;flex-wrap:wrap;gap:10px;padding:0}
-.sec .card{width:262px}
+.sec .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(268px,1fr));gap:12px;padding:0}
+.sec .card{width:auto}
+.sec .card .btns.cacts,.sec .card .rev{margin-top:auto;padding-top:9px}
 .sec h2 .h2r{margin-left:auto}
 button.artog{font-size:11.5px;padding:3px 10px;color:var(--muted)}
 button.artog.on{background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);color:var(--btn-accent-fg)}
 .idle{display:flex;flex-wrap:wrap;gap:8px}
 .idlep{display:inline-flex;gap:6px;align-items:center;font-size:12.5px;color:var(--muted);
   padding:3px 3px 3px 10px;border:1px solid var(--line);border-radius:20px;background:var(--panel)}
-.statuspill{font-size:11px;font-weight:650;padding:2px 9px;border-radius:20px;white-space:nowrap}
-.col{background:var(--panel);border:1px solid var(--line);border-radius:14px;min-width:272px;max-width:300px;flex:0 0 auto;display:flex;flex-direction:column;max-height:100%}
+.statuspill{font-size:10.5px;font-weight:650;padding:1.5px 7px;border-radius:20px;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;flex:0 0 auto}
+.col{background:var(--panel);border:1px solid var(--line);border-radius:14px;min-width:276px;max-width:304px;flex:0 0 auto;display:flex;flex-direction:column;max-height:100%}
 .col h2{flex:0 0 auto;font-size:12.5px;font-weight:700;margin:0;padding:13px 15px;border-bottom:1px solid var(--line);color:var(--ink);display:flex;justify-content:space-between;align-items:center;gap:8px}
 .col h2 .lh{display:flex;align-items:center;gap:8px}
 .col .n{background:var(--panel2);border-radius:20px;padding:1px 9px;color:var(--muted);font-size:11.5px}
-.cards{padding:11px;display:flex;flex-direction:column;gap:11px;min-height:30px}
+.cards{padding:11px;display:flex;flex-direction:column;gap:10px;min-height:30px}
 .col .cards{flex:1 1 auto;overflow-y:auto;min-height:0}
-.card{position:relative;background:var(--panel2);border:1px solid var(--line);border-left:4px solid var(--dim);border-radius:11px;padding:13px;cursor:pointer;transition:border-color .14s,transform .08s,box-shadow .14s}
+.card{position:relative;min-width:0;display:flex;flex-direction:column;background:var(--panel2);border:1px solid var(--line);border-left:3.5px solid var(--dim);border-radius:11px;padding:12px 13px;cursor:pointer;transition:border-color .14s,transform .08s,box-shadow .14s}
 .card:hover{border-color:var(--accent);transform:translateY(-1px);box-shadow:0 6px 18px var(--shadow)}
-.pr{font-size:13px;font-weight:700;color:var(--ink);display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:7px}
-.pr .num{font-size:14.5px}
+.pr{font-size:13px;font-weight:700;color:var(--ink);display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;min-width:0}
+.pr-main{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0;flex:1 1 auto;overflow:hidden}
+.pr-right{display:flex;align-items:center;gap:4px;flex:0 0 auto}
+.pr .num{font-size:13.5px;font-weight:750;line-height:20px;white-space:nowrap;font-variant-numeric:tabular-nums}
 .pr a{color:var(--ink);text-decoration:none}
-.title{font-size:13px;color:var(--ink);opacity:.92;margin-bottom:9px;line-height:1.45;
+.title{font-size:13px;font-weight:600;color:var(--ink);margin-bottom:5px;line-height:1.42;
 display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
-.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
-.high{background:var(--bad)}.medium{background:var(--warn)}.low{background:var(--accent)}
-.btns{display:flex;gap:7px;margin-top:11px}
+.cmeta{display:flex;align-items:center;gap:5px;min-width:0;font-size:11.5px;color:var(--muted);line-height:1.35}
+.cmeta .cmeta-a{font-weight:500;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}
+.cmeta .cmeta-sep{color:var(--dim);flex:0 0 auto}
+.cmeta .cmeta-e{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}
+.cmeta .cmeta-e.auto{color:var(--btn-accent-fg);font-weight:600}
+.csignals{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px;min-width:0}
+.stag{font-size:11px;font-weight:600;padding:2px 7px;border-radius:6px;border:1px solid var(--line);
+  line-height:1.35;display:inline-flex;align-items:center;gap:4px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cstats{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  margin-top:8px;padding-top:7px;border-top:1px solid var(--line);font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.cstats-l{display:inline-flex;align-items:center;gap:5px;min-width:0}
+.cstats-dots{display:inline-flex;align-items:center;gap:3.5px}
+.cstats-r{display:inline-flex;align-items:center;gap:8px;margin-left:auto;white-space:nowrap}
+.cstat-g{display:inline-flex;align-items:center;gap:4px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;font-size:12px;color:var(--muted)}
+.prog{margin-top:8px;min-width:0}
+.progbar{height:5px;border-radius:99px;background:var(--panel);border:1px solid var(--line);overflow:hidden}
+.progfill{height:100%;border-radius:99px;background:var(--accent);transition:width .4s ease}
+.progfill.overrun{background:var(--warn)}
+.progmeta{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums}
+.progmeta b{color:var(--ink);font-weight:700}
+.progbox{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-top:6px}
+.progbox .progbar{height:7px}
+.progbox .proghead{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:700;margin-bottom:7px}
+.progbox .progtime{font-size:12px;color:var(--muted);margin-top:7px;font-variant-numeric:tabular-nums}
+.progbox .progbasis{font-size:11.5px;color:var(--dim);margin-top:3px}
+.progslots{display:flex;flex-direction:column;gap:5px;margin-top:9px;padding-top:8px;border-top:1px solid var(--line)}
+.progslot{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.progslot b{color:var(--ink)}
+@media (prefers-reduced-motion:reduce){.progfill{transition:none}}
+.dot{width:7.5px;height:7.5px;border-radius:50%;display:inline-block;background:var(--muted);flex:0 0 auto}
+.dot.high,.dot.blocking,.high{background:var(--bad)}
+.dot.medium,.dot.should-fix,.medium{background:var(--warn)}
+.dot.low,.dot.nit,.low{background:var(--accent)}
+.btns{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.card .btns.cacts{margin-top:9px;padding-top:0}
+.card .btns.cacts button,.card .btns.cacts a.cact-link{flex:1 1 auto;height:30px;padding:0 10px;font-size:12px;border-radius:8px;
+  display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap;text-decoration:none;font-weight:650;
+  border:1px solid var(--line);box-sizing:border-box;transition:filter .15s,border-color .15s,color .15s}
+.card .btns.cacts a.cact-link.go{background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);color:var(--btn-accent-fg)}
+.card .btns.cacts a.cact-link.go:hover{filter:brightness(1.06)}
+.card .btns.cacts button.csec{background:var(--panel);border-color:var(--line);color:var(--ink);font-weight:600}
+.card .btns.cacts button.csec:hover{border-color:var(--accent);color:var(--btn-accent-fg);filter:none}
+.card .rev{margin-top:9px}
+.card .splitbtn .split-main,.card .splitbtn .split-toggle{height:30px;padding:0 10px;font-size:12px;
+  display:inline-flex;align-items:center;justify-content:center;gap:4px}
+.card .splitbtn .split-toggle{padding:0}
 /* 🤖 자동 리뷰 기본값 — 엔진 하나를 고르고(라디오), 엔진마다 모델 · effort */
 header h1,header button,header .sub{white-space:nowrap}
-button.rdbtn{font-size:12px;font-weight:600;padding:5px 11px;color:var(--muted);min-width:0;flex-shrink:1;
-  overflow:hidden;text-overflow:ellipsis}
+button.rdbtn{font-size:12px;font-weight:600;padding:0 11px;color:var(--muted);min-width:0;flex-shrink:1;
+  overflow:hidden;text-overflow:ellipsis;max-width:260px}
 button.rdbtn b{color:var(--ink);font-weight:700}
 button.rdbtn .warn{color:var(--warn)}
 .modal.rdmodal{max-width:620px}
 .rdlead{color:var(--muted);font-size:13px;line-height:1.6;margin:4px 0 16px}
+.rdquote{margin:0 0 14px;padding:8px 12px;border-left:3px solid var(--accent);background:var(--panel2);border-radius:0 8px 8px 0;font-size:12px;line-height:1.55;color:var(--muted)}
 .rdeng{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0 0 10px;background:var(--panel2)}
 .rdeng.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .rdeng.off .rdname,.rdeng.off .rdfields{opacity:.6}
@@ -886,8 +1592,7 @@ button.rdbtn .warn{color:var(--warn)}
 .rev .revl{font-size:11.5px;color:var(--dim);font-weight:600;align-self:center;flex:0 0 auto}
 .rev button{min-width:0;padding-left:6px;padding-right:6px}
 @media (max-width:600px){.rdeng .rdfields{grid-template-columns:1fr;margin-left:0}.rdeng .rdnow{margin-left:0}}
-@media (max-width:1100px){#autoNote{display:none}}
-@media (max-width:960px){button.rdbtn b{display:none}#sub{display:none}}
+@media (max-width:920px){button.rdbtn b{display:none}.hdr-sep{display:none}}
 .rev{display:flex;flex-wrap:wrap;gap:7px;margin-top:11px}
 .rev button{flex:1 1 auto}
 .splitbtn{display:flex;width:100%;align-items:stretch}
@@ -898,7 +1603,7 @@ button.rdbtn .warn{color:var(--warn)}
   border-left:none;padding:0;background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);
   color:var(--btn-accent-fg);font-size:12px;font-weight:700}
 .splitbtn .split-main:hover,.splitbtn .split-toggle:hover{filter:brightness(1.06)}
-.splitmenu{position:fixed;z-index:200;min-width:220px;max-width:270px;background:var(--panel);
+.splitmenu{position:fixed;z-index:1100;min-width:220px;max-width:270px;background:var(--panel);
   border:1px solid var(--line);border-radius:11px;padding:5px;box-shadow:0 12px 32px var(--shadow);
   display:none;flex-direction:column;gap:2px}
 .splitmenu.show{display:flex}
@@ -925,8 +1630,30 @@ button.codex{background:var(--btn-purple-bg);border-color:var(--btn-purple-bd);c
 button.agy{background:var(--btn-blue-bg);border-color:var(--btn-blue-bd);color:var(--btn-blue-fg);font-weight:700}
 button.stop{background:transparent;border-color:var(--bad);color:var(--bad)}
 button.stop:hover{background:var(--bad);color:#1a0608}
-.filterbar{display:flex;gap:7px;flex-wrap:wrap;padding:11px 22px;border-bottom:1px solid var(--line);
+.filterbar{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-height:52px;padding:10px 18px;border-bottom:1px solid var(--line);
   position:sticky;top:51px;z-index:15;background:var(--header-bg);backdrop-filter:blur(8px)}
+.insightbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-height:38px;padding:7px 18px;
+  border-bottom:1px solid var(--line);background:var(--panel)}
+.ichip{font-size:11.5px;font-weight:600;border:1px solid var(--line);background:var(--panel2);color:var(--muted);
+  border-radius:16px;padding:3px 9px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.ichip:hover{border-color:var(--accent);color:var(--ink);filter:none}
+.ichip.on{background:var(--btn-accent-bg);color:var(--btn-accent-fg);border-color:var(--btn-accent-bd);font-weight:700}
+.ichip.tkt{background:rgba(56,189,248,.14);border-color:rgba(56,189,248,.42);color:var(--ink);font-family:ui-monospace,Menlo,monospace}
+.ichip.clr{background:transparent;border-color:transparent;color:var(--muted);padding:3px 6px;font-size:11px}
+.ichip.clr:hover{color:var(--ink);border-color:transparent}
+.idiv{width:1px;height:16px;background:var(--line);margin:0 2px;flex:0 0 auto}
+.idist{margin-left:auto;display:inline-flex;align-items:center;gap:8px;font-size:11px;color:var(--muted);white-space:nowrap}
+.idist-bar{width:96px;height:6px;border-radius:4px;overflow:hidden;display:flex;background:var(--line);gap:1px}
+.idist-seg{height:100%;min-width:3px}
+.ckind{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:5px}
+.kcat{font-size:10.5px;font-weight:650;padding:1.5px 6px;border-radius:5px;display:inline-flex;align-items:center;gap:3px;line-height:1.35;white-space:nowrap}
+.kticket{font-family:ui-monospace,Menlo,monospace;font-size:10.5px;font-weight:600;padding:1.5px 6px;border-radius:5px;
+  background:var(--panel);border:1px solid var(--line);color:var(--muted);cursor:pointer;line-height:1.35;white-space:nowrap}
+.kticket:hover{border-color:var(--accent);color:var(--ink);filter:none}
+.krel{font-family:ui-monospace,Menlo,monospace;font-size:10.5px;font-weight:600;padding:1.5px 6px;border-radius:5px;
+  background:var(--panel);border:1px solid var(--line);color:var(--accent);text-decoration:none;line-height:1.35;white-space:nowrap}
+.krel:hover{border-color:var(--accent);text-decoration:underline}
+.minsight{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px}
 .chip{font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--panel2);color:var(--muted);
   border-radius:20px;padding:5px 12px;cursor:pointer;display:flex;align-items:center;gap:6px}
 .chip:hover{filter:brightness(1.12)}
@@ -938,28 +1665,146 @@ button.stop:hover{background:var(--bad);color:#1a0608}
 .toggle{margin-left:4px;border:1px solid var(--line);border-radius:9px;overflow:hidden;gap:0}
 .toggle button{border:none;border-radius:0;background:transparent;color:var(--muted);padding:7px 13px}
 .toggle button.active{background:var(--btn-accent-bg);color:var(--btn-accent-fg);font-weight:700}
-/* ignore: small, muted, corner — hard to hit by accident, asks to confirm */
-.xbtn{position:absolute;top:7px;right:7px;font-size:11px;line-height:1;color:var(--muted);
-background:transparent;border:none;padding:3px 5px;border-radius:6px;opacity:.4}
-.xbtn:hover{opacity:1;color:var(--bad);background:var(--panel)}
+/* ignore: small, muted, corner — aligned with .pr first line, asks to confirm */
+.xbtn{flex:0 0 auto;width:22px;height:22px;padding:0;font-size:11px;line-height:1;color:var(--muted);
+display:inline-flex;align-items:center;justify-content:center;
+background:transparent;border:none;border-radius:6px;opacity:.45;margin:-1px -3px 0 0}
+.xbtn:hover{opacity:1;color:var(--bad);background:var(--panel);filter:none}
 .empty{color:var(--muted);font-size:11px;text-align:center;padding:8px 0}
 /* modal */
 .ov{position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;padding:24px}
 .ov.show{display:flex}
-.modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:720px;width:100%;max-height:86vh;overflow:auto;padding:22px}
-.modal h3{margin:0 0 6px;font-size:18px}
-.finding{border:1px solid var(--line);border-left:4px solid var(--dim);border-radius:11px;padding:14px;margin:12px 0;background:var(--panel2)}
+.modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:720px;width:100%;max-height:86vh;overflow:auto;padding:22px 24px}
+.modal.mflex{display:flex;flex-direction:column;overflow:hidden;padding:0}
+.modal.mflex .mhead{flex:0 0 auto;padding:20px 24px 14px;margin-bottom:0;border-bottom:1px solid var(--line)}
+.modal.mflex .mbody{flex:1 1 auto;min-height:0;overflow-y:auto;padding:16px 24px}
+.modal.mflex .mfoot{flex:0 0 auto;margin-top:0;padding:14px 24px 18px;border-top:1px solid var(--line);background:var(--panel)}
+.modal h3{margin:0;font-size:17px;line-height:1.45;font-weight:750;color:var(--ink)}
+.mhead{padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:16px}
+.mhead-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
+.mhead-l{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+.mhead-r{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.mhead-simple{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+.mhead-simple h3{min-width:0}
+.mclose{width:28px;height:28px;padding:0;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;
+  background:transparent;border:1px solid transparent;color:var(--muted);font-size:14px;line-height:1;flex:0 0 auto}
+.mclose:hover{background:var(--panel2);border-color:var(--line);color:var(--ink);filter:none}
+.mgh{height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);
+  color:var(--ink);font-size:12px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.mgh:hover{border-color:var(--accent);color:var(--accent)}
+.mpr{font-size:14px;font-weight:750;color:var(--ink);font-variant-numeric:tabular-nums}
+.mmeta{margin-top:8px;display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
+.msec{margin-top:16px}
+.msec:first-of-type{margin-top:0}
+.msec-box{background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:12px 14px}
+.msec-box.err{border-color:rgba(251,113,133,.4);background:rgba(251,113,133,.06)}
+.mgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+.mstat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:9px 11px;min-width:0}
+.mstat-k{font-size:11px;font-weight:650;color:var(--muted);margin-bottom:3px}
+.mstat-v{font-size:13px;font-weight:700;color:var(--ink);font-variant-numeric:tabular-nums;word-break:break-word}
+.mchips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.mchip{font-size:12px;font-weight:600;padding:4px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);
+  display:inline-flex;align-items:center;gap:5px;font-variant-numeric:tabular-nums}
+.mtrack{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.mtrack-it{display:inline-flex;align-items:center;gap:5px}
+.mtrack-it b{color:var(--ink);font-weight:700}
+.mtrack-hist{display:none;margin-top:10px;padding-top:10px;border-top:1px solid var(--line);flex-direction:column;gap:7px}
+.mtrack-box.open .mtrack-hist{display:flex}
+.mtrack-row{display:flex;flex-direction:column;gap:3px;padding:7px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--line);font-size:12px}
+.mtrack-row-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.mtrack-row-t{font-weight:650;color:var(--ink)}
+.mtrack-row-ev{font-size:11.5px;color:var(--muted);line-height:1.45}
+button.btn-withdraw{background:rgba(251,113,133,.11);border-color:rgba(251,113,133,.45);color:var(--bad);font-weight:700}
+button.btn-withdraw:hover{background:rgba(251,113,133,.20);border-color:var(--bad);filter:none}
+:root[data-theme="light"] button.btn-withdraw{background:#fff1f2;border-color:#fda4af;color:#e11d48}
+:root[data-theme="light"] button.btn-withdraw:hover{background:#ffe4e6;border-color:#fb7185}
+.cmtbox{background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:12px 14px;margin-top:6px}
+.cmt-clip{max-height:210px;overflow:hidden;position:relative}
+.cmt-clip::after{content:'';position:absolute;left:0;right:0;bottom:0;height:42px;
+  background:linear-gradient(transparent,var(--panel2));pointer-events:none}
+.cmtbox.open .cmt-clip{max-height:none;overflow:visible}
+.cmtbox.open .cmt-clip::after{display:none}
+.cmt-foot{display:flex;align-items:center;gap:10px;margin-top:9px;padding-top:8px;border-top:1px solid var(--line);font-size:12px}
+.cmt-foot a{color:var(--accent);font-weight:600;text-decoration:none}
+.cmt-foot a:hover{text-decoration:underline}
+.mfiles{margin-top:10px;padding-top:9px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);line-height:1.55}
+.mfiles b{color:var(--ink)}
+.mempty{background:var(--panel2);border:1px dashed var(--line);border-radius:10px;padding:14px 16px;font-size:12.5px;color:var(--muted);text-align:center}
+.mfoot{margin-top:18px;padding-top:14px;border-top:1px solid var(--line);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mfoot button{height:34px;padding:0 13px;display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap;flex:0 0 auto}
+.mfoot-r{display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:nowrap}
+.splitbtn.msplit{display:inline-flex;width:max-content;flex:0 0 auto}
+.splitbtn.msplit .split-main{flex:0 0 auto;height:34px;padding:0 13px;font-size:12.5px;white-space:nowrap;
+  display:inline-flex;align-items:center;justify-content:center;gap:5px}
+.splitbtn.msplit .split-toggle{flex:0 0 32px;width:32px;height:34px;padding:0;
+  display:inline-flex;align-items:center;justify-content:center}
+.tbanner{border-radius:10px;padding:8px 12px;border:1px solid var(--line);background:var(--panel2);
+  margin-bottom:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;line-height:1.4}
+.tbanner.high{border-color:rgba(251,113,133,.45);background:rgba(251,113,133,.08)}
+.tbanner.medium{border-color:rgba(251,191,36,.48);background:rgba(251,191,36,.09)}
+.tbanner-h{font-weight:750;white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
+.tbanner.high .tbanner-h{color:var(--bad)}
+.tbanner.medium .tbanner-h{color:var(--warn)}
+.tbanner-sep{color:var(--dim)}
+.tbanner-txt{color:var(--ink);font-weight:500}
+.tforecast{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:10px 14px;
+  border-radius:11px;border:1px solid var(--line);background:var(--panel2);font-size:12.5px;
+  font-variant-numeric:tabular-nums;line-height:1.4}
+.tf-tier{font-weight:750;color:var(--accent);white-space:nowrap}
+.tf-mod{font-weight:700;color:var(--ink);white-space:nowrap}
+.tf-size{color:var(--muted);font-weight:500;white-space:nowrap}
+.tf-eta{color:var(--ink);font-weight:700;margin-left:auto;white-space:nowrap}
+.tf-div{color:var(--line);user-select:none}
+.trow{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:12px;margin-top:14px}
+@media (max-width:640px){.trow{grid-template-columns:1fr}.tf-eta{margin-left:0}}
+.tlist{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:7px;font-size:12.5px;color:var(--ink)}
+.tlist li{display:flex;align-items:baseline;gap:6px;line-height:1.45;min-width:0}
+.tlist li .tsub{color:var(--muted);font-size:11.5px;margin-left:auto;white-space:nowrap}
+.tlist li .ttxt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 auto}
+.tfocus-box .tfocus-txt{flex:1 1 auto;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+.tfocus-box .tfocus-extra{display:none}
+.tfocus-box.open .tfocus-txt{display:block;-webkit-line-clamp:none;-webkit-box-orient:initial;overflow:visible;white-space:normal}
+.tfocus-box.open .tfocus-extra{display:flex}
+.tfocus-btn{margin-left:auto;border:none;background:transparent;color:var(--accent);font-size:11px;font-weight:700;padding:0 2px;cursor:pointer}
+.tfocus-btn:hover{text-decoration:underline;filter:none}
+.tbody{font-size:12.5px;line-height:1.58;color:var(--ink);word-break:break-word}
+.tbody.muted{color:var(--muted)}
+.md-h{font-size:12px;font-weight:750;color:var(--ink);margin:8px 0 3px}
+.md-h:first-child{margin-top:0}
+.md-p{margin:0 0 5px}
+.md-p:last-child{margin-bottom:0}
+.md-q{margin:4px 0 8px;padding:6px 10px;border-left:3px solid var(--line2);background:var(--panel);border-radius:0 6px 6px 0;color:var(--muted);font-size:12px;line-height:1.55}
+.md-ul{margin:3px 0 6px;padding-left:16px}
+.md-ul li{margin:2px 0}
+.md-a{color:var(--accent);text-decoration:none;font-weight:600}
+.md-a:hover{text-decoration:underline}
+.md-tbl{width:100%;border-collapse:collapse;font-size:11.5px;margin:6px 0}
+.md-tbl th,.md-tbl td{border:1px solid var(--line);padding:4px 7px;text-align:left;vertical-align:top}
+.md-tbl th{background:var(--panel);font-weight:700;color:var(--muted)}
+.tmore{margin-top:8px}
+.tmore summary{cursor:pointer;font-size:11.5px;font-weight:650;color:var(--accent);user-select:none}
+.tmore .md-full{margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
+.tblk-item{border-left:3px solid var(--bad);padding:5px 9px;background:var(--panel);border-radius:0 7px 7px 0;font-size:12px;line-height:1.45}
+.tblk-item .tblk-loc{font-size:11px;color:var(--muted);margin-top:2px}
+.tlinks{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:14px}
+.tlink{height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);
+  color:var(--ink);font-size:12px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.tlink:hover{border-color:var(--accent);color:var(--accent)}
+.tlink.pri{border-color:var(--btn-accent-bd);background:var(--btn-accent-bg);color:var(--btn-accent-fg)}
+.tlink-ref{margin-left:auto;height:28px;padding:0 9px;font-size:11.5px;color:var(--muted)}
+.tloading{font-size:12px;color:var(--muted);padding:12px 14px;background:var(--panel2);border:1px dashed var(--line);border-radius:10px;display:flex;align-items:center;gap:8px;margin-top:12px}
+.finding{border:1px solid var(--line);border-left:4px solid var(--dim);border-radius:11px;padding:14px;margin:10px 0;background:var(--panel2)}
 .finding .ft{font-weight:700;font-size:14px;margin-bottom:7px;color:var(--ink)}
 .finding .meta{font-size:12px;color:var(--muted);margin-bottom:9px;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
-.lbl{font-size:11.5px;font-weight:700;color:var(--accent);margin-top:14px;margin-bottom:4px;letter-spacing:.03em;text-transform:uppercase}
+.lbl{font-size:11.5px;font-weight:700;color:var(--accent);margin-top:0;margin-bottom:7px;letter-spacing:.03em;text-transform:uppercase;display:flex;align-items:center;gap:6px}
 .cmt{background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:13px;white-space:pre-wrap;font-size:12.5px;line-height:1.5;margin-top:8px}
-.close{float:right;cursor:pointer;color:var(--muted);font-weight:600}
+.close{cursor:pointer;color:var(--muted);font-weight:600}
 .close:hover{color:var(--ink)}
 .modal code{font-family:ui-monospace,Menlo,monospace;font-size:12px;background:var(--bg);padding:1px 6px;border-radius:5px;color:var(--accent)}
 .msub{color:var(--muted);font-size:12.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
 .msub a{color:var(--accent);word-break:break-all}
 .mlink{margin:10px 0}.mlink a{color:var(--accent);font-weight:600}
-.pre{white-space:pre-wrap;word-break:break-word;font-size:13.5px;line-height:1.65;color:var(--ink)}
+.pre{white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:1.6;color:var(--ink)}
 .lbl2{font-size:11.5px;font-weight:700;color:var(--muted);margin-top:12px;margin-bottom:3px}
 .sevtag{font-size:11px;font-weight:700;padding:1px 8px;border-radius:20px;text-transform:uppercase}
 .fstatus{margin-left:auto;font-size:11px;color:var(--dim)}
@@ -975,7 +1820,7 @@ background:transparent;border:none;padding:3px 5px;border-radius:6px;opacity:.4}
 .spin{width:13px;height:13px;border:2px solid var(--accent);border-top-color:transparent;
   border-radius:50%;display:inline-block;animation:sp .7s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}
-.pill{font-size:11px;padding:2px 8px;border-radius:20px;background:var(--panel);border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.pill{font-size:11px;padding:2px 8px;border-radius:20px;background:var(--panel);border:1px solid var(--line);color:var(--muted);white-space:nowrap;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis}
 /* mentions */
 .mentions{padding:14px 18px 0}
 .mentions h2{font-size:14px;margin:0 0 10px;display:flex;gap:8px;align-items:center}
@@ -1069,26 +1914,47 @@ a.ehead:hover .etitle{color:var(--accent)}
   border:1px solid var(--bad);border-radius:10px}
 @media (max-width:700px){.srow{grid-template-columns:78px minmax(0,1fr)}.srow .srepo{display:none}.rcbar .grow{display:none}}
 </style></head><body>
-<header><h1>👁 Lookout</h1>
-<button id="refreshBtn" onclick="refresh()">🔄 PR 가져오기</button>
-<span class="sub" id="sub">로딩…</span>
-<button id="rdBtn" class="rdbtn" onclick="openReviewDefaults()" title="자동 리뷰 기본값 — 엔진 · 모델 · effort">🤖 자동 리뷰</button>
-<button id="themeBtn" onclick="cycleTheme()" title="테마 전환 (시스템 · 라이트 · 다크)" style="margin-left:auto">🖥 시스템</button>
-<span class="sub" id="autoNote" style="margin-left:12px">5초마다 자동 새로고침</span></header>
+<header>
+<div class="hdr-left">
+  <h1>👁 Lookout</h1>
+  <span class="hdr-sep"></span>
+  <button id="refreshBtn" class="hdr-btn hdr-poll" onclick="refresh()" title="지금 즉시 GitHub PR 목록을 동기화합니다">
+    <svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle class="ring-bg" cx="12" cy="12" r="10" stroke-width="1.9"/>
+      <circle id="pollRing" class="ring-fg" cx="12" cy="12" r="10" stroke-width="2.1" stroke-dasharray="62.83" stroke-dashoffset="62.83"/>
+      <g class="ring-ico" stroke-width="2"><path d="M16.2 12a4.2 4.2 0 1 1-1.23-2.97"/><polyline points="16.2 7.8 16.2 10.6 13.4 10.6"/></g>
+    </svg>
+    <span id="refreshLbl">PR 동기화</span>
+  </button>
+</div>
+<div class="hdr-right">
+  <button id="rdBtn" class="hdr-btn rdbtn" onclick="openReviewDefaults()" title="자동 리뷰 기본값 — 엔진 · 모델 · effort">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9L12 3z"/><path d="M19 3v3m1.5-1.5h-3"/></svg>
+    <span id="rdBtnTxt">자동 리뷰</span>
+  </button>
+  <button id="themeBtn" class="iconbtn" onclick="cycleTheme()" title="테마 전환 (시스템 · 라이트 · 다크)" aria-label="테마 전환"></button>
+  <button id="settingsBtn" class="iconbtn" onclick="openSettings()" title="설정 — PR 갱신 주기 · 화면 새로고침 · 자동 리뷰" aria-label="설정">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+  </button>
+</div>
+</header>
 <div class="shell">
 <nav class="side">
-  <div class="grp">PR 리뷰</div>
-  <button id="tLane" class="active" onclick="setView('lane')"><span>🗂 레인별</span><span class="cnt" id="cLane">0</span></button>
-  <button id="tAuthor" onclick="setView('author')"><span>👤 사람별</span><span class="cnt" id="cAuthor">0</span></button>
-  <button id="tFeedback" onclick="setView('feedback')"><span>💬 리뷰 피드백</span><span class="cnt" id="cFeedback">0</span></button>
-  <div class="grp">이슈</div>
-  <button id="tEpic" onclick="setView('epic')"><span>🎯 에픽별</span><span class="cnt" id="cEpic">0</span></button>
-  <button id="tDue" onclick="setView('due')"><span>📅 기한별</span><span class="cnt" id="cDue">0</span></button>
-  <div class="grp">기록</div>
-  <button id="tRecap" onclick="setView('recap')"><span>🗂 세션 요약</span><span class="cnt" id="cRecap">0</span></button>
+  <div class="side-head">PR 리뷰</div>
+  <div class="side-nav">
+    <button id="tLane" class="active" onclick="setView('lane')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="5" height="18" rx="1.5"/><rect x="10" y="3" width="5" height="12" rx="1.5"/><rect x="17" y="3" width="4" height="15" rx="1.5"/></svg>리뷰 보드</span><span class="cnt" id="cLane">0</span></button>
+    <button id="tAuthor" onclick="setView('author')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>작성자</span><span class="cnt" id="cAuthor">0</span></button>
+    <button id="tFeedback" onclick="setView('feedback')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>피드백 이력</span><span class="cnt" id="cFeedback">0</span></button>
+    <div class="grp">이슈</div>
+    <button id="tEpic" onclick="setView('epic')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>에픽 현황</span><span class="cnt" id="cEpic">0</span></button>
+    <button id="tDue" onclick="setView('due')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>마감 일정</span><span class="cnt" id="cDue">0</span></button>
+    <div class="grp">기록</div>
+    <button id="tRecap" onclick="setView('recap')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>세션 요약</span><span class="cnt" id="cRecap">0</span></button>
+  </div>
 </nav>
 <div class="main">
 <div class="filterbar" id="filterbar"></div>
+<div class="insightbar" id="insightbar" style="display:none"></div>
 <section class="mentions" id="mentions" style="display:none"></section>
 <div class="board" id="board"></div>
 </div>
@@ -1097,16 +1963,152 @@ a.ehead:hover .etitle{color:var(--accent)}
 <script>
 const LANES=__LANES__;
 const UI_VERSION='__UI_VERSION__';
+const AGENT_FEEDBACK_PROMPT=__FEEDBACK_PROMPT__;
 // Slack 미연동 — 멘션 섹션 숨김. Slack 연결 시 true 로 바꾸면 부활.
 const SHOW_MENTIONS=false;
 // ── 테마 (시스템/라이트/다크) — 클릭 순환, localStorage 저장 ──
 const THEME_KEY='lookout_theme';
 const THEME_ORDER=['auto','light','dark'];
-const THEME_LABEL={auto:'🖥 시스템',light:'☀️ 라이트',dark:'🌙 다크'};
+const THEME_LABEL={auto:'시스템',light:'라이트',dark:'다크'};
+const THEME_ICON={
+  auto:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
+  light:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+  dark:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+};
 function themePref(){return localStorage.getItem(THEME_KEY)||'auto';}
 function resolveTheme(p){return p==='auto'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):p;}
 function isLight(){return resolveTheme(themePref())==='light';}
-function renderThemeBtn(){const b=document.getElementById('themeBtn');if(b)b.textContent=THEME_LABEL[themePref()];}
+function renderThemeBtn(){const b=document.getElementById('themeBtn');if(!b)return;
+  const p=themePref();b.innerHTML=THEME_ICON[p]||THEME_ICON.auto;
+  b.title=`테마: ${THEME_LABEL[p]||p} (클릭하여 전환)`;}
+// ── 일반 설정 (PR 갱신 주기 1~30분 · 브라우저 화면 새로고침 5/10/20/30초) ──
+const UI_REFRESH_KEY='lookout_ui_refresh_sec';
+const UI_REFRESH_OPTS=[5,10,20,30];
+let SETTINGS={poller_interval_minutes:5,ui_refresh_seconds:5,last_poll:0,server_ts:0};
+let SETTINGS_SYNC_AT=0;
+let SETTINGS_DRAFT=null;
+let LOAD_TIMER=null;
+function initialUiRefreshSec(){
+  const v=parseInt(localStorage.getItem(UI_REFRESH_KEY)||'5',10);
+  return UI_REFRESH_OPTS.includes(v)?v:5;
+}
+let CURRENT_UI_SEC=initialUiRefreshSec();
+function restartLoadTimer(sec){
+  const s=UI_REFRESH_OPTS.includes(Number(sec))?Number(sec):5;
+  CURRENT_UI_SEC=s;
+  try{localStorage.setItem(UI_REFRESH_KEY,String(s));}catch(e){}
+  if(LOAD_TIMER)clearInterval(LOAD_TIMER);
+  LOAD_TIMER=setInterval(load,s*1000);
+}
+function pollRemainingSec(){
+  const iv=Math.max(1,Math.min(30,Number(SETTINGS.poller_interval_minutes)||5))*60;
+  const lp=Number(SETTINGS.last_poll)||0;
+  if(!lp||!SETTINGS_SYNC_AT)return iv;
+  const nowServer=(Number(SETTINGS.server_ts)||0)+(Date.now()/1000-SETTINGS_SYNC_AT);
+  return Math.max(0,Math.ceil(iv-(nowServer-lp)));
+}
+function fmtPollCountdown(remSec){
+  if(SETTINGS.polling||remSec<=0)return '갱신 중';
+  if(remSec<=60)return remSec+'초';
+  return Math.ceil(remSec/60)+'분';
+}
+const POLL_RING_C=2*Math.PI*10;
+let POLL_LAST_PCT=-1;
+function updatePollCountdownUI(){
+  const iv=Math.max(1,Math.min(30,Number(SETTINGS.poller_interval_minutes)||5))*60;
+  const rem=pollRemainingSec();
+  const active=!!SETTINGS.polling||rem<=0;
+  const pct=active?1:Math.min(1,Math.max(0,1-(rem/iv)));
+  const ring=document.getElementById('pollRing');
+  if(ring){
+    if(POLL_LAST_PCT>0.5&&pct<0.15){
+      ring.style.transition='none';
+      ring.style.strokeDashoffset=String((POLL_RING_C*(1-pct)).toFixed(2));
+      ring.getBoundingClientRect();
+      ring.style.transition='';
+    }else{
+      ring.style.strokeDashoffset=String((POLL_RING_C*(1-pct)).toFixed(2));
+    }
+    POLL_LAST_PCT=pct;
+  }
+  const btn=document.getElementById('refreshBtn');
+  if(btn&&!btn.disabled){
+    btn.classList.toggle('busy',active);
+    const ivMin=Number(SETTINGS.poller_interval_minutes)||5;
+    const pctInt=Math.round(pct*100);
+    btn.title=`지금 즉시 GitHub PR 동기화 · 자동 갱신 주기 ${ivMin}분 (${active?'갱신 중':`${pctInt}% · 남은 시간 ${fmtPollCountdown(rem)}`})`;
+  }
+  const mcd=document.getElementById('setPollNext');
+  if(mcd)mcd.textContent=fmtPollCountdown(rem);
+}
+function settingsSaved(){return {poller_interval_minutes:Number(SETTINGS.poller_interval_minutes)||5,ui_refresh_seconds:Number(SETTINGS.ui_refresh_seconds)||5};}
+function settingsDirty(){return !!SETTINGS_DRAFT&&JSON.stringify(SETTINGS_DRAFT)!==JSON.stringify(settingsSaved());}
+function openSettings(){
+  SETTINGS_DRAFT=JSON.parse(JSON.stringify(settingsSaved()));
+  renderSettingsModal();
+  document.getElementById('ov').classList.add('show');
+}
+function setDraftVal(key,val){
+  if(!SETTINGS_DRAFT)return;
+  SETTINGS_DRAFT[key]=Number(val);
+  renderSettingsModal();
+}
+function renderSettingsModal(){
+  const m=document.getElementById('modal');
+  m.className='modal rdmodal';
+  const d=SETTINGS_DRAFT||settingsSaved();
+  const pollOpts=Array.from({length:30},(_,i)=>i+1)
+    .map(v=>`<option value="${v}"${d.poller_interval_minutes===v?' selected':''}>${v}분${v===5?' (기본)':''}</option>`).join('');
+  const pollPresets=[1,3,5,10,15,30].map(v=>`<button type="button" class="set-pill${d.poller_interval_minutes===v?' on':''}" onclick="setDraftVal('poller_interval_minutes',${v})">${v}분</button>`).join('');
+  const uiBtns=UI_REFRESH_OPTS.map(v=>`<button type="button" class="set-pill${d.ui_refresh_seconds===v?' on':''}" onclick="setDraftVal('ui_refresh_seconds',${v})">${v}초${v===5?' (기본)':''}</button>`).join('');
+  const lastTxt=SETTINGS.last_poll?new Date(SETTINGS.last_poll*1000).toLocaleTimeString('ko-KR',{hour12:false}):'기록 없음';
+  const rdSummary=(RD&&RD.resolved)?rdLabel(RD.engine,RD.resolved[RD.engine]):'불러오는 중…';
+  m.innerHTML=`<div class="mhead-simple"><h3>⚙️ 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
+    <div class="rdlead">GitHub PR 자동 수집 주기와 브라우저 화면 새로고침 간격을 설정합니다.</div>
+    <div class="rdeng on">
+      <div class="rdhead" style="cursor:default"><span class="rdname">🔄 PR 갱신 주기 (GitHub 폴링)</span><span class="rdtag">${d.poller_interval_minutes}분마다</span></div>
+      <div class="set-row">
+        <select onchange="setDraftVal('poller_interval_minutes',this.value)">${pollOpts}</select>
+        <div class="set-pills">${pollPresets}</div>
+      </div>
+      <div class="rdnow">1분 단위 · 최대 30분 설정 가능 · 다음 자동 수집까지 <b id="setPollNext">${fmtPollCountdown(pollRemainingSec())}</b> (마지막 수집: ${esc(lastTxt)})</div>
+    </div>
+    <div class="rdeng on">
+      <div class="rdhead" style="cursor:default"><span class="rdname">🖥 브라우저 화면 새로고침</span><span class="rdtag">${d.ui_refresh_seconds}초마다</span></div>
+      <div class="set-row"><div class="set-pills">${uiBtns}</div></div>
+      <div class="rdnow">로컬 DB 보드 상태를 주기적으로 다시 읽습니다 (GitHub API 미호출 · 기존 PR 상태 동기화는 백그라운드 30초 유지).</div>
+    </div>
+    <div class="rdeng">
+      <div class="set-link">
+        <div>
+          <div class="rdname" style="font-size:13.5px">🤖 자동 리뷰 · 에이전트 설정</div>
+          <div class="rdnow" style="margin:4px 0 0">현재 설정: <b>${esc(rdSummary)}</b></div>
+        </div>
+        <button type="button" onclick="openReviewDefaults()">에이전트 설정 열기 →</button>
+      </div>
+    </div>
+    <div class="rdfoot">
+      <span class="rdhint">저장하면 PR 갱신 주기와 화면 새로고침 간격이 즉시 적용됩니다.</span>
+      <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="setSave"${settingsDirty()?'':' disabled'} onclick="saveSettings(event)">저장</button></span>
+    </div>`;
+}
+async function saveSettings(e){e.stopPropagation();
+  let j={};
+  try{
+    const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(SETTINGS_DRAFT)});
+    j=await r.json();
+  }catch(err){}
+  if(!j.ok){showToast('설정을 저장하지 못했습니다',false);return;}
+  try{
+    const rs=await fetch('/api/settings');
+    SETTINGS=await rs.json();
+    SETTINGS_SYNC_AT=Date.now()/1000;
+  }catch(err){}
+  restartLoadTimer(SETTINGS.ui_refresh_seconds);
+  updatePollCountdownUI();
+  closeM();
+  showToast(`저장됨 — PR 갱신 ${SETTINGS.poller_interval_minutes}분 · 화면 ${SETTINGS.ui_refresh_seconds}초`,false);
+}
 function applyTheme(){document.documentElement.setAttribute('data-theme',resolveTheme(themePref()));renderThemeBtn();}
 function repaintBoard(){try{render();}catch(e){}}
 function cycleTheme(){const o=THEME_ORDER;localStorage.setItem(THEME_KEY,o[(o.indexOf(themePref())+1)%o.length]);applyTheme();repaintBoard();}
@@ -1142,20 +2144,119 @@ function engReason(e){
   if(!s.logged_in)return e+' 로그인 필요';
   return '';}
 const STATUS_META={
-  triage:{c:'#2dd4bf',ko:'대기'}, intake:{c:'#6b7688',ko:'시작됨'},
-  reviewing:{c:'#fbbf24',ko:'리뷰중'}, verifying:{c:'#fbbf24',ko:'검증중'},
-  commenting:{c:'#fbbf24',ko:'댓글작성'}, commented:{c:'#4ade80',ko:'댓글완료'},
-  lgtm:{c:'#4ade80',ko:'LGTM'}, approve_blocked:{c:'#a78bfa',ko:'승인대기'},
-  approving:{c:'#a78bfa',ko:'승인중'}, done:{c:'#6b7688',ko:'완료'},
+  triage:{c:'#2dd4bf',ko:'리뷰 대상'}, intake:{c:'#60a5fa',ko:'대기열'},
+  reviewing:{c:'#fbbf24',ko:'리뷰 중'}, verifying:{c:'#fbbf24',ko:'검증 중'},
+  commenting:{c:'#fbbf24',ko:'마무리 중'}, commented:{c:'#4ade80',ko:'피드백 완료'},
+  lgtm:{c:'#4ade80',ko:'승인 준비 중'}, approve_blocked:{c:'#a78bfa',ko:'승인 대기'},
+  approving:{c:'#a78bfa',ko:'승인 중'}, done:{c:'#6b7688',ko:'머지 대기'},
   failed:{c:'#fb7185',ko:'실패'}};
 function smeta(s){return STATUS_META[s]||{c:'#6b7688',ko:s};}
 function esc(s){return (s||"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}
 function repoShort(r){return (r||'').split('/')[1]||r;}
 const REPO_COLORS=['#2dd4bf','#a78bfa','#fbbf24','#60a5fa','#4ade80','#fb7185'];
 function repoColor(r){let h=0;for(const ch of (r||''))h=(h*31+ch.charCodeAt(0))>>>0;return REPO_COLORS[h%REPO_COLORS.length];}
+const PR_CAT_ORDER=['hotfix','fix','feat','refactor','docs','chore','other'];
+const PR_CAT_META={
+  hotfix:{ic:'🚨',s:'핫픽스',l:'핫픽스 · 역머지',c:'#fb7185'},
+  fix:{ic:'🐛',s:'수정',l:'버그 수정',c:'#fb923c'},
+  feat:{ic:'✨',s:'기능',l:'기능 추가',c:'#38bdf8'},
+  refactor:{ic:'🧹',s:'개선',l:'개선 · 리팩터링',c:'#a78bfa'},
+  docs:{ic:'📄',s:'문서',l:'문서 · 기획',c:'#2dd4bf'},
+  chore:{ic:'🔧',s:'설정',l:'설정 · 인프라',c:'#9fabbe'},
+  other:{ic:'🔖',s:'기타',l:'기타',c:'#9fabbe'},
+};
+const PR_RISK_ORDER=['security','large','quick'];
+const PR_RISK_META={
+  security:{ic:'🛡️',s:'보안 민감',l:'보안 · 인증 민감',c:'#fb7185'},
+  large:{ic:'📦',s:'대형 변경',l:'대형 변경',c:'#fbbf24'},
+  quick:{ic:'⚡',s:'빠른 확인',l:'소규모 · 빠른 확인',c:'#4ade80'},
+};
+let PR_CAT='all', PR_RISK='all', PR_TICKET='';
+function prCatMeta(k){return PR_CAT_META[k]||PR_CAT_META.other;}
+function prRiskMeta(k){return PR_RISK_META[k]||null;}
+function isReviewBoardView(){return VIEW==='lane'||VIEW==='author';}
 function setRepo(r){REPO=r;renderFilter();render();}
+function setPrCat(cat){PR_CAT=(PR_CAT===cat?'all':cat);renderInsightBar();render();}
+function setPrRisk(risk){PR_RISK=(PR_RISK===risk?'all':risk);renderInsightBar();render();}
+function setPrTicket(e,tkt){
+  if(e)e.stopPropagation();
+  PR_TICKET=(PR_TICKET===tkt?'':tkt);
+  if(document.getElementById('ov').classList.contains('show'))closeM();
+  renderInsightBar();render();
+}
+function clearPrFilters(){PR_CAT='all';PR_RISK='all';PR_TICKET='';renderInsightBar();render();}
 function isIssueView(){return VIEW==='epic'||VIEW==='due';}
-function viewData(){const src=isIssueView()?ISSUES:DATA;return REPO==='all'?src:src.filter(c=>c.repo===REPO);}
+function repoScopedPrs(){return REPO==='all'?DATA:DATA.filter(c=>c.repo===REPO);}
+function viewData(){
+  if(isIssueView())return REPO==='all'?ISSUES:ISSUES.filter(c=>c.repo===REPO);
+  let list=repoScopedPrs();
+  if(PR_CAT!=='all')list=list.filter(c=>((c.insights&&c.insights.category)||'other')===PR_CAT);
+  if(PR_RISK!=='all')list=list.filter(c=>((c.insights&&c.insights.risk)||'normal')===PR_RISK);
+  if(PR_TICKET)list=list.filter(c=>Array.isArray(c.insights&&c.insights.tickets)&&c.insights.tickets.includes(PR_TICKET));
+  return list;
+}
+function renderInsightBar(){
+  const bar=document.getElementById('insightbar');
+  if(!bar)return;
+  if(!isReviewBoardView()||!DATA.length){bar.style.display='none';return;}
+  const base=repoScopedPrs();
+  if(!base.length){bar.style.display='none';return;}
+  bar.style.display='';
+  const catCounts={};
+  const riskCounts={};
+  base.forEach(c=>{
+    const ins=c.insights||{};
+    const ck=ins.category||'other';
+    catCounts[ck]=(catCounts[ck]||0)+1;
+    const rk=ins.risk||'normal';
+    if(PR_RISK_META[rk])riskCounts[rk]=(riskCounts[rk]||0)+1;
+  });
+  if(PR_CAT!=='all'&&!catCounts[PR_CAT])PR_CAT='all';
+  if(PR_RISK!=='all'&&!riskCounts[PR_RISK])PR_RISK='all';
+  if(PR_TICKET&&!base.some(c=>Array.isArray(c.insights&&c.insights.tickets)&&c.insights.tickets.includes(PR_TICKET)))PR_TICKET='';
+
+  let h='';
+  PR_CAT_ORDER.forEach(k=>{
+    const n=catCounts[k]||0;
+    if(!n)return;
+    const m=PR_CAT_META[k];
+    const on=PR_CAT===k;
+    h+=`<button type="button" class="ichip${on?' on':''}" onclick="setPrCat('${k}')" title="${escA(m.l)}만 보기">${m.ic} ${m.s} <b>${n}</b></button>`;
+  });
+  const availRisks=PR_RISK_ORDER.filter(k=>riskCounts[k]>0);
+  if(availRisks.length){
+    h+=`<span class="idiv"></span>`;
+    availRisks.forEach(k=>{
+      const m=PR_RISK_META[k];
+      const on=PR_RISK===k;
+      h+=`<button type="button" class="ichip${on?' on':''}" onclick="setPrRisk('${k}')" title="${escA(m.l)} 필터">${m.ic} ${m.s} <b>${riskCounts[k]}</b></button>`;
+    });
+  }
+  if(PR_TICKET){
+    h+=`<span class="idiv"></span><button type="button" class="ichip tkt" onclick="setPrTicket(event,'${escA(PR_TICKET)}')" title="티켓 필터 해제">🎫 ${esc(PR_TICKET)} ✕</button>`;
+  }
+  const hasFilter=(PR_CAT!=='all'||PR_RISK!=='all'||Boolean(PR_TICKET));
+  if(hasFilter){
+    h+=`<button type="button" class="ichip clr" onclick="clearPrFilters()">초기화</button>`;
+  }
+
+  // Right-aligned category distribution mini-bar
+  const total=base.length;
+  const shown=viewData().length;
+  const segs=[];
+  const distTip=[];
+  PR_CAT_ORDER.forEach(k=>{
+    const n=catCounts[k]||0;
+    if(!n)return;
+    const m=PR_CAT_META[k];
+    const pct=Math.round((n/total)*100);
+    segs.push(`<span class="idist-seg" style="flex:${n};background:${m.c}"></span>`);
+    distTip.push(`${m.ic} ${m.s} ${n}건 (${pct}%)`);
+  });
+  const countTxt=hasFilter?`<b>${shown}</b>/${total}건`:`${total}건 분포`;
+  h+=`<span class="idist" title="${escA(distTip.join(' · '))}"><span>${countTxt}</span><span class="idist-bar">${segs.join('')}</span></span>`;
+  bar.innerHTML=h;
+}
 function viewFeedbackData(){return REPO==='all'?FEEDBACK:FEEDBACK.filter(f=>f.repo===REPO);}
 function filterSource(){return VIEW==='feedback'?FEEDBACK:isIssueView()?ISSUES:DATA;}
 function normalizeRepo(){const src=filterSource();if(REPO!=='all'&&!src.some(x=>x.repo===REPO))REPO='all';}
@@ -1170,18 +2271,19 @@ function renderFilter(){
     const onStyle=on?(isLight()?`background:${col}2e;color:${darken(col,.5)};border-color:${col}66`:`background:${col};color:#06101f;border-color:${col}`):'';
     h+=`<button class="chip ${on?'on':''}" style="${onStyle}" onclick="setRepo('${r}')"><span class="rdot" style="background:${col}"></span>${esc(repoShort(r))} <b>${n}</b></button>`;});
   bar.innerHTML=h;
+  renderInsightBar();
 }
 const VIEW_TABS=[['tLane','lane'],['tAuthor','author'],['tFeedback','feedback'],['tEpic','epic'],['tDue','due'],['tRecap','recap']];
 function setView(v){VIEW=v;
   for(const [id,name] of VIEW_TABS)
     document.getElementById(id).classList.toggle('active',v===name);
-  document.getElementById('refreshBtn').textContent=isIssueView()?'🔄 이슈 가져오기':'🔄 PR 가져오기';
+  const rl=document.getElementById('refreshLbl');if(rl)rl.textContent=isIssueView()?'이슈 동기화':'PR 동기화';
   document.getElementById('filterbar').style.display=v==='recap'?'none':'';
   renderFilter();render();}
 function renderSideCounts(){
   document.getElementById('cLane').textContent=DATA.length;
-  document.getElementById('cAuthor').textContent=DATA.length;
-  document.getElementById('cFeedback').textContent=FEEDBACK.length;
+  document.getElementById('cAuthor').textContent=new Set(DATA.map(c=>c.author||'(unknown)')).size;
+  document.getElementById('cFeedback').textContent=FEEDBACK.filter(f=>f.unread).length;
   document.getElementById('cEpic').textContent=ISSUES.length;
   document.getElementById('cDue').textContent=ISSUES.filter(c=>dueOf(c).date).length;
   document.getElementById('cRecap').textContent=
@@ -1189,7 +2291,7 @@ function renderSideCounts(){
 }
 function forceRender(){render_();}
 async function load(){
-  const [rb,re,rf,ri,ra,rs,rr]=await Promise.all([fetch('/api/board'),fetch('/api/engines'),fetch('/api/feedback'),fetch('/api/issues'),fetch('/api/authors'),fetch('/api/recap'),fetch('/api/review-defaults')]);
+  const [rb,re,rf,ri,ra,rs,rr,rst]=await Promise.all([fetch('/api/board'),fetch('/api/engines'),fetch('/api/feedback'),fetch('/api/issues'),fetch('/api/authors'),fetch('/api/recap'),fetch('/api/review-defaults'),fetch('/api/settings')]);
   // 서버가 새 화면 코드로 바뀌었으면(업데이트) 다시 불러온다 — 설정 창을 열어 둔 동안은 기다린다
   const uiv=rb.headers.get('X-Lookout-UI');
   if(uiv&&uiv!==UI_VERSION&&!document.getElementById('ov').classList.contains('show')){location.reload();return;}
@@ -1200,8 +2302,15 @@ async function load(){
   try{RECAP=await rs.json();}catch(e){RECAP={days:[]};}
   try{ENGINES=await re.json();}catch(e){}
   try{RD=await rr.json();}catch(e){}
-  document.getElementById('sub').textContent=
-    isIssueView()?ISSUES.length+'개 이슈':DATA.length+'개 카드';
+  try{
+    const st=await rst.json();
+    if(st&&st.poller_interval_minutes){
+      SETTINGS=st;SETTINGS_SYNC_AT=Date.now()/1000;
+      if(Number(st.ui_refresh_seconds)&&Number(st.ui_refresh_seconds)!==CURRENT_UI_SEC)
+        restartLoadTimer(st.ui_refresh_seconds);
+      updatePollCountdownUI();
+    }
+  }catch(e){}
   renderRdBtn();
   renderSideCounts();
   renderFilter();
@@ -1211,12 +2320,14 @@ async function load(){
 const ENG_NAME={auto:'Auto',claude:'Claude',codex:'Codex',agy:'Agy'};
 const RD_ENGINES=['codex','claude','agy'];
 function rdLabel(e,o){
-  if(e==='auto')return '⚡ Auto · 티어별 자동';
+  if(e==='auto')return 'Auto · 티어별 자동';
   return [ENG_NAME[e]||e,(o&&o.model)||`${e} 기본`,o&&o.effort].filter(Boolean).join(' · ');}
 // 헤더 버튼 — 자동 리뷰가 지금 무엇으로 도는지. 고른 엔진을 못 쓰면 ⚠ (준비된 다른 엔진으로 돈다)
 function renderRdBtn(){const b=document.getElementById('rdBtn');if(!b||!RD||!RD.resolved)return;
   const e=RD.engine,ok=engReady(e);
-  b.innerHTML=`🤖 자동 리뷰 <b>${esc(rdLabel(e,RD.resolved[e]))}</b>${ok?'':' <span class="warn">⚠</span>'}`;
+  const txt=document.getElementById('rdBtnTxt');
+  const html=`<b>${esc(rdLabel(e,RD.resolved[e]))}</b>${ok?'':' <span class="warn">⚠</span>'}`;
+  if(txt)txt.innerHTML=html; else b.innerHTML=`🤖 자동 리뷰 ${html}`;
   b.title=ok?'자동 리뷰 기본값 — 엔진 · 모델 · effort'
     :`${ENG_NAME[e]||e} 를 지금 쓸 수 없습니다(${engReason(e)}) — 준비된 다른 엔진으로 리뷰합니다`;}
 // 고른 codex 모델이 지원하는 effort — 'latest' 는 목록 1순위, '' 는 config.toml 모델
@@ -1320,7 +2431,7 @@ function rdPoolWeight(e,v){
 function renderRd(){
   const m=document.getElementById('modal');
   m.className='modal rdmodal';
-  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🤖 자동 리뷰 · 에이전트 설정</h3>
+  m.innerHTML=`<div class="mhead-simple"><h3>🤖 자동 리뷰 · 에이전트 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
     <div class="rdlead"><b>Claude</b>는 기본 에이전트이며 <b>Codex · Agy</b>는 선택 등록할 수 있습니다.
       <b>Auto</b> 모드에서는 등록된 에이전트만 아래 비율(가중치)대로 균형 있게 배정합니다.</div>
     ${rdAutoCard()}
@@ -1386,7 +2497,7 @@ function toggleSplit(e,id){
   SPLIT_OPEN_ID=id;
 }
 document.addEventListener('click',()=>closeSplitMenu());
-document.addEventListener('keydown',ev=>{if(ev.key==='Escape')closeSplitMenu();});
+document.addEventListener('keydown',ev=>{if(ev.key==='Escape'){closeSplitMenu();if(document.getElementById('ov').classList.contains('show'))closeM();}});
 function reviewButtons(id,ap){
   const ready=['claude','codex','agy'].filter(x=>engRegistered(x)&&engReady(x));
   if(!ready.length)
@@ -1576,7 +2687,7 @@ function rcsCard(e){const d=RCS_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
     </div></div>`;}
 function renderRcs(){
   const m=document.getElementById('modal');m.className='modal rdmodal';
-  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🗂 세션 요약 엔진 · 모델</h3>
+  m.innerHTML=`<div class="mhead-simple"><h3>🗂 세션 요약 엔진 · 모델</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
     <div class="rdlead">요약에 쓸 엔진을 하나 고르고, 엔진마다 쓸 모델과 effort 를 정합니다. 자동으로 만들 때도,
       ✨ 지금 만들기 · ↻ 다시 만들기를 누를 때도 이걸 씁니다. 고른 엔진을 쓸 수 없으면(설치 · 로그인 안 됨) 쓸 수 있는 엔진으로 만듭니다.
       자동 요약을 켜고 끄는 건 바깥의 <b>자동 요약</b> 스위치에서 합니다.</div>
@@ -1620,25 +2731,88 @@ async function recapCopy(day){
   }
   showToast(ok?'복사됨':'복사 실패',false);
 }
+let FB_SHOW_EMPTY=false;
+function toggleFbEmpty(show){FB_SHOW_EMPTY=!!show;renderFeedback();}
+async function fbAction(e,action,id){
+  if(e)e.stopPropagation();
+  const r=await fetch('/api/feedback-action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action,snapshot_id:id})});
+  const j=await r.json();
+  if(j.ok){showToast(action==='ack'?'확인 완료 처리됨':'미확인으로 되돌림',false);closeM();await load();}
+}
+function copyFeedbackPrompt(e){
+  if(e)e.stopPropagation();
+  const text=AGENT_FEEDBACK_PROMPT||'';
+  const done=ok=>showToast(ok?'에이전트 피드백 지침이 복사되었습니다 — AGENTS.md / CLAUDE.md에 붙여넣으세요':'클립보드 복사 실패',false);
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(()=>done(true)).catch(()=>done(false));
+  }else{
+    const ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();
+    let ok=false;try{ok=document.execCommand('copy');}catch(_){}
+    ta.remove();done(ok);
+  }
+}
+function openFeedbackPromptModal(){
+  const m=document.getElementById('modal');
+  m.className='modal rdmodal';
+  m.innerHTML=`<div class="mhead-simple"><h3>📋 개발 에이전트 피드백 지침 (옵트인)</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
+    <div class="rdlead" style="margin-bottom:10px">아래 지침을 본인 개발 에이전트 설정(<code>AGENTS.md</code> 또는 <code>CLAUDE.md</code>)에 추가하면,
+      차단 리뷰 의견 중 정말 <b>효과적</b>이었거나 <b>과도</b>했던 항목만 PR 답글 하단에 숨김 태그로 자동 기록합니다.</div>
+    <blockquote class="rdquote">LGTM · 비차단 댓글에는 스키마를 붙이지 않으며, 숨김 HTML 주석(<code>&lt;!-- ... --&gt;</code>)이라 페이지에는 노출되지 않습니다.</blockquote>
+    <div class="cmt" style="font-family:ui-monospace,Menlo,monospace;font-size:12px">${esc(AGENT_FEEDBACK_PROMPT)}</div>
+    <div class="rdfoot" style="justify-content:flex-end">
+      <span class="rdbtns"><button onclick="closeM()">닫기</button><button class="go" onclick="copyFeedbackPrompt(event)">📋 지침 복사</button></span>
+    </div>`;
+  document.getElementById('ov').classList.add('show');
+}
 function renderFeedback(){
-  const list=viewFeedbackData();
+  const all=viewFeedbackData();
+  const withFb=all.filter(f=>f.has_feedback);
+  const unread=withFb.filter(f=>!f.acknowledged).length;
+  const list=FB_SHOW_EMPTY?all:withFb;
   const board=document.getElementById('board');board.className='board stack';board.innerHTML='';
   const sec=document.createElement('div');sec.className='sec';
-  const inspect=list.filter(f=>f.needs_inspection).length;
-  sec.innerHTML=`<h2>🧭 리뷰 피드백 <span class="n">${list.length}</span>${inspect?`<span class="pill">확인 ${inspect}</span>`:''}</h2>`;
+  sec.innerHTML=`<h2>💬 피드백 이력 <span class="n">${withFb.length}</span>`
+    +(unread?`<span class="pill" style="${pill('#fbbf24')}">미확인 ${unread}</span>`:'')
+    +`<span class="h2r" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">`
+    +`<button type="button" class="set-pill${!FB_SHOW_EMPTY?' on':''}" onclick="toggleFbEmpty(false)">피드백 있음 ${withFb.length}</button>`
+    +`<button type="button" class="set-pill${FB_SHOW_EMPTY?' on':''}" onclick="toggleFbEmpty(true)">무반응 포함 ${all.length}</button>`
+    +`<button type="button" class="hdr-btn" onclick="openFeedbackPromptModal()">📋 에이전트 지침</button>`
+    +`</span></h2>`;
   const cc=document.createElement('div');cc.className='mlist';
-  if(!list.length)cc.innerHTML='<div class="empty">아직 수집된 피드백 없음</div>';
+  if(!list.length){
+    cc.innerHTML=FB_SHOW_EMPTY
+      ?'<div class="empty">아직 수집된 리뷰 이력이 없습니다</div>'
+      :`<div class="empty">아직 수집된 실제 피드백이 없습니다.${all.length?` (무반응 이력 ${all.length}건은 '무반응 포함'에서 볼 수 있습니다)`:''}</div>`;
+  }
   list.forEach(f=>cc.appendChild(feedbackItem(f)));
   sec.appendChild(cc);board.appendChild(sec);
 }
 function feedbackItem(f){
-  const el=document.createElement('div');el.className=`m ${f.needs_inspection?'':'read'}`;
-  const rc=repoColor(f.repo);const open=f.comment_url?`<a class="open" href="${f.comment_url}" target="_blank" onclick="event.stopPropagation()"><button>댓글↗</button></a>`:'';
+  const el=document.createElement('div');
+  el.className=`m ${f.unread?'':'read'}`;
+  const rc=repoColor(f.repo);
+  const stLabel=f.snapshot_type==='pr_closed'?'머지/종료':(f.snapshot_type==='live'?'진행 중':f.snapshot_type);
+  const chips=[];
+  if(f.effective)chips.push(`<span class="pill" style="${pill('#4ade80')}">✅ 효과적 ${f.effective}</span>`);
+  if(f.excessive)chips.push(`<span class="pill" style="${pill('#fb7185')}">⚠️ 과도 ${f.excessive}</span>`);
+  if(f.up)chips.push(`<span class="pill">👍 ${f.up}</span>`);
+  if(f.down)chips.push(`<span class="pill" style="${pill('#fb7185')}">👎 ${f.down}</span>`);
+  if(f.confused)chips.push(`<span class="pill" style="${pill('#fbbf24')}">😕 ${f.confused}</span>`);
+  if(f.replies)chips.push(`<span class="pill">💬 답글 ${f.replies}</span>`);
+  if(!chips.length)chips.push(`<span class="pill">무반응</span>`);
+  const af=Array.isArray(f.agent_feedback)?f.agent_feedback:[];
+  const preview=af.length?`<div class="meta" style="margin-top:5px;color:var(--ink)">${af[0].verdict==='excessive'?'⚠️':'✅'} <code>${esc(af[0].rule)}</code>${af[0].reason?' — '+esc(af[0].reason):''}${af.length>1?` 외 ${af.length-1}건`:''}</div>`:'';
+  const ackBtn=f.has_feedback
+    ?(f.acknowledged
+      ?`<button onclick="fbAction(event,'unack',${f.id})" title="미확인으로 되돌리기">✓ 확인됨</button>`
+      :`<button class="go" onclick="fbAction(event,'ack',${f.id})" title="이 피드백을 확인 완료 처리합니다">✓ 확인 완료</button>`)
+    :'';
+  const open=f.comment_url?`<a class="open" href="${f.comment_url}" target="_blank" onclick="event.stopPropagation()"><button>댓글 ↗</button></a>`:'';
   el.innerHTML=`<span class="rdot" style="background:${rc};margin-top:5px"></span>
-    <div class="body"><div class="meta"><b>${esc(repoShort(f.repo))}#${f.pr}</b> · ${esc(f.profile)} · ${esc(f.snapshot_type)} · ${esc(f.status)}</div>
+    <div class="body"><div class="meta"><b>${esc(repoShort(f.repo))}#${f.pr}</b> · ${esc(stLabel)}</div>
     <div class="txt">${esc(f.title||'(제목없음)')}</div>
-    <div class="meta">👍 ${f.up||0} · 👎 ${f.down||0} · 😕 ${f.confused||0} · 💬 ${f.replies||0}</div></div>
-    <div class="acts">${open}</div>`;
+    <div class="row" style="margin-top:6px">${chips.join('')}</div>${preview}</div>
+    <div class="acts">${ackBtn}${open}</div>`;
   el.onclick=()=>openFeedbackModal(f);
   return el;
 }
@@ -1809,11 +2983,15 @@ function renderLanes(lanes){
   const board=document.getElementById('board');
   LANE_SCROLL={left:board.scrollLeft};
   board.querySelectorAll('.col .cards').forEach(cards=>LANE_SCROLL[cards.dataset.lane]=cards.scrollTop);
-  const byLane={};lanes.forEach(([k])=>byLane[k]=[]);
-  viewData().forEach(c=>{if(byLane[c.status])byLane[c.status].push(c)});
+  const byLane={};const statusToLane={};
+  lanes.forEach(([k,_lbl,sts])=>{byLane[k]=[];(sts||[k]).forEach(s=>statusToLane[s]=k);});
+  viewData().forEach(c=>{const lk=statusToLane[c.status];if(lk&&byLane[lk])byLane[lk].push(c);});
+  const inLaneOrder={lgtm:0,commenting:1,verifying:2,reviewing:3,approving:0,approve_blocked:1};
   board.className='board';board.innerHTML='';
-  for(const [key,label] of lanes){
+  for(const [key,label,sts,hideEmpty] of lanes){
     const list=byLane[key]||[];
+    if(hideEmpty&&!list.length)continue;
+    if((sts||[]).length>1)list.sort((a,b)=>(inLaneOrder[a.status]??9)-(inLaneOrder[b.status]??9));
     const col=document.createElement('div');col.className='col';
     col.innerHTML=`<h2><span class="lh"><span class="dot" style="background:${smeta(key).c}"></span>${label}</span><span class="n">${list.length}</span></h2>`;
     const cc=document.createElement('div');cc.className='cards';cc.dataset.lane=key;
@@ -1849,179 +3027,898 @@ function renderByAuthor(){
 function escA(s){return esc(s).replace(/"/g,'&quot;');}
 function autoToggle(login){
   const a=AUTHORS.find(x=>x.login===login);if(!a)return '';
-  const tip=(a.auto_review?'자동 리뷰 켜짐 — 새 PR·새 커밋을 Triage 없이 바로 리뷰합니다':'자동 리뷰 꺼짐 — 새 PR 은 Triage 에서 기다립니다')
-    +'. repo 정책이 막은 곳(예: product-hub)은 켜도 Triage 로 갑니다. 설정은 DB 에 저장돼 재시작·업데이트 후에도 유지됩니다.';
+  const tip=(a.auto_review?'자동 리뷰 켜짐 — 새 PR·새 커밋을 바로 대기열에 등록해 리뷰합니다':'자동 리뷰 꺼짐 — 새 PR 은 리뷰 대상에서 기다립니다')
+    +'. repo 정책이 막은 곳(예: product-hub)은 켜도 리뷰 대상에 머뭅니다. 설정은 DB 에 저장돼 재시작·업데이트 후에도 유지됩니다.';
   return `<button class="artog ${a.auto_review?'on':''}" data-login="${escA(a.login)}" data-on="${a.auto_review?1:0}" title="${escA(tip)}" onclick="toggleAutoReview(event,this)">🤖 자동 리뷰 ${a.auto_review?'ON':'OFF'}</button>`;
 }
 async function toggleAutoReview(e,btn){e.stopPropagation();
   const login=btn.dataset.login, next=btn.dataset.on!=='1';
-  if(next&&!confirm(`@${login} 의 새 PR·새 커밋을 Triage 없이 바로 리뷰할까요?\n리뷰가 끝나면 댓글이 자동으로 나갑니다(dry_run_comments 설정을 따름).\n지금 Triage 에 있는 카드는 그대로입니다 — 필요하면 카드에서 직접 시작하세요.`))return;
+  if(next&&!confirm(`@${login} 의 새 PR·새 커밋을 Triage 없이 바로 리뷰할까요?\n리뷰가 끝나면 댓글이 자동으로 게시됩니다(dry_run_comments 설정을 따름).\n지금 Triage 에 있는 카드는 그대로입니다 — 필요하면 카드에서 직접 시작하세요.`))return;
   btn.disabled=true;
   let j={};
   try{const r=await fetch('/api/author-setting',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({login,auto_review:next})});j=await r.json();}catch(err){}
   showToast(j.ok?(next?`@${login} 자동 리뷰 켬 — 다음 PR·커밋부터`:`@${login} 자동 리뷰 끔 — 다음 PR 부터 Triage 대기`):'바꿀 수 없습니다',false);
   load();}
 function tile(c){
-  const el=document.createElement('div');el.className='card';
-  const dots=c.findings.map(f=>`<span class="dot ${f.severity||'low'}"></span>`).join('');
-  let btns='', xbtn='';
-  if(c.status==='triage'){
-    btns=reviewButtons(c.id,c.auto_preview);
-    xbtn=`<button class="xbtn" title="목록에서 제외" onclick="ignoreCard(event,${c.id})">✕</button>`;
-  }
-  if(c.status==='failed'){
-    btns=`<div class="btns"><button class="go" onclick="act(event,'retry',${c.id})">↻ 재시도</button></div>`;
-    xbtn=`<button class="xbtn" title="목록에서 제외" onclick="ignoreCard(event,${c.id})">✕</button>`;
-  }
-  if(c.status==='approve_blocked')btns=`<div class="btns"><button class="go" onclick="act(event,'unblock',${c.id})">🔓 승인(Unblock)</button></div>`;
-  if((c.kind==='review'&&['commented','lgtm','done'].includes(c.status))||(c.kind==='approve'&&['approve_blocked','done'].includes(c.status)))
-    btns+=`<div class="btns"><button class="go" onclick="reReview(event,${c.id})">🔄 재리뷰</button></div>`;
-  if(['intake','reviewing','verifying','commenting'].includes(c.status))
-    btns=`<div class="btns"><button class="stop" onclick="stopReview(event,${c.id})">🛑 리뷰 중지</button></div>`;
-  if(c.dryrun_pending)
-    btns+=`<div class="btns"><button class="go" onclick="publishDryRun(event,${c.id})">💬 dry-run 댓글 게시</button></div>`;
-  const blk=Array.isArray(c.lgtm_blockers)?c.lgtm_blockers:[];
-  if(c.kind==='review'&&c.status==='commented'){
-    if(blk.includes('partial_review'))
-      btns+=`<div class="btns"><button class="go" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 미검토 소진</button><button class="go" onclick="overridePartialReview(event,${c.id})">🔓 부분검토 해제</button></div>`;
-    if(blk.includes('sync_human_check'))
-      btns+=`<div class="btns"><button class="go" onclick="overrideSyncCheck(event,${c.id})">✅ Sync 확인 완료</button></div>`;
-  }
+  const el=document.createElement('article');el.className='card';
   const sm=smeta(c.status);
   el.style.borderLeftColor=stripe(sm.c);
-  const statusPill=`<span class="statuspill" style="${pill(sm.c)}">${c.pathway_audit_invalid&&c.status==='commented'?'⚠️ 경로 감사 실패 · 승인 차단':sm.ko}</span>`;
-  const ap=c.auto_preview;
-  const enginePill=(c.status!=='triage')
-    ?(c.engine==='auto'
-      ?`<span class="pill auto-pill" title="Auto (하이브리드) — PR 티어별 최적 모델 자동 선택">⚡ auto</span>`
-      :`<span class="pill" title="${escA(rdLabel(c.engine,c))}">${esc(c.model?[c.model,c.effort].filter(Boolean).join(' · '):c.engine)}</span>`)
-    :(ap?`<span class="pill auto-pill" title="${escA('Auto 예상: '+ap.tier+' — '+((ap.models||[]).join(' + ')||ap.short_label)+' ('+(ap.reason||'')+') · diff 본문 확인 후 상향될 수 있음')}">⚡ ${esc(ap.tier)} · ${esc(ap.short_label)}</span>`:'');
-  const tierPill=(c.pipeline==='hybrid'&&c.hybrid_tier)?`<span class="pill" title="hybrid tier">${esc(c.hybrid_tier)}</span>`:'';
-  const blkPills=[];
-  if(c.status==='commented'&&blk.includes('partial_review'))
-    blkPills.push(`<span class="pill" style="${pill('#fbbf24')}" title="미검토 프로덕션 파일이 남아 LGTM이 차단됨">📦 부분검토 (${(c.omitted_code_files||[]).length}개 미검토)</span>`);
-  if(c.status==='commented'&&blk.includes('sync_human_check'))
-    blkPills.push(`<span class="pill" style="${pill('#fbbf24')}" title="sync/릴리즈 PR은 사람 확인 전까지 자동 LGTM 차단">🔀 Sync 확인 필요</span>`);
-  if(c.status==='commented'&&blk.includes('slot_failed'))
-    blkPills.push(`<span class="pill" style="${pill('#fb7185')}">❌ 슬롯 실패</span>`);
-  if((c.circuit_breaker_files||[]).length)
-    blkPills.push(`<span class="pill" style="${pill('#fb7185')}" title="반복 차단 파일 경고">⚠️ 반복수정 ${(c.circuit_breaker_files||[]).length}건</span>`);
-  const clo=c.closure&&(c.closure.resolved||c.closure.dismissed||c.closure.deferred||c.closure.unresolved||c.closure.pending)?`<span class="pill">✅${c.closure.resolved} ↪️${c.closure.deferred||0} ⚠️${c.closure.unresolved} 🧑‍⚖️${c.closure.pending||0}</span>`:'';
-  const fb=c.feedback&&(c.feedback.up||c.feedback.down||c.feedback.confused||c.feedback.replies)
-    ?`<span class="pill" title="리뷰 피드백 스냅샷">👍${c.feedback.up||0} 👎${c.feedback.down||0} 💬${c.feedback.replies||0}</span>`:'';
-  const inspect=c.feedback&&c.feedback.needs_inspection?`<span class="pill" style="${pill('#fbbf24')}">피드백 확인</span>`:'';
-  // 운영자가 눌러야 넘어가는 카드는 숫자 하나로 묻히면 안 된다 — 다른 카운터 옆에
-  // 🧑‍⚖️2 로만 떠서 '댓글완료' 로 읽혔다(실사용 지적)
-  // 칩 하나로 '무엇이 내 차례고 나머지는 왜 조용한가' 를 같이 말한다. 둘로 나눴더니
-  // 같은 내용을 다른 말로 두 번 하는 꼴이었다.
-  const todo=c.closure&&c.closure.pending||0;
-  const dup=c.quiet&&c.quiet.postable||0;
-  const gate=(todo||dup)?`<span class="pill" style="${pill(todo?'#a78bfa':'#6b7688')}">${
-    todo?`🧑‍⚖️ 내 결정 ${todo}건`:''}${todo&&dup?' · ':''}${dup?`남이 올림 ${dup}`:''}</span>`:'';
-  const quiet='';
   const rc=repoColor(c.repo);
   const repoPill=`<span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(repoShort(c.repo))}</span>`;
-  el.innerHTML=`${xbtn}<div class="pr">${repoPill} <span class="num">#${c.pr}</span></div>
+  const multiLaneSt=['reviewing','verifying','commenting','lgtm','approving','approve_blocked'].includes(c.status);
+  const showStatus=(VIEW!=='lane')||multiLaneSt;
+  const statusPill=showStatus?`<span class="statuspill" style="${pill(sm.c)}">${sm.ko}</span>`:'';
+  const xbtn=(c.status==='triage'||c.status==='failed')
+    ?`<button class="xbtn" title="리뷰 대상에서 제외" onclick="ignoreCard(event,${c.id})">✕</button>`:'';
+  const rightHead=(statusPill||xbtn)?`<div class="pr-right">${statusPill}${xbtn}</div>`:'';
+
+  // 1-line typographic byline: author · engine/tier (no stacked bordered pills)
+  const ap=c.auto_preview;
+  let engText='', engTip='', engAuto=false;
+  if(c.status==='triage'){
+    if(ap){
+      engText=`⚡ ${ap.tier} · ${ap.short_label}`;
+      engTip=`Auto 예상: ${ap.tier} — ${(ap.models||[]).join(' + ')||ap.short_label} (${ap.reason||''}) · diff 본문 확인 후 상향될 수 있음`;
+      engAuto=true;
+    }
+  }else{
+    const baseEng=c.engine==='auto'?'⚡ auto':(c.model?[c.model,c.effort].filter(Boolean).join(' · '):c.engine);
+    const tier=(c.pipeline==='hybrid'&&c.hybrid_tier)?c.hybrid_tier:'';
+    engText=[baseEng,tier].filter(Boolean).join(' · ');
+    engTip=c.engine==='auto'?'Auto (하이브리드) — PR 티어별 최적 모델 자동 선택':rdLabel(c.engine,c);
+    engAuto=c.engine==='auto';
+  }
+  const byline=`<div class="cmeta">`
+    +`<span class="cmeta-a" title="${escA(c.author||'')}">${esc(c.author||'')}</span>`
+    +(engText?`<span class="cmeta-sep">·</span><span class="cmeta-e${engAuto?' auto':''}" title="${escA(engTip)}">${esc(engText)}</span>`:'')
+    +`</div>`;
+
+  // Compact PR classification row: category badge + clickable ticket + related PR link
+  let kindHtml='';
+  if(c.insights){
+    const ins=c.insights;
+    const cm=prCatMeta(ins.category);
+    const kbits=[`<span class="kcat" style="${pill(cm.c)}" title="${escA(cm.l)}">${cm.ic} ${cm.s}</span>`];
+    if(ins.primary_ticket)
+      kbits.push(`<button type="button" class="kticket" onclick="setPrTicket(event,'${escA(ins.primary_ticket)}')" title="같은 티켓 PR 모아보기">${esc(ins.primary_ticket)}</button>`);
+    if(Array.isArray(ins.related_prs)&&ins.related_prs.length&&c.repo){
+      const rpr=ins.related_prs[0];
+      kbits.push(`<a class="krel" href="https://github.com/${escA(c.repo)}/pull/${rpr}" target="_blank" onclick="event.stopPropagation()" title="연관 PR #${rpr} 열기">🔗 #${rpr}</a>`);
+    }
+    kindHtml=`<div class="ckind">${kbits.join('')}</div>`;
+  }
+
+  // Actionable/alert signals ONLY (squircle tags)
+  const sigs=[];
+  if(c.pathway_audit_invalid&&c.status==='commented')
+    sigs.push(`<span class="stag" style="${pill('#fb7185')}">⚠️ 경로 감사 실패 · 승인 차단</span>`);
+  if(c.status==='triage'&&c.prior_reviews>0)
+    sigs.push(`<span class="stag" style="${pill(c.open_blocking?'#fb7185':'#38bdf8')}" title="${escA('기존 '+c.prior_reviews+'회 리뷰 완료된 PR의 후속 커밋 ('+(c.prior_reviews+1)+'차)'+(c.open_blocking?' · 미해결 차단 '+c.open_blocking+'건':''))}">🔄 후속${c.open_blocking?' · 차단 '+c.open_blocking+'건':''}</span>`);
+  const todo=c.closure&&c.closure.pending||0;
+  const dup=c.quiet&&c.quiet.postable||0;
+  if(todo||dup)
+    sigs.push(`<span class="stag" style="${pill(todo?'#a78bfa':'#6b7688')}">${todo?`👀 확인 대기 ${todo}건`:''}${todo&&dup?' · ':''}${dup?`다른 리뷰어 ${dup}`:''}</span>`);
+  if(c.feedback&&c.feedback.needs_inspection)
+    sigs.push(`<span class="stag" style="${pill('#fbbf24')}">피드백 확인</span>`);
+  const blk=Array.isArray(c.lgtm_blockers)?c.lgtm_blockers:[];
+  if((c.status==='commented'||c.status==='approve_blocked')&&(c.partial_review||blk.includes('partial_review')))
+    sigs.push(`<span class="stag" style="${pill('#fbbf24')}" title="변경 규모가 커서 핵심 파일 우선 부분 검토됨 (비차단 안내)">📦 부분검토 (${(c.omitted_code_files||[]).length}개 미검토)</span>`);
+  if(c.status==='commented'&&blk.includes('sync_human_check'))
+    sigs.push(`<span class="stag" style="${pill('#fbbf24')}" title="sync/릴리즈 PR은 사람 확인 전까지 자동 LGTM 차단">🔀 Sync 확인 필요</span>`);
+  if(c.status==='commented'&&blk.includes('slot_failed'))
+    sigs.push(`<span class="stag" style="${pill('#fb7185')}">❌ 슬롯 실패</span>`);
+  if((c.circuit_breaker_files||[]).length)
+    sigs.push(`<span class="stag" style="${pill('#fb7185')}" title="반복 차단 파일 경고">⚠️ 반복수정 ${(c.circuit_breaker_files||[]).length}건</span>`);
+  if(c.status==='done'){
+    const ms=c.merge_status;
+    if(ms&&ms.readiness){
+      const rlist=(Array.isArray(ms.reasons)&&ms.reasons.length)?ms.reasons:[ms.readiness];
+      const shownR=rlist.slice(0,2);
+      const tipBits=rlist.map(k=>mergeReadinessInfo(k)[0]);
+      if(ms.base_ref)tipBits.push('대상: '+ms.base_ref);
+      const msTip=tipBits.join(' · ');
+      shownR.forEach(k=>{
+        const [lb,col]=mergeReadinessInfo(k);
+        sigs.push(`<span class="stag" style="${pill(col)}" title="${escA(msTip)}">${lb}</span>`);
+      });
+    }
+    if(c.done_mode==='own_pr')
+      sigs.push(`<span class="stag" style="${pill('#38bdf8')}" title="본인 PR은 self-approve 불가로 리뷰 통과 후 머지 대기">👤 본인 PR</span>`);
+    else if(c.done_mode==='dryrun')
+      sigs.push(`<span class="stag" style="${pill('#fbbf24')}" title="dry-run 승인 — 실제 GitHub PR에는 아직 Approve가 전송되지 않았습니다">🧪 dry-run 승인</span>`);
+    else if(c.done_mode==='policy_skip')
+      sigs.push(`<span class="stag" style="${pill('#9fabbe')}" title="저장소 정책상 자동 승인 생략">정책상 승인 생략</span>`);
+  }
+  const signalsHtml=sigs.length?`<div class="csignals">${sigs.join('')}</div>`:'';
+
+  // Compact metrics bar: severity dots + count + review turns on left, non-zero closure/feedback on right
+  const fCount=c.findings.length;
+  const turns=Math.max(Number(c.prior_reviews)||0, Number(c.roundtrip_count)||0);
+  const rStats=[];
+  if(c.closure){
+    const clBits=[];
+    if(c.closure.resolved)clBits.push(`<span style="color:var(--good);font-weight:700">✓</span>${c.closure.resolved}`);
+    if(c.closure.deferred)clBits.push(`📌${c.closure.deferred}`);
+    if(c.closure.unresolved)clBits.push(`⚠️${c.closure.unresolved}`);
+    if(c.closure.pending)clBits.push(`👀${c.closure.pending}`);
+    if(clBits.length){
+      const clTip=`해결 ${c.closure.resolved||0} · 답변 수용 ${c.closure.accepted||0} · 철회 ${c.closure.withdrawn||0} · 추후 반영 ${c.closure.deferred||0} · 미해결 ${c.closure.unresolved||0} · 확인 대기 ${c.closure.pending||0}`;
+      rStats.push(`<span class="cstat-g" title="${escA(clTip)}">${clBits.join(' ')}</span>`);
+    }
+  }
+  if(c.feedback){
+    const fbBits=[];
+    if(c.feedback.up)fbBits.push(`👍${c.feedback.up}`);
+    if(c.feedback.down)fbBits.push(`👎${c.feedback.down}`);
+    if(c.feedback.confused)fbBits.push(`😕${c.feedback.confused}`);
+    if(c.feedback.replies)fbBits.push(`💬${c.feedback.replies}`);
+    if(fbBits.length)rStats.push(`<span class="cstat-g" title="리뷰 피드백 스냅샷">${fbBits.join(' ')}</span>`);
+  }
+  let leftStats='';
+  const waitAge=c.status==='done'?fmtWaitAge(c.approved_at):null;
+  if(c.status==='done'&&waitAge){
+    const ageSpan=`<span${waitAge.stale?' style="color:var(--warn);font-weight:650"':''} title="${escA(waitAge.tip)}">${esc(waitAge.label)}</span>`;
+    const turnBit=turns?`<span class="cmeta-sep">·</span><span title="완료된 리뷰 회차">${turns}회차</span>`:'';
+    leftStats=`<span class="cstats-l">${ageSpan}${turnBit}</span>`;
+  }else if(fCount){
+    const maxDots=turns?5:6;
+    const shown=c.findings.slice(0,maxDots).map(f=>{
+      const s=(f.severity||'low').toLowerCase().replace(/[^a-z0-9_-]/g,'');
+      return `<span class="dot ${s||'low'}" title="${escA(f.severity||'')}"></span>`;
+    }).join('');
+    const extra=fCount>maxDots?`<span>+${fCount-maxDots}</span>`:'';
+    const turnBit=turns?`<span class="cmeta-sep">·</span><span title="완료된 리뷰 회차">${turns}회차</span>`:'';
+    leftStats=`<span class="cstats-l"><span class="cstats-dots">${shown}</span>${extra}<span>${fCount}건</span>${turnBit}</span>`;
+  }else if(turns){
+    leftStats=`<span class="cstats-l" title="완료된 리뷰 회차">${turns}회차</span>`;
+  }else if(rStats.length){
+    leftStats=`<span class="cstats-l">이전 리뷰</span>`;
+  }
+  const statsHtml=(leftStats||rStats.length)
+    ?`<div class="cstats">${leftStats}${rStats.length?`<span class="cstats-r">${rStats.join('')}</span>`:''}</div>`:'';
+
+  // Unified single-container action footer
+  let btns='';
+  if(c.status==='triage'){
+    btns=reviewButtons(c.id,c.auto_preview);
+  }else{
+    const actBtns=[];
+    if(c.status==='failed')
+      actBtns.push(`<button class="go" onclick="act(event,'retry',${c.id})">↻ 재시도</button>`);
+    if(c.status==='approve_blocked')
+      actBtns.push(`<button class="go" onclick="act(event,'unblock',${c.id})">✅ 승인 (Approve)</button>`);
+    if(['intake','reviewing','verifying','commenting'].includes(c.status))
+      actBtns.push(`<button class="stop" onclick="stopReview(event,${c.id})">🛑 리뷰 중단</button>`);
+    if(c.status==='done'&&c.url)
+      actBtns.push(`<a class="cact-link go" href="${escA(c.url)}" target="_blank" onclick="event.stopPropagation()" title="GitHub PR에서 머지 진행">↗ PR 열기</a>`);
+    if((c.kind==='review'&&['commented','lgtm','done'].includes(c.status))||(c.kind==='approve'&&['approve_blocked','done'].includes(c.status)))
+      actBtns.push(`<button class="csec" onclick="reReview(event,${c.id})">🔄 재 리뷰</button>`);
+    if(c.dryrun_pending)
+      actBtns.push(`<button class="go" onclick="publishDryRun(event,${c.id})">💬 dry-run 게시</button>`);
+    if(c.kind==='review'&&c.status==='commented'){
+      if(blk.includes('partial_review')){
+        actBtns.push(`<button class="csec" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 미검토 소진</button>`);
+        actBtns.push(`<button class="csec" onclick="overridePartialReview(event,${c.id})">🔓 부분검토 해제</button>`);
+      }
+      if(blk.includes('sync_human_check'))
+        actBtns.push(`<button class="go" onclick="overrideSyncCheck(event,${c.id})">✅ Sync 확인 완료</button>`);
+    }
+    if(actBtns.length)btns=`<div class="btns cacts">${actBtns.join('')}</div>`;
+  }
+
+  const progHtml=renderCardProgress(c.progress);
+  el.innerHTML=`<div class="pr"><div class="pr-main">${repoPill}<span class="num">#${c.pr}</span></div>${rightHead}</div>
     <div class="title">${esc(c.title)||'(제목없음)'}</div>
-    <div class="row">${statusPill}<span class="pill">${esc(c.author)}</span>${enginePill}${tierPill}${inspect}${gate}${blkPills.join('')}</div>
-    ${quiet?`<div class="row">${quiet}</div>`:''}
-    <div class="row"><span>@${c.head}</span>${dots?`<span class="row">${dots} ${c.findings.length}건</span>`:''}${clo}${fb}</div>
+    ${byline}
+    ${kindHtml}
+    ${signalsHtml}
+    ${statsHtml}
+    ${progHtml}
     ${c.error?`<div class="errline ${c.status==='triage'?'warn':''}" title="${esc(c.error)}">${esc(c.error)}</div>`:''}${btns}`;
   el.onclick=()=>openModal(c);
   return el;
 }
-const SEVC={high:'#fb7185',medium:'#fbbf24',low:'#2dd4bf'};
-function openModal(c){
-  const m=document.getElementById('modal');const sm=smeta(c.status);
-  let html=`<span class="close" onclick="closeM()">✕ 닫기</span>
-    <h3>#${c.pr} ${esc(c.title)}</h3>
-    <div class="msub">${esc(c.repo)} · @${esc(c.author)} · <code>${c.head}</code>${c.status!=='triage'?' · '+esc(rdLabel(c.engine,c)):''}
-      <span class="statuspill" style="${pill(sm.c)}">${sm.ko}</span></div>`;
-  if(c.url)html+=`<div class="mlink"><a href="${c.url}" target="_blank">GitHub에서 열기 ↗</a></div>`;
-  if(c.error)html+=`<div class="lbl">실패 사유</div><div class="pre">${esc(c.error)}</div>`;
-  const mblk=Array.isArray(c.lgtm_blockers)?c.lgtm_blockers:[];
-  if(c.pipeline==='hybrid'&&(mblk.length||(c.omitted_code_files||[]).length||(c.circuit_breaker_files||[]).length||c.roundtrip_count||c.reviewed_files_count)){
-    const blkLabels={partial_review:'부분검토 미완료',sync_human_check:'Sync 사람확인 필요',open_blocking:'열린 차단 지적',author_decision_pending:'작성자 결정 운영자 수용 대기',pending_verify:'검증 대기',stale_head:'PR head 이동(stale)',slot_failed:'슬롯 실행 실패',audit_invalid:'경로 감사 실패'};
-    const blkText=mblk.length?mblk.map(b=>blkLabels[b]||b).join(' · '):'없음';
-    let hinfo=`티어: ${c.hybrid_tier||'-'} · 누적 왕복: ${c.roundtrip_count||0}회 · 검토 완료: ${c.reviewed_files_count||0}개 (면제 ${c.waived_files_count||0}개)\nLGTM 차단 사유: ${blkText}`;
-    if((c.omitted_code_files||[]).length)hinfo+=`\n미검토 프로덕션 파일 (${c.omitted_code_files.length}개): ${c.omitted_code_files.slice(0,12).join(', ')}${c.omitted_code_files.length>12?' ...':''}`;
-    if((c.oversize_files||[]).length)hinfo+=`\n단일 파일 예산 초과(oversize): ${c.oversize_files.join(', ')}`;
-    if((c.circuit_breaker_files||[]).length)hinfo+=`\n⚠️ 반복 수정 경고 (Circuit Breaker): ${c.circuit_breaker_files.join(', ')}`;
-    html+=`<div class="lbl">하이브리드 커버리지 · 차단 게이트</div><div class="pre">${esc(hinfo)}</div>`;
-    if(c.kind==='review'&&c.status==='commented'){
-      let mbtns='';
-      if(mblk.includes('partial_review'))
-        mbtns+=`<button class="go" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 미검토 소진(Drain)</button><button class="go" onclick="overridePartialReview(event,${c.id})">🔓 부분검토 해제(Waive)</button>`;
-      if(mblk.includes('sync_human_check'))
-        mbtns+=`<button class="go" onclick="overrideSyncCheck(event,${c.id})">✅ Sync 사람확인 완료</button>`;
-      if(mbtns)html+=`<div class="btns">${mbtns}</div>`;
+function fmtDur(sec){
+  const s=Math.max(0,Math.round(Number(sec)||0));
+  if(s<60)return s+'초';
+  const m=Math.floor(s/60),r=s%60;
+  return r?`${m}분 ${r}초`:`${m}분`;
+}
+function fmtEtaShort(rem,over){
+  if(over)return '예상 시간 초과';
+  if(rem<=10)return '곧 완료';
+  return '약 ~'+fmtDur(rem)+' 남음';
+}
+function renderCardProgress(p){
+  if(!p)return '';
+  const left=p.stage==='verifying'&&p.total?`${p.done}/${p.total} · <b>${p.pct}%</b>`:`<b>${p.pct}%</b>`;
+  return `<div class="prog" data-prog-live="card" data-el="${p.elapsed_sec}" data-rem="${p.est_remaining_sec}" data-over="${p.overrun?1:0}" data-ts="${p.server_ts}">
+    <div class="progbar" role="progressbar" aria-valuenow="${p.pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${escA(p.phase_label||'진행률')}">
+      <div class="progfill${p.overrun?' overrun':''}" style="width:${p.pct}%"></div>
+    </div>
+    <div class="progmeta"><span>${left}</span><span class="progeta">${fmtEtaShort(p.est_remaining_sec,p.overrun)}</span></div>
+  </div>`;
+}
+const SLOT_LABELS={primary:'핵심 로직 검토','primary-logic':'핵심 로직 검토',adversarial:'반례·엣지 검토','adversarial-security':'보안·반례 검토'};
+function slotKo(s){return SLOT_LABELS[s]||s||'AI 분석';}
+function groupAreasJS(paths,limit){
+  const m={};
+  (paths||[]).forEach(p=>{
+    const parts=String(p||'').split('/').filter(Boolean);
+    const area=parts.length>=3?parts.slice(0,2).join('/'):(parts.length>=2?parts[0]:'(root)');
+    m[area]=(m[area]||0)+1;
+  });
+  return Object.entries(m).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).slice(0,limit||4);
+}
+function renderModalProgress(p){
+  if(!p)return '';
+  const slots=Array.isArray(p.slots)?p.slots:[];
+  let slotHtml='';
+  if(slots.length){
+    slotHtml='<div class="progslots">'+slots.map(s=>{
+      const stIcon=s.status==='done'?'✅ 완료':(s.status==='running'?'⏳ 진행 중':'⏸ 대기');
+      const timeTxt=s.status==='done'?fmtDur(s.elapsed_sec):(s.status==='running'?`${fmtDur(s.elapsed_sec)} / 예상 ~${fmtDur(s.est_sec)}`:`예상 ~${fmtDur(s.est_sec)}`);
+      const label=[s.engine,s.model].filter(Boolean).join(' · ');
+      return `<div class="progslot"><span><b>${esc(slotKo(s.slot))}</b> · ${esc(label||'-')}</span><span>${stIcon} (${timeTxt})</span></div>`;
+    }).join('')+'</div>';
+  }
+  const curFile=p.current_file?`<div class="progbasis">현재 파일: <code>${esc(p.current_file)}</code></div>`:'';
+  const etaTxt=p.overrun?'예상 시간 초과 (진행 중)':`약 ~${fmtDur(p.est_remaining_sec)} 남음`;
+  return `<div class="lbl">진행 현황</div>
+    <div class="progbox" data-prog-live="modal" data-el="${p.elapsed_sec}" data-rem="${p.est_remaining_sec}" data-tot="${p.est_total_sec}" data-over="${p.overrun?1:0}" data-ts="${p.server_ts}">
+      <div class="proghead"><span>${esc(p.phase_label||'진행 중')}</span><span>${p.pct}%</span></div>
+      <div class="progbar" role="progressbar" aria-valuenow="${p.pct}" aria-valuemin="0" aria-valuemax="100">
+        <div class="progfill${p.overrun?' overrun':''}" style="width:${p.pct}%"></div>
+      </div>
+      <div class="progtime">경과 ${fmtDur(p.elapsed_sec)} · 예상 총 ~${fmtDur(p.est_total_sec)} · ${etaTxt}</div>
+      ${curFile}
+      <div class="progbasis">추정 근거: ${esc(p.basis||'')}</div>
+      ${slotHtml}
+    </div>`;
+}
+function tickProgressUI(){
+  updatePollCountdownUI();
+  const now=Date.now()/1000;
+  document.querySelectorAll('[data-prog-live]').forEach(el=>{
+    const ts=Number(el.dataset.ts||0);if(!ts)return;
+    const dt=Math.max(0,Math.floor(now-ts));
+    const elSec=Number(el.dataset.el||0)+dt;
+    const baseRem=Number(el.dataset.rem||0);
+    const remSec=Math.max(0,baseRem-dt);
+    const over=(el.dataset.over==='1')||(baseRem>0&&dt>baseRem+20);
+    if(el.dataset.progLive==='card'){
+      const etaEl=el.querySelector('.progeta');
+      if(etaEl)etaEl.textContent=fmtEtaShort(remSec,over);
+    }else if(el.dataset.progLive==='modal'){
+      const tEl=el.querySelector('.progtime');
+      const totSec=Math.max(elSec,Number(el.dataset.tot||0));
+      if(tEl)tEl.textContent=`경과 ${fmtDur(elSec)} · 예상 총 ~${fmtDur(totSec)} · ${over?'예상 시간 초과 (진행 중)':(remSec<=10?'곧 완료':'약 ~'+fmtDur(remSec)+' 남음')}`;
+    }
+  });
+}
+const MERGE_META={
+  ready:['🟢 머지 가능','#4ade80'],
+  conflict:['⚠️ 충돌 · 리베이스 필요','#fb7185'],
+  changes_requested:['🔴 수정 요청됨','#fb7185'],
+  ci_failed:['🔴 CI 실패','#fb7185'],
+  ci_pending:['⏳ CI 진행 중','#fbbf24'],
+  review_required:['👥 추가 승인 필요','#38bdf8'],
+  behind:['↕️ 브랜치 뒤처짐','#fbbf24'],
+  blocked:['🚧 병합 규칙 대기','#fbbf24'],
+  draft:['📝 Draft','#9fabbe'],
+  unknown:['🔄 머지 상태 확인 중','#9fabbe'],
+};
+function mergeReadinessInfo(k){return MERGE_META[k]||MERGE_META.unknown;}
+function fmtWaitAge(ts){
+  const n=Number(ts||0);
+  if(!n)return null;
+  const sec=Math.max(0,Math.floor(Date.now()/1000-n));
+  const dt=new Date(n*1000);
+  const tip='승인·완료 시각: '+dt.toLocaleString('ko-KR',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+  if(sec<60)return {label:'방금 완료',stale:false,tip};
+  if(sec<3600)return {label:`${Math.floor(sec/60)}분째 대기`,stale:false,tip};
+  if(sec<86400)return {label:`${Math.floor(sec/3600)}시간째 대기`,stale:false,tip};
+  const days=Math.floor(sec/86400);
+  return {label:`${days}일째 대기`,stale:days>=1,tip};
+}
+const SEVC={high:'#fb7185',blocking:'#fb7185',medium:'#fbbf24','should-fix':'#fbbf24',low:'#2dd4bf',nit:'#2dd4bf'};
+const TRIAGE_BRIEF_CACHE={};
+function _mdInline(escapedLine){
+  const codes=[];
+  let s=escapedLine.replace(/`([^`]+)`/g,(_,c)=>{codes.push(`<code>${c}</code>`);return `@@C${codes.length-1}@@`;});
+  // Markdown links: [label](https://...)
+  s=s.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g,(_,lb,u)=>`<a class="md-a" href="${u}" target="_blank" rel="noopener">${lb}</a>`);
+  // Bare URLs (avoid double-linking inside href="...")
+  s=s.replace(/(^|[\\s(])(https?:\\/\\/[^\\s<)]+)/g,(_,pre,u)=>{
+    const m=u.match(/github\\.com\\/[^/]+\\/([^/]+)\\/(?:issues|pull)\\/(\\d+)/);
+    const lbl=m?`${m[1]}#${m[2]}`:(u.length>46?u.slice(0,43)+'…':u);
+    return `${pre}<a class="md-a" href="${u}" target="_blank" rel="noopener">${lbl}</a>`;
+  });
+  s=s.replace(/\\*\\*([^*]+)\\*\\*/g,'<b>$1</b>');
+  s=s.replace(/(^|[\\s(])\\*([^\\s*][^*]*?[^\\s*]|[^\\s*])\\*(?=[\\s.,;:!?)]|$)/g,'$1<em>$2</em>');
+  return s.replace(/@@C(\\d+)@@/g,(_,i)=>codes[Number(i)]);
+}
+function renderMiniMd(raw){
+  const lines=esc(raw||'').split('\\n');
+  let out='', inUl=false, detailsDepth=0, i=0;
+  const closeUl=()=>{if(inUl){out+='</ul>';inUl=false;}};
+  while(i<lines.length){
+    const ln=lines[i].trim();
+    if(!ln){closeUl();i++;continue;}
+    // Safe structural <details>/<summary> blocks from GitHub markdown
+    if(/^&lt;details&gt;$/i.test(ln)){
+      closeUl();out+='<details class="tmore">';detailsDepth++;i++;continue;
+    }
+    if(/^&lt;\\/details&gt;$/i.test(ln)){
+      closeUl();if(detailsDepth>0){out+='</details>';detailsDepth--;}i++;continue;
+    }
+    const sm=ln.match(/^&lt;summary&gt;([\\s\\S]+?)&lt;\\/summary&gt;$/i);
+    if(sm){
+      closeUl();out+=`<summary>${_mdInline(sm[1])}</summary>`;i++;continue;
+    }
+    // Blockquote (> ...)
+    if(/^&gt;(?:\\s|$)/.test(ln)){
+      closeUl();
+      const qLines=[];
+      while(i<lines.length&&/^&gt;(?:\\s|$)/.test(lines[i].trim())){
+        qLines.push(_mdInline(lines[i].trim().replace(/^&gt;\\s?/,'')));
+        i++;
+      }
+      out+=`<blockquote class="md-q">${qLines.join('<br>')}</blockquote>`;
+      continue;
+    }
+    // GFM pipe table
+    if(ln.startsWith('|')&&ln.endsWith('|')){
+      closeUl();
+      const rows=[];
+      while(i<lines.length&&lines[i].trim().startsWith('|')){
+        const r=lines[i].trim();
+        if(!/^\\|[\\s:-]+(?:\\|[\\s:-]+)*\\|?$/.test(r)){
+          const cells=r.replace(/^\\||\\|$/g,'').split('|').map(x=>x.trim());
+          rows.push(cells);
+        }
+        i++;
+      }
+      if(rows.length){
+        out+='<table class="md-tbl"><thead><tr>'+rows[0].map(c=>`<th>${_mdInline(c)}</th>`).join('')+'</tr></thead>';
+        if(rows.length>1)out+='<tbody>'+rows.slice(1).map(r=>'<tr>'+r.map(c=>`<td>${_mdInline(c)}</td>`).join('')+'</tr>').join('')+'</tbody>';
+        out+='</table>';
+      }
+      continue;
+    }
+    const hm=ln.match(/^#{1,4}\\s+(.+)$/);
+    if(hm){closeUl();out+=`<div class="md-h">${_mdInline(hm[1])}</div>`;i++;continue;}
+    const lm=ln.match(/^(?:[-*•]|\\d+\\.)\\s+(.+)$/);
+    if(lm){if(!inUl){out+='<ul class="md-ul">';inUl=true;}out+=`<li>${_mdInline(lm[1])}</li>`;i++;continue;}
+    closeUl();
+    out+=`<p class="md-p">${_mdInline(ln)}</p>`;
+    i++;
+  }
+  closeUl();
+  while(detailsDepth>0){out+='</details>';detailsDepth--;}
+  return out;
+}
+function renderTriageBriefBody(c,b){
+  const ap=c.auto_preview||{};
+  const fc=(b&&b.forecast)||{
+    tier:ap.tier||'-',
+    models:ap.models||(ap.short_label?[ap.short_label]:[]),
+    reason:ap.reason||'',
+    est_label:b?'':'계산 중…',
+    est_basis:'',
+  };
+  const ov=(b&&b.overview)||null;
+  const hc=(b&&b.human_check)||null;
+  const fu=(b&&b.followup)||null;
+  const lk=(b&&b.links)||{
+    pr_url:c.url||'',
+    files_url:c.url?c.url+'/files':'',
+    commits_url:c.url?c.url+'/commits':'',
+    compare_url:'',
+  };
+  let h='';
+
+  // 1. Compact 1-line pre-review guide banner (only when signals exist)
+  if(hc&&hc.recommended&&Array.isArray(hc.reasons)&&hc.reasons.length){
+    const lv=hc.level==='high'?'high':'medium';
+    const title=lv==='high'?'👀 직접 확인 권장':'📌 규모 참고';
+    h+=`<div class="tbanner ${lv}">
+      <span class="tbanner-h">${title}</span>
+      <span class="tbanner-sep">·</span>
+      <span class="tbanner-txt">${esc(hc.reasons.join(' · '))}</span>
+    </div>`;
+  }
+
+  // 2. Compact 1-line Execution Forecast Bar (Option A)
+  const modsText=(fc.models&&fc.models.length)?fc.models.join(' + '):(fc.short_label||'-');
+  const sizeText=ov&&(ov.files_count||ov.commits_count)
+    ?`${ov.files_count}파일 (+${ov.additions}/-${ov.deletions})${ov.commits_count?` · ${ov.commits_count}커밋`:''}`
+    :(fc.reason||'-');
+  h+=`<div class="msec"><div class="lbl">⚡ Auto 실행 예측</div>
+    <div class="tforecast">
+      <span class="tf-tier" title="예상 티어">⚡ ${esc(fc.tier||'-')}</span>
+      <span class="tf-div">|</span>
+      <span class="tf-mod" title="배정 모델">${esc(modsText)}</span>
+      <span class="tf-div">|</span>
+      <span class="tf-size" title="선정 기준 · 규모">${esc(sizeText)}</span>
+      <span class="tf-eta" title="${escA(fc.est_basis||'예상 소요 시간')}">⏱ ${esc(fc.est_label||'계산 중…')}</span>
+    </div>
+  </div>`;
+
+  if(!b){
+    h+=`<div class="tloading"><span class="spin"></span>PR 본문 · 변경 영역 · 회차 정보를 불러오는 중입니다…</div>`;
+  }else{
+    if(b.gh_error){
+      h+=`<div class="msec"><div class="msec-box err" style="font-size:12px">⚠️ GitHub 메타데이터 조회 일부 실패 — 로컬 정보 기준으로 표시합니다 (${esc(b.gh_error)})</div></div>`;
+    }
+
+    // 3. PR Purpose (Markdown->HTML viewer, no inline expand since GitHub link exists) & Concise Review Perspective
+    const bodyHtml=ov&&ov.body_excerpt
+      ?`<div class="tbody">${renderMiniMd(ov.body_excerpt)}</div>`
+      :`<div class="tbody muted">PR 본문 설명이 비어 있습니다. 아래 링크에서 커밋·변경 파일을 확인하세요.</div>`;
+    const areasHtml=(ov&&ov.top_areas&&ov.top_areas.length)
+      ?`<div class="mchips" style="margin-top:9px">${ov.top_areas.map(a=>`<span class="mchip" style="font-size:11px;padding:2px 8px">📁 ${esc(a.area)} <b>${a.count}</b></span>`).join('')}</div>`:'';
+
+    const focusList=(ov&&ov.focus_points)||[];
+    const focusTitle=ov&&ov.lens_cached?'🎯 리뷰 관점 (1회차 렌즈 재사용)':'🎯 리뷰 관점 · 위험 신호';
+    const focusChars=focusList.slice(0,3).reduce((acc,p)=>acc+(p||'').length,0);
+    const focusNeedsToggle=focusList.length>3||focusChars>160;
+    const focusToggleBtn=focusNeedsToggle
+      ?`<button type="button" class="tfocus-btn" onclick="toggleFocusBox(this)">전체 펼치기 ▾</button>`:'';
+    const focusInner=focusList.length
+      ?`<ul class="tlist">${focusList.map((p,idx)=>`<li${idx>=3?' class="tfocus-extra"':''}><span>•</span><span class="tfocus-txt">${esc(p)}</span></li>`).join('')}</ul>`
+      :`<div class="tbody muted">특이 위험 신호 없음 — 일반 품질·회귀 중심으로 검토합니다.</div>`;
+
+    h+=`<div class="trow">
+      <div class="msec" style="margin-top:0"><div class="lbl">📋 PR 목적 · 변경 영역</div><div class="msec-box">${bodyHtml}${areasHtml}</div></div>
+      <div class="msec" style="margin-top:0"><div class="lbl">${focusTitle}${focusToggleBtn}</div><div class="msec-box tfocus-box${focusNeedsToggle?'':' open'}">${focusInner}</div></div>
+    </div>`;
+
+    // 4. Follow-up delta since previous review turn (2nd+ turn ONLY — summary + open blocking, no commit log list)
+    if(fu){
+      const deltaMeta=fu.head_changed
+        ?(fu.delta_commits_count
+          ?`이전 회차(<code>${esc(fu.prev_head)}</code>) 이후 <b>커밋 ${fu.delta_commits_count}건</b>이 추가되었습니다 (+${fu.delta_additions}/-${fu.delta_deletions}).`
+          :`이전 회차(<code>${esc(fu.prev_head)}</code>) 이후 새 커밋으로 갱신되었습니다.`)
+        :`이전 회차(${fu.turns}회차)와 동일한 커밋입니다.`;
+      const obList=fu.open_blocking||[];
+      const clAcc=c.closure?(c.closure.accepted!==undefined?c.closure.accepted:(c.closure.dismissed||0)):0;
+      const clWdr=c.closure?(c.closure.withdrawn||0):0;
+      const clItems=c.closure?[
+        [c.closure.resolved,'✓','해결','#4ade80'],
+        [clAcc,'🤝','답변 수용','#38bdf8'],
+        [clWdr,'↩️','철회','#fb7185'],
+        [c.closure.deferred,'📌','추후 반영','#38bdf8'],
+        [c.closure.unresolved,'⚠️','미해결','#fb7185'],
+        [c.closure.pending,'👀','확인 대기','#a78bfa'],
+      ].filter(([n])=>n>0):[];
+      h+=`<div class="msec"><div class="lbl">🔄 이전 회차(${fu.turns}회차) 이후 변경 흐름</div>
+        <div class="msec-box">
+          <div style="font-size:12.5px;color:var(--ink)">${deltaMeta}</div>
+          ${obList.length?`<div style="margin-top:10px;display:flex;flex-direction:column;gap:5px">
+            <div style="font-size:11.5px;font-weight:700;color:var(--bad)">남은 이전 미해결 차단 (${obList.length}건)</div>
+            ${obList.slice(0,3).map(ob=>`<div class="tblk-item"><div>${esc(ob.title)}</div>${ob.file?`<div class="tblk-loc"><code>${esc(ob.file)}${ob.line?':'+esc(ob.line):''}</code></div>`:''}</div>`).join('')}
+          </div>`:''}
+          ${clItems.length?`<div class="mchips" style="margin-top:9px">${clItems.map(([n,ic,lb,col])=>`<span class="mchip" style="${pill(col)};font-size:11.5px;padding:2px 8px">${ic} ${lb} ${n}</span>`).join('')}</div>`:''}
+        </div></div>`;
     }
   }
-  if(c.closure&&(c.closure.resolved||c.closure.dismissed||c.closure.deferred||c.closure.unresolved||c.closure.pending))
-    html+=`<div class="lbl">이전 지적 추적</div><div class="pre">✅ ${c.closure.resolved} 해결 · ⏭️ ${c.closure.dismissed||0} 해명 수용 · ↪️ ${c.closure.deferred||0} 후속 작업 · ⚠️ ${c.closure.unresolved} 미해결 · 🧑‍⚖️ ${c.closure.pending||0} 운영자 판단</div>`;
-  if(c.feedback&&(c.feedback.up||c.feedback.down||c.feedback.confused||c.feedback.replies)){
-    html+=`<div class="lbl">리뷰 피드백</div><div class="pre">👍 ${c.feedback.up||0} · 👎 ${c.feedback.down||0} · 😕 ${c.feedback.confused||0} · 💬 ${c.feedback.replies||0}${c.feedback.needs_inspection?' · 확인 필요':''}</div>`;
+
+  // 5. Deep-dive GitHub links bar (PR / Files / Commits count link / Compare)
+  const linkBtns=[];
+  if(lk.pr_url)linkBtns.push(`<a class="tlink" href="${escA(lk.pr_url)}" target="_blank">📄 PR 본문 ↗</a>`);
+  if(lk.files_url)linkBtns.push(`<a class="tlink" href="${escA(lk.files_url)}" target="_blank">📁 변경 파일${ov&&ov.files_count?` (${ov.files_count})`:''} ↗</a>`);
+  if(lk.commits_url)linkBtns.push(`<a class="tlink" href="${escA(lk.commits_url)}" target="_blank">📝 커밋${ov&&ov.commits_count?` (${ov.commits_count})`:''} ↗</a>`);
+  if(lk.compare_url)linkBtns.push(`<a class="tlink pri" href="${escA(lk.compare_url)}" target="_blank">🔀 이전 회차 비교 ↗</a>`);
+  if(linkBtns.length){
+    h+=`<div class="tlinks">${linkBtns.join('')}<button type="button" class="tlink-ref" title="GitHub 정보 새로고침" onclick="loadTriageBrief(${c.id},true)">↻ 갱신</button></div>`;
   }
+  return h;
+}
+function toggleFocusBox(btn){
+  const sec=btn.closest('.msec');
+  const box=sec&&sec.querySelector('.tfocus-box');
+  if(!box)return;
+  const open=box.classList.toggle('open');
+  btn.textContent=open?'접기 ▴':'전체 펼치기 ▾';
+}
+async function loadTriageBrief(cardId,force){
+  const c=DATA.find(x=>x.id===cardId);if(!c)return;
+  const key=cardId+':'+(c.head||'');
+  const box=document.getElementById('triageBriefBody');
+  if(!force&&TRIAGE_BRIEF_CACHE[key]){
+    if(box&&box.dataset.cardId===String(cardId))box.innerHTML=renderTriageBriefBody(c,TRIAGE_BRIEF_CACHE[key]);
+    return;
+  }
+  if(force&&box&&box.dataset.cardId===String(cardId))box.innerHTML=renderTriageBriefBody(c,null);
+  try{
+    const r=await fetch(`/api/triage-brief?card_id=${encodeURIComponent(cardId)}${force?'&refresh=1':''}`);
+    if(!r.ok)return;
+    const b=await r.json();
+    if(!b.gh_error)TRIAGE_BRIEF_CACHE[key]=b;
+    const curBox=document.getElementById('triageBriefBody');
+    if(curBox&&curBox.dataset.cardId===String(cardId))curBox.innerHTML=renderTriageBriefBody(c,b);
+  }catch(_){}
+}
+function stripHtmlComments(s){
+  return String(s||'').replace(/<!--[\\s\\S]*?-->/g,'').replace(/\\n{3,}/g,'\\n\\n').trim();
+}
+function toggleCmtBox(btn){
+  const box=btn.closest('.cmtbox');
+  if(!box)return;
+  const open=box.classList.toggle('open');
+  btn.textContent=open?'접기 ▴':'전체 펼치기 ▾';
+}
+const COMMENT_BODY_CACHE={};
+async function loadCommentBody(elId,repo,url){
+  const key=repo+':'+url;
+  const apply=body=>{
+    const el=document.getElementById(elId);
+    if(!el)return;
+    const clean=stripHtmlComments(body);
+    if(!clean){
+      el.innerHTML=`<a class="tlink" href="${escA(url)}" target="_blank">💬 원본 댓글 열기 ↗</a>`;
+      return;
+    }
+    const isLong=clean.length>480||clean.split('\\n').length>9;
+    el.innerHTML=`<div class="cmtbox${isLong?'':' open'}">
+      <div class="tbody cmt-clip">${renderMiniMd(clean)}</div>
+      <div class="cmt-foot">
+        <a href="${escA(url)}" target="_blank">원본 댓글 열기 ↗</a>
+        ${isLong?`<button type="button" class="tfocus-btn" onclick="toggleCmtBox(this)">전체 펼치기 ▾</button>`:''}
+      </div>
+    </div>`;
+  };
+  if(COMMENT_BODY_CACHE[key]){apply(COMMENT_BODY_CACHE[key]);return;}
+  try{
+    const r=await fetch(`/api/comment-body?repo=${encodeURIComponent(repo)}&url=${encodeURIComponent(url)}`);
+    if(!r.ok){apply('');return;}
+    const j=await r.json();
+    if(j.ok&&j.body){COMMENT_BODY_CACHE[key]=j.body;apply(j.body);}
+    else apply('');
+  }catch(_){apply('');}
+}
+function toggleTrackHist(btn){
+  const sec=btn.closest('.msec');
+  const box=sec&&sec.querySelector('.mtrack-box');
+  if(!box)return;
+  const open=box.classList.toggle('open');
+  const cnt=btn.dataset.cnt||'';
+  btn.textContent=open?'이력 접기 ▴':`이력 보기${cnt?` (${cnt})`:''} ▾`;
+}
+function findingOutcomeBadge(f){
+  const st=f.status||'';
+  if(st==='dismissed'){
+    const isOp=(f.decision_evidence||'').trim()==='operator override';
+    return isOp?['철회됨','#fb7185']:['답변 수용','#38bdf8'];
+  }
+  if(st==='deferred')return ['추후 반영','#38bdf8'];
+  if(st==='resolved')return ['해결됨','#4ade80'];
+  if(st==='rejected')return ['오탐 기각 · 미게시','#9fabbe'];
+  if(st==='unresolved')return ['미해결','#fb7185'];
+  if(st==='defer_pending')return ['추후 반영 대기','#a78bfa'];
+  if(st==='dismiss_pending')return ['수용 대기','#a78bfa'];
+  if(st==='pending_verify')return ['검증 대기','#fbbf24'];
+  return null;
+}
+function openModal(c){
+  const m=document.getElementById('modal');const sm=smeta(c.status);
+  const rc=repoColor(c.repo);
+  const repoPill=`<span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(repoShort(c.repo))}</span>`;
+  const turns=Math.max(Number(c.prior_reviews)||0, Number(c.roundtrip_count)||0);
+  const metaParts=[`<span>@${esc(c.author||'-')}</span>`, `<code>${esc(c.head||'-')}</code>`];
+  if(c.status!=='triage'){
+    const engTxt=c.engine==='auto'?'⚡ Auto (하이브리드)':rdLabel(c.engine,c);
+    metaParts.push(`<span>${esc(engTxt)}</span>`);
+  }
+  let mInsightHtml='';
+  if(c.insights){
+    const ins=c.insights;
+    const cm=prCatMeta(ins.category);
+    const bits=[`<span class="kcat" style="${pill(cm.c)}">${cm.ic} ${cm.l}</span>`];
+    const rm=prRiskMeta(ins.risk);
+    if(rm)bits.push(`<span class="kcat" style="${pill(rm.c)}">${rm.ic} ${rm.l}</span>`);
+    (ins.tickets||[]).forEach(tkt=>{
+      bits.push(`<button type="button" class="kticket" onclick="setPrTicket(event,'${escA(tkt)}')" title="보드에서 ${escA(tkt)} PR 모아보기">🎫 ${esc(tkt)}</button>`);
+    });
+    (ins.related_prs||[]).forEach(rpr=>{
+      if(c.repo)bits.push(`<a class="krel" href="https://github.com/${escA(c.repo)}/pull/${rpr}" target="_blank" title="연관 PR #${rpr} GitHub에서 열기">🔗 연관 #${rpr} ↗</a>`);
+    });
+    mInsightHtml=`<div class="minsight">${bits.join('')}</div>`;
+  }
+  let html=`<div class="mhead">
+    <div class="mhead-bar">
+      <div class="mhead-l">${repoPill}<span class="mpr">#${c.pr}</span><span class="statuspill" style="${pill(sm.c)}">${sm.ko}</span></div>
+      <div class="mhead-r"><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
+    </div>
+    <h3>${esc(c.title)||'(제목없음)'}</h3>
+    <div class="mmeta">${metaParts.join('<span>·</span>')}</div>
+    ${mInsightHtml}
+  </div>`;
+
+  // Dedicated 1-screen 0-LLM Launch Briefing for triage AND intake (queue) cards
+  if(c.status==='triage'||c.status==='intake'){
+    let body='';
+    if(c.status==='intake')
+      body+=`<div class="tbanner"><span class="tbanner-h" style="color:var(--accent)">⏳ 대기열 등록됨</span><span class="tbanner-sep">·</span><span class="tbanner-txt">실행 중인 리뷰가 끝나면 자동으로 분석을 시작합니다.</span></div>`;
+    if(c.error)body+=`<div class="msec"><div class="lbl">참고 / 안내</div><div class="msec-box err"><div class="pre">${esc(c.error)}</div></div></div>`;
+    const cached=TRIAGE_BRIEF_CACHE[c.id+':'+(c.head||'')]||null;
+    body+=`<div id="triageBriefBody" data-card-id="${c.id}">${renderTriageBriefBody(c,cached)}</div>`;
+    m.className='modal';
+    m.innerHTML=`${html}${body}`;
+    document.getElementById('ov').classList.add('show');
+    if(!cached)loadTriageBrief(c.id,false);
+    return;
+  }
+
+  const isInProgress=['reviewing','verifying','commenting'].includes(c.status);
+  let bodyHtml='';
+  if(c.progress)bodyHtml+=`<div class="msec">${renderModalProgress(c.progress)}</div>`;
+  if(c.error)bodyHtml+=`<div class="msec"><div class="lbl">실패 사유</div><div class="msec-box err"><div class="pre">${esc(c.error)}</div></div></div>`;
+
+  const mblk=Array.isArray(c.lgtm_blockers)?c.lgtm_blockers:[];
+  const hasRealCov=Boolean(c.hybrid_tier||c.reviewed_files_count||(c.omitted_code_files||[]).length||(c.circuit_breaker_files||[]).length||turns);
+  const showCov=c.pipeline==='hybrid'&&(hasRealCov||(!isInProgress&&mblk.length));
+  if(showCov){
+    const openBlkLbl=c.open_blocking?`미해결 차단 ${c.open_blocking}건`:'미해결 차단';
+    const blkLabels={partial_review:'부분검토 미완료',sync_human_check:'Sync 확인 필요',open_blocking:openBlkLbl,author_decision_pending:'답변 확인 대기',pending_verify:'검증 대기',stale_head:'PR head 이동',slot_failed:'AI 분석 실행 실패',audit_invalid:'경로 감사 실패'};
+    const covParts=[];
+    if(c.hybrid_tier)covParts.push(`<span class="tf-tier" title="리뷰 티어">⚡ ${esc(c.hybrid_tier)}</span>`);
+    if(turns)covParts.push(`<span class="tf-mod">${turns}회차${c.roundtrip_count?` (왕복 ${c.roundtrip_count}회)`:''}</span>`);
+    if(c.reviewed_files_count||c.waived_files_count)
+      covParts.push(`<span class="tf-size">검토 ${c.reviewed_files_count||0}개${c.waived_files_count?` · 면제 ${c.waived_files_count}`:''}</span>`);
+    const blkChips=mblk.length
+      ?mblk.map(b=>`<span class="stag" style="${pill('#fbbf24')}">${esc(blkLabels[b]||b)}</span>`).join(' ')
+      :`<span style="color:var(--good);font-weight:700;font-size:12px">차단 없음</span>`;
+    const omitFiles=c.omitted_code_files||[];
+    const extraBoxes=[];
+    if(omitFiles.length){
+      const areas=groupAreasJS(omitFiles,4);
+      const areaChips=areas.map(([a,n])=>`<span class="mchip" style="font-size:11px;padding:2px 8px">📁 ${esc(a)} <b>${n}</b></span>`).join('');
+      extraBoxes.push(`<div class="msec-box" style="margin-top:8px">
+        <div style="font-size:12px;color:var(--ink);line-height:1.5">📦 변경량이 커서 <b>${omitFiles.length}개 파일</b>은 diff 예산으로 생략되었습니다 · 완료 후 소진 리뷰 또는 부분검토 해제가 필요합니다.</div>
+        ${areaChips?`<div class="mchips" style="margin-top:8px">${areaChips}</div>`:''}
+        <details class="tmore"><summary>미검토 파일 목록 보기 (${omitFiles.length}개)</summary><div class="pre" style="margin-top:6px;font-size:11.5px;color:var(--muted)">${esc(omitFiles.join('\\n'))}</div></details>
+      </div>`);
+    }
+    if((c.oversize_files||[]).length)
+      extraBoxes.push(`<div class="msec-box" style="margin-top:8px;font-size:12px"><b>예산 초과(단일 파일 대형):</b> ${esc(c.oversize_files.join(', '))}</div>`);
+    if((c.circuit_breaker_files||[]).length)
+      extraBoxes.push(`<div class="msec-box err" style="margin-top:8px;font-size:12px"><b>⚠️ 반복 수정 구간 경고:</b> ${esc(c.circuit_breaker_files.join(', '))}</div>`);
+    let mbtns='';
+    if(c.kind==='review'&&c.status==='commented'){
+      if(mblk.includes('partial_review'))
+        mbtns+=`<button class="go" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 미검토 소진(Drain)</button><button onclick="overridePartialReview(event,${c.id})">🔓 부분검토 해제(Waive)</button>`;
+      if(mblk.includes('sync_human_check'))
+        mbtns+=`<button class="go" onclick="overrideSyncCheck(event,${c.id})">✅ Sync 사람확인 완료</button>`;
+    }
+    bodyHtml+=`<div class="msec"><div class="lbl">하이브리드 커버리지 · 차단 게이트</div>
+      <div class="tforecast">
+        ${covParts.join('<span class="tf-div">|</span>')}
+        <span class="tf-eta" style="display:inline-flex;align-items:center;gap:5px">${blkChips}</span>
+      </div>
+      ${extraBoxes.join('')}
+      ${mbtns?`<div class="btns">${mbtns}</div>`:''}
+    </div>`;
+  }
+
+  // Merge readiness summary bar for done (머지 대기) cards
+  if(c.status==='done'&&(c.merge_status||c.approved_at)){
+    const ms=c.merge_status||{};
+    const rlist=(Array.isArray(ms.reasons)&&ms.reasons.length)?ms.reasons:(ms.readiness?[ms.readiness]:[]);
+    const rChips=rlist.length
+      ?rlist.map(k=>{const [lb,col]=mergeReadinessInfo(k);return `<span class="stag" style="${pill(col)}">${lb}</span>`;}).join(' ')
+      :`<span style="font-size:12px;color:var(--muted)">PR 동기화 후 머지 상태 표시</span>`;
+    const ciMap={SUCCESS:'CI 통과',FAILURE:'CI 실패',PENDING:'CI 진행 중',NONE:'CI 없음'};
+    const mParts=[];
+    if(ms.base_ref)mParts.push(`<span class="tf-mod">→ ${esc(ms.base_ref)}</span>`);
+    if(ms.checks_state)mParts.push(`<span class="tf-size">${ciMap[ms.checks_state]||ms.checks_state}</span>`);
+    const wa=fmtWaitAge(c.approved_at);
+    if(wa)mParts.push(`<span class="tf-size"${wa.stale?' style="color:var(--warn);font-weight:650"':''} title="${escA(wa.tip)}">${esc(wa.label)}</span>`);
+    if(c.done_mode==='own_pr')mParts.push(`<span class="stag" style="${pill('#38bdf8')}">👤 본인 PR</span>`);
+    else if(c.done_mode==='dryrun')mParts.push(`<span class="stag" style="${pill('#fbbf24')}">🧪 dry-run 승인</span>`);
+    bodyHtml+=`<div class="msec"><div class="lbl">머지 준비 상태</div>
+      <div class="tforecast">
+        <span style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap">${rChips}</span>
+        ${mParts.length?`<span class="tf-div">|</span>${mParts.join('<span class="tf-div">·</span>')}`:''}
+      </div>
+    </div>`;
+  }
+
+  // Approval comment preview (approve_blocked/approving) or posted approval comment (done) — above 이전 리뷰
+  if(c.kind==='approve'&&c.approve_comment){
+    const cleanAp=stripHtmlComments(c.approve_comment);
+    if(cleanAp){
+      const apLbl=c.status==='done'?'게시된 승인 댓글':'승인 예정 댓글';
+      const isLong=cleanAp.length>480||cleanAp.split('\\n').length>9;
+      bodyHtml+=`<div class="msec"><div class="lbl">${apLbl}</div>
+        <div class="cmtbox${isLong?'':' open'}">
+          <div class="tbody cmt-clip">${renderMiniMd(cleanAp)}</div>
+          ${isLong?`<div class="cmt-foot"><span></span><button type="button" class="tfocus-btn" onclick="toggleCmtBox(this)">전체 펼치기 ▾</button></div>`:''}
+        </div>
+      </div>`;
+    }
+  }
+
+  // Closure tracking — borderless inline stat strip + expandable PR-wide history (Option A)
+  const clHist=Array.isArray(c.closure_history)?c.closure_history:[];
+  if(c.closure||clHist.length){
+    const clAcc=c.closure?(c.closure.accepted!==undefined?c.closure.accepted:(c.closure.dismissed||0)):0;
+    const clWdr=c.closure?(c.closure.withdrawn||0):0;
+    const clItems=c.closure?[
+      [c.closure.resolved,'<span style="color:var(--good);font-weight:700">✓</span>','해결'],
+      [clAcc,'🤝','답변 수용'],
+      [clWdr,'↩️','철회'],
+      [c.closure.deferred,'📌','추후 반영'],
+      [c.closure.unresolved,'⚠️','미해결'],
+      [c.closure.pending,'👀','확인 대기'],
+    ].filter(([n])=>n>0):[];
+    if(clItems.length||clHist.length){
+      const histBtn=clHist.length
+        ?`<button type="button" class="tfocus-btn" data-cnt="${clHist.length}" onclick="toggleTrackHist(this)">이력 보기 (${clHist.length}) ▾</button>`:'';
+      const histRows=clHist.map(h=>{
+        const b=findingOutcomeBadge(h)||[h.status,'#9fabbe'];
+        const ev=(h.decision_evidence&&h.decision_evidence!=='operator override')
+          ?h.decision_evidence
+          :(h.decision_evidence==='operator override'?'운영자 직접 철회':'');
+        const loc=h.file?`<code>${esc(h.file)}${h.line?':'+esc(h.line):''}</code>`:'';
+        return `<div class="mtrack-row">
+          <div class="mtrack-row-top">
+            <span class="sevtag" style="${pill(b[1])}">${esc(b[0])}</span>
+            <span class="mtrack-row-t">${esc(h.title)}</span>
+            ${loc}
+          </div>
+          ${ev?`<div class="mtrack-row-ev">${esc(ev)}</div>`:''}
+        </div>`;
+      }).join('');
+      bodyHtml+=`<div class="msec"><div class="lbl">이전 리뷰${histBtn}</div>
+        <div class="msec-box mtrack-box">
+          ${clItems.length?`<div class="mtrack">${clItems.map(([n,ic,lb])=>`<span class="mtrack-it">${ic} ${lb} <b>${n}</b></span>`).join('<span class="tf-div">·</span>')}</div>`:''}
+          ${clHist.length?`<div class="mtrack-hist">${histRows}</div>`:''}
+        </div>
+      </div>`;
+    }
+  }
+
+  // Review feedback — borderless inline stat strip, hide zero items
+  if(c.feedback){
+    const fbItems=[
+      [c.feedback.up,'👍','도움됨'],
+      [c.feedback.down,'👎','과도/오탐'],
+      [c.feedback.confused,'😕','불명확'],
+      [c.feedback.replies,'💬','작성자 답글'],
+    ].filter(([n])=>n>0);
+    if(fbItems.length){
+      bodyHtml+=`<div class="msec"><div class="lbl">리뷰 피드백</div>
+        <div class="msec-box"><div class="mtrack">${fbItems.map(([n,ic,lb])=>
+          `<span class="mtrack-it">${ic} ${lb} <b>${n}</b></span>`).join('<span class="tf-div">·</span>')}${c.feedback.needs_inspection?`<span class="stag" style="${pill('#fbbf24')}">확인 필요</span>`:''}</div></div>
+      </div>`;
+    }
+  }
+
+  // Only show Review Comments when actual findings exist (hide empty box on clean LGTM / failed / in-progress)
   if(c.findings.length){
-    // 5건을 한 줄로 늘어놓고 전부에 🧑‍⚖️ 버튼을 달아 두면, 무엇이 내 차례인지
-    // 하나하나 읽어야 안다. '내가 할 일' 을 기준으로 묶는다.
+    const activeCount=c.findings.filter(f=>f.status!=='rejected').length;
+    bodyHtml+=`<div class="msec"><div class="lbl">리뷰 코멘트${activeCount?` · ${activeCount}건`:''}</div>`;
     const mine=f=>['dismiss_pending','defer_pending'].includes(f.status);
     const others=f=>f.comment_id==='exists';
+    const rejected=f=>f.status==='rejected';
     const groups=[
-      {k:'gate', t:'내 결정이 필요합니다', rows:c.findings.filter(mine)},
-      {k:'ours', t:'내가 올린 지적', rows:c.findings.filter(f=>!mine(f)&&!others(f))},
-      {k:'them', t:'남이 이미 올림 — 할 일 없음', rows:c.findings.filter(f=>!mine(f)&&others(f))},
+      {k:'gate', t:'답변 확인 필요', rows:c.findings.filter(mine)},
+      {k:'ours', t:'내 의견', rows:c.findings.filter(f=>!mine(f)&&!others(f)&&!rejected(f))},
+      {k:'them', t:'다른 리뷰어 의견 — 할 일 없음', rows:c.findings.filter(f=>!mine(f)&&others(f)&&!rejected(f))},
+      {k:'rej', t:'검증 기각 (미게시)', rows:c.findings.filter(rejected)},
     ].filter(g=>g.rows.length);
-    html+=`<div class="lbl">리뷰 결과 · ${c.findings.length}건</div>`;
     groups.forEach(g=>{
       const open=g.k==='gate'?' open':'';
-      html+=`<details class="grp"${open}><summary>${g.k==='gate'?'🧑‍⚖️ ':''}${g.t} · ${g.rows.length}건</summary>`;
+      bodyHtml+=`<details class="grp"${open}><summary>${g.k==='gate'?'👀 ':''}${g.t} · ${g.rows.length}건</summary>`;
       g.rows.forEach(f=>{const sc=SEVC[f.severity]||'#6b7688';
-        html+=`<div class="finding" style="border-left-color:${stripe(sc)}">
+        const ob=findingOutcomeBadge(f);
+        bodyHtml+=`<div class="finding" style="border-left-color:${stripe(sc)}">
           <div class="ft">${esc(f.title)}</div>
           <div class="meta">
             ${f.blocking_level?`<span class="sevtag" style="${pill(f.blocking_level==='blocking'?'#fb7185':f.blocking_level==='non_blocking'?'#fbbf24':'#9fabbe')}">${esc(f.blocking_level==='blocking'?'차단':f.blocking_level==='non_blocking'?(f.demoted_from==='blocking'?'비차단·검증됨':'비차단'):'nit')}</span>`:''}
             <span class="sevtag" style="${pill(sc)}">${esc(f.severity||'?')}</span>
             <span>확신도 ${esc(f.confidence||'?')}</span><span>·</span>
             <code>${esc(f.file||'')}${f.line?(':'+esc(f.line)):''}</code>
-            <span class="fstatus">${esc(f.status)}${f.decision_kind?` (${esc(f.decision_kind)})`:''}</span>
+            ${ob?`<span class="sevtag" style="${pill(ob[1])};margin-left:auto">${esc(ob[0])}</span>`:''}
           </div>
-          ${f.demoted_from==='blocking'&&f.demote_reason?`<div class="pre">검증 강등 근거 (${esc(f.demote_category||'verified')}): ${esc(f.demote_reason)}</div>`:''}
-          <div class="pre">${esc(f.problem)}</div>
-          ${f.fix?`<div class="lbl2">제안</div><div class="pre">${esc(f.fix)}</div>`:''}
-          ${g.k==='them'?`<div class="pre">다른 인스턴스가 같은 지적을 이미 올렸습니다. 같은 말을 반복하지 않으려고 이 묶음에서 뺐고, 작성자는 그쪽 댓글에 답하면 됩니다.</div>`:''}
-          ${g.k==='gate'?`<div class="lbl2">작성자가 이렇게 답했습니다</div><div class="pre">${esc(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">후속 참조</div><div class="pre">${esc(f.decision_follow_up||'후속 참조 없음')}</div>`:''}<div class="btns"><button class="go" onclick="acceptAuthorDecision(event,${f.id},'accept_author_decision')">🧑‍⚖️ 이 답변 수용</button></div>`:''}
-          ${f.status==='deferred'||f.status==='dismissed'?`<div class="lbl2">작성자 결정 근거</div><div class="pre">${esc(f.decision_evidence||'')}</div>`:''}
-          ${g.k==='ours'&&['posted','confirmed','unresolved'].includes(f.status)?`<div class="btns"><button class="go" onclick="acceptAuthorDecision(event,${f.id},'operator_dismiss')">🙅 내가 접기 (오탐·불필요)</button></div>`:''}
+          ${f.demoted_from==='blocking'&&f.demote_reason?`<div class="tbody" style="margin-bottom:6px;color:var(--muted)">검증 강등 근거 (${esc(f.demote_category||'verified')}): ${esc(f.demote_reason)}</div>`:''}
+          <div class="tbody">${renderMiniMd(f.problem||'')}</div>
+          ${f.fix?`<div class="lbl2">제안</div><div class="tbody">${renderMiniMd(f.fix)}</div>`:''}
+          ${g.k==='them'?`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 의견을 이미 올렸습니다. 중복 게시를 피하려고 묶음에서 뺐습니다.</div>`:''}
+          ${g.k==='gate'?`<div class="lbl2">작성자 답변</div><div class="tbody">${renderMiniMd(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">추후 반영 참조</div><div class="tbody">${renderMiniMd(f.decision_follow_up||'참조 없음')}</div>`:''}<div class="btns"><button class="go" onclick="acceptAuthorDecision(event,${f.id},'accept_author_decision')">답변 수용</button></div>`:''}
+          ${(f.status==='deferred'||f.status==='dismissed')&&f.decision_evidence?`<div class="lbl2">${f.decision_evidence==='operator override'?'처리 이력':'작성자 결정 근거'}</div><div class="tbody">${renderMiniMd(f.decision_evidence==='operator override'?'운영자가 직접 의견을 철회했습니다.':f.decision_evidence)}</div>`:''}
+          ${g.k==='ours'&&['posted','confirmed','unresolved'].includes(f.status)?`<div class="btns"><button class="btn-withdraw" onclick="acceptAuthorDecision(event,${f.id},'operator_dismiss')">의견 철회</button></div>`:''}
         </div>`});
-      html+='</details>';
+      bodyHtml+='</details>';
     });
-  }else html+='<p class="sub">아직 finding 없음</p>';
-  if(c.comments.length){html+='<div class="lbl">게시된 / 게시될 댓글</div>';
-    c.comments.forEach(cm=>{const pending=(cm.type==='comment_dryrun'&&c.dryrun_pending);
-      html+=`<div class="cmt">${esc(cm.body)}</div>${cm.url?`<div class="msub"><a href="${cm.url}" target="_blank">${esc(cm.url)}</a></div>`:`<div class="msub">${pending?'(dry-run · 미게시)':'(dry-run preview)'}</div>`}`});
-    if(c.dryrun_pending)
-      html+=`<div class="btns"><button class="go" onclick="publishDryRun(event,${c.id})">💬 dry-run 댓글 게시</button></div>`;}
+    bodyHtml+='</div>';
+  }
+
+  const pendingCommentFetches=[];
+  if(c.comments.length){
+    const hasPosted=c.comments.some(cm=>cm.url||cm.type==='comment_posted'||cm.type==='comment_dryrun_published');
+    const cmtLbl=hasPosted?'게시된 댓글':'게시 예정 댓글';
+    bodyHtml+=`<div class="msec"><div class="lbl">${cmtLbl}</div>`;
+    c.comments.forEach((cm,idx)=>{
+      const clean=stripHtmlComments(cm.body||'');
+      if(clean){
+        const isLong=clean.length>480||clean.split('\\n').length>9;
+        bodyHtml+=`<div class="cmtbox${isLong?'':' open'}">
+          <div class="tbody cmt-clip">${renderMiniMd(clean)}</div>
+          ${(cm.url||isLong)?`<div class="cmt-foot">
+            ${cm.url?`<a href="${escA(cm.url)}" target="_blank">원본 댓글 열기 ↗</a>`:'<span></span>'}
+            ${isLong?`<button type="button" class="tfocus-btn" onclick="toggleCmtBox(this)">전체 펼치기 ▾</button>`:''}
+          </div>`:''}
+        </div>`;
+      }else if(cm.url){
+        const elId=`cmtLazy_${c.id}_${idx}`;
+        bodyHtml+=`<div id="${elId}" class="tloading"><span class="spin"></span>게시된 댓글 본문을 불러오는 중입니다…</div>`;
+        pendingCommentFetches.push([elId,c.repo,cm.url]);
+      }
+    });
+    bodyHtml+='</div>';
+  }
+
+  // Unified GitHub links bar at bottom (no bottom action buttons — actions live on the card)
+  if(c.url){
+    bodyHtml+=`<div class="tlinks">
+      <a class="tlink" href="${escA(c.url)}" target="_blank">📄 PR 본문 ↗</a>
+      <a class="tlink" href="${escA(c.url+'/files')}" target="_blank">📁 변경 파일 ↗</a>
+      <a class="tlink" href="${escA(c.url+'/commits')}" target="_blank">📝 커밋 ↗</a>
+    </div>`;
+  }
+
   m.className='modal';
-  m.innerHTML=html;document.getElementById('ov').classList.add('show');
+  m.innerHTML=`${html}${bodyHtml}`;
+  document.getElementById('ov').classList.add('show');
+  pendingCommentFetches.forEach(([elId,repo,url])=>loadCommentBody(elId,repo,url));
 }
 function openFeedbackModal(f){
   const m=document.getElementById('modal');const rc=repoColor(f.repo);
-  let html=`<span class="close" onclick="closeM()">✕ 닫기</span>
-    <h3>${esc(repoShort(f.repo))}#${f.pr} 리뷰 피드백</h3>
-    <div class="msub">${esc(f.repo)} · card #${f.card_id} · snapshot #${f.id}
-      <span class="statuspill" style="${pill(f.needs_inspection?'#fbbf24':'#4ade80')}">${f.needs_inspection?'확인 필요':'수집됨'}</span></div>
-    <div class="row"><span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(f.profile)}</span><span class="pill">${esc(f.snapshot_type)}</span><span class="pill">${esc(f.status)}</span></div>
-    <div class="title" style="margin-top:12px">${esc(f.title)||'(제목없음)'}</div>
-    <div class="lbl">반응</div><div class="pre">👍 ${f.up||0} · 👎 ${f.down||0} · 😕 ${f.confused||0} · 💬 ${f.replies||0}</div>`;
-  if(f.comment_url)html+=`<div class="mlink"><a href="${f.comment_url}" target="_blank">GitHub 댓글 열기 ↗</a></div>`;
-  html+=`<div class="lbl">API</div><div class="pre">/api/feedback/${f.id}</div>`;
+  const badgeColor=f.unread?'#fbbf24':(f.acknowledged?'#4ade80':'#6b7688');
+  const badgeText=f.unread?'미확인 피드백':(f.acknowledged?'확인 완료':'무반응');
+  const af=Array.isArray(f.agent_feedback)?f.agent_feedback:[];
+  const ghBtn=f.comment_url?`<a class="mgh" href="${escA(f.comment_url)}" target="_blank">원본 댓글 ↗</a>`:'';
+  let html=`<div class="mhead">
+    <div class="mhead-bar">
+      <div class="mhead-l"><span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(repoShort(f.repo))}</span><span class="mpr">#${f.pr}</span><span class="statuspill" style="${pill(badgeColor)}">${badgeText}</span></div>
+      <div class="mhead-r">${ghBtn}<button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
+    </div>
+    <h3>${esc(f.title)||'(제목없음)'}</h3>
+    <div class="mmeta"><span>${esc(f.repo)}</span><span>·</span><span>card #${f.card_id}</span></div>
+  </div>`;
+  if(af.length){
+    html+=`<div class="msec"><div class="lbl">에이전트 구조화 피드백 (${af.length}건)</div>`;
+    af.forEach(item=>{
+      const isEx=item.verdict==='excessive';
+      html+=`<div class="finding" style="border-left-color:${isEx?'#fb7185':'#4ade80'}">
+        <div class="meta"><span class="sevtag" style="${pill(isEx?'#fb7185':'#4ade80')}">${isEx?'⚠️ 과도':'✅ 효과적'}</span>
+        <code>${esc(item.rule)}</code>${item.url?`<a href="${escA(item.url)}" target="_blank" style="margin-left:auto">답글 열기 ↗</a>`:''}</div>
+        <div class="pre">${esc(item.reason||'(사유 없음)')}</div></div>`;
+    });
+    html+='</div>';
+  }
+  html+=`<div class="msec"><div class="lbl">GitHub 반응 · 답글</div>
+    <div class="msec-box"><div class="mchips">
+      <span class="mchip">👍 ${f.up||0}</span><span class="mchip">👎 ${f.down||0}</span>
+      <span class="mchip">😕 ${f.confused||0}</span><span class="mchip">💬 답글 ${f.replies||0}건</span>
+    </div></div></div>`;
+  const fbBtns=[];
+  if(f.has_feedback){
+    fbBtns.push(f.acknowledged
+      ?`<button onclick="fbAction(event,'unack',${f.id})">미확인으로 되돌리기</button>`
+      :`<button class="go" onclick="fbAction(event,'ack',${f.id})">✓ 확인 완료</button>`);
+  }
+  fbBtns.push(`<button onclick="closeM()">닫기</button>`);
+  html+=`<div class="mfoot"><div class="mfoot-r">${fbBtns.join('')}</div></div>`;
   m.className='modal';
   m.innerHTML=html;document.getElementById('ov').classList.add('show');
 }
-function closeM(){document.getElementById('ov').classList.remove('show')}
+function closeM(){closeSplitMenu();document.getElementById('ov').classList.remove('show')}
 document.getElementById('ov').onclick=e=>{if(e.target.id==='ov')closeM()};
-const ACT_MSG={start:'리뷰 시작 — 곧 분석을 시작합니다 ⏳',rereview:'재리뷰 시작 — 곧 분석을 시작합니다 🔄',unblock:'승인 진행 중 🔓',ignore:'목록에서 제외됨',stop:'리뷰 중지됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 시작 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
+const ACT_MSG={start:'대기열에 등록됨 — 곧 리뷰를 시작합니다 ⏳',rereview:'재 리뷰 대기열에 등록됨 — 곧 분석을 시작합니다 🔄',unblock:'승인 전송 중 ✅',ignore:'목록에서 제외됨',stop:'리뷰 중단됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 대기열 등록 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
 async function act(e,action,id,engine){e.stopPropagation();
   showToast(ACT_MSG[action]||'처리됨', action!=='ignore');
   let j={};
@@ -2037,7 +3934,7 @@ function showToast(msg,spin){
   window._tt=setTimeout(()=>t.classList.remove('show'),2600);
 }
 function stopReview(e,id){e.stopPropagation();
-  if(confirm('이 리뷰를 강제 중지할까요? (진행 중인 분석을 종료하고 목록에서 제외)'))act(e,'stop',id);}
+  if(confirm('이 리뷰를 강제 중단할까요? (진행 중인 분석을 종료하고 목록에서 제외)'))act(e,'stop',id);}
 function reReview(e,id){e.stopPropagation();
   if(confirm('커밋 변경 없이 현재 head를 다시 리뷰할까요? 기존 승인 대기 게이트는 취소됩니다.'))act(e,'rereview',id);}
 function ignoreCard(e,id){e.stopPropagation();
@@ -2051,26 +3948,42 @@ function overridePartialReview(e,id){e.stopPropagation();
 function overrideSyncCheck(e,id){e.stopPropagation();
   if(confirm('이 sync/릴리즈 PR의 사람 확인을 완료하고 LGTM 차단을 해제할까요?'))act(e,'override_sync_human_check',id);}
 async function acceptAuthorDecision(e,id,action){e.stopPropagation();
-  if(!confirm(action==='operator_dismiss'?'이 지적을 운영자 판단으로 직접 수용할까요?':'작성자의 미반영/후속 결정을 수용할까요? 이 지적은 더 이상 LGTM을 막지 않습니다.'))return;
+  if(!confirm(action==='operator_dismiss'?'이 의견을 철회할까요? 철회된 의견은 더 이상 머지(LGTM)를 막지 않습니다.':'작성자의 답변을 수용할까요? 이 코멘트는 더 이상 머지(LGTM)를 막지 않습니다.'))return;
   const r=await fetch('/api/finding-action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action,finding_id:id})});
-  const j=await r.json();showToast(j.ok?'작성자 결정 수용됨':'수용할 수 없습니다',false);closeM();load();}
+  const j=await r.json();
+  const isWdr=action==='operator_dismiss';
+  const verb=isWdr?'철회됨':'수용됨';
+  let msg=isWdr?'철회할 수 없습니다':'수용할 수 없습니다';
+  if(j.ok){
+    if(j.transitioned)msg=`${verb} — 모든 차단 해소, LGTM/승인 단계로 이동합니다 ✅`;
+    else if(j.remaining_open_blocking>0)msg=`${verb} — 남은 미해결 차단 ${j.remaining_open_blocking}건이 있어 피드백 완료 유지`;
+    else if(j.stale_head)msg=`${verb} — PR에 새 커밋이 올라와 LGTM 전환 생략`;
+    else if((j.remaining_blockers||[]).length)msg=`${verb} — 남은 LGTM 차단 사유: ${j.remaining_blockers.join(', ')}`;
+    else msg=isWdr?'의견이 철회되었습니다':'작성자 답변이 수용되었습니다';
+  }
+  showToast(msg,!!j.transitioned);closeM();load();}
 async function refresh(){
-  const b=document.getElementById('refreshBtn');const old=b.textContent;
-  b.textContent='가져오는 중…';b.disabled=true;
+  const b=document.getElementById('refreshBtn');
+  const lbl=document.getElementById('refreshLbl');
+  const old=lbl?lbl.textContent:'PR 동기화';
+  if(lbl)lbl.textContent='동기화 중…';
+  b.classList.add('busy');b.disabled=true;
   try{
     const r=await fetch('/api/refresh',{method:'POST',
       headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
       body:JSON.stringify({scope:isIssueView()?'issues':'review'})});const j=await r.json();
     await load();
-    b.textContent=j.added>0?`+${j.added}건 추가`:'최신 상태';
-  }catch(e){b.textContent='실패';}
-  setTimeout(()=>{b.textContent=old;b.disabled=false;},1800);
+    if(lbl)lbl.textContent=j.added>0?`+${j.added}건 추가`:'최신 상태';
+  }catch(e){if(lbl)lbl.textContent='실패';}
+  b.classList.remove('busy');
+  setTimeout(()=>{if(lbl)lbl.textContent=old;b.disabled=false;updatePollCountdownUI();},1800);
 }
 // 알림을 누르면 #recap(/YYYY-MM-DD) 으로 열린다 — 날짜가 있으면 그날을 연다.
 // Lookout.app 창이 이미 떠 있으면 페이지를 다시 읽지 않고 hash 만 바뀌므로 hashchange 도 본다.
 function openFromHash(){const m=location.hash.match(/^#recap(?:\/(\d{4}-\d{2}-\d{2}))?$/);if(m){if(m[1])RC_WANT=m[1];setView('recap');}}
 openFromHash();addEventListener('hashchange',openFromHash);
-load();setInterval(load,5000);
+restartLoadTimer(CURRENT_UI_SEC);
+load();setInterval(tickProgressUI,1000);
 </script></body></html>"""
 # 화면 코드(HTML/JS) 버전 — 모든 응답 헤더에 싣는다. 열려 있던 창은 5초 폴링 때 자기 버전과 비교해
 # 다르면 스스로 새로 고친다. update.sh 가 데몬을 다시 띄워도 창은 옛 화면을 그대로 쓰고 있었다.
@@ -2096,10 +4009,23 @@ class Handler(BaseHTTPRequestHandler):
         params = parse_qs(parsed.query)
         if path == "/" or path.startswith("/index"):
             html = (HTML.replace("__LANES__", json.dumps(LANES, ensure_ascii=False))
-                    .replace("__UI_VERSION__", UI_VERSION))
+                    .replace("__UI_VERSION__", UI_VERSION)
+                    .replace("__FEEDBACK_PROMPT__", json.dumps(feedback.AGENT_FEEDBACK_PROMPT, ensure_ascii=False)))
             self._send(200, html, "text/html; charset=utf-8")
         elif path == "/api/board":
             self._send(200, json.dumps(build_board(), ensure_ascii=False))
+        elif path == "/api/triage-brief":
+            try:
+                cid = int((params.get("card_id") or ["0"])[0])
+                force = (params.get("refresh") or ["0"])[0] in ("1", "true")
+                brief = build_triage_brief(cid, force_refresh=force)
+            except ValueError:
+                brief = None
+            self._send(200 if brief else 404, json.dumps(brief or {}, ensure_ascii=False))
+        elif path == "/api/comment-body":
+            repo_q = (params.get("repo") or [""])[0]
+            url_q = (params.get("url") or [""])[0]
+            self._send(200, json.dumps(fetch_comment_body(repo_q, url_q), ensure_ascii=False))
         elif path == "/api/issues":
             self._send(200, json.dumps(build_issues(), ensure_ascii=False))
         elif path == "/api/authors":
@@ -2130,6 +4056,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(engines.availability(), ensure_ascii=False))
         elif path == "/api/review-defaults":
             self._send(200, json.dumps(build_review_defaults(), ensure_ascii=False))
+        elif path == "/api/settings":
+            self._send(200, json.dumps(build_settings(), ensure_ascii=False))
         elif path == "/api/recap":
             self._send(200, json.dumps(build_recap(), ensure_ascii=False))
         else:
@@ -2150,13 +4078,20 @@ class Handler(BaseHTTPRequestHandler):
             ok = do_action(data.get("action"), int(data.get("card_id", 0)),
                            data.get("engine"))
         elif self.path == "/api/finding-action":
-            ok = do_finding_action(data.get("action"), int(data.get("finding_id", 0)))
+            self._send(200, json.dumps(do_finding_action_detail(
+                data.get("action"), int(data.get("finding_id", 0))
+            )))
+            return
         elif self.path == "/api/mention-action":
             ok = do_mention_action(data.get("action"), int(data.get("mention_id", 0)))
+        elif self.path == "/api/feedback-action":
+            ok = do_feedback_action(data.get("action"), int(data.get("snapshot_id", 0)))
         elif self.path == "/api/author-setting":
             ok = do_author_setting(data.get("login"), data.get("auto_review"))
         elif self.path == "/api/review-defaults":
             ok = do_review_defaults(data)
+        elif self.path == "/api/settings":
+            ok = do_settings(data)
         elif self.path == "/api/recap":
             ok = do_recap(data)
         else:
@@ -2165,8 +4100,39 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, json.dumps({"ok": ok}))
 
 
+def _fast_sync_once():
+    """Run one Fast Loop pass (0 LLM calls, independent of slow review tick.lock),
+    then wake the Slow Loop worker if queued review cards are waiting and tick.lock is free."""
+    try:
+        tick.run_fast_once(include_poll=True, include_monitor=True, blocking=False)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if tick.has_pending_slow_work() and not tick.is_slow_busy():
+            kick_tick("slow")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _start_fast_sync_loop(stop_event: threading.Event | None = None):
+    interval = max(5, int(CFG.get("fast_sync_interval_seconds", 30)))
+    ev = stop_event or threading.Event()
+
+    def _loop():
+        if ev.wait(2.0):
+            return
+        while not ev.is_set():
+            _fast_sync_once()
+            ev.wait(interval)
+
+    t = threading.Thread(target=_loop, name="fast-sync-loop", daemon=True)
+    t.start()
+    return t
+
+
 def main():
     db.init()
+    _start_fast_sync_loop()
     server = ThreadingHTTPServer((DASHBOARD_HOST, PORT), Handler)
     print(f"[dashboard] http://{DASHBOARD_HOST}:{PORT}")
     server.serve_forever()
