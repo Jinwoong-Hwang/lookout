@@ -93,8 +93,21 @@ def process(c, card):
         meta = json.loads(current["payload"] or "{}")
         merge_base = prdiff.merge_base_for_head(meta, head, current["base_sha"] or "HEAD")
         gpolicy = guidelines.load_policy()
+        # 차단 후보가 하나라도 있으면 blocking verify(높은 effort), 비차단만이면 가벼운 verify
+        has_blocking = any(
+            ((f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking") == "blocking"
+            for f in pending
+        )
         single_eng, single_opts = engines.single_engine_spec(c, card)
-        if single_eng:
+        if single_eng and engines.advanced_models(c).get(single_eng, {}).get("enabled"):
+            # 단일 엔진 고정이어도 고급 모델이 켜져 있으면 독립 검증은 고급 모델로 (Fail-Closed)
+            v_cfg = {"slot": "verify", **engines.resolve_auto_slot(
+                c, single_eng, stage="verify", use_advanced=True, has_blocking=has_blocking,
+            )}
+            res_v = guidelines.resolve_slot_model(
+                v_cfg, explicit_engine=single_eng, repo_policy=policy,
+            )
+        elif single_eng:
             v_cfg = {
                 "slot": "verify",
                 "engine": single_eng,
@@ -112,6 +125,7 @@ def process(c, card):
             rev_engs = set(v_meta.get("hybrid_reviewer_engines") or []) if isinstance(v_meta, dict) else set()
             auto_v = engines.auto_stage_slot(
                 c, "verify", prefer_exclude=rev_engs, commit_state=True, repo_policy=policy,
+                has_blocking=has_blocking,
             )
             if not auto_v:
                 raise guidelines.ModelUnavailableError(
@@ -124,11 +138,14 @@ def process(c, card):
         else:
             res_v = guidelines.resolve_slot_model(gpolicy["stages"]["verify"], repo_policy=policy)
         engine = res_v["resolved"]["engine"]
-        opts = {"model": res_v["resolved"]["model"] or None, "effort": res_v["resolved"]["effort"] or None}
+        opts = engines.runner_opts(engine, res_v["resolved"]["model"], res_v["resolved"]["effort"])
     else:
         engine = card["engine"] or "claude"
         if engine == engines.AUTO_ENGINE:
-            real_eng = engines.pick_auto_engine(c, commit_state=True, repo_policy=policy)
+            # 보조 단계라 단계 SWRR 을 쓴다 — 1차 리뷰 카운터를 소비하지 않는다
+            real_eng = engines.pick_auto_engine(
+                c, commit_state=True, repo_policy=policy, state_key=db.AUTO_STAGE_RR_STATE,
+            )
             if not real_eng:
                 raise guidelines.ModelUnavailableError(
                     "no registered and ready engine available for legacy verify",

@@ -474,9 +474,15 @@ def _build_hybrid_approve_body(c, card) -> str:
     if deferred_large_notice or deferred_nb:
         lines.append("")
     if deferred_large_notice:
-        clean_notice = deferred_large_notice.replace(commenter.LARGE_PR_NOTICE_MARKER, "").strip()
-        clean_notice = clean_notice.lstrip("> ").strip()
-        lines.append(f"- **[비차단] PR 규모 안내**: {clean_notice}\n{commenter.LARGE_PR_NOTICE_MARKER}")
+        if deferred_nb:
+            # Option B: 비차단 지적과 함께 승인할 때는 상단 미검증 줄에 제외 파일 수가 이미 표시되므로
+            # 상세 <details> 목록은 생략하고 숨김 마커만 유지한다.
+            if commenter.LARGE_PR_NOTICE_MARKER in deferred_large_notice:
+                lines.append(commenter.LARGE_PR_NOTICE_MARKER)
+        else:
+            clean_notice = deferred_large_notice.replace(commenter.LARGE_PR_NOTICE_MARKER, "").strip()
+            clean_notice = clean_notice.lstrip("> ").strip()
+            lines.append(f"- **[비차단] PR 규모 안내**: {clean_notice}\n{commenter.LARGE_PR_NOTICE_MARKER}")
     for f in deferred_nb:
         lines.append(commenter._hybrid_non_blocking_item(f, repo, head))
     return "\n".join(lines)

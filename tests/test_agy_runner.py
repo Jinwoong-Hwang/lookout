@@ -198,10 +198,18 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertEqual(agy_runner.run("hi", cwd="/tmp/wt"), '{"lgtm": true}')
 
     def test_model_and_effort_options(self):
-        agy_runner.run("hi", cwd="/tmp/wt", model="gemini-4-neon-high", effort="xhigh")
+        agy_runner.run("hi", cwd="/tmp/wt", model="gemini-x", effort="xhigh")
         args, _ = self.calls[-1]
-        self.assertEqual(args[args.index("--model") + 1], "gemini-4-neon-high")
+        self.assertEqual(args[args.index("--model") + 1], "gemini-x")
         self.assertEqual(args[args.index("--effort") + 1], "xhigh")
+
+        # 접미사가 effort 인 모델에는 --effort 를 붙이지 않는다(넘긴 값 · config agy_effort 모두)
+        for eff in ("xhigh", None, ""):
+            with mock.patch.object(agy_runner, "EFFORT", "xhigh"):
+                agy_runner.run("hi", cwd="/tmp/wt", model="gemini-4-carbon-high", effort=eff)
+            argv, _ = self.calls[-1]
+            self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-carbon-high")
+            self.assertNotIn("--effort", argv, eff)
 
         with mock.patch.object(agy_runner, "EFFORT", "high"):
             agy_runner.run("hi", cwd="/tmp/wt", effort="")

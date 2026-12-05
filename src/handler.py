@@ -287,7 +287,7 @@ def prepare_review_lens(
             repo_policy=repo_policy,
         )
         eng = res["resolved"]["engine"]
-        opts = {"model": res["resolved"]["model"] or None, "effort": res["resolved"]["effort"] or None}
+        opts = engines.runner_opts(eng, res["resolved"]["model"], res["resolved"]["effort"])
         files_text = "\n".join(f"- {p}" for p in sorted_files[:80])
         if len(sorted_files) > 80:
             files_text += f"\n- ... 외 {len(sorted_files) - 80}개 파일"
@@ -357,6 +357,7 @@ def plan_review(
     explicit_engine: str | None = None,
     single_engine: str | None = None,
     single_engine_opts: dict | None = None,
+    single_engine_audit: dict | None = None,
     auto_reviewers_fn: Callable[[str], list[dict]] | None = None,
     repo_policy: dict | None = None,
     force_full_scan: bool = False,
@@ -579,6 +580,15 @@ def plan_review(
                 "model": opts_in.get("model") or "",
                 "effort": opts_in.get("effort") or "",
             }]
+            # 단일 엔진 고정 + 고급 모델 켜짐: 2-slot 티어면 같은 엔진의 고급 모델로 엄격 감사 슬롯을 더한다
+            if single_engine_audit and len(base_reviewers) >= 2:
+                target_reviewers.append({
+                    "slot": base_reviewers[1]["slot"],
+                    "engine": single_engine,
+                    "model": single_engine_audit.get("model") or "",
+                    "effort": single_engine_audit.get("effort") or "",
+                    "require_verified_model": bool(single_engine_audit.get("require_verified_model")),
+                })
         elif auto_reviewers_fn is not None and not explicit_engine:
             target_reviewers = list(auto_reviewers_fn(tier) or [])
             # C1: never plan 0 reviewers for a non-sync active review tier
@@ -753,13 +763,14 @@ def run_review_slots(
                 _emit_slot(slot, "running", {
                     "engine": eng, "model": model, "prompt_chars": pchars, "started_at": t_start,
                 })
+                r_opts = engines.runner_opts(eng, model, effort)
                 raw = call_llm(
                     slot_prompts[slot],
                     engine=eng,
                     cwd=wt,
                     add_dir=wt,
-                    model=model or None,
-                    effort=effort or None,
+                    model=r_opts["model"],
+                    effort=r_opts["effort"],
                 )
             elapsed_s = max(0.1, time.time() - t_start)
             if not isinstance(raw, dict) or not isinstance(raw.get("findings", []), list):
@@ -1180,8 +1191,7 @@ def synthesize_review(
         merge_engine = res_merge["resolved"]["engine"]
         merge_kwargs = {
             "engine": merge_engine,
-            "model": res_merge["resolved"]["model"] or None,
-            "effort": res_merge["resolved"]["effort"] or None,
+            **engines.runner_opts(merge_engine, res_merge["resolved"]["model"], res_merge["resolved"]["effort"]),
         }
         try:
             with tempfile.TemporaryDirectory(prefix="lookout-merge-") as scratch_cwd:

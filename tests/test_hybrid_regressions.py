@@ -2374,17 +2374,205 @@ class HybridRegressionsTest(unittest.TestCase):
             })
             s_deep = engines.resolve_auto_slot(c, "agy", tier="deep_single")
             s_std = engines.resolve_auto_slot(c, "agy", tier="standard")
-            s_ver = engines.resolve_auto_slot(c, "agy", stage="verify")
+            s_ver = engines.resolve_auto_slot(c, "agy", stage="verify", has_blocking=False)
+            s_ver_blocking = engines.resolve_auto_slot(c, "agy", stage="verify", has_blocking=True)
             self.assertEqual(s_deep["model"], "gemini-4-neon-high")
             self.assertEqual(s_deep["effort"], "")
             self.assertEqual(s_std["model"], "gemini-4-neon-medium")
             self.assertEqual(s_ver["model"], "gemini-4-neon-medium")
+            # blocking verify 는 medium 으로 내리지 않는다
+            self.assertEqual(s_ver_blocking["model"], "gemini-4-neon-high")
 
         # 4) Dashboard API exposes pool + agy models and saves both
         rd = dashboard.build_review_defaults()
         self.assertIn("pool", rd)
         self.assertIn("gemini-4-neon-high", rd["options"]["agy"]["models"])
         self.assertIn("gemini-4-neon-medium", rd["options"]["agy"]["models"])
+
+    def test_verifier_uses_advanced_model_with_role_effort_in_auto_and_single_modes(self):
+        """고급 모델이 켜지면 verify 는 Fable — 차단 후보면 high, 비차단만이면 medium (Auto · 단일 고정 모두)."""
+        all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
+        cases = (
+            ("auto", {}, "blocking", "high"),
+            ("auto", {}, "non_blocking", "medium"),
+            ("single", {"review_mode": "single"}, "blocking", "high"),
+            ("single", {"review_mode": "single"}, "non_blocking", "medium"),
+        )
+        for i, (mode, extra, level, want_effort) in enumerate(cases):
+            repo, pr, head = "zigbang/ceo-client", 960 + i, f"{i}" * 40
+            calls = []
+
+            def _run(prompt, **kw):
+                calls.append(kw)
+                return {"confirmed": False, "reason": "fp"}
+
+            with self.subTest(mode=mode, level=level), db.connect() as c, \
+                 mock.patch.object(engines, "availability", return_value=all_ready), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", side_effect=_run):
+                engines.save_auto_pool(c, {"claude": {"enabled": True, "weight": 3},
+                                           "codex": {"enabled": False, "weight": 6},
+                                           "agy": {"enabled": False, "weight": 1}})
+                engines.save_advanced_models(c, {
+                    **engines.DEFAULT_ADVANCED_MODELS,
+                    "claude": {"enabled": True, "model": "claude-fable-5-2", "effort": "high"},
+                })
+                card = self._create_card(c, repo, pr, head, extra_payload=extra)
+                db.set_engine(c, card["id"], "claude" if mode == "single" else engines.AUTO_ENGINE)
+                db.set_status(c, card["id"], "verifying")
+                db.upsert_finding(
+                    c, card["id"], repo, pr, head, f"{repo}#{pr}:src/a.ts:v{i}",
+                    "bug", json.dumps({"problem": "p"}), "src/a.ts", "2", "high", "high",
+                    "pending_verify", blocking_level=level,
+                )
+                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                verifier.process(c, card)
+            self.assertTrue(calls)
+            self.assertEqual((calls[0].get("engine"), calls[0].get("model"), calls[0].get("effort")),
+                             ("claude", "claude-fable-5-2", want_effort))
+
+    def test_m5_single_engine_codex_sol_astra_merge_stays_on_codex(self):
+        """단일 Codex 고정 + 고급(Astra): 2-slot 의 병합도 Codex(고정 엔진 · Base Sol)로 — Claude/Opus 미호출."""
+        from tests.test_handler import AUTH_DIFF
+        all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
+        codex_list = [{"slug": "gpt-6.2-sol", "efforts": ["high", "xhigh"]},
+                      {"slug": "gpt-6.2-astra", "efforts": ["medium", "high"]}]
+        repo, pr, head = "zigbang/ceo-client", 980, "e" * 40
+        calls = []
+
+        def _run(prompt, **kw):
+            calls.append(kw)
+            if kw.get("add_dir"):   # 리뷰 슬롯 — 같은 줄에 서로 다른 rule 을 내서 병합을 부른다
+                rule = f"r-{len(calls)}"
+                return {"lgtm": False, "summary": "s", "findings": [{
+                    "file": "src/auth/session.ts", "line": "11", "rule": rule,
+                    "blocking_level": "blocking", "severity": "high", "confidence": "high",
+                    "title": rule, "evidence": "const token = refreshToken();", "problem": "p", "fix": "f",
+                }]}
+            return {"decisions": []}
+
+        with db.connect() as c, \
+             mock.patch.object(engines, "availability", return_value=all_ready), \
+             mock.patch.object(engines, "codex_models", return_value=codex_list), \
+             mock.patch.object(engines, "codex_config_default", return_value={"model": "", "effort": ""}), \
+             mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": head, "headRefName": "feat/auth", "reviews": []}), \
+             mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+             mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+             mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+             mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+             mock.patch.object(prdiff, "fetch", return_value=AUTH_DIFF), \
+             mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+             mock.patch.object(worktree, "remove_worktree"), \
+             mock.patch.object(engines, "run_json", side_effect=_run):
+            engines.save_review_defaults(c, {"engine": "codex",
+                                             "codex": {"model": "gpt-6.2-sol", "effort": "high"}})
+            engines.save_auto_pool(c, {"claude": {"enabled": True, "weight": 3},
+                                       "codex": {"enabled": True, "weight": 6},
+                                       "agy": {"enabled": False, "weight": 1}})
+            engines.save_advanced_models(c, {**engines.DEFAULT_ADVANCED_MODELS, "codex": {
+                "enabled": True, "model": "gpt-6.2-astra", "effort": "high"}})
+            card = self._create_card(c, repo, pr, head, title="feat: auth update", extra_payload={
+                "review_mode": "single", "review_policy": {"allowed_engines": ["codex"]}})
+            db.set_engine(c, card["id"], "codex")
+            card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            reviewer.process(c, card)
+            card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            self.assertNotEqual(card["status"], "error", card["payload"])
+        slot_calls = [k for k in calls if k.get("add_dir")]
+        merge_calls = [k for k in calls if not k.get("add_dir")]
+        self.assertEqual(sorted((k["model"], k["effort"]) for k in slot_calls),
+                         [("gpt-6.2-astra", "high"), ("gpt-6.2-sol", "high")])
+        self.assertEqual(len(merge_calls), 1, calls)
+        self.assertEqual((merge_calls[0]["engine"], merge_calls[0]["model"]), ("codex", "gpt-6.2-sol"))
+        self.assertNotIn("claude", {k.get("engine") for k in calls})
+
+    def test_m4_verifier_keeps_empty_effort_for_agy_suffix_model(self):
+        """Carbon(접미사 모델) verify 는 effort '' 를 runner 까지 보존 — None 으로 바꿔 agy_effort 를 되살리지 않는다."""
+        all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
+        repo, pr, head = "zigbang/ceo-client", 981, "f" * 40
+        calls = []
+
+        def _run(prompt, **kw):
+            calls.append(kw)
+            return {"confirmed": False, "reason": "fp"}
+
+        with db.connect() as c, \
+             mock.patch.object(engines, "availability", return_value=all_ready), \
+             mock.patch.object(engines, "agy_models_verified", return_value=["gemini-4-carbon-high", "gemini-4-neon-high"]), \
+             mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+             mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+             mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+             mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+             mock.patch.object(worktree, "remove_worktree"), \
+             mock.patch.object(engines, "run_json", side_effect=_run):
+            engines.save_auto_pool(c, {"claude": {"enabled": False, "weight": 3},
+                                       "codex": {"enabled": False, "weight": 6},
+                                       "agy": {"enabled": True, "weight": 1}})
+            engines.save_advanced_models(c, {**engines.DEFAULT_ADVANCED_MODELS, "agy": {
+                "enabled": True, "model": "gemini-4-carbon-high", "effort": ""}})
+            card = self._create_card(c, repo, pr, head)
+            db.set_engine(c, card["id"], engines.AUTO_ENGINE)
+            db.set_status(c, card["id"], "verifying")
+            db.upsert_finding(c, card["id"], repo, pr, head, f"{repo}#{pr}:src/a.ts:m4", "bug",
+                              json.dumps({"problem": "p"}), "src/a.ts", "2", "high", "high",
+                              "pending_verify", blocking_level="blocking")
+            card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            verifier.process(c, card)
+        self.assertTrue(calls)
+        self.assertEqual((calls[0]["engine"], calls[0]["model"], calls[0]["effort"]),
+                         ("agy", "gemini-4-carbon-high", ""))
+
+    def test_r5_verifier_blocking_verify_with_empty_base_agy_requires_verified_neon_high(self):
+        """R5: Base agy 모델이 비어 있어도 차단 verify 는 Neon-high 를 확인 목록에서 찾지 못하면 runner 를 부르지 않는다."""
+        all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
+        repo, head = "zigbang/ceo-client", "e" * 40
+        for pr, listed, runs in ((982, [], False), (983, ["gemini-4-neon-medium"], False),
+                                 (984, ["gemini-4-neon-medium", "gemini-4-neon-high"], True)):
+            calls = []
+
+            def _run(prompt, **kw):
+                calls.append(kw)
+                return {"confirmed": False, "reason": "fp"}
+
+            with self.subTest(listed=listed), db.connect() as c, \
+                 mock.patch.object(engines, "availability", return_value=all_ready), \
+                 mock.patch.object(engines, "agy_models_verified", return_value=list(listed)), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=SIMPLE_DIFF_H1), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", side_effect=_run):
+                engines.save_review_defaults(c, {"engine": "auto", "claude": {"model": "", "effort": ""},
+                                                 "codex": {"model": "", "effort": ""},
+                                                 "agy": {"model": "", "effort": ""}})
+                engines.save_auto_pool(c, {"claude": {"enabled": False, "weight": 3},
+                                           "codex": {"enabled": False, "weight": 6},
+                                           "agy": {"enabled": True, "weight": 1}})
+                engines.save_advanced_models(c, engines.DEFAULT_ADVANCED_MODELS)
+                card = self._create_card(c, repo, pr, head)
+                db.set_engine(c, card["id"], engines.AUTO_ENGINE)
+                db.set_status(c, card["id"], "verifying")
+                db.upsert_finding(c, card["id"], repo, pr, head, f"{repo}#{pr}:src/a.ts:r5", "bug",
+                                  json.dumps({"problem": "p"}), "src/a.ts", "2", "high", "high",
+                                  "pending_verify", blocking_level="blocking")
+                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if runs:
+                    verifier.process(c, card)
+                else:
+                    with self.assertRaises(guidelines.ModelUnavailableError) as ctx:
+                        verifier.process(c, card)
+                    self.assertIn("gemini-4-neon-high", ctx.exception.reason)
+            if runs:
+                self.assertTrue(calls)
+                self.assertEqual((calls[0]["engine"], calls[0]["model"], calls[0]["effort"]),
+                                 ("agy", "gemini-4-neon-high", ""))
+            else:
+                self.assertEqual(calls, [])
 
     def test_superset_wrapper_stripped_and_stale_head_creates_replacement_card(self):
         """config strips ~/.superset/bin; stale reviewer & commenter supersede into a new-head card."""
@@ -3119,12 +3307,73 @@ class HybridRegressionsTest(unittest.TestCase):
             "body": json.dumps({"problem": "참고용"}, ensure_ascii=False),
         }
 
-        # 1. Schema marker attached ONLY on blocking findings; visible survey footer removed
+        # 1. Schema marker attached ONLY on blocking findings; visible survey footer removed;
+        # HTML comment must NEVER contain nested `<!--`, `-->`, or `--` (prevents `' -->` leak on GitHub).
         blk_md = commenter.render_hybrid_bundle(
             ["dev"], [f_blk], repo=repo, head_sha=h1, meta={}, reviewer_login="lovejaco",
         )
         self.assertIn('<!-- hermes:feedback-schema reviewer="lovejaco" verdicts="effective|excessive"', blk_md)
+        schema_line = [ln for ln in blk_md.splitlines() if "hermes:feedback-schema" in ln][0]
+        self.assertTrue(schema_line.startswith("<!-- ") and schema_line.endswith(" -->"))
+        self.assertEqual(schema_line.count("<!--"), 1)
+        self.assertEqual(schema_line.count("-->"), 1)
+        self.assertNotIn("--", schema_line[4:-3])
         self.assertNotIn("도움이 되었나요?", blk_md)
+
+        # Option B: when findings exist, omit top large-PR/coverage notice block and show concise 1-line footer
+        large_notice_first = commenter._hybrid_large_notice(
+            {"partial_review": True, "hybrid_tier": "large", "omitted_code_files": [f"src/f{i}.ts" for i in range(51)]},
+            [],
+        )
+        large_notice_followup = commenter._hybrid_large_notice(
+            {"partial_review": True, "hybrid_tier": "large", "omitted_code_files": [f"src/f{i}.ts" for i in range(51)]},
+            [large_notice_first],
+        )
+        self.assertNotIn("커버리지 현황 업데이트", large_notice_followup)
+        self.assertNotIn("잔여 미검토 프로덕션 파일", large_notice_followup)
+        blk_large_md = commenter.render_hybrid_bundle(
+            ["dev"], [f_blk], repo=repo, head_sha=h1,
+            meta={"partial_review": True, "omitted_code_files": [f"src/f{i}.ts" for i in range(51)]},
+            large_pr_notice=large_notice_first, reviewer_login="lovejaco",
+        )
+        self.assertNotIn("<details>", blk_large_md)
+        self.assertNotIn("커버리지 현황", blk_large_md)
+        self.assertIn("변경량이 커서 제외된 51개 파일과 테스트·실기기 실행은 미검증입니다.", blk_large_md)
+        self.assertIn(commenter.LARGE_PR_NOTICE_MARKER, blk_large_md)
+
+        # R3 SF4: both code + test/doc omitted shows combined count & breakdown in 1-line footer
+        blk_both_omit_md = commenter.render_hybrid_bundle(
+            ["dev"], [f_blk], repo=repo, head_sha=h1,
+            meta={"partial_review": True, "omitted_code_files": ["src/a.ts", "src/b.ts"],
+                  "omitted_test_doc_files": ["docs/a.md", "tests/a.test.ts", "tests/b.test.ts"]},
+            large_pr_notice=large_notice_first, reviewer_login="lovejaco",
+        )
+        self.assertIn("제외된 5개 파일(코드 2 · 테스트·문서 3)", blk_both_omit_md)
+
+        # R3 SF2 & SF3: approver with non-blocking findings omits <details>, and publish_dryrun does not re-post
+        with db.connect() as c:
+            cid_dr = db.upsert_card(
+                c, f"rev:{repo}#997:{h1}", "review", repo, 997, "commented", h1, "main",
+                payload={"review_pipeline": "hybrid", "author": "dev", "partial_review": True,
+                         "hybrid_tier": "large", "omitted_code_files": ["src/a.ts"],
+                         "deferred_large_notice": large_notice_first,
+                         "deferred_non_blocking_fps": [f"{repo}#997:src/auth/token.ts:minor-log"]},
+            )
+            db.upsert_finding(
+                c, cid_dr, repo, 997, h1,
+                f"{repo}#997:src/auth/token.ts:minor-log",
+                "로그 메시지 정리", json.dumps({"problem": "참고용"}, ensure_ascii=False),
+                "src/auth/token.ts", "50", "low", "high", "confirmed",
+                blocking_level="non_blocking",
+            )
+            card_dr = c.execute("SELECT * FROM cards WHERE id=?", (cid_dr,)).fetchone()
+            ap_body = approver._build_hybrid_approve_body(c, card_dr)
+            self.assertNotIn("<details>", ap_body)
+            self.assertIn(commenter.LARGE_PR_NOTICE_MARKER, ap_body)
+            self.assertIn("[비차단]", ap_body)
+            with mock.patch.object(ghclient, "list_review_comments",
+                                   return_value=[{"body": f"posted\n{commenter.LARGE_PR_NOTICE_MARKER}"}]):
+                self.assertFalse(commenter.publish_dryrun(c, card_dr))
 
         nb_md = commenter.render_hybrid_bundle(
             ["dev"], [f_nb], repo=repo, head_sha=h1, meta={}, reviewer_login="lovejaco", lgtm_ready=True,

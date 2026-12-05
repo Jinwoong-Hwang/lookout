@@ -311,6 +311,8 @@ def _migrate_auto_review_from_config(c):
 REVIEW_DEFAULTS = "review_defaults"
 AUTO_POOL = "auto_agent_pool"
 AUTO_RR_STATE = "auto_rr_state"
+AUTO_STAGE_RR_STATE = "auto_stage_rr_state"   # 엄격 감사(2nd slot) · verify · closure · merge · review_lens 전용 SWRR
+ADVANCED_MODELS = "advanced_models"           # 엔진별 고급 모델(Fable · Astra · Carbon) 설정
 
 
 def review_defaults_from_config(cfg=None) -> dict:

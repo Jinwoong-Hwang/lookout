@@ -358,6 +358,7 @@ def _check_spec_available(
     *,
     availability_fn: Callable[[], dict],
     codex_models_fn: Callable[[], list],
+    agy_models_fn: Callable[[], list] | None = None,
 ) -> tuple[bool, str, dict]:
     eng = spec["engine"]
     model = (spec.get("model") or "").strip()
@@ -372,19 +373,51 @@ def _check_spec_available(
     if not (avail.get(eng) or {}).get("ready", False):
         return False, f"engine_not_ready:{eng}", {}
 
+    # 검증 대상은 spec 의 글자 그대로가 아니라 runner 가 **실제로** 실행할 모델 · effort 다 —
+    # 빈 모델은 runner 기본(MODEL) → config(codex_model · agy_model …) → (codex) config.toml 로,
+    # 빈 effort 는 runner_opts 가 넘길 값(계약 밖 기본값이면 허용 effort 로 명시) 또는 CLI 기본으로 본다.
+    require_verified = bool(spec.get("require_verified_model"))
+    run_model = engines.effective_model(eng, model)
+    if eng == "agy":
+        run_model = engines.enforce_agy_model(run_model)
+    # effort 는 보정하지 않고 검증한다 — 명시값이든 빈 값의 CLI 기본(config.toml 등)이든 계약 밖이면 보류.
+    run_effort = effort if eng == "agy" else engines.effective_effort(eng, model, effort)
+
+    if require_verified and not run_model:
+        return False, f"missing_model:{eng}", {}
+
     if eng == "codex":
         listed = codex_models_fn() or []
-        if model:
-            match = next((m for m in listed if m.get("slug") == model), None)
+        if not listed and (model or require_verified):
+            return False, f"model_list_unverified:{eng}:{run_model}", {}
+        if listed and run_model:
+            match = next((m for m in listed if m.get("slug") == run_model), None)
             if match is None:
-                return False, f"model_not_found:{eng}:{model}", {}
-            if effort and match.get("efforts") and effort not in match["efforts"]:
-                return False, f"effort_not_supported_by_model:{eng}:{model}:{effort}", {}
+                return False, f"model_not_found:{eng}:{run_model}", {}
+            if run_effort and match.get("efforts") and run_effort not in match["efforts"]:
+                return False, f"effort_not_supported_by_model:{eng}:{run_model}:{run_effort}", {}
+    elif eng == "agy":
+        if run_model:
+            if not _MODEL_RE.match(run_model):
+                return False, f"invalid_model:agy:{run_model}", {}
+            # Fail-Closed: 실행될 agy 모델이 확인된 목록에 없으면 임의 전환 없이 보류. 목록을 확인하지
+            # 못했으면(조회 실패 · 빈 목록) 프리셋으로 승인하지 않고 고급(Carbon) 모델과
+            # require_verified_model 슬롯(고급 · 차단 검증 Neon-high)은 보류한다.
+            listed = (agy_models_fn or engines.agy_models_verified)() or []
+            if listed and run_model not in listed:
+                return False, f"model_not_found:{eng}:{run_model}", {}
+            if not listed and (require_verified or run_model.startswith(engines.AGY_ADVANCED_PREFIX)):
+                return False, f"model_list_unverified:{eng}:{run_model}", {}
     elif eng == "claude":
         if not model:
             return False, "missing_model:claude", {}
         if not _MODEL_RE.match(model):
             return False, f"invalid_model:claude:{model}", {}
+
+    # 모델 자체의 effort · 접미사 계약 — 목록이 effort 를 비워 두거나 더 넓게 알려도 계약이 우선한다.
+    if engines.model_efforts(eng, run_model):
+        if not engines.effort_contract_ok(eng, run_model, run_effort, require_explicit=True):
+            return False, f"effort_forbidden_for_model:{eng}:{run_model}:{run_effort}", {}
 
     return True, "ok", {"engine": eng, "model": model, "effort": effort}
 
@@ -420,6 +453,7 @@ def resolve_slot_model(
     repo_policy: dict | None = None,
     availability_fn: Callable[[], dict] | None = None,
     codex_models_fn: Callable[[], list] | None = None,
+    agy_models_fn: Callable[[], list] | None = None,
 ) -> dict:
     """Resolve one slot's {engine, model, effort} without silent fallback.
 
@@ -431,6 +465,7 @@ def resolve_slot_model(
     """
     avail_fn = availability_fn or engines.availability
     codex_fn = codex_models_fn or engines.codex_models
+    agy_fn = agy_models_fn or engines.agy_models_verified
 
     if explicit_engine is not None:
         if explicit_engine not in engines.ENGINES:
@@ -447,11 +482,18 @@ def resolve_slot_model(
                 if explicit_engine == "claude"
                 else (codex_fn()[0]["slug"] if explicit_engine == "codex" and codex_fn() else "")
             )
+            # 바꾼 엔진이 실제로 쓸 모델(빈 값이면 config 기본 — 예: agy_model 의 Carbon)의 계약으로
+            # effort 를 맞춘다(Sol: high/xhigh, Astra · Fable: medium/high, agy 접미사 모델은 '').
+            run_default = engines.effective_model(explicit_engine, default_model)
+            if engines.model_efforts(explicit_engine, run_default):
+                eff = engines.enforce_effort(
+                    explicit_engine, run_default, eff, engines.engine_default_effort(explicit_engine))
             requested = {
                 "engine": explicit_engine,
                 "model": default_model,
                 "effort": eff,
                 "fallback": slot_cfg.get("fallback"),
+                "require_verified_model": bool(slot_cfg.get("require_verified_model")),
             }
     else:
         requested = dict(slot_cfg)
@@ -460,7 +502,9 @@ def resolve_slot_model(
         pol_ok, pol_reason = _repo_policy_allows(spec, repo_policy)
         if not pol_ok:
             return False, pol_reason, {}
-        return _check_spec_available(spec, availability_fn=avail_fn, codex_models_fn=codex_fn)
+        return _check_spec_available(
+            spec, availability_fn=avail_fn, codex_models_fn=codex_fn, agy_models_fn=agy_fn,
+        )
 
     ok, reason, resolved = _check_all(requested)
     if ok:

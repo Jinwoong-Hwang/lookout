@@ -294,7 +294,7 @@
       "mode": "single_slot",
       "default": true,
       "reviewers": [
-        {"slot": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "medium"}
+        {"slot": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"}
       ]
     }
   },

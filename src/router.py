@@ -65,8 +65,10 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
     if isinstance(info.get("files"), list):
         try:
             gpolicy = guidelines.load_policy()
+            preview_pol = profiles.policy_for_repo(repo)   # 실제 플랜과 같은 저장소 정책으로 미리보기
             rev_fn = (
-                (lambda t: engines.auto_reviewers_for_tier(c, gpolicy, t, commit_state=False))
+                (lambda t: engines.auto_reviewers_for_tier(
+                    c, gpolicy, t, commit_state=False, repo_policy=preview_pol))
                 if engines.is_auto_pool_configured(c) else None
             )
             auto_preview = pr_classifier.preview_auto_plan(

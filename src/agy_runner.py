@@ -349,8 +349,16 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
     ]
     mdl = MODEL if model is None else model
     if mdl:
+        # 알려진 계열의 계약 밖 접미사(이전 카드의 gemini-4-neon-low 등)는 가장 가까운 허용 모델로 —
+        # 순환 import 를 피해 여기서 가져온다.
+        from . import engines
+        mdl = engines.enforce_agy_model(mdl)
         args += ["--model", mdl]
     eff = EFFORT if effort is None else effort
+    # 접미사가 effort 를 정하는 모델(gemini-4-*-high 등)에는 --effort 를 붙이지 않는다 —
+    # config 의 agy_effort(예: xhigh)가 되살아나 접미사 계약을 깨는 것을 막는다.
+    if mdl and mdl.endswith(("-low", "-medium", "-high", "-xhigh", "-max")):
+        eff = ""
     if eff:
         args += ["--effort", eff]
     if target_dir:

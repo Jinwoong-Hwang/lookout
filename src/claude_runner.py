@@ -32,15 +32,21 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
 
     model/effort 미지정 시 config 기본(리뷰용 opus/xhigh). 브리핑처럼 가벼운 잡은
     model='haiku', effort='' 로 넘겨 값싸게 돌린다(effort=''면 --effort 미첨부)."""
+    mdl = model or MODEL
     args = [
         CLAUDE, "-p", prompt,
         "--output-format", "json",
-        "--model", model or MODEL,
+        "--model", mdl,
         "--permission-mode", "bypassPermissions",
         "--allowedTools", *READONLY_ALLOWED,
         "--disallowedTools", *DISALLOWED,
     ]
     eff = EFFORT if effort is None else effort
+    # 모델 effort 계약(Fable: medium/high, Opus: medium/high/xhigh) — 이전 카드의 빈 모델 + max 처럼
+    # 실제 실행 모델(빈 값이면 config 기본)이 허용하지 않는 effort 는 허용 집합으로 맞춘다.
+    from . import engines   # 순환 import 를 피해 여기서 가져온다
+    if engines.model_efforts("claude", mdl):
+        eff = engines.enforce_effort("claude", mdl, eff or "", EFFORT or "")
     if eff:
         args += ["--effort", eff]
     if add_dir:

@@ -131,7 +131,8 @@ class RecapSettingsTest(unittest.TestCase):
             self._save(c, engine="codex", codex={"model": "", "effort": ""})
             self.assertEqual(recap.engine_opts(c), ("codex", "gpt-toml", "medium"))    # config.toml 기본
             self._save(c, codex={"model": "gpt-b", "effort": "high"})
-            self.assertEqual(recap.engine_opts(c), ("codex", "gpt-b", ""))             # 지원 안 하면 codex 에 맡긴다
+            # high 도 config.toml 기본(medium)도 gpt-b 가 지원하지 않으면 지원하는 effort 를 명시한다(R2)
+            self.assertEqual(recap.engine_opts(c), ("codex", "gpt-b", "xhigh"))
             self._save(c, engine="claude", claude={"model": "claude-sonnet-5-5", "effort": "low"})
             self.assertEqual(recap.engine_opts(c), ("claude", "claude-sonnet-5-5", "low"))
             self._save(c, engine="agy", agy={"model": "", "effort": ""})

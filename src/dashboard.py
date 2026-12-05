@@ -7,6 +7,7 @@ Board view + operator actions (start / rereview / ignore / unblock).
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import csv
 import datetime
@@ -327,7 +328,10 @@ def build_board():
                 and gpolicy_cached is not None
             ):
                 try:
-                    revs = engines.auto_reviewers_for_tier(c, gpolicy_cached, auto_preview["tier"], commit_state=False)
+                    revs = engines.auto_reviewers_for_tier(
+                        c, gpolicy_cached, auto_preview["tier"], commit_state=False,
+                        repo_policy=profiles.policy_from_card(card),
+                    )
                     if revs:
                         s_lbl, s_mods = pr_classifier.format_reviewer_preview(revs)
                         auto_preview = {
@@ -879,44 +883,86 @@ def build_review_defaults():
     with db.connect() as c:
         d = engines.review_defaults(c)
         pool = engines.auto_pool(c)
+        adv = engines.advanced_models(c)
     codex_listed = engines.codex_models()
     agy_listed = engines.agy_models()
+    codex_cfg = engines.codex_config_default()
+    codex_eff_model = codex_cfg["model"] or engines.effective_model("codex", "")
     return {**d,
             "pool": pool,
+            "advanced": adv,
             "resolved": {e: engines.resolve(d, e) for e in engines.REVIEW_MODES},
+            "resolved_advanced": {e: engines.resolve_advanced(adv, e) for e in engines.ENGINES},
             "options": {
                 "claude": {"models": list(engines.CLAUDE_MODELS),
                            "efforts": list(engines.CLAUDE_EFFORTS)},
                 "codex": {"models": codex_listed,
                           "efforts": list(engines.CODEX_EFFORTS),
-                          "config": engines.codex_config_default()},
+                          # resolve() 와 같은 우선순위(config.toml → codex_model)로 선택기 기본 모델을 맞춘다
+                          "config": {**codex_cfg, "model": codex_eff_model}},
                 "agy": {"models": agy_listed, "efforts": list(engines.AGY_EFFORTS)},
+                "advanced_efforts": list(engines.ADVANCED_EFFORTS),
+                "advanced_defaults": engines.DEFAULT_ADVANCED_MODELS,
+                "codex_sol_forbidden_efforts": sorted(engines.CODEX_SOL_FORBIDDEN_EFFORTS),
+                "effort_contract": {m: list(v) for m, v in engines.MODEL_EFFORT_CONTRACT.items()},
+                "agy_family_contract": {p: list(v) for p, v in engines.AGY_FAMILY_CONTRACT.items()},
             }}
 
 
+class DatabaseBusy(RuntimeError):
+    """다른 연결이 쓰기 잠금을 쥐고 있어 저장하지 못했다 — 아무것도 바뀌지 않았고 다시 시도하면 된다."""
+
+
 def do_review_defaults(data):
-    """⚙ 저장. 다음에 시작하는 리뷰부터 적용된다 — 돌고 있는 리뷰는 시작할 때 찍힌 모델로 끝난다."""
-    pool_in = data.get("pool") if isinstance(data, dict) else None
+    """⚙ 저장. 다음에 시작하는 리뷰부터 적용된다 — 돌고 있는 리뷰는 시작할 때 찍힌 모델로 끝난다.
+
+    입력 자체의 검증(형식 · 계약)은 DB 와 무관하므로 먼저 하고, DB 상태에 기대는 읽기 · 검증
+    (이전 값 · 풀 등록 여부)은 저장과 같은 BEGIN IMMEDIATE 트랜잭션 안에서 한다 — 동시 저장이
+    engine=codex + pool.codex 미등록 같은 어긋난 조합이나 낡은 이벤트 from 값을 남기지 않는다."""
+    if not isinstance(data, dict):
+        return False
+    pool_in = data.get("pool")
+    adv_in = data.get("advanced")
+    # 하나라도 틀리면 review_defaults · auto_pool · advanced 를 건드리지 않는다
+    if "pool" in data and engines.normalize_auto_pool(pool_in, strict=True) is None:
+        return False
+    if "advanced" in data and engines.normalize_advanced_models(adv_in, strict=True) is None:
+        return False
+    if engines.normalize_defaults(data, strict=True) is None:
+        return False
     with db.connect() as c:
-        before = engines.review_defaults(c)
-        before_pool = engines.auto_pool(c)
-        effective_pool = before_pool
-        if pool_in is not None:
-            clean_pool = engines.normalize_auto_pool(pool_in, strict=True)
-            if clean_pool is None:
+        try:
+            c.execute("BEGIN IMMEDIATE")   # 잠금 대기 초과도 아래 OperationalError 처리로
+            before = engines.review_defaults(c)
+            before_pool = engines.auto_pool(c)
+            before_adv = engines.advanced_models(c)
+            effective_pool = (engines.normalize_auto_pool(pool_in, strict=True)
+                              if "pool" in data else before_pool)
+            # L6: check single-engine default against effective pool (when pool provided or already configured)
+            req_eng = data.get("engine")
+            if ("pool" in data or engines.is_auto_pool_configured(c)) and req_eng in engines.ENGINES:
+                if not effective_pool.get(req_eng, {}).get("enabled"):
+                    c.execute("ROLLBACK")
+                    return False
+            saved = engines.save_review_defaults(c, data)
+            saved_pool = engines.save_auto_pool(c, pool_in) if "pool" in data else before_pool
+            saved_adv = engines.save_advanced_models(c, adv_in) if "advanced" in data else before_adv
+            if saved is None or saved_pool is None or saved_adv is None:
+                c.execute("ROLLBACK")
                 return False
-            effective_pool = clean_pool
-        # L6: check single-engine default against effective pool (when pool provided or already configured)
-        req_eng = data.get("engine") if isinstance(data, dict) else None
-        if (pool_in is not None or engines.is_auto_pool_configured(c)) and req_eng in engines.ENGINES:
-            if not effective_pool.get(req_eng, {}).get("enabled"):
-                return False
-        saved = engines.save_review_defaults(c, data)
-        if saved is None:
-            return False
-        saved_pool = engines.save_auto_pool(c, pool_in) if pool_in is not None else before_pool
-        db.log_event(c, "operator_review_defaults", None,
-                     {"from": before, "to": saved, "pool_from": before_pool, "pool_to": saved_pool})
+            db.log_event(c, "operator_review_defaults", None,
+                         {"from": before, "to": saved, "pool_from": before_pool, "pool_to": saved_pool,
+                          "advanced_from": before_adv, "advanced_to": saved_adv})
+            c.execute("COMMIT")
+        except sqlite3.OperationalError as e:
+            # 잠금 경합(database is locked · busy)은 데이터를 건드리지 않은 일시 오류 — 재시도 가능으로 알린다
+            if c.in_transaction:
+                c.execute("ROLLBACK")
+            raise DatabaseBusy(str(e)) from e
+        except Exception:
+            if c.in_transaction:
+                c.execute("ROLLBACK")
+            raise
     return True
 
 
@@ -1119,10 +1165,15 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
         gpolicy = guidelines.load_policy()
         auto_preview = meta.get("auto_preview") if isinstance(meta.get("auto_preview"), dict) else None
         use_pool = engines.is_auto_pool_configured(c)
-        rev_fn = (
-            (lambda t: engines.auto_reviewers_for_tier(c, gpolicy, t, commit_state=False))
-            if use_pool else None
-        )
+        brief_repo_pol = profiles.policy_from_card(card)
+
+    def _preview_reviewers(t):
+        # 이 콜백은 위 연결이 닫힌 뒤(GitHub 조회 후) 불리므로 자기 연결을 연다
+        with db.connect() as c2:
+            return engines.auto_reviewers_for_tier(
+                c2, gpolicy, t, commit_state=False, repo_policy=brief_repo_pol,
+            )
+    rev_fn = _preview_reviewers if use_pool else None
 
     # Fetch 0-LLM GitHub metadata on demand (graceful fallback on GhError)
     gh_error = ""
@@ -1818,6 +1869,13 @@ button.rdbtn .warn{color:var(--warn)}
   border:1px solid var(--line);border-radius:7px;padding:3px 6px;text-align:center}
 .rdpool .rdpct{font-size:11.5px;color:var(--accent);font-weight:700;min-width:36px;text-align:right}
 .rdeng.unreg{opacity:.72}
+.rdeng .rdadv{margin:10px 0 0 26px;padding:8px 10px;border:1px dashed var(--line);border-radius:10px}
+.rdeng .rdadv .rdadvon{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;font-weight:600;color:var(--ink)}
+.rdeng .rdadv .rdadvon input{accent-color:var(--accent);width:15px;height:15px;margin:0}
+.rdeng .rdadv .rdfields{margin:8px 0 0 0}
+.rdeng .rdadv .rdfields.dis{opacity:.55;pointer-events:none}
+.rdeng .rdadv .rdadvhint{margin-top:6px;font-size:11.5px;color:var(--dim)}
+.rdeng.unreg .rdadv{opacity:.55;pointer-events:none}
 .rdeng.unreg .rdfields{opacity:.55;pointer-events:none}
 .rdfoot{display:flex;align-items:center;gap:8px;margin-top:16px;flex-wrap:wrap}
 .rdfoot .rdhint{font-size:12px;color:var(--muted);flex:1 1 260px}
@@ -2560,16 +2618,101 @@ function rdModelOpts(e,cur){
     return opts;}
   // claude · agy 모델 목록 + 직접 입력
   const opts=e==='agy'
-    ?[['','agy 기본'],...(RD.options.agy.models||[]).map(m=>[m,m])]
+    ?[['','agy 기본'],...(RD.options.agy.models||[]).filter(rdAgyOk).map(m=>[m,m])]
     :RD.options[e].models.map(m=>[m,m]);
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur]);
   return [...opts,['__custom','직접 입력…']];}
-function rdEffortOpts(e,model){
-  const list=e==='codex'?rdCodexEfforts(model):RD.options[e].efforts;
-  const base=e==='codex'?RD.options.codex.config.effort:'';
+// 모델 effort 계약(서버 engines.MODEL_EFFORT_CONTRACT · AGY_FAMILY_CONTRACT 와 같은 값) —
+// 저장할 수 없는 조합(예: Sol/medium, Fable/xhigh, Carbon-xhigh)은 선택지에서 뺀다.
+const RD_AGY_SUFFIX=/-(low|medium|high|xhigh|max)$/;
+function rdCodexSlug(model){const o=RD.options.codex;
+  const slug=model==='latest'?((o.models[0]||{}).slug||''):model;
+  return slug||o.config.model||'';}
+function rdRunModel(e,model){return e==='codex'?rdCodexSlug(model):(model||'');}
+function rdContract(e,model){const o=RD.options||{};
+  if(e==='agy')return null;
+  return (o.effort_contract||{})[rdRunModel(e,model)]||null;}
+function rdAgyFamily(m){const f=(RD.options&&RD.options.agy_family_contract)||{};
+  for(const p of Object.keys(f))if((m||'').startsWith(p))return [p,f[p]];
+  return null;}
+function rdAgyOk(m){const fam=rdAgyFamily(m);return !fam||fam[1].includes(m.slice(fam[0].length));}
+function rdAgySuffix(m){return !!rdAgyFamily(m)||RD_AGY_SUFFIX.test(m||'');}
+function rdClampEffort(e,model,eff){
+  if(e==='agy')return rdAgySuffix(model)?'':eff;
+  const allow=rdContract(e,model);
+  if(!allow||!eff||allow.includes(eff))return eff;
+  return allow.includes('high')?'high':allow[allow.length-1];}
+function rdEffortOpts(e,model,guard){
+  let list=e==='codex'?rdCodexEfforts(model):RD.options[e].efforts;
+  let base=e==='codex'?RD.options.codex.config.effort:'';
+  const allow=guard?rdContract(e,model):null;
+  if(allow){
+    list=list.filter(x=>allow.includes(x));
+    if(base&&!allow.includes(base))base=allow.includes('high')?'high':allow[allow.length-1];
+  }
   return [['',e==='codex'?('기본'+(base?` (${base})`:'')):'모델 기본'],...list.map(x=>[x,x])];}
+// 기본 effort 선택기 — agy 접미사 모델이면 접미사가 effort 라 비활성. 직접 입력 중에도 이것만 다시 그린다.
+function rdEffSel(e,cur,setter){
+  if(e==='agy'&&rdAgySuffix(cur.model))return '<select disabled><option>모델 접미사로 결정</option></select>';
+  return `<select onchange="${setter}('${e}.effort',this.value)">`
+    +rdEffortOpts(e,cur.model,true).map(([val,t])=>`<option value="${escA(val)}"${val===cur.effort?' selected':''}>${esc(t)}</option>`).join('')+'</select>';}
+// 고급 모델(엄격 감사 · 독립 검증) — effort 는 medium/high 만, agy 는 모델 접미사가 effort
+function rdDefaultAdv(){return JSON.parse(JSON.stringify((RD.options&&RD.options.advanced_defaults)||{
+  claude:{enabled:false,model:'claude-fable-5-2',effort:'high'},
+  codex:{enabled:false,model:'gpt-6.2-astra',effort:'high'},
+  agy:{enabled:false,model:'gemini-4-carbon-high',effort:''}}));}
+function rdAdvEfforts(e,model){const base=(RD.options&&RD.options.advanced_efforts)||['medium','high'];
+  const allow=e?rdContract(e,model):null;
+  return allow?base.filter(x=>allow.includes(x)):base;}
+function rdAdvAgyOk(m){
+  // 알려진 계열(neon · carbon)은 접미사 정규식과 무관하게 계열 계약부터 본다(carbon-ultra 같은 값 제외)
+  if(rdAgyFamily(m))return /-(medium|high)$/.test(m)&&rdAgyOk(m);
+  return !RD_AGY_SUFFIX.test(m)||/-(medium|high)$/.test(m);}
+function rdAdvModelOpts(e,cur){
+  let list;
+  if(e==='claude')list=['claude-fable-5-2',...RD.options.claude.models];
+  else if(e==='codex')list=['gpt-6.2-astra',...RD.options.codex.models.map(m=>m.slug)];
+  else list=['gemini-4-carbon-high','gemini-4-carbon-medium',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
+  const opts=[...new Set(list)].map(m=>[m,m]);
+  if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(e==='codex'?' (목록에 없음)':'')]);
+  return e==='codex'?opts:[...opts,['__custom','직접 입력…']];}
+function rdAdvEffSel(e,a){
+  if(e==='agy'&&rdAgySuffix(a.model||''))return '<select disabled><option>모델 접미사로 결정</option></select>';
+  return `<select onchange="rdAdvSet('${e}','effort',this.value)">`
+    +rdAdvEfforts(e,a.model).map(x=>`<option value="${escA(x)}"${x===(a.effort||'high')?' selected':''}>${esc(x)}</option>`).join('')+'</select>';}
+function rdAdvBlock(e){const a=(RD_DRAFT.advanced||{})[e]||{enabled:false,model:'',effort:''};
+  const ck=`adv-${e}`;
+  const cur=RD_CUSTOM[ck]?'__custom':a.model;
+  const msel=`<select onchange="rdAdvSet('${e}','model',this.value)">`
+    +rdAdvModelOpts(e,a.model).map(([val,t])=>`<option value="${escA(val)}"${val===cur?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
+  return `<div class="rdadv">
+    <label class="rdadvon"><input type="checkbox"${a.enabled?' checked':''} onchange="rdAdvSet('${e}','enabled',this.checked)">고급 모델 사용 (엄격 감사·독립 검증)</label>
+    <div class="rdfields${a.enabled?'':' dis'}">
+      <label>고급 모델${msel}${RD_CUSTOM[ck]
+        ?`<input class="rdin" value="${escA(a.model)}" placeholder="모델 이름" spellcheck="false" oninput="rdAdvTyped('${e}',this.value)">`:''}</label>
+      <label>effort<span id="rdadveff-${e}">${rdAdvEffSel(e,a)}</span></label>
+    </div>
+    ${a.enabled?'<div class="rdadvhint">엄격 감사·독립 검증에 사용 · 사용 불가 시 임의 전환 없이 보류 (Fail-Closed)</div>':''}</div>`;}
+function rdAdvFix(e,a){
+  if(e==='agy'){if(rdAgySuffix(a.model||'')||!rdAdvEfforts().includes(a.effort))a.effort='';return;}
+  const effs=rdAdvEfforts(e,a.model);
+  if(!effs.includes(a.effort))a.effort=effs.includes('high')?'high':(effs[effs.length-1]||'high');}
+function rdAdvSet(e,k,v){const adv=RD_DRAFT.advanced||(RD_DRAFT.advanced=rdDefaultAdv());
+  const a=adv[e]||(adv[e]={enabled:false,model:'',effort:''});const ck=`adv-${e}`;
+  if(k==='enabled')a.enabled=!!v;
+  else if(k==='model'&&v==='__custom')RD_CUSTOM[ck]=true;
+  else if(k==='model'){RD_CUSTOM[ck]=false;a.model=v;}
+  else if(k==='effort'&&rdAdvEfforts().includes(v))a.effort=v;
+  rdAdvFix(e,a);
+  renderRd();}
+// 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 effort 선택기 · 저장 버튼만 고친다
+function rdAdvTyped(e,v){const a=RD_DRAFT.advanced[e];a.model=v.trim();
+  rdAdvFix(e,a);
+  const w=document.getElementById('rdadveff-'+e);if(w)w.innerHTML=rdAdvEffSel(e,a);
+  const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
 function rdDefaultPool(){return {claude:{enabled:true,weight:3},codex:{enabled:false,weight:6},agy:{enabled:false,weight:1}};}
-function rdSaved(){return {engine:RD.engine,claude:RD.claude,codex:RD.codex,agy:RD.agy,pool:RD.pool||rdDefaultPool()};}
+function rdSaved(){return {engine:RD.engine,claude:RD.claude,codex:RD.codex,agy:RD.agy,pool:RD.pool||rdDefaultPool(),
+  advanced:RD.advanced||rdDefaultAdv()};}
 function rdDirty(){return JSON.stringify(RD_DRAFT)!==JSON.stringify(rdSaved());}
 function rdPoolTotal(pool){return ['claude','codex','agy'].reduce((s,e)=>s+(pool[e]&&pool[e].enabled?Math.max(0,Number(pool[e].weight)||0):0),0);}
 function rdPoolSummary(pool){
@@ -2608,10 +2751,11 @@ function rdCard(e){const d=RD_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
       <span class="rdw">비율 <input type="number" min="1" max="100" value="${Number(p.weight)||1}"${reg?'':' disabled'} oninput="rdPoolWeight('${e}',this.value)" onblur="this.value=RD_DRAFT.pool['${e}'].weight"><span class="rdpct" id="rdpct-${e}">${reg?pct+'%':'0%'}</span></span>
     </div>
     <div class="rdfields">
-      <label>모델${sel('model',rdModelOpts(e,cur.model),RD_CUSTOM[e]?'__custom':cur.model)}${RD_CUSTOM[e]
+      <label>기본 모델${sel('model',rdModelOpts(e,cur.model),RD_CUSTOM[e]?'__custom':cur.model)}${RD_CUSTOM[e]
         ?`<input class="rdin" value="${escA(cur.model)}" placeholder="${e==='claude'?'예: claude-opus-5-5':'모델 이름'}" spellcheck="false" oninput="rdTyped('${e}',this.value)">`:''}</label>
-      <label>effort${sel('effort',rdEffortOpts(e,cur.model),cur.effort)}</label>
+      <label>effort<span id="rdeff-${e}">${rdEffSel(e,cur,'rdSet')}</span></label>
     </div>
+    ${rdAdvBlock(e)}
     <div class="rdnow${rdNow(e).startsWith('바뀜')?' dirty':''}" id="rdnow-${e}">${rdNow(e)}</div></div>`;}
 function rdAutoCard(){const d=RD_DRAFT,on=d.engine==='auto';
   const pool=d.pool||rdDefaultPool();
@@ -2660,16 +2804,19 @@ function rdSet(path,v){const d=RD_DRAFT;
   else{if(k==='model')RD_CUSTOM[e]=false;d[e][k]=v;}
   if(e==='codex'&&k==='model'&&d.codex.effort&&!rdCodexEfforts(d.codex.model).includes(d.codex.effort))
     d.codex.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
+  d[e].effort=rdClampEffort(e,d[e].model,d[e].effort);  // 모델 계약(Sol high/xhigh 등)
   renderRd();}
-// 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 저장 버튼 · 안내 줄만 고친다
+// 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 effort 선택기 · 저장 버튼 · 안내 줄만 고친다
 function rdTyped(e,v){RD_DRAFT[e].model=v.trim();
+  RD_DRAFT[e].effort=rdClampEffort(e,RD_DRAFT[e].model,RD_DRAFT[e].effort);
+  const w=document.getElementById('rdeff-'+e);if(w)w.innerHTML=rdEffSel(e,RD_DRAFT[e],'rdSet');
   const n=document.getElementById('rdnow-'+e);
   if(n){n.innerHTML=rdNow(e);n.classList.toggle('dirty',rdNow(e).startsWith('바뀜'));}
   const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
 async function saveRd(e){e.stopPropagation();
   let j={};
   try{const r=await fetch('/api/review-defaults',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(RD_DRAFT)});j=await r.json();}catch(err){}
-  if(!j.ok){showToast('저장하지 못했습니다 — 등록된 에이전트·모델 이름·비율(1~100)을 확인하세요',false);return;}
+  if(!j.ok){showToast('저장하지 못했습니다 — 등록된 에이전트·모델 이름·비율(1~100)·고급 모델(effort medium/high)을 확인하세요',false);return;}
   try{RD=await (await fetch('/api/review-defaults')).json();}catch(err){}
   renderRdBtn();closeM();load();
   showToast('저장됨 — 다음 리뷰부터 '+esc(rdLabel(RD.engine,RD.resolved[RD.engine])),false);}
@@ -2898,7 +3045,7 @@ function rcsCard(e){const d=RCS_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
     <div class="rdfields">
       <label>모델${sel('model',rdModelOpts(e,cur.model),RCS_CUSTOM[e]?'__custom':cur.model)}${RCS_CUSTOM[e]
         ?`<input class="rdin" value="${escA(cur.model)}" placeholder="${e==='claude'?'예: claude-sonnet-5-5':'모델 이름'}" spellcheck="false" oninput="rcsTyped('${e}',this.value)">`:''}</label>
-      <label>effort${sel('effort',rdEffortOpts(e,cur.model),cur.effort)}</label>
+      <label>effort<span id="rcseff-${e}">${rdEffSel(e,cur,'rcsSet')}</span></label>
     </div></div>`;}
 function renderRcs(){
   const m=document.getElementById('modal');m.className='modal rdmodal';
@@ -2916,9 +3063,13 @@ function rcsSet(path,v){const d=RCS_DRAFT;
   else{if(k==='model')RCS_CUSTOM[e]=false;d[e][k]=v;}
   if(e==='codex'&&k==='model'&&d.codex.effort&&!rdCodexEfforts(d.codex.model).includes(d.codex.effort))
     d.codex.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
+  d[e].effort=rdClampEffort(e,d[e].model,d[e].effort);  // 모델 계약 — 저장 거부될 조합을 남기지 않는다
   renderRcs();}
-// 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 저장 버튼만 고친다
-function rcsTyped(e,v){RCS_DRAFT[e].model=v.trim();const b=document.getElementById('rcsSave');if(b)b.disabled=!rcsDirty();}
+// 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 effort 선택기 · 저장 버튼만 고친다
+function rcsTyped(e,v){RCS_DRAFT[e].model=v.trim();
+  RCS_DRAFT[e].effort=rdClampEffort(e,RCS_DRAFT[e].model,RCS_DRAFT[e].effort);
+  const w=document.getElementById('rcseff-'+e);if(w)w.innerHTML=rdEffSel(e,RCS_DRAFT[e],'rcsSet');
+  const b=document.getElementById('rcsSave');if(b)b.disabled=!rcsDirty();}
 async function saveRcs(e){e.stopPropagation();
   let j={};
   try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({...RCS_DRAFT,action:'settings'})});j=await r.json();}catch(err){}
@@ -4376,7 +4527,11 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/author-setting":
             ok = do_author_setting(data.get("login"), data.get("auto_review"))
         elif self.path == "/api/review-defaults":
-            ok = do_review_defaults(data)
+            try:
+                ok = do_review_defaults(data)
+            except (DatabaseBusy, sqlite3.OperationalError):
+                self._send(503, json.dumps({"ok": False, "error": "database_locked", "retryable": True}))
+                return
         elif self.path == "/api/settings":
             ok = do_settings(data)
         elif self.path == "/api/recap":

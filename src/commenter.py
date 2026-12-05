@@ -31,7 +31,7 @@ def _feedback_schema_marker(reviewer_login: str = "") -> str:
     rev_attr = f' reviewer="{rev}"' if rev else ""
     return (
         f'<!-- hermes:feedback-schema{rev_attr} verdicts="effective|excessive" '
-        f"tag='<!-- lookout:fb{rev_attr} rule=\"<rule>\" verdict=\"effective|excessive\" reason=\"...\" -->' -->"
+        f"tag='lookout:fb{rev_attr} rule=\"<rule>\" verdict=\"effective|excessive\" reason=\"...\"' -->"
     )
 
 
@@ -235,25 +235,25 @@ def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
         # S-5: on follow-up turns, show concise coverage delta when files were drained or still unreviewed
         if not (omitted or first_look):
             return ""
-        lines = ["> **커버리지 현황 업데이트**"]
+        lines = ["> **자동 리뷰 범위 안내**"]
         if first_look:
             fl_md = ", ".join(f"`{p}`" for p in first_look[:8]) + (
                 f" 외 {len(first_look) - 8}개" if len(first_look) > 8 else ""
             )
-            lines.append(f"- 이번 턴 첫 검토(소진): {fl_md}")
+            lines.append(f"- 이번에 추가로 검토한 파일: {fl_md}")
         if omitted or oversize:
             rem_items = [f"- `{p}`" for p in omitted[:30]]
             if len(omitted) > 30:
                 rem_items.append(f"- 외 {len(omitted) - 30}개")
             if oversize:
                 rem_items.append(
-                    "- 단일 파일 예산 초과(oversize, 운영자 확인 필요): "
+                    "- 단일 파일 크기 제한 초과: "
                     + ", ".join(f"`{p}`" for p in oversize[:5])
                 )
             summary = (
-                f"잔여 미검토 프로덕션 파일 ({len(omitted)}개)"
+                f"이번 자동 리뷰에서 제외된 파일 ({len(omitted)}개)"
                 if omitted
-                else f"단일 파일 예산 초과 ({len(oversize)}개)"
+                else f"단일 파일 크기 제한 초과 ({len(oversize)}개)"
             )
             lines.append("")
             lines.append(_details_section(summary, rem_items))
@@ -476,8 +476,14 @@ def render_hybrid_bundle(
     ]
     if circuit_breaker_banner:
         blocks += [circuit_breaker_banner, ""]
+    # Option B: when findings exist, omit the top large-PR/coverage block so authors focus on findings;
+    # keep the concise 1-line unverified footer (and preserve hidden LARGE_PR_NOTICE_MARKER once if present).
+    hidden_large_marker = ""
     if large_pr_notice:
-        blocks += [large_pr_notice, ""]
+        if not findings:
+            blocks += [large_pr_notice, ""]
+        elif LARGE_PR_NOTICE_MARKER in large_pr_notice:
+            hidden_large_marker = LARGE_PR_NOTICE_MARKER
 
     if blocking_rows:
         numbered = len(blocking_rows) > 1
@@ -495,13 +501,20 @@ def render_hybrid_bundle(
 
     omitted_prod = len(meta.get("omitted_code_files") or [])
     omitted_td = len(meta.get("omitted_test_doc_files") or [])
-    if omitted_prod:
-        limit_line = f"정적 코드 검토 기준이며 미검토 프로덕션 {omitted_prod}개 파일과 테스트·실기기 실행은 미검증입니다."
+    if omitted_prod and omitted_td:
+        limit_line = (
+            f"정적 코드 검토 기준이며, 변경량이 커서 제외된 {omitted_prod + omitted_td}개 파일"
+            f"(코드 {omitted_prod} · 테스트·문서 {omitted_td})과 테스트·실기기 실행은 미검증입니다."
+        )
+    elif omitted_prod:
+        limit_line = f"정적 코드 검토 기준이며, 변경량이 커서 제외된 {omitted_prod}개 파일과 테스트·실기기 실행은 미검증입니다."
     elif omitted_td:
-        limit_line = f"정적 코드 검토 기준이며 생략된 테스트·문서 {omitted_td}개 파일과 테스트·실기기 실행은 미검증입니다."
+        limit_line = f"정적 코드 검토 기준이며, 변경량이 커서 제외된 테스트·문서 {omitted_td}개 파일과 테스트·실기기 실행은 미검증입니다."
     else:
         limit_line = "정적 코드 검토 기준이며 테스트·실기기 실행은 미검증입니다."
     blocks.append(limit_line)
+    if hidden_large_marker:
+        blocks.append(hidden_large_marker)
 
     # Hidden opt-in feedback schema ONLY on comments containing blocking findings (never LGTM / non-blocking-only).
     if has_blocking:
@@ -1244,7 +1257,9 @@ def publish_dryrun(c, card) -> bool:
     dry = db.publishable_dryrun_findings(c, card["id"])
     existing = ghclient.list_review_comments(repo, pr)
     posted_bodies = [com["body"] for com in existing if com.get("body")]
-    large_notice = _hybrid_large_notice(meta, posted_bodies) if hybrid else ""
+    # 수동 게시 재시도 시 게시할 지적이 없고 이미 큰 PR 안내가 나간 뒤면 중복 안내를 다시 게시하지 않는다.
+    already_large = any(LARGE_PR_NOTICE_MARKER in b for b in posted_bodies)
+    large_notice = "" if (not dry and already_large) else (_hybrid_large_notice(meta, posted_bodies) if hybrid else "")
     if not dry and not large_notice:
         return False
 

@@ -137,7 +137,7 @@ class GuidelinesTest(unittest.TestCase):
         slot = self.policy["tiers"]["standard"]["reviewers"][0]
         res = guidelines.resolve_slot_model(slot, availability_fn=avail_both, codex_models_fn=codex_list)
         self.assertFalse(res["fallback_used"])
-        self.assertEqual(res["resolved"], {"engine": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
+        self.assertEqual(res["resolved"], {"engine": "codex", "model": "gpt-6.2-sol", "effort": "high"})
 
         # Missing codex model -> ModelUnavailableError (no silent substitution)
         with self.assertRaises(guidelines.ModelUnavailableError) as ctx:

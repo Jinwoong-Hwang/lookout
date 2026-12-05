@@ -369,7 +369,15 @@ def refresh_author_decisions(c, card):
     if hybrid:
         gpolicy = guidelines.load_policy()
         single_eng, single_opts = engines.single_engine_spec(c, card)
-        if single_eng:
+        if single_eng and engines.advanced_models(c).get(single_eng, {}).get("enabled"):
+            # 단일 엔진 고정 + 고급 모델 켜짐: closure 도 고급 모델로 (Fail-Closed)
+            stage_cfg = {"slot": "closure", **engines.resolve_auto_slot(
+                c, single_eng, stage="closure", use_advanced=True,
+            )}
+            res_cl = guidelines.resolve_slot_model(
+                stage_cfg, explicit_engine=single_eng, repo_policy=repo_policy,
+            )
+        elif single_eng:
             stage_cfg = {
                 "slot": "closure",
                 "engine": single_eng,
@@ -392,11 +400,14 @@ def refresh_author_decisions(c, card):
         else:
             res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
         engine = res_cl["resolved"]["engine"]
-        opts = {"model": res_cl["resolved"]["model"] or None, "effort": res_cl["resolved"]["effort"] or None}
+        opts = engines.runner_opts(engine, res_cl["resolved"]["model"], res_cl["resolved"]["effort"])
         file_hashes = prdiff.file_diff_hashes(diff)
     elif engine == engines.AUTO_ENGINE:
         # M5: legacy/doc card with engine='auto' must resolve to a concrete registered+ready engine
-        real_eng = engines.pick_auto_engine(c, commit_state=True, repo_policy=repo_policy)
+        # (보조 단계라 단계 SWRR 을 쓴다 — 1차 리뷰 카운터를 소비하지 않는다)
+        real_eng = engines.pick_auto_engine(
+            c, commit_state=True, repo_policy=repo_policy, state_key=db.AUTO_STAGE_RR_STATE,
+        )
         if not real_eng:
             raise guidelines.ModelUnavailableError(
                 "no registered and ready engine available for legacy closure",
@@ -612,6 +623,11 @@ def _process_hybrid(c, card, repo_policy: dict):
         explicit_engine=explicit_engine,
         single_engine=single_engine,
         single_engine_opts=single_engine_opts,
+        single_engine_audit=(
+            engines.resolve_auto_slot(c, single_engine, role="audit", use_advanced=True)
+            if single_engine and engines.advanced_models(c).get(single_engine, {}).get("enabled")
+            else None
+        ),
         auto_reviewers_fn=(_pick_or_reuse_auto_reviewers if use_auto_pool else None),
         repo_policy=repo_policy,
         force_full_scan=force_full_scan,
@@ -669,7 +685,14 @@ def _process_hybrid(c, card, repo_policy: dict):
         ]
         if not filtered:
             return set()
-        if single_engine:
+        if single_engine and engines.advanced_models(c).get(single_engine, {}).get("enabled"):
+            cl_stage_cfg = {"slot": "closure", **engines.resolve_auto_slot(
+                c, single_engine, stage="closure", use_advanced=True,
+            )}
+            res_cl = guidelines.resolve_slot_model(
+                cl_stage_cfg, explicit_engine=single_engine, repo_policy=repo_policy,
+            )
+        elif single_engine:
             cl_stage_cfg = {
                 "slot": "closure",
                 "engine": single_engine,
@@ -697,7 +720,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         else:
             res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
         cl_eng = res_cl["resolved"]["engine"]
-        cl_opts = {"model": res_cl["resolved"]["model"] or None, "effort": res_cl["resolved"]["effort"] or None}
+        cl_opts = engines.runner_opts(cl_eng, res_cl["resolved"]["model"], res_cl["resolved"]["effort"])
         wt_cl = None
         try:
             wt_cl = worktree.make_worktree(repo, pr, head, cl_eng, attempt_id=card["key"], slot=slot_name)
@@ -829,7 +852,12 @@ def _process_hybrid(c, card, repo_policy: dict):
         post_approval_changed_hunks=post_approval_changed_hunks,
         repo_policy=repo_policy,
         merge_stage_cfg_override=(
-            (lambda: engines.auto_stage_slot(c, "merge", commit_state=True, repo_policy=repo_policy))
+            # 단일 엔진 고정: 병합도 고정 엔진 + 찍힌(검증된) Base 모델로 — 다른 엔진(claude/opus)을 부르지 않는다
+            {"slot": "merge", "engine": single_engine,
+             "model": (single_engine_opts or {}).get("model") or "",
+             "effort": (single_engine_opts or {}).get("effort") or ""}
+            if single_engine
+            else (lambda: engines.auto_stage_slot(c, "merge", commit_state=True, repo_policy=repo_policy))
             if use_auto_pool else None
         ),
     )

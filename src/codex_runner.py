@@ -71,6 +71,13 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
         args += ["-C", cwd]
     if model or MODEL:
         args += ["-m", model or MODEL]
+    # 모델 effort 계약(gpt-6.2-sol 은 high/xhigh 만) — 넘겨받은 effort 든 config.toml 기본이든 실제 실행
+    # 모델 기준으로 맞춘다. 순환 import 를 피해 여기서 가져온다.
+    from . import engines
+    toml = engines.codex_config_default()
+    run_effort = engines.enforce_effort("codex", model or MODEL or toml["model"], effort or "", toml["effort"])
+    # 빈 effort 에 config.toml 기본이 계약 안이면 codex 에 맡긴다(-c 생략) — 계약 밖일 때만 명시한다
+    effort = None if (not effort and run_effort == toml["effort"]) else (run_effort or None)
     if effort:
         args += ["-c", f'model_reasoning_effort="{effort}"']
     args.append(STDIN_MARKER)
