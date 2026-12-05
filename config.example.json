@@ -128,5 +128,23 @@
   "_diff_source": "local_first는 캐시 클론의 merge-base diff 우선. api_first는 기존 GitHub API 우선으로 전환.",
   "diff_source": "local_first",
   "_max_diff_chars": "프롬프트에 넣을 diff 예산(문자). 초과하면 파일 단위로 담고, 빠진 파일은 목록으로 알려 리뷰어가 워크트리에서 직접 열게 함.",
-  "max_diff_chars": 120000
+  "max_diff_chars": 120000,
+  "risk_filter_thresholds": {
+    "min_review_turns": 5,
+    "min_commits": 15,
+    "min_distinct_reviewers": 3,
+    "min_file_churn": 4,
+    "min_churn_turns": 3,
+    "min_large_files": 25,
+    "health_refresh_ttl_seconds": 21600,
+    "health_batch_per_tick": 3,
+    "health_batch_budget_seconds": 20,
+    "health_review_bot_allowlist": [
+      "copilot-pull-request-reviewer",
+      "coderabbitai",
+      "aws-security-agent"
+    ]
+  },
+  "max_concurrent_diagnostics": 3,
+  "diagnostic_lease_seconds": 2100
 }

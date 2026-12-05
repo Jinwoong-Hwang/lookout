@@ -193,7 +193,7 @@ def _worktree_git_read_dirs(wt_real: str) -> list[str]:
     return [d for d in dirs if not any(ch in _INVALID_PATH_CHARS for ch in d)]
 
 
-def _readonly_settings(target_dir: str | None) -> str:
+def _readonly_settings(target_dir: str | None, *, input_only=False) -> str:
     """Build session-only `--settings` JSON with `read_file` scoped to target_dir.
 
     `--sandbox` populates its OS Seatbelt read allowlist from `read_file(...)`
@@ -211,13 +211,15 @@ def _readonly_settings(target_dir: str | None) -> str:
     else:
         read_rules = []
         deny.append("read_file(*)")
+    if input_only:
+        deny.append("command(*)")
     return json.dumps(
         {
             "agentMode": "plan",
             "toolPermission": "request-review",
             "allowNonWorkspaceAccess": False,
             "permissions": {
-                "allow": [*read_rules, *READONLY_COMMAND_ALLOW],
+                "allow": read_rules if input_only else [*read_rules, *READONLY_COMMAND_ALLOW],
                 "deny": deny,
             },
         },
@@ -334,7 +336,7 @@ def _extract_result(stdout: str, stderr: str = "") -> str:
 
 
 def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
-        model: str = None, effort: str = None) -> str:
+        model: str = None, effort: str = None, input_only: bool = False) -> str:
     """Run agy headless in read-only mode, returning the assistant's final text."""
     # worktree.kill_review_process()는 argv의 worktree 경로(`<slug>__pr<pr>__`)로
     # 프로세스를 찾으므로 --add-dir에 작업 디렉토리를 항상 실어준다.
@@ -345,7 +347,7 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
         "--input-format", "stream-json",
         "--output-format", "stream-json",
         "--disable-slash-commands",
-        "--settings", _readonly_settings(target_dir),
+        "--settings", _readonly_settings(target_dir, input_only=input_only),
     ]
     mdl = MODEL if model is None else model
     if mdl:

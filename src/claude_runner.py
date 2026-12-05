@@ -27,20 +27,19 @@ class ClaudeError(RuntimeError):
 
 
 def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
-        model: str = None, effort: str = None) -> str:
+        model: str = None, effort: str = None, input_only: bool = False) -> str:
     """Run claude headless, return the assistant's final text (the `result`).
 
     model/effort 미지정 시 config 기본(리뷰용 opus/xhigh). 브리핑처럼 가벼운 잡은
     model='haiku', effort='' 로 넘겨 값싸게 돌린다(effort=''면 --effort 미첨부)."""
     mdl = model or MODEL
-    args = [
-        CLAUDE, "-p", prompt,
-        "--output-format", "json",
-        "--model", mdl,
-        "--permission-mode", "bypassPermissions",
-        "--allowedTools", *READONLY_ALLOWED,
-        "--disallowedTools", *DISALLOWED,
-    ]
+    args = [CLAUDE, "-p", "--output-format", "json", "--model", mdl]
+    if input_only:
+        args += ["--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"]
+    else:
+        args = [CLAUDE, "-p", prompt, "--output-format", "json", "--model", mdl,
+                "--permission-mode", "bypassPermissions", "--allowedTools", *READONLY_ALLOWED,
+                "--disallowedTools", *DISALLOWED]
     eff = EFFORT if effort is None else effort
     # 모델 effort 계약(Fable: medium/high, Opus: medium/high/xhigh) — 이전 카드의 빈 모델 + max 처럼
     # 실제 실행 모델(빈 값이면 config 기본)이 허용하지 않는 effort 는 허용 집합으로 맞춘다.
@@ -52,7 +51,9 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
     if add_dir:
         args += ["--add-dir", add_dir]
     proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True,
-                          timeout=timeout or RUN_TIMEOUT, env=config.subprocess_env())
+                          timeout=timeout or RUN_TIMEOUT,
+                          **({"input": prompt, "env": config.diagnostic_subprocess_env("claude")}
+                             if input_only else {"env": config.subprocess_env()}))
     if proc.returncode != 0:
         # 실패 사유는 stderr 맨 끝에 찍히므로 앞이 아니라 뒤를 남긴다
         raise ClaudeError(f"claude failed (rc={proc.returncode}): {proc.stderr.strip()[-500:]}")

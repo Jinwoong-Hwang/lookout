@@ -18,7 +18,7 @@ import traceback
 import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (approver, commenter, config, db, engines, feedback, ghclient, guidelines,
+from . import (approver, commenter, config, db, engines, feedback, ghclient, guidelines, health,
                handler, monitor, notify, poller, reviewer, router, verifier, worktree)
 
 CFG = config.CFG
@@ -360,7 +360,8 @@ def run_fast_stages_locked(*, blocking: bool = True) -> bool:
         _FAST_THREAD_LOCK.release()
 
 
-def run_fast_once(*, include_poll: bool = True, include_monitor: bool = True, blocking: bool = False) -> bool:
+def run_fast_once(*, include_poll: bool = True, include_monitor: bool = True,
+                  include_health: bool = True, blocking: bool = False) -> bool:
     """Fast Loop (0 LLM calls, ~1-3s) guarded by `fast.lock`, completely independent of slow review `tick.lock`."""
     if not _FAST_THREAD_LOCK.acquire(blocking=blocking):
         return False
@@ -377,12 +378,18 @@ def run_fast_once(*, include_poll: bool = True, include_monitor: bool = True, bl
             if include_monitor:
                 _monitor_github_state()
             _fast_stages()
-            return True
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
             lock.close()
     finally:
         _FAST_THREAD_LOCK.release()
+
+    if include_health:
+        try:
+            health.refresh_dirty_batch()
+        except Exception:
+            LOG.exception("PR health refresh failed")
+    return True
 
 
 def _drive_review_card(card_id: int):

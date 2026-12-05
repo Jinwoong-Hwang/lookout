@@ -98,6 +98,19 @@ def subprocess_env() -> dict:
     return env
 
 
+def diagnostic_subprocess_env(engine: str) -> dict:
+    """Provide login/runtime settings and only the selected provider's credentials."""
+    common = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "LANG",
+              "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+              "SSL_CERT_FILE", "SSL_CERT_DIR", "__CF_USER_TEXT_ENCODING"}
+    provider = {
+        "claude": {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"},
+        "codex": {"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"},
+    }
+    allowed = common | provider[engine]
+    return {k: v for k, v in subprocess_env().items() if k in allowed or k.startswith(("LC_", "MISE_", "XDG_"))}
+
+
 def resolve_bin(name: str) -> str:
     """Absolute path to a CLI, robust to launchd's stripped PATH.
 
@@ -130,9 +143,31 @@ def _strip_comments(obj):
     return obj
 
 
+RISK_FILTER_DEFAULTS = {
+    "min_review_turns": 5,
+    "min_commits": 15,
+    "min_distinct_reviewers": 3,
+    "min_file_churn": 4,
+    "min_churn_turns": 3,
+    "min_large_files": 25,
+    "health_refresh_ttl_seconds": 21600,
+    "health_batch_per_tick": 3,
+    "health_batch_budget_seconds": 20,
+    "health_review_bot_allowlist": [
+        "copilot-pull-request-reviewer",
+        "coderabbitai",
+        "aws-security-agent"
+    ]
+}
+
+
 def load():
     with open(CONFIG_PATH, encoding="utf-8") as f:
-        return _strip_comments(json.load(f))
+        cfg = _strip_comments(json.load(f))
+    cfg["risk_filter_thresholds"] = {**RISK_FILTER_DEFAULTS, **cfg.get("risk_filter_thresholds", {})}
+    cfg.setdefault("max_concurrent_diagnostics", 3)
+    cfg.setdefault("diagnostic_lease_seconds", 2100)
+    return cfg
 
 
 def path(rel: str) -> str:

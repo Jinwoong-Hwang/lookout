@@ -6,7 +6,7 @@ closed/merged PRs are archived, stale commented cards are superseded.
 """
 import json
 
-from . import commenter, db, feedback, ghclient, profiles, router, worktree
+from . import commenter, db, feedback, ghclient, health, profiles, router, worktree
 
 
 def _supersede_running_attempt(c, card_key: str):
@@ -64,6 +64,8 @@ def process_commented(c, card, info=None):
         db.set_status(c, card["id"], "archived")
         db.log_event(c, "review_superseded", card["key"],
                      {"old": card["head_sha"], "new": info.get("headRefOid")})
+    else:
+        health.observe_scalar_state(c, card["repo"], card["pr_number"], info)
 
 
 def process_active_stale(c, card, info=None):
@@ -125,6 +127,8 @@ def process_approve_stale(c, card, info=None):
         db.log_event(c, "approve_superseded", card["key"],
                      {"old": card["head_sha"], "new": info.get("headRefOid"),
                       "state": info.get("state")})
+    else:
+        health.observe_scalar_state(c, card["repo"], card["pr_number"], info)
 
 
 def process_triage(c, card, info=None):

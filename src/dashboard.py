@@ -19,7 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (approver, commenter, config, db, engines, feedback, ghclient,
+from . import (approver, commenter, config, db, diagnostic, engines, feedback, ghclient, health,
                guidelines, handler, poller, pr_classifier, profiles, progress, recap, review_store, router, tick, worktree)
 from .config import CFG
 
@@ -150,6 +150,20 @@ def build_board():
         closure_history_by_pr: dict[tuple[str, int], list[dict]] = {}
         dismissed_split_by_pr: dict[tuple[str, int], list[int]] = {}  # [accepted, withdrawn]
         active_prs = {(card["repo"], card["pr_number"]) for card in cards}
+        health_by_pr = {(row["repo"], row["pr_number"]): row
+                        for row in c.execute("SELECT * FROM pr_health_signals") if (row["repo"], row["pr_number"]) in active_prs}
+        latest_diagnostics = {}
+        for row in c.execute("""
+            SELECT repo, pr_number, id, status, verdict, head_sha FROM pr_diagnostics
+            WHERE id IN (
+                SELECT MAX(id) FROM pr_diagnostics
+                WHERE NOT (status='failed' AND error='cancelled')
+                GROUP BY repo, pr_number
+            )
+            """):
+            pr_key = (row["repo"], row["pr_number"])
+            if pr_key in active_prs:
+                latest_diagnostics[pr_key] = {key: row[key] for key in ("id", "status", "verdict", "head_sha")}
         if active_prs:
             for r in c.execute(
                 """SELECT id, repo, pr_number, title, file, line, status,
@@ -345,6 +359,10 @@ def build_board():
             pr_key = (card["repo"], card["pr_number"])
             prior_reviews = attempt_counts.get(pr_key, 0) or legacy_review_counts.get(pr_key, 0)
             open_blocking_n = open_blocking_counts.get(pr_key, 0)
+            signals = health.evaluate_card_risks(
+                c, card, health_by_pr.get(pr_key),
+                open_blocking={"mine": open_blocking_n, "foreign": foreign_blocking_counts.get(pr_key, 0)},
+            )
             card_progress = progress.compute_card_progress(c, card, meta, timing_stats)
             done_mode = ""
             approved_at = 0
@@ -380,6 +398,9 @@ def build_board():
                 "hybrid_tier": meta.get("hybrid_tier") or "",
                 "auto_preview": auto_preview,
                 "insights": insights,
+                "health_risks": signals["risks"],
+                "health_metrics": signals["metrics"],
+                "latest_diagnostic": latest_diagnostics.get(pr_key),
                 "prior_reviews": int(prior_reviews),
                 "open_blocking": int(open_blocking_n),
                 "foreign_blocking": int(foreign_blocking_counts.get(pr_key, 0)),
@@ -1412,7 +1433,7 @@ def refresh_poll(scope: str = "review"):
             pass
         db.set_meta(c, "last_poll", str(time.time()))
     try:
-        tick.run_fast_once(include_poll=False, include_monitor=True, blocking=False)
+        tick.run_fast_once(include_poll=False, include_monitor=True, include_health=False, blocking=False)
     except Exception:  # noqa: BLE001
         pass
     with db.connect() as c:
@@ -2202,6 +2223,145 @@ a.ehead:hover .etitle{color:var(--accent)}
 .serr{color:var(--bad);font-size:12.5px;white-space:pre-wrap;word-break:break-word;margin:0 0 18px;padding:10px 14px;
   border:1px solid var(--bad);border-radius:10px}
 @media (max-width:700px){.srow{grid-template-columns:78px minmax(0,1fr)}.srow .srepo{display:none}.rcbar .grow{display:none}}
+  .modal.diagmodal{max-width:740px}
+  .modal.diagmodal [hidden]{display:none!important}
+  .diag-ctx{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);margin-top:6px}
+  .diag-ctx .diag-title{color:var(--ink);font-size:14px;font-weight:700;line-height:1.45;word-break:break-word}
+  .diag-ctx .diag-repo{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--accent);font-weight:700}
+  .diag-ctx .diag-meta{font-size:12px;color:var(--dim)}
+  .diag-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px;padding:10px 12px;margin:0 0 10px;
+    background:var(--panel2);border:1px solid var(--line);border-radius:11px}
+  :root[data-theme="light"] .diag-bar{background:#f8fafc;border-color:#e2e8f0}
+  .diag-opts{display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+  .diag-sep{width:1px;height:18px;background:var(--line);flex:0 0 auto}
+  .diag-field{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:650;color:var(--muted);white-space:nowrap}
+  .diag-select{appearance:none;-webkit-appearance:none;font:inherit;font-size:12.5px;font-weight:600;color:var(--ink);
+    background-color:var(--bg);border:1px solid var(--line);border-radius:8px;height:32px;padding:0 30px 0 10px;
+    cursor:pointer;transition:border-color .14s ease,box-shadow .14s ease,background-color .14s ease;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b949e' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+    background-repeat:no-repeat;background-position:right 9px center;background-size:12px}
+  :root[data-theme="light"] .diag-select{background-color:#ffffff;border-color:#d1d9e4;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+  .diag-select:hover:not(:disabled){border-color:var(--accent)}
+  .diag-select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--btn-accent-bg)}
+  .diag-select:disabled{opacity:.55;cursor:not-allowed;box-shadow:none}
+  #diagEngine{min-width:116px}
+  .diag-sw{position:relative;display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;
+    color:var(--ink);cursor:pointer;user-select:none;padding:3px 2px;white-space:nowrap}
+  .diag-sw input{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
+  .diag-sw .diag-track{position:relative;width:30px;height:17px;border-radius:999px;background:var(--line);
+    flex:0 0 auto;transition:background-color .15s ease,box-shadow .15s ease}
+  .diag-sw .diag-knob{position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#ffffff;
+    box-shadow:0 1px 2px rgba(0,0,0,.28);transition:transform .15s ease}
+  .diag-sw input:checked+.diag-track{background:var(--accent)}
+  .diag-sw input:checked+.diag-track .diag-knob{transform:translateX(13px)}
+  .diag-sw input:focus-visible+.diag-track{box-shadow:0 0 0 3px var(--btn-accent-bg)}
+  .diag-sw input:disabled+.diag-track,.diag-sw input:disabled~.diag-sw-lbl{opacity:.5;cursor:not-allowed}
+  .diag-bar .diag-actions{display:inline-flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap}
+  .diag-run{height:32px;min-width:98px;padding:0 13px;border-radius:8px;font-size:12.5px;font-weight:700;display:inline-flex;
+    align-items:center;justify-content:center;gap:6px;white-space:nowrap;cursor:pointer;
+    background:var(--accent);color:#06101f;border:1px solid var(--accent);
+    transition:filter .14s ease,background-color .14s ease,border-color .14s ease,transform .1s ease,opacity .14s ease}
+  .diag-run svg,.diag-cancel svg{width:12px;height:12px;flex:0 0 auto;display:block}
+  .diag-run:hover:not(:disabled){filter:brightness(1.07)}
+  :root[data-theme="light"] .diag-run{background:#178a7d;border-color:#13766b;color:#ffffff;
+    box-shadow:0 1px 2px rgba(15,23,42,.10),inset 0 1px 0 rgba(255,255,255,.15)}
+  :root[data-theme="light"] .diag-run:hover:not(:disabled){background:#13786d;border-color:#0f665c;filter:none}
+  .diag-run:active:not(:disabled){transform:translateY(1px)}
+  .diag-run:disabled{opacity:.58;cursor:not-allowed;box-shadow:none;filter:none}
+  .diag-spin{width:12px;height:12px;border:2px solid currentColor;border-top-color:transparent;
+    border-radius:50%;display:inline-block;animation:sp .7s linear infinite;flex:0 0 auto}
+  .diag-cancel{height:32px;min-width:98px;padding:0 13px;border-radius:8px;font-size:12.5px;font-weight:700;display:inline-flex;
+    align-items:center;justify-content:center;gap:6px;white-space:nowrap;cursor:pointer;
+    background:rgba(251,113,133,.12);color:var(--bad);border:1px solid rgba(251,113,133,.42);
+    transition:background-color .14s ease,border-color .14s ease,color .14s ease,box-shadow .14s ease,opacity .14s ease}
+  .diag-cancel:hover:not(:disabled){background:rgba(251,113,133,.20);border-color:var(--bad);filter:none}
+  .diag-cancel.armed{background:var(--bad);border-color:var(--bad);color:#1a0608;box-shadow:0 0 0 3px rgba(251,113,133,.22)}
+  .diag-cancel.armed:hover:not(:disabled){filter:brightness(1.06)}
+  :root[data-theme="light"] .diag-cancel{background:#fff1f2;border-color:#fda4af;color:#e11d48}
+  :root[data-theme="light"] .diag-cancel:hover:not(:disabled){background:#ffe4e6;border-color:#fb7185}
+  :root[data-theme="light"] .diag-cancel.armed{background:#e11d48;border-color:#be123c;color:#ffffff;box-shadow:0 0 0 3px rgba(225,29,72,.18)}
+  :root[data-theme="light"] .diag-cancel.armed:hover:not(:disabled){background:#be123c;border-color:#9f1239;filter:none}
+  .diag-cancel:disabled{opacity:.58;cursor:not-allowed;box-shadow:none}
+  #diagProg{margin:0 0 12px}
+  #diagProg .proghead{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;font-weight:700;margin-bottom:8px}
+  #diagProg .diag-prog-title{display:inline-flex;align-items:center;gap:8px;min-width:0}
+  #diagProg .diag-pct{color:var(--accent);font-variant-numeric:tabular-nums;font-size:13.5px}
+  #diagProg .progbar{height:8px;border-radius:99px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
+  #diagProg .progfill{height:100%;border-radius:99px;background:linear-gradient(90deg,var(--accent),#60a5fa);transition:width .45s ease}
+  #diagProg .progtime{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;color:var(--muted);margin-top:7px;font-variant-numeric:tabular-nums}
+  #diagEmpty{margin:4px 0 0;padding:18px 16px;border:1px dashed var(--line);border-radius:11px;color:var(--muted);
+    font-size:12.5px;line-height:1.65;text-align:center}
+  .diag-sec{margin:0 0 14px;padding:0;background:var(--panel2);border:1px solid var(--line);border-radius:12px}
+  :root[data-theme="light"] .diag-sec{border-color:#e2e8f0;box-shadow:0 1px 2px rgba(15,23,42,.03)}
+  .diag-sec-head{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;
+    padding:9px 16px;background:rgba(255,255,255,.025);border-bottom:1px solid var(--line);border-radius:11px 11px 0 0}
+  :root[data-theme="light"] .diag-sec-head{background:#f8fafc;border-bottom-color:#e8edf3}
+  .diag-sec.no-body .diag-sec-head{border-bottom:none;border-radius:11px}
+  .diag-sec-left{display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+  .diag-sec-title{font-size:13px;font-weight:750;color:var(--ink);letter-spacing:-.01em;white-space:nowrap}
+  .diag-sec-hint{margin-left:auto;font-size:11.5px;font-weight:550;color:var(--muted);white-space:nowrap}
+  .diag-runs{position:relative;display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:9px;
+    background:var(--bg);border:1px solid var(--line);max-width:100%}
+  :root[data-theme="light"] .diag-runs{background:#eef2f6;border-color:#e2e8f0}
+  .diag-run-chip{height:24px;padding:0 8px;border-radius:6.5px;font-size:11.5px;font-weight:650;
+    font-variant-numeric:tabular-nums;display:inline-flex;align-items:center;gap:5px;line-height:1;
+    white-space:nowrap;cursor:pointer;background:transparent;border:1px solid transparent;color:var(--muted);
+    transition:background-color .13s ease,color .13s ease,border-color .13s ease,box-shadow .13s ease}
+  .diag-run-chip:hover:not(:disabled){color:var(--ink);background:rgba(255,255,255,.06);filter:none}
+  :root[data-theme="light"] .diag-run-chip:hover:not(:disabled){background:rgba(255,255,255,.65);color:var(--ink)}
+  .diag-run-chip.on{background:var(--panel2);color:var(--ink);border-color:var(--line);
+    box-shadow:0 1px 2px rgba(0,0,0,.22)}
+  :root[data-theme="light"] .diag-run-chip.on{background:#ffffff;color:var(--ink);border-color:#d5dde7;
+    box-shadow:0 1px 2px rgba(15,23,42,.08)}
+  .diag-run-chip:disabled{opacity:.5;cursor:not-allowed}
+  .diag-run-more{padding:0 7px;gap:3px}
+  .diag-run-more svg{width:11px;height:11px;flex:0 0 auto;display:block;opacity:.75}
+  .diag-dot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:var(--dim)}
+  .diag-dot.st-ready{background:var(--accent)}
+  .diag-dot.st-posted{background:var(--good)}
+  .diag-dot.st-running,.diag-dot.st-posting,.diag-dot.st-post_unknown{background:var(--warn)}
+  .diag-dot.st-failed{background:var(--bad)}
+  .diag-run-menu{position:absolute;top:calc(100% + 6px);left:0;z-index:40;min-width:240px;max-width:300px;
+    max-height:240px;overflow-y:auto;padding:5px;border-radius:10px;background:var(--panel);
+    border:1px solid var(--line);box-shadow:0 12px 28px var(--shadow);display:flex;flex-direction:column;gap:2px}
+  :root[data-theme="light"] .diag-run-menu{background:#ffffff;border-color:#dbe2ec;box-shadow:0 10px 26px rgba(15,23,42,.12)}
+  .diag-run-mi{width:100%;border:none;background:transparent;border-radius:7px;padding:7px 9px;
+    display:flex;align-items:center;gap:7px;text-align:left;cursor:pointer;color:var(--ink);font-size:12px;font-weight:600}
+  .diag-run-mi:hover{background:var(--panel2);filter:none}
+  :root[data-theme="light"] .diag-run-mi:hover{background:#f1f5f9}
+  .diag-run-mi.on{background:var(--btn-accent-bg);color:var(--btn-accent-fg)}
+  .diag-run-mi .mi-id{font-variant-numeric:tabular-nums;font-weight:750;flex:0 0 auto}
+  .diag-run-mi .mi-st{color:var(--muted);font-weight:550;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto}
+  .diag-run-mi.on .mi-st{color:inherit;opacity:.85}
+  .diag-run-mi .mi-sha{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--dim);flex:0 0 auto}
+  .diag-run-mi.on .mi-sha{color:inherit;opacity:.8}
+  #diagState{margin:0;margin-left:auto;font-size:11.5px;font-weight:550;color:var(--muted);letter-spacing:-.01em;
+    font-variant-numeric:tabular-nums;line-height:1.35;white-space:nowrap}
+  .diag-sec-body{padding:14px 16px 16px}
+  #diagReport{font-size:13px;line-height:1.68;color:var(--ink)}
+  #diagReport .md-h{font-size:13px;font-weight:750;color:var(--ink);letter-spacing:-.01em;margin:16px 0 6px}
+  #diagReport .md-h:first-child{font-size:14.5px;margin:0 0 10px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+  #diagReport .md-p{margin:0 0 8px}
+  #diagReport .md-ul{margin:4px 0 10px;padding-left:18px}
+  #diagReport .md-ul li{margin:5px 0;line-height:1.65}
+  #diagReport .md-ul li::marker{color:var(--dim)}
+  #diagReport code{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;padding:1px 5px;border-radius:5px;
+    background:rgba(148,163,184,.12);color:#cbd5e1;border:1px solid rgba(148,163,184,.18)}
+  :root[data-theme="light"] #diagReport code{background:#f1f5f9;color:#334155;border-color:#e2e8f0}
+  #diagDraft{width:100%;box-sizing:border-box;resize:vertical;margin:0;padding:11px 13px;font:inherit;font-size:13px;
+    line-height:1.6;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:9px}
+  :root[data-theme="light"] #diagDraft{background:#fafbfc;border-color:#d8e0ea}
+  #diagDraft:focus{outline:none;border-color:var(--accent);background:var(--panel2)}
+  #diagDraft[readonly]{opacity:.75;background:var(--panel)}
+  .diag-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .diag-foot .rdbtns{display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap}
+  .diag-foot button.diag-reconcile{background:var(--btn-warn-bg,rgba(245,158,11,.14));color:var(--warn);border-color:rgba(245,158,11,.45)}
+  .diag-link{display:inline-flex;align-items:center;gap:4px;height:34px;font-size:12.5px;font-weight:600;color:var(--accent);
+    text-decoration:none;padding:0 12px;border:1px solid var(--btn-accent-bd);background:var(--btn-accent-bg);border-radius:8px}
+  .diag-link:hover{filter:brightness(1.06)}
+  #diagMessage{margin:0;font-size:12.5px;color:var(--warn);white-space:pre-wrap;flex:1 1 200px}
+  #diagMessage:empty{display:none}
+  @media (max-width:600px){.diag-sep{display:none}.diag-bar .diag-actions{margin-left:0;width:100%}.diag-sec-left{width:100%}.diag-runs{flex-wrap:wrap}#diagState{margin-left:0;white-space:normal}}
 </style></head><body>
 <header>
 <div class="hdr-left">
@@ -2333,6 +2493,7 @@ function updatePollCountdownUI(){
 function settingsSaved(){return {poller_interval_minutes:Number(SETTINGS.poller_interval_minutes)||5,ui_refresh_seconds:Number(SETTINGS.ui_refresh_seconds)||5};}
 function settingsDirty(){return !!SETTINGS_DRAFT&&JSON.stringify(SETTINGS_DRAFT)!==JSON.stringify(settingsSaved());}
 function openSettings(){
+  closeDiag();
   SETTINGS_DRAFT=JSON.parse(JSON.stringify(settingsSaved()));
   renderSettingsModal();
   document.getElementById('ov').classList.add('show');
@@ -2343,6 +2504,7 @@ function setDraftVal(key,val){
   renderSettingsModal();
 }
 function renderSettingsModal(){
+  closeDiag();
   const m=document.getElementById('modal');
   m.className='modal rdmodal';
   const d=SETTINGS_DRAFT||settingsSaved();
@@ -2460,7 +2622,22 @@ const PR_RISK_META={
   large:{ic:'📦',s:'대형 변경',l:'대형 변경',c:'#fbbf24'},
   quick:{ic:'⚡',s:'빠른 확인',l:'소규모 · 빠른 확인',c:'#4ade80'},
 };
+const PR_HEALTH_LABEL={
+  regression_suspect:'회귀 의심', repeat_feedback:'반복 재지적',
+  multi_reviewer_churn:'다중 리뷰어 폭주', scope_bloat:'범위 과대 미수렴',
+};
 let PR_CAT='all', PR_RISK='all', PR_TICKET='';
+const PR_HEALTH=new Set();
+function setPrHealth(risk){
+  if(risk==='any'){
+    if(PR_HEALTH.has('any'))PR_HEALTH.clear();
+    else{PR_HEALTH.clear();PR_HEALTH.add('any');}
+  }else{
+    PR_HEALTH.delete('any');
+    if(PR_HEALTH.has(risk))PR_HEALTH.delete(risk);else PR_HEALTH.add(risk);
+  }
+  renderInsightBar();render();
+}
 function prCatMeta(k){return PR_CAT_META[k]||PR_CAT_META.other;}
 function prRiskMeta(k){return PR_RISK_META[k]||null;}
 function isReviewBoardView(){return VIEW==='lane'||VIEW==='author';}
@@ -2473,7 +2650,7 @@ function setPrTicket(e,tkt){
   if(document.getElementById('ov').classList.contains('show'))closeM();
   renderInsightBar();render();
 }
-function clearPrFilters(){PR_CAT='all';PR_RISK='all';PR_TICKET='';renderInsightBar();render();}
+function clearPrFilters(){PR_CAT='all';PR_RISK='all';PR_TICKET='';PR_HEALTH.clear();renderInsightBar();render();}
 function isIssueView(){return VIEW==='epic'||VIEW==='due';}
 function repoScopedPrs(){return REPO==='all'?DATA:DATA.filter(c=>c.repo===REPO);}
 function viewData(){
@@ -2481,6 +2658,7 @@ function viewData(){
   let list=repoScopedPrs();
   if(PR_CAT!=='all')list=list.filter(c=>((c.insights&&c.insights.category)||'other')===PR_CAT);
   if(PR_RISK!=='all')list=list.filter(c=>((c.insights&&c.insights.risk)||'normal')===PR_RISK);
+  if(PR_HEALTH.size)list=list.filter(c=>(c.health_risks||[]).some(risk=>PR_HEALTH.has('any')||PR_HEALTH.has(risk)));
   if(PR_TICKET)list=list.filter(c=>Array.isArray(c.insights&&c.insights.tickets)&&c.insights.tickets.includes(PR_TICKET));
   return list;
 }
@@ -2521,10 +2699,14 @@ function renderInsightBar(){
       h+=`<button type="button" class="ichip${on?' on':''}" onclick="setPrRisk('${k}')" title="${escA(m.l)} 필터">${m.ic} ${m.s} <b>${riskCounts[k]}</b></button>`;
     });
   }
+  const riskCards=base.filter(c=>(c.health_risks||[]).length).length;
+  const healthChip=(k,label)=>`<button type="button" class="ichip${PR_HEALTH.has(k)?' on':''}" aria-pressed="${PR_HEALTH.has(k)}" onclick="setPrHealth('${k}')">${label}</button>`;
+  h+='<span class="idiv"></span>'+healthChip('any','⚠️ 위험 신호 ('+riskCards+')');
+  for(const [key,label] of Object.entries(PR_HEALTH_LABEL))h+=healthChip(key,label);
   if(PR_TICKET){
     h+=`<span class="idiv"></span><button type="button" class="ichip tkt" onclick="setPrTicket(event,'${escA(PR_TICKET)}')" title="티켓 필터 해제">🎫 ${esc(PR_TICKET)} ✕</button>`;
   }
-  const hasFilter=(PR_CAT!=='all'||PR_RISK!=='all'||Boolean(PR_TICKET));
+  const hasFilter=(PR_CAT!=='all'||PR_RISK!=='all'||Boolean(PR_TICKET)||PR_HEALTH.size>0);
   if(hasFilter){
     h+=`<button type="button" class="ichip clr" onclick="clearPrFilters()" title="필터 초기화" aria-label="필터 초기화"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.013 3H2l8 9.46V19l4 2v-8.54l.9-1.055"/><path d="m22 3-5 5"/><path d="m17 3 5 5"/></svg></button>`;
   }
@@ -2547,7 +2729,7 @@ function renderFilter(){
   renderInsightBar();
 }
 const VIEW_TABS=[['tLane','lane'],['tAuthor','author'],['tFeedback','feedback'],['tEpic','epic'],['tDue','due'],['tRecap','recap']];
-function setView(v){VIEW=v;
+function setView(v){if(DIAG)closeM();VIEW=v;
   for(const [id,name] of VIEW_TABS)
     document.getElementById(id).classList.toggle('active',v===name);
   const rl=document.getElementById('refreshLbl');if(rl)rl.textContent=isIssueView()?'이슈 동기화':'PR 동기화';
@@ -2788,6 +2970,7 @@ function rdPoolWeight(e,v){
   if(sum)sum.textContent=rdPoolSummary(RD_DRAFT.pool);
   const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
 function renderRd(){
+  closeDiag();
   const m=document.getElementById('modal');
   m.className='modal rdmodal';
   m.innerHTML=`<div class="mhead-simple"><h3>🤖 자동 리뷰 · 에이전트 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
@@ -3048,6 +3231,7 @@ function rcsCard(e){const d=RCS_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
       <label>effort<span id="rcseff-${e}">${rdEffSel(e,cur,'rcsSet')}</span></label>
     </div></div>`;}
 function renderRcs(){
+  closeDiag();
   const m=document.getElementById('modal');m.className='modal rdmodal';
   m.innerHTML=`<div class="mhead-simple"><h3>🗂 세션 요약 엔진 · 모델</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
     <div class="rdlead">요약에 쓸 엔진을 하나 고르고, 엔진마다 쓸 모델과 effort 를 정합니다. 자동으로 만들 때도,
@@ -3456,6 +3640,16 @@ function tile(c){
 
   // Actionable/alert signals ONLY (squircle tags)
   const sigs=[];
+  const diagnosable=['commented','approve_blocked'].includes(c.status);
+  const metrics=c.health_metrics||{};
+  const count=v=>Number.isInteger(v)?v:'–';
+  const healthSummary=diagnosable
+    ?`<div class="cmeta" title="${metrics.state==='stale'?'최근 집계 갱신 대기':metrics.state==='fresh'?'최근 집계':'집계 대기'}">리뷰 ${count(metrics.non_author_review_turns)}턴 · 커밋 ${count(metrics.commits_total)}개 · 리뷰어 ${count(metrics.distinct_reviewers)}명${metrics.sampled?' · 표본':''}</div>`:'';
+  if(diagnosable){
+    for(const risk of c.health_risks||[]){
+      if(Object.hasOwn(PR_HEALTH_LABEL,risk))sigs.push(`<span class="stag" style="${pill('#fbbf24')}">${PR_HEALTH_LABEL[risk]}</span>`);
+    }
+  }
   if(c.pathway_audit_invalid&&c.status==='commented')
     sigs.push(`<span class="stag" style="${pill('#fb7185')}">⚠️ 경로 감사 실패 · 승인 차단</span>`);
   if(c.status==='triage'&&c.prior_reviews>0)
@@ -3558,6 +3752,7 @@ function tile(c){
     btns=reviewButtons(c.id,c.auto_preview);
   }else{
     const actBtns=[];
+    if(diagnosable)actBtns.push(`<button class="csec" onclick="openDiagnostic(event,${c.id})">원인 분석</button>`);
     if(c.status==='failed')
       actBtns.push(`<button class="go" onclick="act(event,'retry',${c.id})">↻ 재시도</button>`);
     if(c.status==='approve_blocked'){
@@ -3590,6 +3785,7 @@ function tile(c){
     ${byline}
     ${kindHtml}
     ${signalsHtml}
+    ${healthSummary}
     ${statsHtml}
     ${progHtml}
     ${c.error?`<div class="errline ${c.status==='triage'?'warn':''}" title="${esc(c.error)}">${esc(c.error)}</div>`:''}${btns}`;
@@ -3702,20 +3898,22 @@ function fmtWaitAge(ts){
 }
 const SEVC={high:'#fb7185',blocking:'#fb7185',medium:'#fbbf24','should-fix':'#fbbf24',low:'#2dd4bf',nit:'#2dd4bf'};
 const TRIAGE_BRIEF_CACHE={};
-function _mdInline(escapedLine){
-  const codes=[];
-  let s=escapedLine.replace(/`([^`]+)`/g,(_,c)=>{codes.push(`<code>${c}</code>`);return `@@C${codes.length-1}@@`;});
-  // Markdown links: [label](https://...)
-  s=s.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g,(_,lb,u)=>`<a class="md-a" href="${u}" target="_blank" rel="noopener">${lb}</a>`);
-  // Bare URLs (avoid double-linking inside href="...")
-  s=s.replace(/(^|[\\s(])(https?:\\/\\/[^\\s<)]+)/g,(_,pre,u)=>{
-    const m=u.match(/github\\.com\\/[^/]+\\/([^/]+)\\/(?:issues|pull)\\/(\\d+)/);
-    const lbl=m?`${m[1]}#${m[2]}`:(u.length>46?u.slice(0,43)+'…':u);
-    return `${pre}<a class="md-a" href="${u}" target="_blank" rel="noopener">${lbl}</a>`;
-  });
-  s=s.replace(/\\*\\*([^*]+)\\*\\*/g,'<b>$1</b>');
-  s=s.replace(/(^|[\\s(])\\*([^\\s*][^*]*?[^\\s*]|[^\\s*])\\*(?=[\\s.,;:!?)]|$)/g,'$1<em>$2</em>');
-  return s.replace(/@@C(\\d+)@@/g,(_,i)=>codes[Number(i)]);
+function _mdInline(escapedLine, allowLinks=true){
+  // Only reformat text inside a token. Escaped link destinations go straight into href.
+  return escapedLine.replace(/`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(^|[\s(])(https?:\/\/[^\s<)]+)|\*\*((?:`[^`]+`|[^*`])+)\*\*|(^|[\s(])\*([^\s*][^*]*?[^\s*]|[^\s*])\*(?=[\s.,;:!?)]|$)/g,
+    (token,code,label,link,urlPrefix,url,strong,emPrefix,em)=>{
+      if(code!==undefined)return `<code>${code}</code>`;
+      if(strong!==undefined)return `<b>${_mdInline(strong,allowLinks)}</b>`;
+      if(em!==undefined)return `${emPrefix}<em>${_mdInline(em,allowLinks)}</em>`;
+      if(!allowLinks)return token;
+      if(url){
+        const m=url.match(/github\.com\/[^/]+\/([^/]+)\/(?:issues|pull)\/(\d+)/);
+        label=m?`${m[1]}#${m[2]}`:(url.length>46?url.slice(0,43)+'…':url);
+      }else{
+        label=_mdInline(label,false);
+      }
+      return `${urlPrefix||''}<a class="md-a" href="${link||url}" target="_blank" rel="noopener">${label}</a>`;
+    });
 }
 function renderMiniMd(raw){
   const lines=esc(raw||'').split('\\n');
@@ -3998,6 +4196,7 @@ function findingOutcomeBadge(f){
   return null;
 }
 function openModal(c,focus){
+  closeDiag();
   const m=document.getElementById('modal');const sm=smeta(c.status);
   const rc=repoColor(c.repo);
   const repoPill=`<span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(repoShort(c.repo))}</span>`;
@@ -4290,6 +4489,7 @@ function openModal(c,focus){
   pendingCommentFetches.forEach(([elId,repo,url])=>loadCommentBody(elId,repo,url));
 }
 function openFeedbackModal(f){
+  closeDiag();
   const m=document.getElementById('modal');const rc=repoColor(f.repo);
   const badgeColor=f.unread?'#fbbf24':(f.acknowledged?'#4ade80':'#6b7688');
   const badgeText=f.unread?'미확인 피드백':(f.acknowledged?'확인 완료':'무반응');
@@ -4330,7 +4530,417 @@ function openFeedbackModal(f){
   m.className='modal';
   m.innerHTML=html;document.getElementById('ov').classList.add('show');
 }
-function closeM(){closeSplitMenu();document.getElementById('ov').classList.remove('show')}
+// The board poll only refreshes cards. Diagnostic polling owns this modal session.
+const DIAG_STATUS={
+  running:'분석 중', ready:'게시 초안 준비', failed:'분석 종료', posting:'게시 중',
+  post_unknown:'게시 결과 미확인', posted:'게시 완료',
+};
+const DIAG_ERRORS={
+  card_not_eligible:'현재 카드에서 진단을 시작할 수 없습니다.',
+  card_not_current:'PR의 최신 커밋과 카드가 다릅니다. 보드를 새로 고침하세요.',
+  model_unavailable:'선택한 모델과 실행 옵션의 사용 가능 여부를 확인하지 못했습니다.',
+  diagnostic_active:'이 PR에 진행 중인 진단 또는 게시가 있습니다.',
+  diagnostic_limit:'동시 진단 실행 한도에 도달했습니다.',
+  diagnostic_post_busy:'이 진단의 게시 요청이 아직 진행 중입니다.',
+  remote_unavailable:'GitHub에서 최신 PR 상태를 확인하지 못했습니다.',
+  pr_not_publishable:'열린 상태의 초안이 아닌 PR에서만 게시할 수 있습니다.',
+  silent:'저장소 정책으로 진단 댓글 게시가 제한됩니다.',
+  dry_run_active:'Dry-run 정책이 적용 중입니다.',
+  stale_head:'분석 이후 PR에 새 커밋이 올라왔습니다.',
+  invalid_comment_body:'초안은 비밀 값 없이 최대 20줄과 3,000자로 작성하세요.',
+  post_unknown:'게시 결과를 확인할 수 없습니다. 상태 확인 후 다시 진행하세요.',
+  reconcile_unavailable:'GitHub에서 댓글을 조회하지 못했습니다.',
+  reconcile_wait:'아직 게시된 댓글이 확인되지 않았습니다. 게시 시도 후 30초가 지나면 상태를 다시 확인하세요.',
+  identity_unavailable:'게시 계정을 확인하지 못했습니다.',
+  launch_failed:'진단 프로세스를 시작하지 못했습니다.',
+  input_failed:'진단에 필요한 PR 자료를 수집하지 못했습니다.',
+  analysis_failed:'진단 엔진 실행에 실패했습니다.',
+  invalid_result:'모델 결과가 진단 형식을 만족하지 않았습니다.',
+  artifact_write_failed:'진단 결과를 저장하지 못했습니다.',
+  cancelled:'진단을 취소했습니다.',
+  orphaned:'진단 프로세스가 종료됐거나 실행 기한이 지났습니다.',
+};
+const DIAG_ICON_PLAY='<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l10.6-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14z"/></svg>';
+const DIAG_ICON_STOP='<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2.2"/></svg>';
+const DIAG_ICON_CHEV='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+const DIAG_VISIBLE_RUNS=4;
+let DIAG=null;
+function stopDiagPoll(d){
+  if(d&&d.timer!==null){clearInterval(d.timer);d.timer=null;}
+}
+function closeDiagRunMenu(){
+  const m=diagNode('diagRunMenu');
+  if(m)m.hidden=true;
+}
+function setDiagHistoryDisabled(disabled){
+  const h=diagNode('diagHistory');
+  if(h&&typeof h.querySelectorAll==='function'){
+    for(const b of h.querySelectorAll('button'))b.disabled=disabled;
+  }
+}
+function selectDiagRun(d,id){
+  if(DIAG!==d||d.busy)return;
+  closeDiagRunMenu();
+  stopDiagPoll(d);
+  resetDiagCancel(d);
+  loadDiagnostic(d,Number(id),true);
+}
+function renderDiagHistory(d,entries,activeId){
+  const host=diagNode('diagHistory');
+  if(!host)return;
+  const list=entries||[];
+  host.hidden=!list.length;
+  host.replaceChildren();
+  if(!list.length)return;
+  const shown=list.slice(0,DIAG_VISIBLE_RUNS);
+  const rest=list.slice(DIAG_VISIBLE_RUNS);
+  const seqOf=(entry,idx)=>entry.seq!=null?entry.seq:(list.length-idx);
+  const makeChip=(entry,idx)=>{
+    const seq=seqOf(entry,idx);
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='diag-run-chip'+(entry.id===activeId?' on':'');
+    const stLbl=DIAG_STATUS[entry.status]||entry.status;
+    const sha=(entry.head_sha||'').slice(0,10);
+    btn.title=`#${seq} · ${stLbl}${sha?' · '+sha:''}`;
+    btn.setAttribute('aria-pressed',entry.id===activeId?'true':'false');
+    btn.disabled=Boolean(d.busy);
+    btn.innerHTML=`<span class="diag-dot st-${esc(entry.status||'failed')}" aria-hidden="true"></span><span>#${seq}</span>`;
+    btn.onclick=(ev)=>{if(ev)ev.stopPropagation();selectDiagRun(d,entry.id);};
+    return btn;
+  };
+  shown.forEach((entry,idx)=>host.appendChild(makeChip(entry,idx)));
+  if(rest.length){
+    const activeRestIdx=rest.findIndex(e=>e.id===activeId);
+    const activeRest=activeRestIdx>=0?rest[activeRestIdx]:null;
+    const activeRestSeq=activeRest?seqOf(activeRest,DIAG_VISIBLE_RUNS+activeRestIdx):null;
+    const more=document.createElement('button');
+    more.type='button';
+    more.className='diag-run-chip diag-run-more'+(activeRest?' on':'');
+    more.disabled=Boolean(d.busy);
+    more.title=`이전 진단 ${rest.length}건 더보기`;
+    more.innerHTML=activeRest
+      ? `<span class="diag-dot st-${esc(activeRest.status||'failed')}" aria-hidden="true"></span><span>#${activeRestSeq}</span>${DIAG_ICON_CHEV}`
+      : `<span>+${rest.length}</span>${DIAG_ICON_CHEV}`;
+    const pop=document.createElement('div');
+    pop.id='diagRunMenu';
+    pop.className='diag-run-menu';
+    pop.hidden=true;
+    rest.forEach((entry,rIdx)=>{
+      const seq=seqOf(entry,DIAG_VISIBLE_RUNS+rIdx);
+      const row=document.createElement('button');
+      row.type='button';
+      row.className='diag-run-mi'+(entry.id===activeId?' on':'');
+      const stLbl=DIAG_STATUS[entry.status]||entry.status;
+      const sha=(entry.head_sha||'').slice(0,8);
+      row.innerHTML=`<span class="diag-dot st-${esc(entry.status||'failed')}" aria-hidden="true"></span><span class="mi-id">#${seq}</span><span class="mi-st">${esc(stLbl)}</span><span class="mi-sha">${esc(sha)}</span>`;
+      row.onclick=(ev)=>{if(ev)ev.stopPropagation();selectDiagRun(d,entry.id);};
+      pop.appendChild(row);
+    });
+    more.onclick=(ev)=>{if(ev)ev.stopPropagation();pop.hidden=!pop.hidden;};
+    host.appendChild(more);
+    host.appendChild(pop);
+  }
+}
+document.addEventListener('click',ev=>{
+  const host=diagNode('diagHistory');
+  if(!host||typeof host.contains!=='function'||!host.contains(ev.target))closeDiagRunMenu();
+});
+function resetDiagCancel(d){
+  if(!d)return;
+  if(d.cancelTimer!==null){clearTimeout(d.cancelTimer);d.cancelTimer=null;}
+  d.cancelArmed=false;
+  if(DIAG===d){
+    const btn=diagNode('diagCancel');
+    if(btn){
+      btn.classList.remove('armed');
+      btn.innerHTML=DIAG_ICON_STOP+'<span>분석 중단</span>';
+      btn.title='진행 중인 원인 분석을 중단합니다';
+    }
+  }
+}
+function closeDiag(){stopDiagPoll(DIAG);resetDiagCancel(DIAG);closeDiagRunMenu();DIAG=null;}
+function diagNode(id){return document.getElementById(id);}
+function syncDiagFoot(){
+  const foot=diagNode('diagFoot');
+  if(!foot)return;
+  const hasMsg=Boolean((diagNode('diagMessage')?.textContent||'').trim());
+  const hasBtn=['diagPost','diagReconcile','diagLink'].some(id=>{
+    const el=diagNode(id);return Boolean(el&&!el.hidden);
+  });
+  foot.hidden=!hasMsg&&!hasBtn;
+}
+function diagMessage(d,msg){
+  if(DIAG===d&&diagNode('diagMessage')){
+    diagNode('diagMessage').textContent=msg;
+    syncDiagFoot();
+  }
+}
+function diagError(d,code){diagMessage(d,Object.hasOwn(DIAG_ERRORS,code)?DIAG_ERRORS[code]:'진단 요청을 처리할 수 없습니다.');}
+function diagPoll(d,active){
+  if(!active){stopDiagPoll(d);return;}
+  if(d.timer===null)d.timer=setInterval(()=>loadDiagnostic(d,d.id),2000);
+}
+function showDiagnostic(d,payload){
+  if(DIAG!==d)return;
+  const item=payload.diagnostic;
+  d.id=item?item.id:null;
+  d.status=item?item.status:'';
+  const histList=payload.history||[];
+  const hasHist=Boolean(histList.length);
+  const activeId=item?item.id:null;
+  const menu=JSON.stringify(histList)+'|'+String(activeId);
+  if(menu!==d.history){
+    renderDiagHistory(d,histList,activeId);
+    d.history=menu;
+  }
+  const isRunning=d.status==='running';
+  const isBusyState=['running','posting'].includes(d.status);
+  const prog=diagNode('diagProg');
+  if(prog){
+    prog.hidden=!isRunning;
+    if(isRunning){
+      const p=item&&item.progress;
+      const pct=Math.max(0,Math.min(100,Number(p&&p.pct!=null?p.pct:10)));
+      const lbl=(p&&p.label)||'원인 분석 진행 중…';
+      const elSec=Number(p&&p.elapsed_sec!=null?p.elapsed_sec:0);
+      const mins=Math.floor(elSec/60), secs=String(elSec%60).padStart(2,'0');
+      const modelTxt=[item&&item.head_sha?item.head_sha.slice(0,10):'',item&&(item.model||item.engine),item&&item.effort].filter(Boolean).join(' · ');
+      const pLabel=diagNode('diagProgLabel');if(pLabel)pLabel.textContent=lbl;
+      const pPct=diagNode('diagProgPct');if(pPct)pPct.textContent=pct+'%';
+      const pFill=diagNode('diagProgFill');if(pFill)pFill.style.width=pct+'%';
+      const pMeta=diagNode('diagProgMeta');if(pMeta)pMeta.textContent=`경과 ${mins}:${secs}`;
+      const pModel=diagNode('diagProgModel');if(pModel)pModel.textContent=modelTxt;
+    }
+  }
+  const state=diagNode('diagState');
+  state.textContent=item?[item.head_sha?item.head_sha.slice(0,8):'',item.model||item.engine,item.effort,item.verdict].filter(Boolean).join(' · '):'';
+  state.hidden=!state.textContent||isRunning;
+  const empty=diagNode('diagEmpty');
+  if(empty)empty.hidden=Boolean(item);
+  const report=diagNode('diagReport');
+  const draft=diagNode('diagDraft');
+  const hasReport=Boolean(item&&item.report_md);
+  const resultKey=hasReport?String(item.id):'';
+  if(resultKey!==d.resultKey){
+    report.innerHTML=hasReport?renderMiniMd(item.report_md):'';
+    draft.value=item?(d.edits.get(item.id)??item.comment_draft??''):'';
+    d.resultKey=resultKey;
+  }
+  report.hidden=!hasReport;
+  const repSec=diagNode('diagReportSec');
+  if(repSec){
+    repSec.hidden=!hasReport&&(isRunning||!hasHist);
+    if(hasReport)repSec.classList.remove('no-body');else repSec.classList.add('no-body');
+  }
+  draft.hidden=!item||!item.comment_draft||item.status==='posted';
+  const draftSec=diagNode('diagDraftSec');
+  if(draftSec)draftSec.hidden=draft.hidden;
+  const canPost=Boolean(item&&item.status==='ready');
+  draft.readOnly=!canPost;
+  const startBtn=diagNode('diagStart');
+  startBtn.hidden=isRunning;
+  startBtn.disabled=d.busy||isBusyState;
+  startBtn.innerHTML=DIAG_ICON_PLAY+'<span>분석 실행</span>';
+  const engSel=diagNode('diagEngine');if(engSel)engSel.disabled=d.busy||isBusyState;
+  const advChk=diagNode('diagAdvanced');if(advChk)advChk.disabled=d.busy||isBusyState;
+  const cancelBtn=diagNode('diagCancel');
+  if(!isRunning)resetDiagCancel(d);
+  cancelBtn.hidden=!isRunning;
+  cancelBtn.disabled=d.busy;
+  if(isRunning&&!d.busy&&!d.cancelArmed){
+    cancelBtn.classList.remove('armed');
+    cancelBtn.innerHTML=DIAG_ICON_STOP+'<span>분석 중단</span>';
+    cancelBtn.title='진행 중인 원인 분석을 중단합니다';
+  }
+  diagNode('diagPost').hidden=!canPost;
+  diagNode('diagReconcile').hidden=!['posting','post_unknown'].includes(d.status);
+  const link=diagNode('diagLink');
+  const url=item&&item.posted_comment_url||'';
+  link.hidden=d.status!=='posted'||!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+#issuecomment-\d+$/.test(url);
+  if(!link.hidden)link.href=url;
+  if(item&&item.error)diagError(d,item.error);
+  else diagMessage(d,'');
+  syncDiagFoot();
+  diagPoll(d,isRunning);
+}
+async function loadDiagnostic(d,id,select=false){
+  if(DIAG!==d||(!select&&(d.loading||d.busy)))return;
+  const request=++d.request;
+  d.loading=true;
+  try{
+    const suffix=id?'id='+id:'card_id='+d.card.id;
+    const r=await fetch('/api/diagnostic?'+suffix,{cache:'no-store'});
+    const j=await r.json();
+    if(DIAG!==d||request!==d.request)return;
+    if(j.ok)showDiagnostic(d,j);else diagError(d,j.error);
+  }catch(e){if(request===d.request)diagError(d,'remote_unavailable');}
+  finally{if(request===d.request)d.loading=false;}
+}
+function openDiagnostic(ev,cardId){
+  if(ev)ev.stopPropagation();
+  const card=DATA.find(c=>c.id===cardId);
+  if(!card)return;
+  closeDiag();
+  const d={card,id:null,status:'',resultKey:'',history:null,timer:null,cancelTimer:null,cancelArmed:false,
+           request:0,busy:false,loading:false,edits:new Map()};
+  DIAG=d;
+  const modal=diagNode('modal');
+  modal.className='modal mflex diagmodal';
+  const prTag=card.repo&&card.pr!=null?`<span class="diag-repo">${esc(card.repo)} #${card.pr}</span>`:'';
+  const headTag=card.head?`<code>${esc(card.head)}</code>`:'';
+  const titleTag=card.title?`<span class="diag-title">${esc(card.title)}</span>`:'';
+  const riskTags=(card.health_risks||[])
+    .filter(r=>Object.hasOwn(PR_HEALTH_LABEL,r))
+    .map(r=>`<span class="stag" style="${pill('#fbbf24')}">${PR_HEALTH_LABEL[r]}</span>`).join('');
+  const hm=card.health_metrics||{};
+  const mParts=[];
+  if(hm.non_author_review_turns!=null)mParts.push(`리뷰 ${hm.non_author_review_turns}턴`);
+  if(hm.non_merge_commits!=null)mParts.push(`커밋 ${hm.non_merge_commits}개`);
+  if(hm.distinct_reviewers!=null)mParts.push(`리뷰어 ${hm.distinct_reviewers}명`);
+  const metaTag=mParts.length?`<span class="diag-meta">${esc(mParts.join(' · '))}</span>`:'';
+  const ctxHtml=[prTag,headTag,riskTags,metaTag].filter(Boolean).join('');
+  modal.innerHTML=`<div class="mhead">
+      <div class="mhead-simple"><h3>🔎 원인 분석</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()" aria-label="닫기">✕</button></div>
+      ${ctxHtml?`<div class="diag-ctx">${ctxHtml}</div>`:''}
+      ${titleTag?`<div class="diag-ctx">${titleTag}</div>`:''}
+    </div>
+    <div class="mbody">
+      <div class="diag-bar">
+        <div class="diag-opts">
+          <label class="diag-field">실행 엔진 <select class="diag-select" id="diagEngine"><option value="">기본값</option>
+            <option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">Antigravity</option></select></label>
+          <span class="diag-sep" aria-hidden="true"></span>
+          <label class="diag-sw"><input type="checkbox" id="diagAdvanced" checked><span class="diag-track"><span class="diag-knob"></span></span><span class="diag-sw-lbl">고급 모델 우선</span></label>
+        </div>
+        <div class="diag-actions">
+          <button class="diag-run" id="diagStart">${DIAG_ICON_PLAY}<span>분석 실행</span></button>
+          <button class="diag-cancel" id="diagCancel" title="진행 중인 원인 분석을 중단합니다" hidden>${DIAG_ICON_STOP}<span>분석 중단</span></button>
+        </div>
+      </div>
+      <div class="progbox" id="diagProg" hidden>
+        <div class="proghead"><span class="diag-prog-title"><span class="spin" aria-hidden="true"></span><span id="diagProgLabel">원인 분석 진행 중…</span></span><span class="diag-pct" id="diagProgPct">0%</span></div>
+        <div class="progbar"><div class="progfill" id="diagProgFill" style="width:0%"></div></div>
+        <div class="progtime"><span id="diagProgMeta">경과 0:00</span><span id="diagProgModel"></span></div>
+      </div>
+      <div id="diagEmpty">아직 실행된 원인 분석이 없습니다. 위에서 엔진을 선택한 뒤 수동으로 분석을 실행하세요.<br>분석 결과와 댓글 초안을 먼저 확인·편집한 뒤 원할 때만 GitHub에 게시할 수 있습니다.</div>
+      <div class="diag-sec" id="diagReportSec" hidden>
+        <div class="diag-sec-head">
+          <div class="diag-sec-left">
+            <div class="diag-sec-title">분석 리포트</div>
+            <div class="diag-runs" id="diagHistory" role="group" aria-label="이전 진단" hidden></div>
+          </div>
+          <span id="diagState" hidden></span>
+        </div>
+        <div class="tbody diag-sec-body" id="diagReport"></div>
+      </div>
+      <div class="diag-sec" id="diagDraftSec" hidden>
+        <div class="diag-sec-head">
+          <div class="diag-sec-title">GitHub PR 코멘트 초안</div>
+          <span class="diag-sec-hint">게시 전 편집 가능</span>
+        </div>
+        <div class="diag-sec-body"><textarea id="diagDraft" rows="14" maxlength="3000" aria-label="게시할 진단 초안" hidden></textarea></div>
+      </div>
+    </div>
+    <div class="mfoot diag-foot" id="diagFoot" hidden>
+      <p id="diagMessage" role="status"></p>
+      <div class="rdbtns">
+        <a class="diag-link" id="diagLink" target="_blank" rel="noopener" hidden>GitHub 댓글 열기 ↗</a>
+        <button class="diag-reconcile" id="diagReconcile" title="게시 도중 응답이 유실됐을 때 GitHub에 실제 댓글이 올라갔는지 확인해 상태를 복구합니다" hidden>게시 상태 확인</button>
+        <button class="go" id="diagPost" hidden>코멘트 게시</button>
+      </div>
+    </div>`;
+  diagNode('diagStart').onclick=()=>diagnosticAction(d,'start',{
+    card_id:cardId,engine:diagNode('diagEngine').value,use_advanced:diagNode('diagAdvanced').checked,
+  });
+  diagNode('diagCancel').onclick=()=>{
+    if(DIAG!==d||d.busy||d.status!=='running')return;
+    const btn=diagNode('diagCancel');
+    if(!d.cancelArmed){
+      d.cancelArmed=true;
+      btn.classList.add('armed');
+      btn.innerHTML=DIAG_ICON_STOP+'<span>중단 확인</span>';
+      btn.title='한 번 더 누르면 진행 중인 원인 분석을 즉시 중단합니다';
+      d.cancelTimer=setTimeout(()=>resetDiagCancel(d),4000);
+      return;
+    }
+    resetDiagCancel(d);
+    diagnosticAction(d,'cancel',{diagnostic_id:d.id});
+  };
+  diagNode('diagPost').onclick=()=>{
+    const body=diagNode('diagDraft').value;
+    if(window.confirm('편집한 진단 초안을 GitHub PR에 게시할까요?'))
+      diagnosticAction(d,'post',{diagnostic_id:d.id,comment_body:body});
+  };
+  diagNode('diagDraft').oninput=ev=>{if(d.id)d.edits.set(d.id,ev.target.value);};
+  diagNode('diagReconcile').onclick=()=>diagnosticAction(d,'reconcile',{diagnostic_id:d.id});
+  diagNode('ov').classList.add('show');
+  loadDiagnostic(d,null,true);
+}
+async function diagnosticAction(d,action,data){
+  if(DIAG!==d||d.busy)return;
+  d.busy=true;
+  d.request++;
+  d.loading=false;
+  const controls=['diagStart','diagCancel','diagPost','diagReconcile','diagDraft','diagEngine','diagAdvanced'].map(diagNode).filter(Boolean);
+  for(const el of controls)el.disabled=true;
+  setDiagHistoryDisabled(true);
+  closeDiagRunMenu();
+  if(action==='start'){
+    const sb=diagNode('diagStart');if(sb)sb.innerHTML='<span class="diag-spin" aria-hidden="true"></span><span>시작 중…</span>';
+  }else if(action==='cancel'){
+    const cb=diagNode('diagCancel');if(cb)cb.innerHTML='<span class="diag-spin" aria-hidden="true"></span><span>중단 중…</span>';
+  }else{
+    diagMessage(d,'요청 처리 중…');
+  }
+  let reload=false;
+  try{
+    const call=async()=>{
+      const response=await fetch('/api/diagnostic/'+action,{method:'POST',
+        headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(data)});
+      return response.json();
+    };
+    let j=await call();
+    while(DIAG===d&&action==='post'&&!j.ok){
+      if(j.error==='stale_head'&&j.cur_head&&j.cur_head!==data.confirmed_remote_head&&
+          window.confirm('최신 커밋 '+j.cur_head+'에 이전 커밋의 진단을 게시할까요?')){
+        data.confirmed_remote_head=j.cur_head;
+      }else if(j.error==='dry_run_active'&&!data.force_publish_dryrun&&
+          window.confirm('Dry-run 설정이 적용 중입니다. GitHub에 실제로 게시할까요?')){
+        data.force_publish_dryrun=true;
+      }else break;
+      if(DIAG!==d||diagNode('diagDraft').value!==data.comment_body)return;
+      j=await call();
+    }
+    if(DIAG!==d)return;
+    if(j.ok||j.error==='post_unknown'){
+      if(action==='cancel'&&j.ok){
+        d.id=null;
+        showToast('원인 분석을 중단했습니다',false);
+      }else{
+        d.id=j.id||d.id;
+      }
+      reload=true;
+    }else diagError(d,j.error);
+  }catch(e){diagError(d,'remote_unavailable');}
+  finally{
+    if(DIAG===d){
+      d.busy=false;
+      for(const el of controls)el.disabled=false;
+      setDiagHistoryDisabled(false);
+      const busyState=['running','posting'].includes(d.status);
+      diagNode('diagStart').disabled=busyState;
+      const engSel=diagNode('diagEngine');if(engSel)engSel.disabled=busyState;
+      const advChk=diagNode('diagAdvanced');if(advChk)advChk.disabled=busyState;
+      if(reload)await loadDiagnostic(d,d.id,true);
+      else{
+        const sb=diagNode('diagStart');if(sb)sb.innerHTML=DIAG_ICON_PLAY+'<span>분석 실행</span>';
+        resetDiagCancel(d);
+      }
+    }
+  }
+}
+function closeM(){closeDiag();closeSplitMenu();document.getElementById('ov').classList.remove('show')}
 document.getElementById('ov').onclick=e=>{if(e.target.id==='ov')closeM()};
 const ACT_MSG={start:'대기열에 등록됨 — 곧 리뷰를 시작합니다 ⏳',rereview:'재 리뷰 대기열에 등록됨 — 곧 분석을 시작합니다 🔄',unblock:'승인 요청 확인 중 ✅',ignore:'목록에서 제외됨',stop:'리뷰 중단됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 대기열 등록 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
 async function act(e,action,id,engine){e.stopPropagation();
@@ -4429,6 +5039,40 @@ load();setInterval(tickProgressUI,1000);
 UI_VERSION = hashlib.sha1(HTML.encode()).hexdigest()[:12]
 
 
+_DIAGNOSTIC_ACTIONS = {
+    "/api/diagnostic/start": "start",
+    "/api/diagnostic/cancel": "cancel",
+    "/api/diagnostic/post": "post",
+    "/api/diagnostic/reconcile": "reconcile",
+}
+
+
+def _diagnostic_id(value):
+    if type(value) is not int or not (0 < value < 2**63):
+        raise ValueError("invalid id")
+    return value
+
+
+def _diagnostic_post_kwargs(action, data):
+    if not isinstance(data, dict):
+        raise ValueError("expected an object")
+    if action == "start":
+        engine = data.get("engine", "")
+        advanced = data.get("use_advanced", True)
+        if not isinstance(engine, str) or (engine and engine not in engines.ENGINES) or type(advanced) is not bool:
+            raise ValueError("invalid engine or advanced setting")
+        return {"card_id": _diagnostic_id(data.get("card_id")), "engine": engine, "use_advanced": advanced}
+    kwargs = {"diag_id": _diagnostic_id(data.get("diagnostic_id"))}
+    if action == "post":
+        body = data.get("comment_body")
+        head = data.get("confirmed_remote_head", "")
+        force = data.get("force_publish_dryrun", False)
+        if not isinstance(body, str) or not isinstance(head, str) or len(head) > 64 or type(force) is not bool:
+            raise ValueError("invalid post data")
+        kwargs.update(comment_body=body, confirmed_remote_head=head, force_publish_dryrun=force)
+    return kwargs
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4439,8 +5083,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Lookout-UI", UI_VERSION)
         if ctype.startswith("text/html"):
             self.send_header("Cache-Control", "no-store")   # 새로 고칠 때 옛 화면이 캐시에서 나오지 않게
-        self.end_headers()
-        self.wfile.write(body.encode() if isinstance(body, str) else body)
+        try:
+            self.end_headers()
+            self.wfile.write(body.encode() if isinstance(body, str) else body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -4453,6 +5100,23 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, html, "text/html; charset=utf-8")
         elif path == "/api/board":
             self._send(200, json.dumps(build_board(), ensure_ascii=False))
+        elif path == "/api/diagnostic":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            try:
+                keys = [key for key in ("id", "card_id") if key in params]
+                if len(keys) != 1 or len(params[keys[0]]) != 1:
+                    raise ValueError("expected id or card_id")
+                key = keys[0]
+                value = _diagnostic_id(int(params[key][0]))
+            except ValueError:
+                self._send(400, '{"ok":false,"error":"invalid_request"}')
+                return
+            with db.connect() as c:
+                item = diagnostic.lookup(c, **{("diag_id" if key == "id" else key): value})
+            self._send(item.pop("http_status", 200), json.dumps(item, ensure_ascii=False))
         elif path == "/api/triage-brief":
             try:
                 cid = int((params.get("card_id") or ["0"])[0])
@@ -4508,6 +5172,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers.get("Origin", ""), self.headers.get("Host", "")):
             self._send(403, '{"ok":false}')
             return
+        diagnostic_action = _DIAGNOSTIC_ACTIONS.get(self.path)
+        if diagnostic_action:
+            self._do_diagnostic_post(diagnostic_action)
+            return
         n = int(self.headers.get("Content-Length", 0))
         data = json.loads(self.rfile.read(n) or "{}")
         if self.path == "/api/refresh":
@@ -4542,6 +5210,30 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, json.dumps({"ok": ok}))
 
 
+    def _do_diagnostic_post(self, action):
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if not 0 < size <= 20000:
+                raise ValueError("invalid body size")
+            kwargs = _diagnostic_post_kwargs(action, json.loads(self.rfile.read(size)))
+        except (UnicodeDecodeError, ValueError):
+            self._send(400, '{"ok":false,"error":"invalid_request"}')
+            return
+        handler = {
+            "start": diagnostic.start_diagnostic,
+            "cancel": diagnostic.cancel_diagnostic,
+            "post": diagnostic.post_diagnostic,
+            "reconcile": diagnostic.reconcile_diagnostic,
+        }[action]
+        try:
+            with db.connect() as c:
+                result = handler(c, **kwargs)
+        except sqlite3.OperationalError:
+            self._send(503, '{"ok":false,"error":"database_locked"}')
+            return
+        self._send(result.pop("http_status", 200), json.dumps(result, ensure_ascii=False))
+
+
 def _fast_sync_once():
     """Run one Fast Loop pass (0 LLM calls, independent of slow review tick.lock),
     then wake the Slow Loop worker if queued review cards are waiting and tick.lock is free."""
@@ -4550,6 +5242,8 @@ def _fast_sync_once():
     except Exception:  # noqa: BLE001
         pass
     try:
+        with db.connect() as c:
+            diagnostic.recover_orphans(c)
         if tick.has_pending_slow_work() and not tick.is_slow_busy():
             kick_tick("slow")
     except Exception:  # noqa: BLE001
@@ -4574,6 +5268,8 @@ def _start_fast_sync_loop(stop_event: threading.Event | None = None):
 
 def main():
     db.init()
+    with db.connect() as c:
+        diagnostic.recover_orphans(c)
     _start_fast_sync_loop()
     server = ThreadingHTTPServer((DASHBOARD_HOST, PORT), Handler)
     print(f"[dashboard] http://{DASHBOARD_HOST}:{PORT}")

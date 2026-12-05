@@ -1059,6 +1059,7 @@ def process(c, card):
         # F4: 직전 전송의 성공 여부를 확인해야 하는 경우엔 조회 실패를 '댓글 없음'으로 보지 않는다.
         existing = (ghclient.list_review_comments_strict(repo, pr) if pending
                     else ghclient.list_review_comments(repo, pr))
+        existing = [com for com in existing if not ghclient.is_diagnostic_comment(com.get("body"))]
         posted_bodies = [com["body"] for com in existing if com.get("body")]
         already = any("hermes:fp" in b for b in posted_bodies)
 
@@ -1070,9 +1071,11 @@ def process(c, card):
             url = (f"https://github.com/{repo}/pull/{pr}#issuecomment-{landed['id']}"
                    if landed.get("id") else "posted")
             ids = {int(x) for x in (pending.get("ids") or [])}
-            _mark_rows(c, card, [f for f in postable if int(f["id"]) in ids], comment_id=url)
+            landed_findings = [f for f in postable if int(f["id"]) in ids]
+            _mark_rows(c, card, landed_findings, comment_id=url)
             _pop_payload_keys(c, card["id"], "force_post", "pending_post")
-            db.log_event(c, "comment_post_recovered", card["key"], {"url": url, "ids": sorted(ids)})
+            db.log_event(c, "comment_post_recovered", card["key"],
+                         {"url": url, "ids": sorted(ids), "fps": [f["fp"] for f in landed_findings]})
             if hybrid:
                 _hybrid_terminal(c, card, policy, blocking_posted=bool(pending.get("blocking_posted")))
             else:
@@ -1289,6 +1292,7 @@ def publish_dryrun(c, card) -> bool:
     intro = meta.get("intro", "")
     dry = db.publishable_dryrun_findings(c, card["id"])
     existing = ghclient.list_review_comments(repo, pr)
+    existing = [com for com in existing if not ghclient.is_diagnostic_comment(com.get("body"))]
     posted_bodies = [com["body"] for com in existing if com.get("body")]
     # 수동 게시 재시도 시 게시할 지적이 없고 이미 큰 PR 안내가 나간 뒤면 중복 안내를 다시 게시하지 않는다.
     already_large = any(LARGE_PR_NOTICE_MARKER in b for b in posted_bodies)

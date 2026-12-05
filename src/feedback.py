@@ -163,7 +163,8 @@ def _is_bot_review_comment(comment: dict, bot_login: str = "") -> bool:
     if bot_login and comment.get("user") != bot_login:
         return False
     body = comment.get("body") or ""
-    return BOT_MARKER in body or FEEDBACK_SENTINEL in body or FEEDBACK_SCHEMA_PREFIX in body
+    return (not ghclient.is_diagnostic_comment(body, comment.get("user") or "", bot_login)
+            and (BOT_MARKER in body or FEEDBACK_SENTINEL in body or FEEDBACK_SCHEMA_PREFIX in body))
 
 
 def _reaction_counts(repo: str, comment: dict) -> dict:
@@ -176,6 +177,8 @@ def _author_replies(comments: list[dict], idx: int, authors, bot_login: str = ""
         return []
     replies = []
     for c in comments[idx + 1:]:
+        if ghclient.is_diagnostic_comment(c.get("body"), c.get("user") or "", bot_login):
+            continue
         if _is_bot_review_comment(c, bot_login):
             break
         if (c.get("user") or "").strip().lower() not in allowed:
@@ -320,6 +323,8 @@ def _collect_structured_from_comments(
     allowed = {login.lower() for login in ghclient.normalize_logins(responders)}
     items: list[dict] = []
     for c in comments[start_idx + 1:]:
+        if ghclient.is_diagnostic_comment(c.get("body"), c.get("user") or "", bot_login):
+            continue
         if _is_bot_review_comment(c, bot_login):
             continue
         user = (c.get("user") or "").strip().lower()
@@ -333,6 +338,8 @@ def _collect_structured_from_comments(
             created_at=c.get("created_at") or "",
         ))
     for r in (extra_replies or []):
+        if ghclient.is_diagnostic_comment(r.get("body"), r.get("author") or "", bot_login):
+            continue
         if bot_created_at and r.get("created_at") and r["created_at"] < bot_created_at:
             continue
         items.extend(parse_structured_feedback(

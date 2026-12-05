@@ -14,6 +14,17 @@ from . import config
 
 GH = config.resolve_bin(config.CFG["gh_bin"])
 LOG = logging.getLogger(__name__)
+DIAGNOSTIC_MARKER_PREFIX = "<!-- hermes:diagnostic "
+_DIAGNOSTIC_MARKER = re.compile(r"<!-- hermes:diagnostic [^<>\r\n]+ -->")
+
+
+def is_diagnostic_comment(body: str, login: str = "", my_login: str = "") -> bool:
+    if login and my_login and login.casefold() != my_login.casefold():
+        return False
+    lines = (body or "").rstrip().splitlines()
+    return bool(lines and _DIAGNOSTIC_MARKER.fullmatch(lines[-1].strip()))
+
+
 FP_MARKER = "<!-- hermes:fp="
 # PR 본문이 길면(설계 문서째 붙는 PR이 있다) 대화 예산을 혼자 다 먹는다.
 PR_BODY_CHARS = 8000
@@ -39,18 +50,19 @@ class DiffTooLarge(GhError):
     local `git diff` in the cached clone."""
 
 
-def _run(args, check=True, input_text=None):
+def _run(args, check=True, input_text=None, timeout=None):
     proc = subprocess.run([GH, *args], capture_output=True, text=True, env=config.subprocess_env(),
-                          input=input_text)
+                          input=input_text, timeout=timeout)
     if check and proc.returncode != 0:
         raise GhError(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc
 
 
-def pr_view(repo: str, pr: int) -> dict:
+def pr_view(repo: str, pr: int, *, timeout=None) -> dict:
     """Authoritative fresh head/base/state. Never trust webhook payload head."""
     fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,reviewDecision,reviews,statusCheckRollup,files"
-    proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields])
+    proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields],
+                **({"timeout": timeout} if timeout is not None else {}))
     return json.loads(proc.stdout)
 
 
@@ -276,7 +288,9 @@ def pr_states(refs: list[tuple[str, int]], batch_size: int = 75) -> dict:
                 pr_fields.append(
                     f"{alias}: pullRequest(number: {pr}) "
                     "{ number state headRefOid isDraft baseRefName mergeable mergeStateStatus reviewDecision "
-                    "author { login } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"
+                    "author { login } changedFiles "
+                    "commits(last: 1) { totalCount nodes { commit { statusCheckRollup { state } } } } "
+                    "comments(first: 1) { totalCount } reviews(first: 1) { totalCount } }"
                 )
             fields.append(
                 f"r{repo_idx}: repository(owner: {json.dumps(owner)}, "
@@ -301,7 +315,7 @@ def pr_states(refs: list[tuple[str, int]], batch_size: int = 75) -> dict:
         data = payload.get("data") or {}
         for (repo_alias, pr_alias), ref in aliases.items():
             info = (data.get(repo_alias) or {}).get(pr_alias)
-            if info is not None:
+            if info and info.get("state") and info.get("headRefOid"):
                 out[ref] = info
     if errors and not out:
         raise errors[0]
@@ -495,18 +509,20 @@ def pr_changed_files(repo: str, pr: int) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def pr_comment(repo: str, pr: int, body: str) -> str:
-    proc = _run(["pr", "comment", str(pr), "--repo", repo, "--body", body])
+def pr_comment(repo: str, pr: int, body: str, *, timeout=None) -> str:
+    proc = _run(["pr", "comment", str(pr), "--repo", repo, "--body", body],
+                **({"timeout": timeout} if timeout is not None else {}))
     return proc.stdout.strip()
 
 
 _MY_LOGIN = None
 
 
-def my_login() -> str:
+def my_login(*, timeout=None) -> str:
     global _MY_LOGIN
-    if _MY_LOGIN is None:
-        proc = _run(["api", "user", "-q", ".login"], check=False)
+    if _MY_LOGIN is None or timeout is not None:
+        proc = _run(["api", "user", "-q", ".login"], check=False,
+                    **({"timeout": timeout} if timeout is not None else {}))
         login = proc.stdout.strip() if proc.returncode == 0 else ""
         if login:
             _MY_LOGIN = login
@@ -693,7 +709,7 @@ def pr_conversation(repo: str, pr: int, limit_chars: int = 24000) -> str:
             for cm in (data.get("comments") or []):
                 a = (cm.get("author") or {}).get("login", "?")
                 text = (cm.get("body") or "").strip()
-                if not text:
+                if not text or is_diagnostic_comment(text, a, _MY_LOGIN or ""):
                     continue
                 if FP_MARKER in text:
                     text = compact_findings(a, text)
@@ -718,6 +734,8 @@ def pr_conversation(repo: str, pr: int, limit_chars: int = 24000) -> str:
             if not body:
                 continue
             login = d.get("login", "?")
+            if is_diagnostic_comment(body, login, _MY_LOGIN or ""):
+                continue
             if FP_MARKER in body:  # 인라인도 봇 지적이면 같은 규칙으로 줄인다
                 compact = compact_findings(login, body)
                 if compact:
@@ -734,7 +752,7 @@ def list_review_comments(repo: str, pr: int) -> list:
     """Existing bot comments — used for idempotency marker checks."""
     proc = _run([
         "api", f"repos/{repo}/issues/{pr}/comments",
-        "--paginate", "-q", ".[] | {id, body}",
+        "--paginate", "-q", ".[] | {id, body, login: .user.login, html_url}",
     ], check=False)
     if proc.returncode != 0:
         return []
@@ -746,18 +764,21 @@ def list_review_comments(repo: str, pr: int) -> list:
     return out
 
 
-def list_review_comments_strict(repo: str, pr: int) -> list:
+def list_review_comments_strict(repo: str, pr: int, *, timeout=None) -> list:
     """list_review_comments 와 같지만 조회 실패를 GhError 로 올린다(빈 목록과 구분 — 재게시 판단용)."""
     proc = _run([
         "api", f"repos/{repo}/issues/{pr}/comments",
-        "--paginate", "-q", ".[] | {id, body}",
-    ])
+        "--paginate", "-q", ".[] | {id, body, login: .user.login, html_url}",
+    ], **({"timeout": timeout} if timeout is not None else {}))
     out = []
     for line in proc.stdout.splitlines():
         line = line.strip()
         if line:
             try:
-                out.append(json.loads(line))
+                item = json.loads(line)
+                if not isinstance(item, dict):
+                    raise ValueError("expected a comment object")
+                out.append(item)
             except ValueError as e:
                 raise GhError(f"list_review_comments_strict: invalid JSON: {e}") from e
     return out
@@ -847,10 +868,12 @@ def collect_author_replies(repo: str, pr: int, author: dict) -> list[dict]:
             cid = str(d.get("author_id") or "")
             if not text or FP_MARKER in text or not cid or cid not in allowed:
                 continue
+            if source == "issue" and is_diagnostic_comment(text, d.get("login") or allowed[cid], _MY_LOGIN or ""):
+                continue
             out.append(_author_record(source, d.get("id"), allowed[cid],
                                       d.get("created_at", ""), d.get(url_key, ""), text))
 
-    q = ("{id, author_id: (.user.id|tostring), created_at, body, html_url}")
+    q = "{id, author_id: (.user.id|tostring), login: .user.login, created_at, body, html_url}"
     take("issue", ["api", f"repos/{repo}/issues/{pr}/comments", "--paginate", "-q", f".[] | {q}"])
     take("review", ["api", f"repos/{repo}/pulls/{pr}/reviews", "--paginate",
                     "-q", ".[] | {id, author_id: (.user.id|tostring), "

@@ -200,6 +200,60 @@ CREATE TABLE IF NOT EXISTS pr_roundtrip_events (
   PRIMARY KEY (repo, pr_number, base_attempt_id)
 );
 
+
+CREATE TABLE IF NOT EXISTS pr_health_signals (
+  repo TEXT NOT NULL,
+  pr_number INTEGER NOT NULL,
+  head_sha TEXT NOT NULL,
+  commits_total INTEGER,
+  non_merge_commits INTEGER,
+  comments_total INTEGER,
+  reviews_total INTEGER,
+  changed_files INTEGER,
+  non_author_review_turns INTEGER,
+  distinct_reviewers INTEGER,
+  max_file_churn INTEGER,
+  dirty INTEGER NOT NULL DEFAULT 1,
+  metrics_json TEXT,
+  refreshed_at REAL,
+  last_error TEXT,
+  retry_after REAL,
+  PRIMARY KEY (repo, pr_number)
+);
+
+CREATE TABLE IF NOT EXISTS pr_diagnostics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  card_id INTEGER,
+  repo TEXT NOT NULL,
+  pr_number INTEGER NOT NULL,
+  head_sha TEXT NOT NULL,
+  status TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  model TEXT,
+  effort TEXT,
+  runner_pid INTEGER,
+  run_token TEXT,
+  lease_until REAL,
+  input_sha256 TEXT,
+  trigger_risks_json TEXT,
+  verdict TEXT,
+  report_md TEXT,
+  comment_draft TEXT,
+  result_json TEXT,
+  post_nonce TEXT,
+  posted_body_sha256 TEXT,
+  posted_head_sha TEXT,
+  confirmed_remote_head TEXT,
+  posted_comment_url TEXT,
+  error TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_diagnostics_repo_pr ON pr_diagnostics(repo, pr_number, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_diag_active_pr ON pr_diagnostics(repo, pr_number)
+  WHERE status IN ('running', 'posting');
+
 CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status);
 CREATE INDEX IF NOT EXISTS idx_findings_card ON findings(card_id);
 CREATE INDEX IF NOT EXISTS idx_inbox_processed ON inbox(processed);
