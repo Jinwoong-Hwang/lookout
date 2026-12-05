@@ -203,6 +203,65 @@ def render_bundle(target, findings, mention: bool = True, intro: str = "",
     return "\n".join(blocks).rstrip()
 
 
+def _doc_compact_item(idx: int, f, *, repo: str, head_sha: str, numbered: bool) -> str:
+    detail = json.loads(f["body"]) if f["body"] else {}
+    title = (f["title"] or "").strip() or "문서 확인 항목"
+    loc_link = _github_loc_link(repo, head_sha, f["file"], f["line"])
+    prefix = f"{idx}. " if numbered else "- "
+    lines = [f"{prefix}**[확인] {title}** ({loc_link})"]
+    problem = _first_paragraph_summary(detail.get("problem", ""), limit=320)
+    if problem:
+        lines.append(f"   - **문제**: {problem}")
+    evidence = _one_line(detail.get("evidence", ""), limit=320)
+    if evidence:
+        lines.append(f"   - **근거**: {evidence}")
+    fix = _one_line(detail.get("fix", ""), limit=280)
+    if fix:
+        lines.append(f"   - **제안**: {fix}")
+    impact = _one_line(detail.get("impact", ""), limit=260)
+    if impact:
+        lines.append(f"   - **영향**: {impact}")
+    decision = _one_line(detail.get("required_decision", ""), limit=280)
+    if decision:
+        lines.append(f"   - **결정 필요**: {decision}")
+    lines.append(_marker(f["fp"]))
+    return "\n".join(lines)
+
+
+def render_doc_bundle(
+    target,
+    findings,
+    *,
+    repo: str = "",
+    head_sha: str = "",
+    mention: bool = True,
+    intro: str = "",
+    feedback_subject: str = "",
+    large_pr_notice: str = "",
+    circuit_breaker_banner: str = "",
+) -> str:
+    """Compact bullet format for `doc` profile reviews (preserves 문제·근거·제안·영향·결정 필요)."""
+    who = _mention_prefix(target) if mention else ""
+    sha_s = f"`{head_sha[:10]}` " if head_sha else ""
+    if intro:
+        head_line = f"{BOT_PREFIX}{who}{sha_s}{intro}".strip()
+    elif len(findings) == 1:
+        head_line = f"{BOT_PREFIX}{who}{sha_s}기준으로 문서 정합성 확인이 필요한 항목 1건을 정리했습니다."
+    else:
+        head_line = f"{BOT_PREFIX}{who}{sha_s}기준으로 문서 정합성 확인이 필요한 항목 {len(findings)}건을 정리했습니다."
+    numbered = len(findings) > 1
+    blocks = [head_line, ""]
+    if circuit_breaker_banner:
+        blocks += [circuit_breaker_banner, ""]
+    if large_pr_notice:
+        blocks += [large_pr_notice, ""]
+    for i, f in enumerate(findings, 1):
+        blocks += [_doc_compact_item(i, f, repo=repo, head_sha=head_sha, numbered=numbered), ""]
+    if feedback_subject:
+        blocks.append(_feedback_footer(feedback_subject))
+    return "\n".join(blocks).rstrip()
+
+
 def _hybrid_circuit_breaker_banner(meta: dict, fresh_blocking_files: set[str] | None = None) -> str:
     # S-2: intersect candidate circuit-breaker files with actually posted blocking files
     cb_files = meta.get("circuit_breaker_files") or []
@@ -1210,6 +1269,15 @@ def process(c, card):
             blockers=canon + (["stale_head"] if stale_exception else []),
             stale_exception=stale_exception,
         )
+    elif policy.get("profile_type") == "doc":
+        body = render_doc_bundle(
+            targets, fresh,
+            repo=repo, head_sha=card["head_sha"] or "",
+            mention=mention, intro=intro,
+            feedback_subject=_feedback_subject(policy, posted_bodies),
+            large_pr_notice=large_notice,
+            circuit_breaker_banner=cb_banner,
+        )
     else:
         body = render_bundle(targets, fresh, mention=mention, intro=intro,
                              subject=subject,
@@ -1366,6 +1434,16 @@ def publish_dryrun(c, card) -> bool:
             reviewer_login=rev_login,
             blockers=canon,
             stale_exception=stale_exception,
+        )
+    elif policy.get("profile_type") == "doc":
+        targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
+        body = render_doc_bundle(
+            targets, fresh,
+            repo=repo, head_sha=card["head_sha"] or "",
+            mention=mention, intro=intro,
+            feedback_subject=_feedback_subject(policy, posted_bodies),
+            large_pr_notice=large_notice,
+            circuit_breaker_banner=cb_banner,
         )
     else:
         targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)

@@ -211,6 +211,15 @@ def create_rereview(c, source_card_id: int, engine: str):
         )
         db.set_engine(c, target_id, engine)
         db.set_status(c, source_card_id, "archived")
+        # Same-head re-review replaces unpublished DRYRUN drafts so repeated re-reviews
+        # do not accumulate duplicate findings under slightly different slugs.
+        sup = c.execute(
+            f"""UPDATE findings SET status='superseded', updated_at=?
+                WHERE repo=? AND pr_number=?
+                  AND (card_id=? OR head_sha=?)
+                  AND {db.PUBLISHABLE_DRYRUN_SQL}""",
+            (db.now(), source["repo"], source["pr_number"], source_card_id, source["head_sha"]),
+        ).rowcount
         c.execute(
             """UPDATE cards SET status='archived', updated_at=?
                WHERE repo=? AND pr_number=? AND head_sha=?
@@ -218,7 +227,7 @@ def create_rereview(c, source_card_id: int, engine: str):
             (db.now(), source["repo"], source["pr_number"], source["head_sha"]),
         )
         db.log_event(c, "operator_rereview", target_key,
-                     {"source_card_id": source_card_id, "engine": engine})
+                     {"source_card_id": source_card_id, "engine": engine, "superseded_dryrun": sup})
         c.execute("COMMIT")
         return target_id
     except Exception:
