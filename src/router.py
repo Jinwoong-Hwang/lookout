@@ -194,13 +194,20 @@ def create_rereview(c, source_card_id: int, engine: str):
 
         # L7: review_mode is always derived consistently from the chosen engine
         review_mode = "auto" if engine == engines.AUTO_ENGINE else "single"
+        review_policy = profiles.policy_for_repo(source["repo"])
+        # Re-reviewing an already-commented review card defaults to dry_run so the
+        # operator can inspect refreshed findings before posting another GitHub comment
+        # (preserve explicit "silent" repo policies; other card states keep repo/global).
+        if source["kind"] == "review" and source["status"] == "commented":
+            if review_policy.get("comment_policy") != "silent":
+                review_policy["comment_policy"] = "dry_run"
         payload = {
             "title": info.get("title"), "url": info.get("url"),
             "author": (info.get("author") or {}).get("login", ""),
             "assignees": ghclient.pr_assignees(info),
             "head_ref": info.get("headRefName") or "",
             "source": "manual-rereview",
-            "review_policy": profiles.policy_for_repo(source["repo"]),
+            "review_policy": review_policy,
             "review_pipeline": config.CFG.get("review_pipeline", "legacy"),
             "review_mode": review_mode,
         }
@@ -227,7 +234,9 @@ def create_rereview(c, source_card_id: int, engine: str):
             (db.now(), source["repo"], source["pr_number"], source["head_sha"]),
         )
         db.log_event(c, "operator_rereview", target_key,
-                     {"source_card_id": source_card_id, "engine": engine, "superseded_dryrun": sup})
+                     {"source_card_id": source_card_id, "engine": engine,
+                      "superseded_dryrun": sup,
+                      "comment_policy": review_policy.get("comment_policy")})
         c.execute("COMMIT")
         return target_id
     except Exception:

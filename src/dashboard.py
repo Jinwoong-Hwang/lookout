@@ -3972,7 +3972,7 @@ function tile(c){
     if(c.status==='done'&&c.url)
       actBtns.push(`<a class="cact-link go" href="${escA(c.url)}" target="_blank" onclick="event.stopPropagation()" title="GitHub PR에서 머지 진행">↗ PR 열기</a>`);
     if((c.kind==='review'&&['commented','lgtm','done'].includes(c.status))||(c.kind==='approve'&&['approve_blocked','done'].includes(c.status)))
-      actBtns.push(`<button class="csec" onclick="reReview(event,${c.id})">🔄 재 리뷰</button>`);
+      actBtns.push(`<button class="csec" onclick="reReview(event,${c.id},'${escA(c.kind||'')}','${escA(c.status||'')}')">🔄 재 리뷰</button>`);
     if(c.kind==='review'&&c.dryrun_pending)
       actBtns.push(`<button class="go" onclick="publishDryRun(event,${c.id})">💬 dry-run 게시</button>`);
     if(c.kind==='review'&&c.status==='commented'){
@@ -5171,8 +5171,11 @@ function showToast(msg,spin){
 }
 function stopReview(e,id){e.stopPropagation();
   if(confirm('이 리뷰를 강제 중단할까요? (진행 중인 분석을 종료하고 목록에서 제외)'))act(e,'stop',id);}
-function reReview(e,id){e.stopPropagation();
-  if(confirm('커밋 변경 없이 현재 head를 다시 리뷰할까요? 기존 승인 대기 게이트는 취소됩니다.'))act(e,'rereview',id);}
+function reReview(e,id,kind,status){e.stopPropagation();
+  const msg=(kind==='review'&&status==='commented')
+    ?'커밋 변경 없이 현재 head를 다시 리뷰할까요?\\n피드백 완료 상태의 재리뷰 결과는 GitHub에 자동 게시되지 않고 dry-run 초안으로 저장됩니다. 확인 후 "💬 dry-run 게시"로 올릴 수 있습니다.'
+    :'커밋 변경 없이 현재 head를 다시 리뷰할까요? 기존 승인 대기 게이트는 취소됩니다.';
+  if(confirm(msg))act(e,'rereview',id);}
 function ignoreCard(e,id){e.stopPropagation();
   if(confirm('이 PR을 목록에서 제외할까요? (리뷰하지 않음)'))act(e,'ignore',id);}
 function publishDryRun(e,id){e.stopPropagation();
