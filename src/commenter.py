@@ -338,6 +338,18 @@ def _one_line(text: str, limit: int = 240) -> str:
     return s
 
 
+_INLINE_NOTE_MARKERS = re.compile(
+    r"<!--|-->|hermes:|lookout:fb|\[fb:|```+|</?details(?:\b[^>]*>)?|[\x00-\x1f\x7f-\x9f]",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_inline_note(text, limit=220) -> str:
+    if not isinstance(text, str):
+        return ""
+    return _one_line(_INLINE_NOTE_MARKERS.sub(" ", text), limit=limit)
+
+
 def _first_paragraph_summary(text: str, limit: int = 260) -> str:
     """Take only the leading summary paragraph (before sub-bullets) so 1-line items don't cut mid-bullet."""
     raw = (text or "").strip()
@@ -402,7 +414,10 @@ def _hybrid_intro_line(
     return f"{BOT_PREFIX}{who}{sha_s}기준으로 검토한 범위의 비차단 참고 사항을 남깁니다. (잔여 차단 조건 해소 전까지 승인을 보류합니다.)"
 
 
-def _hybrid_blocking_item(idx: int, f, repo: str, head_sha: str, *, numbered: bool, reminding: bool) -> str:
+def _hybrid_blocking_item(
+    idx: int, f, repo: str, head_sha: str, *, numbered: bool, reminding: bool,
+    stale_exception: bool = False,
+) -> str:
     detail = json.loads(f["body"]) if f["body"] else {}
     label = _finding_label(f, detail) or "[차단]"
     title = (f["title"] or "").strip() or "차단 지적"
@@ -422,8 +437,22 @@ def _hybrid_blocking_item(idx: int, f, repo: str, head_sha: str, *, numbered: bo
     exit_c = _one_line(detail.get("exit_criteria", ""), limit=220)
     if fix and fix != exit_c and not (reminding and prev_cid.startswith("https://")):
         lines.append(f"   - **제안**: {fix}")
+    if not reminding and not stale_exception:
+        reg_risk = _sanitize_inline_note(detail.get("regression_risk"))
+        if reg_risk:
+            lines.append(f"   - **회귀 주의**: {reg_risk}")
+    refuted_note = ""
+    callers = detail.get("refuted_callers")
+    if isinstance(callers, list):
+        clean_callers = filter(None, (_sanitize_inline_note(caller) for caller in callers))
+        refuted_note = _one_line(", ".join(clean_callers), limit=220)
+        if refuted_note:
+            refuted_note = f"*(검증 제외 호출자: {refuted_note})*"
     if exit_c:
-        lines.append(f"   - **종료 조건**: {exit_c}")
+        suffix = f" {refuted_note}" if refuted_note else ""
+        lines.append(f"   - **종료 조건**: {exit_c}{suffix}")
+    elif refuted_note:
+        lines.append(f"   - {refuted_note}")
     lines.append(_marker(f["fp"]))
     return "\n".join(lines)
 
@@ -459,6 +488,7 @@ def render_hybrid_bundle(
     circuit_breaker_banner: str = "",
     reviewer_login: str = "",
     blockers: list | None = None,
+    stale_exception: bool = False,
 ) -> str:
     """Clean pio-aligned hybrid comment format: 🤖 prefix, SHA permalinks, compact non-blocking, 1-line unverified note."""
     blocking_rows = [f for f in findings if _is_blocking_row(f)]
@@ -489,7 +519,9 @@ def render_hybrid_bundle(
         numbered = len(blocking_rows) > 1
         for i, f in enumerate(blocking_rows, 1):
             reminding = force and (("comment_id" in f.keys()) and db.is_my_post(f["comment_id"]))
-            blocks.append(_hybrid_blocking_item(i, f, repo, head_sha, numbered=numbered, reminding=reminding))
+            blocks.append(_hybrid_blocking_item(
+                i, f, repo, head_sha, numbered=numbered, reminding=reminding, stale_exception=stale_exception,
+            ))
             blocks.append("")
 
     if non_blocking_rows:
@@ -1173,6 +1205,7 @@ def process(c, card):
             circuit_breaker_banner=cb_banner,
             reviewer_login=rev_login,
             blockers=canon + (["stale_head"] if stale_exception else []),
+            stale_exception=stale_exception,
         )
     else:
         body = render_bundle(targets, fresh, mention=mention, intro=intro,
@@ -1274,6 +1307,7 @@ def publish_dryrun(c, card) -> bool:
     # M5: 수동 게시도 자동 게시와 같은 PR 상태 가드를 쓴다(중복만 있는 경우 포함). 이미 끝난 attempt 의
     # coverage 를 다시 마감하지 않도록, 가드를 통과하지 못하면 아무것도 쓰지 않고 거부만 한다.
     pr_info = None
+    stale_exception = False
     if hybrid:
         decision, pr_info, guard_detail = _pre_post_guard(
             c, card, meta, blocking_rows=[f for f in fresh if _is_blocking_row(f)])
@@ -1286,6 +1320,7 @@ def publish_dryrun(c, card) -> bool:
             })
             return False
         if decision == "proceed_stale":
+            stale_exception = True
             fresh, dropped = _split_stale_rows(fresh, guard_detail.get("_changed") or set())
             db.log_event(c, "publish_dryrun_stale_exception", card["key"],
                          {"head": card["head_sha"], "new_head": (pr_info or {}).get("headRefOid") or "",
@@ -1326,6 +1361,7 @@ def publish_dryrun(c, card) -> bool:
             circuit_breaker_banner=cb_banner,
             reviewer_login=rev_login,
             blockers=canon,
+            stale_exception=stale_exception,
         )
     else:
         targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)

@@ -22,6 +22,7 @@ PR #{PR} in {REPO}
 - file: {FILE}:{LINE}
 - title: {TITLE}
 - problem: {PROBLEM}
+- exit_criteria: {EXIT_CRITERIA}
 - existing status: {STATUS}
 
 ## Current diff

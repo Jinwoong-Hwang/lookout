@@ -15,6 +15,7 @@
       "evidence_level": "code_verified|static_inference|runtime_unverified",
       "unverified_assumptions": ["<코드만으로 확정할 수 없는 외부·런타임·플랫폼 전제. 없으면 빈 배열 []>"],
       "exit_criteria": "<무엇이 수정·확인되면 이 항목을 닫을 수 있는지 한 줄 종료 조건 (blocking은 필수)>",
+      "regression_risk": "<선택 문자열. 수정 시 보존해야 할 코드로 확인한 인접 호출자나 기존 동작 한 줄. 없으면 빈 문자열>",
       "severity": "high|medium|low",
       "confidence": "high|medium",
       "title": "<한 줄 한국어 제목 — 필수>",

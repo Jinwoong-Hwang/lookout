@@ -1172,6 +1172,20 @@ def posted_findings_for_closure(c, repo, pr):
     ).fetchall()
 
 
+def repeat_patch_history(c, repo: str, pr: int, *, exclude_head: str | None = "") -> list[dict]:
+    """Return blocking history with evidence of posting by this instance."""
+    exclude_head = exclude_head or ""
+    rows = c.execute(
+        """SELECT * FROM findings WHERE repo=? AND pr_number=?
+           AND COALESCE(head_sha,'') != '' AND (? = '' OR head_sha != ?)
+           AND status IN ('resolved','posted','confirmed','unresolved')
+           AND COALESCE(blocking_level,'') IN ('','blocking')
+           ORDER BY file, fp, id""",
+        (repo, pr, exclude_head, exclude_head),
+    )
+    return [dict(row) for row in rows if is_my_post(row["comment_id"])]
+
+
 def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
                        severity, confidence):
     """Move a duplicate fingerprint into fresh verification unless same-head sticky."""
@@ -1193,6 +1207,7 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
                         "evidence_level", "unverified_assumptions", "exit_criteria",
                         "first_look", "demoted_from", "demote_category", "harm_class",
                         "demote_evidence", "demote_reason",
+                        "regression_risk", "refuted_callers",
                     )
                 }
             return value

@@ -8,6 +8,7 @@ Independently verify whether the finding describes a real, reachable, merge-bloc
 - 대상 파일 밖의 호출자·상위 가드·테스트는 현재 워크트리에서 Read/Grep으로 직접 확인한다.
 - Merge base에 SHA가 표시되면 `git show <merge-base>:<path>`에 그 SHA를 넣어 변경 전 원문을 열고 기존 동작과 `base_unexpanded` 여부를 확인한다.
 - 셸 실행이 제한되면 현재 워크트리 파일과 대상 파일의 `-U8` diff로 판단한다. 확인하지 못한 전제는 `reason`에 명시한다.
+- 동일 원인의 추가 호출자가 상위 가드로 반증돼도 앵커 결함이 `code_verified`로 성립하면 `confirmed: true`를 유지하고 해당 호출자를 선택 필드 `refuted_callers`에 `파일:행`과 함께 적는다. 회귀 주의가 코드 근거와 맞지 않거나 과도하면 선택 필드 `drop_regression_risk: true`로 제거를 요청한다.
 
 ## 변경 파일 (전체 목록)
 {FILES}
@@ -25,6 +26,7 @@ Independently verify whether the finding describes a real, reachable, merge-bloc
 - evidence_level (proposed): {EVIDENCE_LEVEL}
 - unverified_assumptions: {UNVERIFIED_ASSUMPTIONS}
 - exit_criteria: {EXIT_CRITERIA}
+- regression_risk: {REGRESSION_RISK}
 - title: {TITLE}
 - problem: {PROBLEM}
 - proposed fix: {FIX}
@@ -51,6 +53,8 @@ Independently verify whether the finding describes a real, reachable, merge-bloc
   "demote_category": "",
   "demote_evidence": "",
   "demote_reason": "",
+  "refuted_callers": [],
+  "drop_regression_risk": false,
   "reason": "<짧은 한국어 검증 근거 (확인한 파일:행 또는 반증 가드 포함)>"
 }
 ```

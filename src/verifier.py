@@ -6,7 +6,7 @@ import json
 import re
 import time
 
-from . import db, engines, ghclient, guidelines, ledger, prdiff, profiles, progress, prompt_tpl, worktree
+from . import db, engines, ghclient, guidelines, handler, ledger, prdiff, profiles, progress, prompt_tpl, worktree
 
 # finding 하나만 재검증하므로 리뷰보다 적은 예산으로 충분
 VERIFY_DIFF_CHARS = 40000
@@ -203,6 +203,7 @@ def process(c, card):
                             detail.get("unverified_assumptions") or [], ensure_ascii=False
                         ),
                         "EXIT_CRITERIA": detail.get("exit_criteria") or "(미기재)",
+                        "REGRESSION_RISK": handler._normalize_regression_risk(detail.get("regression_risk")) or "(없음)",
                         "TITLE": f["title"] or "",
                         "PROBLEM": detail.get("problem", ""),
                         "FIX": detail.get("fix", ""),
@@ -258,6 +259,12 @@ def process(c, card):
             demoted = False
             veto_rule = ""
             if hybrid and status == "confirmed":
+                updated_detail = dict(detail)
+                if verdict.get("drop_regression_risk") is True:
+                    updated_detail["regression_risk"] = ""
+                refuted_callers = handler.normalize_refuted_callers(verdict.get("refuted_callers"))
+                if refuted_callers:
+                    updated_detail["refuted_callers"] = refuted_callers
                 cur_bl = (f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking"
                 if cur_bl == "blocking" and str(verdict.get("demote_to") or "").strip().lower() == "non_blocking":
                     vetoed, veto_rule = _evaluate_r6b_demote_veto(verdict)
@@ -273,7 +280,6 @@ def process(c, card):
                         })
                     else:
                         # S-3: persist demote provenance in finding body so commenter can display it
-                        updated_detail = dict(detail) if isinstance(detail, dict) else {}
                         updated_detail["blocking_level"] = "non_blocking"
                         updated_detail["demoted_from"] = "blocking"
                         updated_detail["demote_category"] = demote_cat
@@ -293,6 +299,11 @@ def process(c, card):
                             "demote_category": demote_cat, "harm_class": harm_cls,
                             "demote_evidence": demote_ev, "demote_reason": demote_rsn,
                         })
+                if not demoted and updated_detail != detail:
+                    c.execute(
+                        "UPDATE findings SET body=?, updated_at=? WHERE id=?",
+                        (json.dumps(updated_detail, ensure_ascii=False), db.now(), f["id"]),
+                    )
             db.log_event(c, "finding_verified", card["key"],
                          {"fp": f["fp"], "confirmed": verdict.get("confirmed"),
                           "demoted": demoted, "veto_rule": veto_rule,

@@ -581,6 +581,7 @@ def assemble_review_prompt(
     converge_deep: bool = False,
     guidelines_dir: str = None,
     max_prompt_chars: int | None = None,
+    repeat_patch_note: str = "",
 ) -> dict:
     """Deterministically assemble a layered review prompt within total char budget.
 
@@ -612,7 +613,7 @@ def assemble_review_prompt(
     focus_points = str(context_tokens.get("FOCUS_POINTS") or "(지정된 추가 초점 없음)").strip()
     incremental_files = str(context_tokens.get("INCREMENTAL_FILES") or "(전체 PR 변경 파일)").strip()
 
-    header = (
+    header_prefix = (
         "You are a senior code reviewer running inside a read-only checkout.\n"
         "Use Read/Grep/Glob to verify actual implementation details before reporting.\n\n"
         f"## PR\n"
@@ -622,9 +623,12 @@ def assemble_review_prompt(
         f"## 이번 턴 신규 탐색 대상 파일\n{incremental_files}\n\n"
         f"## Diff\n```diff\n{context_tokens['DIFF']}\n```\n\n"
         f"## 변경 파일 및 검토 커버리지\n{context_tokens['FILES']}\n\n"
+    )
+    header_suffix = (
         f"## 이미 지적된 것 (원장)\n{context_tokens['PRIOR_FINDINGS']}\n\n"
         f"## 작성자가 쓴 글 (PR 본문 · 회신)\n{context_tokens['AUTHOR_NOTES']}"
     )
+    header = header_prefix + header_suffix
 
     core_non_schema = [rel for rel in policy["core_guidelines"] if rel != _OUTPUT_SCHEMA_FILE]
     schema_rel = (
@@ -669,6 +673,12 @@ def assemble_review_prompt(
         else:
             omitted_by_budget.append(rel)
 
+    note = repeat_patch_note.strip()
+    repeat_patch_section = f"## 반복 수정 파일 회귀 점검\n{note}\n\n" if note else ""
+    repeat_patch_injected = bool(repeat_patch_section and running_len + len(repeat_patch_section) <= budget)
+    if repeat_patch_injected:
+        header = header_prefix + repeat_patch_section + header_suffix
+
     all_blocks = (
         [header]
         + [b for _, b in core_blocks]
@@ -696,6 +706,7 @@ def assemble_review_prompt(
         "domains_omitted_by_budget": omitted_by_budget,
         "chars": len(prompt),
         "budget": budget,
+        "repeat_patch_injected": repeat_patch_injected,
     }
 
 

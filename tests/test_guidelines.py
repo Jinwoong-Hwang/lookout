@@ -248,6 +248,7 @@ class GuidelinesTest(unittest.TestCase):
                 "REPO": "o/r", "PR": 1, "HEAD": "abc", "MERGE_BASE": "base-123", "FILE": "a.ts", "LINE": "1",
                 "BLOCKING_LEVEL": "blocking", "EVIDENCE_LEVEL": "code_verified",
                 "UNVERIFIED_ASSUMPTIONS": "[]", "EXIT_CRITERIA": "guard",
+                "REGRESSION_RISK": "",
                 "TITLE": "t", "PROBLEM": "p", "FIX": "f", "DIFF": "",
                 "FILES": "", "PRIOR_FINDINGS": "", "AUTHOR_NOTES": "",
             },
@@ -269,6 +270,7 @@ class GuidelinesTest(unittest.TestCase):
             tokens={
                 "REPO": "o/r", "PR": 1, "HEAD": "abc", "MERGE_BASE": "base-123",
                 "FILE": "a.ts", "LINE": "1", "TITLE": "t", "PROBLEM": "p",
+                "EXIT_CRITERIA": "guard",
                 "DIFF": "", "FILES": "", "STATUS": "posted", "AUTHOR": "dev", "REPLIES_JSON": "[]",
             },
         )
@@ -342,6 +344,7 @@ class GuidelinesTest(unittest.TestCase):
             "REPO": "o/r", "PR": 1, "HEAD": "abc", "MERGE_BASE": "base-123", "FILE": "a.ts", "LINE": "1",
             "BLOCKING_LEVEL": "blocking", "EVIDENCE_LEVEL": "code_verified",
             "UNVERIFIED_ASSUMPTIONS": "[]", "EXIT_CRITERIA": "guard",
+            "REGRESSION_RISK": "",
             "TITLE": "t", "PROBLEM": "p", "FIX": "f", "DIFF": "",
             "FILES": "", "PRIOR_FINDINGS": "", "AUTHOR_NOTES": "",
         }
@@ -349,6 +352,7 @@ class GuidelinesTest(unittest.TestCase):
         cl = guidelines.assemble_closure_prompt(self.policy, tokens={
             "REPO": "o/r", "PR": 1, "HEAD": "abc", "MERGE_BASE": "base-123",
             "FILE": "a.ts", "LINE": "1", "TITLE": "t", "PROBLEM": "p",
+            "EXIT_CRITERIA": "guard",
             "DIFF": "", "FILES": "", "STATUS": "posted", "AUTHOR": "dev", "REPLIES_JSON": "[]",
         })["prompt"]
         core_rules = (

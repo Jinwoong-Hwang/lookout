@@ -136,7 +136,11 @@ def _nothing_changed(card, pf, head, newest_reply, cache) -> bool:
     changed = cache[since]
     if changed is None:
         return False  # 뭐가 바뀌었는지 모르면 판정한다
-    return (pf["file"] or "") not in changed
+    # commenter also calls reviewer for the pre-post closure pass.
+    from . import commenter
+
+    paths = commenter._blocking_target_paths(pf)
+    return bool(paths) and not any(commenter._path_hits(path, changed) for path in paths)
 
 
 def _is_hybrid_card(card, repo_policy: dict) -> bool:
@@ -233,6 +237,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
                     "MERGE_BASE": merge_base or "(미확인)",
                     "FILE": pf["file"] or "", "LINE": pf["line"] or "",
                     "TITLE": pf["title"] or "", "PROBLEM": detail.get("problem", ""),
+                    "EXIT_CRITERIA": handler.format_exit_criteria(detail, include_refuted_callers=True) or "(미기재)",
                     "DIFF": cdiff, "FILES": shared_manifest,
                     "STATUS": pf["status"], "AUTHOR": author_label,
                     "REPLIES_JSON": _json.dumps(replies, ensure_ascii=False),
@@ -597,6 +602,7 @@ def _process_hybrid(c, card, repo_policy: dict):
             _save_payload(c, card["id"], meta)
         return picked
 
+    repeat_patch_history = db.repeat_patch_history(c, repo, pr, exclude_head=head)
     plan, slot_prompts = handler.plan_review(
         gpolicy,
         repo=repo,
@@ -631,6 +637,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         auto_reviewers_fn=(_pick_or_reuse_auto_reviewers if use_auto_pool else None),
         repo_policy=repo_policy,
         force_full_scan=force_full_scan,
+        repeat_patch_history=repeat_patch_history,
     )
 
     c.execute(
@@ -867,9 +874,12 @@ def _process_hybrid(c, card, repo_policy: dict):
 
     # Apply converge-deep dual-slot verdicts strictly to injected open_blocking_rows (F4 + M3 + N2)
     open_blocking_fps = {pf["fp"] for pf in open_blocking_rows}
+    omitted_criteria_fps = set(plan.get("open_blocking_criteria_omitted_fps") or [])
     converge_decided_fps: set[str] = set()
     for cv in syn.get("converge_verdicts") or []:
         if not cv.get("dual_slot_decided") or cv["fp"] not in open_blocking_fps:
+            continue
+        if cv["action"] == "resolved" and cv["fp"] in omitted_criteria_fps:
             continue
         row = c.execute("SELECT * FROM findings WHERE repo=? AND pr_number=? AND fp=?",
                         (repo, pr, cv["fp"])).fetchone()
@@ -887,8 +897,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         converge_decided_fps.add(cv["fp"])
         judged.add(cv["fp"])
 
-    # M3 fallback: if converge_deep ran but any open blocking fp did not receive dual-slot verdicts,
-    # fall back to standard closure so open blocking rows can never deadlock.
+    # Standard closure also handles a unanimous "fixed" when a slot lacked full exit criteria.
     if plan["converge_deep"] and open_blocking_rows:
         missing_converge = [pf for pf in open_blocking_rows if pf["fp"] not in converge_decided_fps]
         if missing_converge:
@@ -907,6 +916,7 @@ def _process_hybrid(c, card, repo_policy: dict):
             "evidence_level": f.get("evidence_level") or "",
             "unverified_assumptions": f.get("unverified_assumptions") or [],
             "exit_criteria": f.get("exit_criteria") or "",
+            "regression_risk": f.get("regression_risk") or "",
             "blocking_level": bl,
             "first_look": is_first_look,
             "source_slots": f.get("source_slots") or [],

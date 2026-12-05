@@ -169,18 +169,98 @@ def _build_coverage_manifest(
     return "\n".join(lines)
 
 
-def _format_open_blocking(open_blocking_findings: list[dict] | None) -> str:
-    if not open_blocking_findings:
-        return "(열린 차단 지적 없음)"
+def _finding_detail(row: dict) -> dict:
+    try:
+        body = json.loads(row.get("body") or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def normalize_refuted_callers(value) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    callers = []
+    for caller in value:
+        if isinstance(caller, str):
+            caller = " ".join(caller.split())[:200].rstrip()
+            if caller:
+                callers.append(caller)
+                if len(callers) == 10:
+                    break
+    return callers
+
+
+def format_exit_criteria(detail: dict, *, include_refuted_callers: bool = False) -> str:
+    value = detail.get("exit_criteria")
+    criteria = value.strip() if isinstance(value, str) else ""
+    if include_refuted_callers:
+        callers = normalize_refuted_callers(detail.get("refuted_callers"))
+        if callers:
+            criteria = f"{criteria or '(미기재)'} (검증에서 반증되어 종료 조건에서 제외: {', '.join(callers)})"
+    return criteria
+
+
+def _format_open_blocking(
+    open_blocking_findings: list[dict] | None,
+    *,
+    include_exit_criteria: bool = False,
+    remaining_chars: int | None = None,
+    omitted_fps: set[str] | None = None,
+) -> str:
     lines = []
-    for row in open_blocking_findings:
+    for row in open_blocking_findings or []:
         fp = str(row.get("fp") or "")
+        if not fp:
+            continue
         fpath = str(row.get("file") or "")
         fline = str(row.get("line") or "")
         ftitle = str(row.get("title") or "")
-        if fp:
-            lines.append(f"- fp=`{fp}` | `{fpath}:{fline}` — {ftitle}")
+        lines.append(f"- fp=`{fp}` | `{fpath}:{fline}` — {ftitle}")
+        criteria = ""
+        if include_exit_criteria:
+            criteria = " ".join(format_exit_criteria(_finding_detail(row), include_refuted_callers=True).split())
+        if criteria:
+            addition = f"\n  - 종료 조건: {criteria}"
+            if remaining_chars is None or len(addition) <= remaining_chars:
+                lines[-1] += addition
+                if remaining_chars is not None:
+                    remaining_chars -= len(addition)
+            elif omitted_fps is not None:
+                omitted_fps.add(fp)
     return "\n".join(lines) or "(열린 차단 지적 없음)"
+
+
+def _repeat_patch_guidance(
+    included_files: list[str], actual_changed_files: set[str], history: list[dict],
+) -> tuple[list[str], str]:
+    by_file: dict[str, list[dict]] = {}
+    for row in history:
+        if row["fp"] and row["file"] in actual_changed_files:
+            by_file.setdefault(row["file"], []).append(row)
+
+    files = []
+    lines = ["같은 심볼의 인접 호출자와 기존 동작의 회귀를 함께 점검하세요."]
+    for path in included_files:
+        rows = by_file.get(path, [])
+        resolved = [row for row in rows if row["status"] == "resolved"]
+        fp_count = len({row["fp"] for row in rows})
+        if not resolved and fp_count < 2:
+            continue
+        files.append(path)
+        if len(files) > 5:
+            continue
+        lines.append(f"- {' '.join(path.split())}")
+        if resolved:
+            for row in sorted(resolved, key=lambda r: r["fp"])[:3]:
+                title = " ".join((row.get("title") or "").split())[:120]
+                criteria = " ".join(format_exit_criteria(_finding_detail(row)).split())[:120]
+                summary = " — ".join(filter(None, (title, criteria)))
+                if summary:
+                    lines.append(f"  - 해결: {summary}")
+        else:
+            lines[-1] += f" — 서로 다른 차단 지적 {fp_count}건"
+    return files, "\n".join(lines)[:1200] if files else ""
 
 
 def _accepts_kwarg(fn: Callable, name: str) -> bool:
@@ -361,6 +441,7 @@ def plan_review(
     auto_reviewers_fn: Callable[[str], list[dict]] | None = None,
     repo_policy: dict | None = None,
     force_full_scan: bool = False,
+    repeat_patch_history: list[dict] | None = None,
     guidelines_dir: str | None = None,
     availability_fn: Callable[[], dict] | None = None,
     codex_models_fn: Callable[[], list] | None = None,
@@ -570,6 +651,15 @@ def plan_review(
         skip_new_exploration = (len(included_files) == 0 and bool(oversize_files))
 
     slot_reduced = False
+    repeat_patch_files: list[str] = []
+    repeat_patch_note = ""
+    omitted_criteria_fps: set[str] = set()
+    if repeat_patch_history and is_followup_turn and not drain_mode and not converge_deep and included_files:
+        actual_changed_files = set(prdiff.changed_files_by_hash(current_hashes, previous_file_hashes, legacy_hash_aliases))
+        repeat_patch_files, repeat_patch_note = _repeat_patch_guidance(
+            included_files, actual_changed_files, repeat_patch_history,
+        )
+
     if tier != "sync" and not skip_new_exploration:
         base_reviewers = list(tier_cfg.get("reviewers") or [])
         if single_engine:
@@ -632,15 +722,27 @@ def plan_review(
             }
             if converge_deep:
                 ctx_tokens["OPEN_BLOCKING"] = open_blocking_text
-            assembled = guidelines.assemble_review_prompt(
-                policy,
+            prompt_options = dict(
                 engine=eng,
                 pr_types=meta["types"],
                 include_large_pr=include_large_pr,
                 converge_deep=converge_deep,
                 guidelines_dir=guidelines_dir,
                 context_tokens=ctx_tokens,
+                repeat_patch_note=repeat_patch_note,
             )
+            assembled = guidelines.assemble_review_prompt(policy, **prompt_options)
+            if converge_deep:
+                # Fit whole criteria after the base prompt and domains have claimed their budget.
+                enriched = _format_open_blocking(
+                    open_blocking_findings,
+                    include_exit_criteria=True,
+                    remaining_chars=assembled["budget"] - assembled["chars"],
+                    omitted_fps=omitted_criteria_fps,
+                )
+                if enriched != open_blocking_text:
+                    ctx_tokens["OPEN_BLOCKING"] = enriched
+                    assembled = guidelines.assemble_review_prompt(policy, **prompt_options)
             slot_prompts[slot] = assembled["prompt"]
             resolved_reviewers.append({
                 "slot": slot,
@@ -654,6 +756,7 @@ def plan_review(
                 "domains_omitted_by_cap": assembled["domains_omitted_by_cap"],
                 "domains_omitted_by_budget": assembled["domains_omitted_by_budget"],
                 "chars": assembled["chars"],
+                "repeat_patch_injected": assembled["repeat_patch_injected"],
             })
 
     plan = {
@@ -676,6 +779,8 @@ def plan_review(
         "open_blocking_fps": [
             str(r["fp"]) for r in (open_blocking_findings or []) if isinstance(r, dict) and r.get("fp")
         ] if converge_deep else [],
+        "open_blocking_criteria_omitted_fps": sorted(omitted_criteria_fps),
+        "repeat_patch_files": repeat_patch_files,
         "partial_review": partial_review,
         "included_files": included_files,
         "included_file_hashes": included_file_hashes,
@@ -831,6 +936,14 @@ def _normalize_assumptions(raw) -> list[str]:
     return []
 
 
+def _normalize_regression_risk(val) -> str:
+    if isinstance(val, list):
+        val = "; ".join(_normalize_assumptions(val))
+    if isinstance(val, str):
+        return val.strip()[:500].rstrip()
+    return ""
+
+
 def _apply_demotion_rules(
     cand: dict,
     *,
@@ -854,6 +967,7 @@ def _apply_demotion_rules(
     cand["unverified_assumptions"] = assumptions
     exit_criteria = str(cand.get("exit_criteria") or "").strip()
     cand["exit_criteria"] = exit_criteria
+    cand["regression_risk"] = _normalize_regression_risk(cand.get("regression_risk"))
 
     if level == "blocking":
         file_path = str(cand.get("file") or "").strip()
@@ -972,6 +1086,7 @@ def _carry_higher_blocking_level(keeper: dict, dropper: dict) -> dict | None:
     d_lvl = dropper["blocking_level"]
     if _BL_RANK.get(d_lvl, 1) < _BL_RANK.get(k_lvl, 1):
         keeper["blocking_level"] = d_lvl
+        keeper["regression_risk"] = dropper.get("regression_risk") or ""
         for field in (
             "line", "severity", "confidence", "evidence", "problem", "fix",
             "evidence_level", "unverified_assumptions", "exit_criteria",
@@ -985,6 +1100,8 @@ def _carry_higher_blocking_level(keeper: dict, dropper: dict) -> dict | None:
             "carried_from_slot": dropper["source_slots"][0] if dropper.get("source_slots") else "",
             "reason": "merge_level_carry",
         }
+    if k_lvl == d_lvl and not keeper.get("regression_risk"):
+        keeper["regression_risk"] = dropper.get("regression_risk") or ""
     return None
 
 
