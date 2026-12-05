@@ -46,6 +46,11 @@ CODE_DIFF_H2 = (
 
 class HybridIntegrationTest(unittest.TestCase):
     def setUp(self):
+        # S1: 외부 네트워크(gh) 없이 결정적으로 돈다 — 모킹되지 않은 gh 호출은 실패, 로그인은 고정값.
+        for _p in (mock.patch.object(ghclient, "_run", side_effect=ghclient.GhError("network disabled in tests")),
+                   mock.patch.object(ghclient, "my_login", return_value="lookout-test")):
+            _p.start()
+            self.addCleanup(_p.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.saved_cfg = dict(config.CFG)
         config.CFG["db_path"] = os.path.join(self.tmp.name, "test.sqlite")
@@ -161,6 +166,113 @@ class HybridIntegrationTest(unittest.TestCase):
                 card2 = c.execute("SELECT * FROM cards WHERE id=?", (card2["id"],)).fetchone()
                 self.assertEqual(card2["status"], "lgtm")
                 m_llm.assert_not_called()  # unchanged diff + nit skipped closure = 0 LLM calls!
+
+    def test_foreign_duplicate_blocking_holds_lgtm_until_local_accept_then_gate_opens(self):
+        """Slice A (F128 형): 내 차단 지적이 남의 마커와 겹치면 게시하지 않고(exists) LGTM·승인을 막는다.
+        새 head 에서도 foreign 소유를 유지(리마인드·반복 차단 집계 0)하고, 운영자 로컬 해제 후에만 게이트가 열린다."""
+        repo, pr, h1, h2 = "zigbang/ceo-client", 520, "1" * 40, "2" * 40
+        blocking = {
+            "file": "packages/app/locale/ko/common.json", "line": "2", "rule": "pii-email",
+            "blocking_level": "blocking", "evidence_level": "code_verified", "unverified_assumptions": [],
+            "exit_criteria": "이메일 제거", "severity": "high", "confidence": "high",
+            "title": "고객 이메일 노출", "evidence": '"email": "cs@zigbang.com"',
+            "problem": "공개 번들에 이메일 노출", "fix": "환경 설정으로 이동",
+        }
+
+        def fake_llm(prompt, *a, **kw):
+            if "3갈래 검증 기준" in prompt:
+                return {"confirmed": True, "harm_class": "security_privacy", "demote_to": "", "reason": "ok"}
+            if "decision_kind" in prompt or "작성자" in prompt and "status" in prompt:
+                return {"status": "unresolved", "evidence": "그대로", "decision_kind": ""}
+            return {"lgtm": False, "summary": "s", "findings": [dict(blocking)]}
+
+        posted = []
+        with db.connect() as c:
+            def other_reviewer_comments(_r, _p):
+                fps = [r["fp"] for r in c.execute("SELECT fp FROM findings WHERE pr_number=?", (pr,)).fetchall()]
+                return [{"body": "타 리뷰어 지적\n" + "".join(f"<!-- hermes:fp={fp} -->" for fp in fps)}]
+
+            base_patches = dict(
+                my_login=mock.patch.object(ghclient, "my_login", return_value="lovejaco"),
+                ident=mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "teammate", "assignees": []}),
+                replies=mock.patch.object(ghclient, "collect_author_replies", return_value=[]),
+                comments=mock.patch.object(ghclient, "list_review_comments", side_effect=other_reviewer_comments),
+                bots=mock.patch.object(ghclient, "other_bot_findings", return_value=[]),
+                post=mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "u"),
+                diff=mock.patch.object(prdiff, "fetch", return_value=LOCALE_DIFF),
+                mk=mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt),
+                rm=mock.patch.object(worktree, "remove_worktree"),
+                changed=mock.patch.object(worktree, "changed_files_between", return_value=set()),
+                llm=mock.patch.object(engines, "run_json", side_effect=fake_llm),
+                refresh=mock.patch.object(reviewer, "refresh_author_decisions"),
+            )
+            for p in base_patches.values():
+                p.start()
+            try:
+                card1 = self._create_hybrid_card(c, repo, pr, h1, title="copy: email")
+                with mock.patch.object(ghclient, "pr_view", return_value={
+                        "state": "OPEN", "isDraft": False, "headRefOid": h1, "author": {"login": "teammate"}}):
+                    reviewer.process(c, card1)
+                    verifier.process(c, c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone())
+                    commenter.process(c, c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone())
+                card1 = c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone()
+                self.assertEqual(posted, [])
+                self.assertEqual(card1["status"], "commented")
+                f = c.execute("SELECT * FROM findings WHERE pr_number=?", (pr,)).fetchone()
+                self.assertEqual((f["status"], f["comment_id"]), ("posted", "exists"))
+                self.assertEqual(db.lgtm_blockers(c, card1), ["foreign_blocking_open"])
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM cards WHERE kind='approve'").fetchone()[0], 0)
+
+                # 새 head: foreign 은 리마인드·반복 차단으로 바뀌지 않고, 내 이름으로 게시되지 않는다.
+                db.set_status(c, card1["id"], "archived")
+                card2 = self._create_hybrid_card(c, repo, pr, h2, title="copy: email")
+                with mock.patch.object(ghclient, "pr_view", return_value={
+                        "state": "OPEN", "isDraft": False, "headRefOid": h2, "author": {"login": "teammate"}}):
+                    reviewer.process(c, card2)
+                    for _ in range(3):
+                        cur = c.execute("SELECT * FROM cards WHERE id=?", (card2["id"],)).fetchone()
+                        if cur["status"] == "verifying":
+                            verifier.process(c, cur)
+                        elif cur["status"] == "commenting":
+                            commenter.process(c, cur)
+                card2 = c.execute("SELECT * FROM cards WHERE id=?", (card2["id"],)).fetchone()
+                self.assertEqual(posted, [])
+                self.assertEqual(card2["status"], "commented")
+                rows = c.execute("SELECT status, comment_id FROM findings WHERE pr_number=?", (pr,)).fetchall()
+                self.assertTrue(all(r["comment_id"] == "exists" for r in rows), [tuple(r) for r in rows])
+                meta2 = json.loads(card2["payload"])
+                self.assertEqual(meta2.get("circuit_breaker_files") or [], [])
+                self.assertFalse(meta2.get("force_post"))
+                self.assertIn("foreign_blocking_open", db.lgtm_blockers(c, card2))
+            finally:
+                for p in reversed(list(base_patches.values())):
+                    p.stop()
+
+        # 운영자 로컬 해제(수용) → lgtm 1회 → 게이트 생성 → unblock 승인(DRYRUN).
+        foreign_ids = []
+        with db.connect() as c:
+            foreign_ids = [r["id"] for r in c.execute(
+                "SELECT id FROM findings WHERE pr_number=? AND status IN ('posted','confirmed','unresolved')", (pr,))]
+        pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h2, "author": {"login": "teammate"},
+                   "statusCheckRollup": []}
+        with mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
+             mock.patch.object(dashboard, "_kick_fast_stages"):
+            results = [dashboard.do_finding_action_detail("operator_dismiss", fid, card_id=card2["id"])
+                       for fid in foreign_ids]
+        self.assertTrue(all(r["ok"] for r in results), results)
+        self.assertEqual(sum(1 for r in results if r["transitioned"]), 1)
+        with db.connect() as c:
+            card2 = c.execute("SELECT * FROM cards WHERE id=?", (card2["id"],)).fetchone()
+            self.assertEqual(card2["status"], "lgtm")
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch("src.approver._notify_gate"):
+                approver.create_gate(c, card2)
+            gate = c.execute("SELECT * FROM cards WHERE kind='approve' AND pr_number=?", (pr,)).fetchone()
+            self.assertEqual(gate["status"], "approve_blocked")
+            body = approver.preview_approve_body(c, gate)
+            self.assertIn("타 리뷰어 차단 로컬 해제(수용)", body)
+            self.assertNotIn("승인 보류", body)
 
     def test_dashboard_dismiss_respects_partial_review_and_override_unlocks_lgtm(self):
         config.CFG["partial_review_blocks_lgtm"] = True

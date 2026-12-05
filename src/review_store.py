@@ -169,8 +169,8 @@ def project_state_md(c, repo: str, pr: int, root: str | None = None) -> str:
         (repo, pr),
     ).fetchall()
     findings = c.execute(
-        "SELECT fp, file, line, status, COALESCE(blocking_level, 'blocking') AS bl, "
-        "decision_kind, title "
+        "SELECT fp, file, line, status, COALESCE(NULLIF(blocking_level, ''), 'blocking') AS bl, "
+        "decision_kind, title, comment_id "
         "FROM findings WHERE repo=? AND pr_number=? ORDER BY id",
         (repo, pr),
     ).fetchall()
@@ -192,6 +192,12 @@ def project_state_md(c, repo: str, pr: int, root: str | None = None) -> str:
         and f["bl"] == "blocking"
     ]
     non_blocking_or_closed = [f for f in findings if f not in open_blocking]
+    # S1: 합계는 그대로 두고 출처(내 지적 · 타 리뷰어 exists · 작성자 결정 대기 · 검증 대기)를 나눠 보여 준다.
+    ob_foreign = sum(1 for f in open_blocking
+                     if f["status"] in ("posted", "confirmed", "unresolved") and f["comment_id"] == "exists")
+    ob_pending = sum(1 for f in open_blocking if f["status"] in ("dismiss_pending", "defer_pending"))
+    ob_verify = sum(1 for f in open_blocking if f["status"] == "pending_verify")
+    ob_mine = len(open_blocking) - ob_foreign - ob_pending - ob_verify
 
     lines = [
         f"# {repo}#{pr} — 현재 상태 (SQLite 투영본)",
@@ -203,7 +209,8 @@ def project_state_md(c, repo: str, pr: int, root: str | None = None) -> str:
         f"- **누적 왕복(`roundtrip_count`)**: `{st.get('roundtrip_count', 0)}`",
         f"- **누적 검토 완료 파일 수**: `{len(st.get('reviewed_file_hashes') or {})}` (운영자 면제 waiver: `{len(st.get('waived_file_hashes') or {})}`)",
         f"- **대형 부분검토 차단 해제 여부**: `{bool(st.get('partial_review_overridden', 0))}`",
-        f"- **열린 차단 지적 수**: `{len(open_blocking)}`",
+        f"- **열린 차단 지적 수**: `{len(open_blocking)}` "
+        f"(내 지적 `{ob_mine}` · 타 리뷰어 `{ob_foreign}` · 작성자 결정 대기 `{ob_pending}` · 검증 대기 `{ob_verify}`)",
     ]
     if cb_files:
         lines.append(
@@ -215,7 +222,8 @@ def project_state_md(c, repo: str, pr: int, root: str | None = None) -> str:
     if open_blocking:
         for f in open_blocking:
             dk = f" `({f['decision_kind']})`" if f["decision_kind"] else ""
-            lines.append(f"- `[{f['status']}]` `[{f['bl']}]`{dk} `{f['file']}:{f['line']}` — {f['title']} (`{f['fp']}`)")
+            src_tag = " `[타 리뷰어]`" if f["comment_id"] == "exists" else ""
+            lines.append(f"- `[{f['status']}]` `[{f['bl']}]`{dk}{src_tag} `{f['file']}:{f['line']}` — {f['title']} (`{f['fp']}`)")
     else:
         lines.append("- 없음")
 

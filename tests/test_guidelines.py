@@ -301,6 +301,57 @@ class GuidelinesTest(unittest.TestCase):
             self.assertIn("Proof-Back", author_txt)
             self.assertNotIn("10-domains", author_txt)
 
+    def test_a4_demotion_boundaries_reach_verify_closure_and_reviewer_exports(self):
+        """A4/S4: base_unexpanded·platform_runtime_assumption 의 정례(F37·F38)와 반례(F68·상위 가드)가
+        verify·closure 프롬프트와 reviewer/both export 에 함께 들어가고 author-only 에는 새지 않는다."""
+        tokens = {
+            "REPO": "o/r", "PR": 1, "HEAD": "abc", "FILE": "a.ts", "LINE": "1",
+            "BLOCKING_LEVEL": "blocking", "EVIDENCE_LEVEL": "code_verified",
+            "UNVERIFIED_ASSUMPTIONS": "[]", "EXIT_CRITERIA": "guard",
+            "TITLE": "t", "PROBLEM": "p", "FIX": "f", "DIFF": "",
+            "FILES": "", "PRIOR_FINDINGS": "", "AUTHOR_NOTES": "",
+        }
+        v = guidelines.assemble_verify_prompt(self.policy, tokens=tokens)["prompt"]
+        cl = guidelines.assemble_closure_prompt(self.policy, tokens={
+            "FILE": "a.ts", "LINE": "1", "TITLE": "t", "PROBLEM": "p",
+            "DIFF": "", "FILES": "", "STATUS": "posted", "AUTHOR": "dev", "REPLIES_JSON": "[]",
+        })["prompt"]
+        core_rules = (
+            "이 PR이 직접 고치려던 동작의 잔여 실패에는 쓰지 않는다",  # F38 정례
+            "순수 기존 동작",                                        # F68 반례
+            "표준 HTTP 응답은 미확인 전제가 아니다",                  # F37 정례
+            "상위 공통 처리",                                         # 상위 가드 반례
+        )
+        for rule in core_rules:
+            self.assertIn(rule, v, rule)
+            self.assertIn(rule, cl, rule)
+        # stage 적용 안내는 verify 에만, 기존 veto·JSON 스키마는 그대로.
+        self.assertIn("408·429·503", v)
+        self.assertIn('"demote_category"', v)
+        self.assertIn("platform_runtime_assumption", v)
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(v), [])
+        # verifier 의 코드 veto(닫힌 enum)는 문구 보강과 무관하게 유지된다.
+        from src import verifier
+        self.assertEqual(verifier.VALID_DEMOTE_CATEGORIES, frozenset({
+            "platform_runtime_assumption", "base_unexpanded",
+            "debug_or_test_only_caller", "documented_intended_tradeoff"}))
+        # scope-and-blocking 의 스코프 정의와 일치
+        with open(os.path.join(guidelines.default_guidelines_dir(), "00-core", "scope-and-blocking.md"),
+                  encoding="utf-8") as f:
+            scope = f.read()
+        self.assertIn("미완료 수정", scope)
+        self.assertIn("표준 HTTP 응답 ≠ 미확인 전제", scope)
+
+        for role in ("reviewer", "both"):
+            res = guidelines.export_agent_bundle(self.policy, fmt="rules", role=role, target="codex",
+                                                 domains="all", out_path=None)
+            self.assertIn("이 PR이 직접 고치려던 동작의 잔여 실패에는 쓰지 않는다", res["content"], role)
+            self.assertIn("표준 HTTP 응답은 미확인 전제가 아니다", res["content"], role)
+            self.assertEqual(guidelines._PLACEHOLDER_RE.findall(res["content"]), [], role)
+        author = guidelines.export_agent_bundle(self.policy, fmt="rules", role="author", target="generic",
+                                                domains="all", out_path=None)
+        self.assertNotIn("표준 HTTP 응답은 미확인 전제가 아니다", author["content"])
+
     def test_assemble_merge_prompt(self):
         out = guidelines.assemble_merge_prompt(
             self.policy,

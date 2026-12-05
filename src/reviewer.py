@@ -878,7 +878,7 @@ def _process_hybrid(c, card, repo_policy: dict):
             status="pending_verify", blocking_level=bl,
         ):
             existing_f = c.execute(
-                "SELECT status, COALESCE(blocking_level, 'blocking') AS bl FROM findings WHERE repo=? AND pr_number=? AND fp=?",
+                "SELECT status, COALESCE(blocking_level, 'blocking') AS bl, comment_id FROM findings WHERE repo=? AND pr_number=? AND fp=?",
                 (repo, pr, fp),
             ).fetchone()
             previous = db.revalidate_finding(
@@ -899,7 +899,9 @@ def _process_hybrid(c, card, repo_policy: dict):
             else:
                 c.execute("UPDATE findings SET blocking_level=? WHERE repo=? AND pr_number=? AND fp=?",
                           (bl, repo, pr, fp))
-            if bl == "blocking" and previous in {"posted", "confirmed", "unresolved"}:
+            # foreign(exists) 행은 다시 나와도 내 리마인드(force_post) 근거가 아니다(Astra M1).
+            if (bl == "blocking" and previous in {"posted", "confirmed", "unresolved"}
+                    and (existing_f["comment_id"] if existing_f else None) != "exists"):
                 repeat_blocking = True
 
     for pf in db.recoverable_pending_findings(c, card):
@@ -911,9 +913,15 @@ def _process_hybrid(c, card, repo_policy: dict):
         pf for pf in db.unresolved_findings(c, repo, pr)
         if _finding_blocking_level(pf) == "blocking"
     ]
-    unresolved_blocking = [pf for pf in all_unresolved_blocking if pf["fp"] in judged]
+    judged_unresolved_blocking = [pf for pf in all_unresolved_blocking if pf["fp"] in judged]
+    # M1: 남이 올려 받아만 둔(exists) 지적은 closure 판정·LGTM 차단 대상으로는 남기되,
+    # 내 리마인드(confirmed 재부착 → 게시 묶음)·force_post 근거로는 쓰지 않는다.
+    unresolved_blocking = [pf for pf in judged_unresolved_blocking if pf["comment_id"] != "exists"]
+    foreign_unresolved_blocking = [pf for pf in judged_unresolved_blocking if pf["comment_id"] == "exists"]
     for pf in unresolved_blocking:
         db.reattach_finding(c, pf["id"], card["id"], "confirmed")
+    for pf in foreign_unresolved_blocking:
+        db.reattach_finding(c, pf["id"], card["id"], pf["status"])
     for pf in db.pending_blocking_decision_findings(c, repo, pr):
         db.reattach_finding(c, pf["id"], card["id"], pf["status"])
 
@@ -1181,15 +1189,21 @@ def process(c, card):
             severity=f.get("severity"), confidence=f.get("confidence"),
             status="pending_verify",
         ):
+            prior_cid = c.execute(
+                "SELECT comment_id FROM findings WHERE repo=? AND pr_number=? AND fp=?",
+                (repo, pr, fp),
+            ).fetchone()
             previous = db.revalidate_finding(
                 c, card["id"], repo, pr, head, fp,
                 title=f.get("title", ""), body=body,
                 file=f.get("file"), line=f.get("line"),
                 severity=f.get("severity"), confidence=f.get("confidence"),
             )
-            repeat_finding = repeat_finding or previous in {
-                "posted", "confirmed", "unresolved",
-            }
+            # foreign(exists) 지적의 재등장은 내 리마인드 근거가 아니다(Astra M1).
+            repeat_finding = repeat_finding or (
+                previous in {"posted", "confirmed", "unresolved"}
+                and (prior_cid["comment_id"] if prior_cid else None) != "exists"
+            )
 
     # Interrupted attempts can leave unverified findings on an obsolete card.
     # Always verify them against this head rather than silently blocking LGTM.
@@ -1210,11 +1224,16 @@ def process(c, card):
     if quiet:
         db.log_event(c, "review_unresolved_quiet", card["key"], {"count": quiet})
     for pf in unresolved:
-        db.reattach_finding(c, pf["id"], card["id"], "confirmed")
+        if pf["comment_id"] == "exists":
+            # M1: foreign 지적은 내 리마인드 묶음(confirmed)에 싣지 않는다 — 상태만 유지해 따라오게 한다.
+            db.reattach_finding(c, pf["id"], card["id"], pf["status"])
+        else:
+            db.reattach_finding(c, pf["id"], card["id"], "confirmed")
+    reminding_unresolved = [pf for pf in unresolved if pf["comment_id"] != "exists"]
     pending = db.pending_decision_findings(c, repo, pr)
     for pf in pending:
         db.reattach_finding(c, pf["id"], card["id"], pf["status"])
-    if unresolved or repeat_finding:
+    if reminding_unresolved or repeat_finding:
         meta["force_post"] = True
         meta["intro"] = "지난 리뷰의 아래 지적이 아직 반영되지 않은 것 같아 다시 확인 부탁드립니다."
         _save_payload(c, card["id"], meta)

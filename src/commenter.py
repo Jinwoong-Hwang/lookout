@@ -7,6 +7,7 @@ Ethan 봇 스타일 — 이모지/severity 데코 없이, 시니어 동료의 �
 import json
 import os
 import re
+import uuid
 from urllib.parse import quote
 
 from . import db, feedback, ghclient, guidelines, profiles, review_store, reviewer
@@ -64,22 +65,31 @@ def _exclude_self(logins: list[str], self_login: str = "") -> list[str]:
     return [login for login in logins if login.lower() != me]
 
 
-def _resolve_mention_targets(repo: str, pr: int, meta: dict, *, fetch: bool) -> list[str]:
+_NO_INFO = object()
+
+
+def _resolve_mention_targets(repo: str, pr: int, meta: dict, *, fetch: bool, pr_info=_NO_INFO) -> list[str]:
     """PR assignee가 지정돼 있으면 작성자 대신 assignee를 멘션한다.
 
     게시 직전 최신 PR assignees를 우선 확인하고, 조회 실패 시 저장된 assignees로 폴백한다.
     봇 계정(my_login) 자신이 assignee에 들어 있으면 셀프 멘션을 막기 위해 제외하고,
     남는 담당자가 없으면 원작성자(author)로 폴백한다.
+
+    Astra F2: hybrid 게시는 게시 직전 가드가 본 PR 응답(`pr_info`)을 그대로 넘긴다. 이때는 PR 을
+    다시 조회하지 않는다 — 가드와 멘션이 서로 다른 원격 상태를 보는 일을 없앤다(None 이면 저장값 사용).
     """
     author = meta.get("author", "")
     assignees = ghclient.normalize_logins(meta.get("assignees"))
     me = ""
     if fetch:
         me = ghclient.my_login()
-        try:
-            info = ghclient.pr_view(repo, pr)
-        except ghclient.GhError:
-            info = None
+        if pr_info is not _NO_INFO:
+            info = pr_info
+        else:
+            try:
+                info = ghclient.pr_view(repo, pr)
+            except ghclient.GhError:
+                info = None
         if isinstance(info, dict):
             assignees = ghclient.pr_assignees(info)
             author = (info.get("author") or {}).get("login") or author
@@ -357,14 +367,32 @@ def _hybrid_intro_line(
     has_blocking: bool,
     lgtm_ready: bool,
     partial_review: bool,
+    blockers: list | None = None,
 ) -> str:
     who = _mention_prefix(target) if mention else ""
     sha_s = f"`{head_sha[:10]}` " if head_sha else ""
     if not fresh:
+        if blockers is not None:
+            # Astra S3: 보류 사유는 canonical blocker 를 그대로 설명한다(partial_review 와 foreign 공존,
+            # waiver 뒤 foreign 단독 등). 메타의 partial_review 플래그만으로 사유를 추정하지 않는다.
+            others = [b for b in blockers if b != "partial_review"]
+            other_s = ", ".join(db.BLOCKER_LABELS.get(b, b) for b in others)
+            if "partial_review" in blockers and others:
+                return (f"{BOT_PREFIX}{who}{sha_s}기준으로 검토한 범위에서 신규 차단 결함은 없으나, 미검토 프로덕션 파일과 "
+                        f"잔여 차단 조건({other_s})이 남아 승인을 보류합니다.")
+            if "partial_review" in blockers:
+                return f"{BOT_PREFIX}{who}{sha_s}기준으로 검토한 범위에서는 차단 결함이 없으나, 미검토 프로덕션 파일이 남아 승인을 보류합니다."
+            if others:
+                return f"{BOT_PREFIX}{who}{sha_s}기준으로 PR 규모 관련 안내를 남깁니다. (잔여 차단 조건({other_s}) 해소 전까지 승인을 보류합니다.)"
+            return f"{BOT_PREFIX}{who}{sha_s}기준으로 머지를 막는 차단 결함은 확인되지 않았습니다. PR 규모 관련 안내만 남깁니다."
         if partial_review:
             return f"{BOT_PREFIX}{who}{sha_s}기준으로 검토한 범위에서는 차단 결함이 없으나, 미검토 프로덕션 파일이 남아 승인을 보류합니다."
+        if not lgtm_ready:
+            # M1: 규모 안내만 남았어도 foreign 차단·작성자 결정 대기 등 잔여 차단이 있으면
+            # "차단 결함 없음" 이라고 쓰지 않는다(#1330 F128 이 exists 로 숨은 경우).
+            return f"{BOT_PREFIX}{who}{sha_s}기준으로 PR 규모 관련 안내를 남깁니다. (잔여 차단 조건 해소 전까지 승인을 보류합니다.)"
         return f"{BOT_PREFIX}{who}{sha_s}기준으로 머지를 막는 차단 결함은 확인되지 않았습니다. PR 규모 관련 안내만 남깁니다."
-    all_reminding = force and not any(f["comment_id"] in (None, "", "exists") for f in fresh)
+    all_reminding = force and all(db.is_my_post(f["comment_id"]) for f in fresh)
     if all_reminding and has_blocking:
         return f"{BOT_PREFIX}{who}{sha_s}기준으로 이전 라운드의 미해결 차단 항목을 다시 확인해 주세요."
     if has_blocking:
@@ -430,6 +458,7 @@ def render_hybrid_bundle(
     large_pr_notice: str = "",
     circuit_breaker_banner: str = "",
     reviewer_login: str = "",
+    blockers: list | None = None,
 ) -> str:
     """Clean pio-aligned hybrid comment format: 🤖 prefix, SHA permalinks, compact non-blocking, 1-line unverified note."""
     blocking_rows = [f for f in findings if _is_blocking_row(f)]
@@ -441,6 +470,7 @@ def render_hybrid_bundle(
             target, head_sha, findings,
             mention=mention, force=force, has_blocking=has_blocking,
             lgtm_ready=lgtm_ready, partial_review=bool(meta.get("partial_review")),
+            blockers=blockers,
         ),
         "",
     ]
@@ -452,7 +482,7 @@ def render_hybrid_bundle(
     if blocking_rows:
         numbered = len(blocking_rows) > 1
         for i, f in enumerate(blocking_rows, 1):
-            reminding = force and (("comment_id" in f.keys()) and f["comment_id"] not in (None, "", "exists"))
+            reminding = force and (("comment_id" in f.keys()) and db.is_my_post(f["comment_id"]))
             blocks.append(_hybrid_blocking_item(i, f, repo, head_sha, numbered=numbered, reminding=reminding))
             blocks.append("")
 
@@ -484,7 +514,7 @@ def _hybrid_intro(fresh: list, *, force: bool, has_blocking: bool) -> str:
     intros = gpolicy["comment_intros"]
     if not fresh:
         return "머지를 막는 차단 결함은 확인되지 않았습니다. PR 규모 관련 안내만 남깁니다."
-    if force and not any(f["comment_id"] in (None, "", "exists") for f in fresh):
+    if force and all(db.is_my_post(f["comment_id"]) for f in fresh):
         return intros["reminder"]
     if has_blocking:
         return intros["blocking"]
@@ -556,6 +586,399 @@ def _hybrid_terminal(c, card, repo_policy: dict, *, blocking_posted: bool, pr_in
             db.log_event(c, "comment_stale_head_blocked_lgtm", card["key"], {"blockers": blockers})
 
 
+# 근거 `경로:행` — 확장자 없는 파일(config/Dockerfile:7, Makefile:12)도 포함한다(Astra F7).
+# 문자 하나 이상을 요구해 시각(12:30) 같은 숫자 토큰은 제외한다. 넓게 잡을수록 '무관' 증명이
+# 어려워지는 보수적 방향이다.
+# Astra r2 M6: 실제 Git 경로 문자 — Next.js 동적 라우트 `[slug]`·`[...id]`·`[[...opt]]`, 라우트 그룹
+# `(group)`, 병렬 라우트 `@modal` 등 — 를 세그먼트 안의 '짝이 맞는' 괄호로 허용한다. 짝이 없는 여는
+# 괄호(산문 "(src/a.ts:3)" 의 앞 괄호)는 경로에 넣지 않는다.
+_PATH_SEG = r"(?:[\w.@+-]|\[\[[\w.@+-]*\]\]|\[[\w.@+-]*\]|\([\w.@+-]*\))+"
+_EVIDENCE_PATH_RE = re.compile(rf"(?<![\w/.\-\])])((?:{_PATH_SEG}/)*{_PATH_SEG}):L?\d+")
+STALE_EXCEPTION_MAX_FILES = 20
+
+
+class _StaleCard(Exception):
+    """정리하려던 카드가 그 사이 다른 작업자(monitor·운영자·다음 시도)에게 넘어갔다."""
+
+
+def _blocking_target_paths(f) -> set[str] | None:
+    """지적이 기대는 경로: 지적 file + body 근거에 적힌 `파일:행` 경로(S2).
+
+    파일을 식별할 수 없으면 None — 그 지적에는 '무관 변경' 예외를 적용하지 않는다.
+    """
+    file = str(f["file"] or "").strip()
+    if not file:
+        return None
+    if file.startswith("./"):
+        file = file[2:]
+    paths = {file.lstrip("/")}
+    try:
+        detail = json.loads(f["body"]) if f["body"] else {}
+    except ValueError:
+        detail = {}
+    if isinstance(detail, dict):
+        for key in ("evidence", "problem", "fix", "exit_criteria"):
+            val = detail.get(key)
+            if not isinstance(val, str):
+                continue
+            for m in _EVIDENCE_PATH_RE.finditer(val):
+                p = m.group(1)
+                if not re.search(r"[A-Za-z_]", p.rsplit("/", 1)[-1]):
+                    continue  # 시각(12:30) 같은 숫자 토큰
+                if p.startswith("./"):
+                    p = p[2:]
+                paths.add(p.lstrip("/"))
+    return paths
+
+
+def _path_hits(target: str, changed: set[str]) -> bool:
+    if target in changed:
+        return True
+    if "/" not in target:  # 근거에 basename 만 있으면 같은 이름의 변경 파일과 보수적으로 겹친다고 본다
+        return any(p == target or p.endswith("/" + target) for p in changed)
+    return False
+
+
+def _prove_unrelated_head_change(card, new_head: str, blocking_rows) -> tuple[bool, dict]:
+    """옛 SHA 기준 차단 게시 예외의 충분조건(Astra M6) — 하나라도 못 증명하면 False.
+
+    1) compare status == "ahead" (old 가 new 의 조상)  2) files 필드가 완전하고 ≤ 20개
+    3) 모든 차단 지적의 대상 경로(file + 근거 file:line)가 식별되고, 변경 경로·rename 이전 경로와 교집합 없음.
+    성공 시 detail["_changed"] 에 변경 경로 집합을 담는다(비차단 행 개별 선별용, 이벤트에는 남기지 않음).
+    """
+    old = card["head_sha"] or ""
+    detail: dict = {"old": old, "new": new_head}
+    targets: set[str] = set()
+    for f in blocking_rows:
+        tp = _blocking_target_paths(f)
+        if not tp:
+            detail["reason"] = "target_unknown"
+            detail["fp"] = f["fp"]
+            return False, detail
+        targets |= tp
+    try:
+        cmp = ghclient.compare_changed_paths(card["repo"], old, new_head)
+    except ghclient.GhError as e:
+        detail["reason"] = "compare_error"
+        detail["error"] = str(e)[:200]
+        return False, detail
+    cmp = cmp if isinstance(cmp, dict) else {}
+    detail["status"] = cmp.get("status") or ""
+    detail["file_count"] = cmp.get("file_count")
+    if cmp.get("status") != "ahead":
+        detail["reason"] = "not_ahead"
+        return False, detail
+    count = cmp.get("file_count")
+    if not cmp.get("complete") or not isinstance(count, int):
+        detail["reason"] = "incomplete"
+        return False, detail
+    if count > STALE_EXCEPTION_MAX_FILES:
+        detail["reason"] = "too_many_files"
+        return False, detail
+    changed = set(cmp.get("paths") or set())
+    hit = sorted(t for t in targets if _path_hits(t, changed))
+    if hit:
+        detail["reason"] = "target_changed"
+        detail["hit"] = hit[:10]
+        return False, detail
+    detail["reason"] = "unrelated"
+    detail["targets"] = sorted(targets)[:20]
+    detail["_changed"] = changed
+    return True, detail
+
+
+def _public_detail(detail: dict | None) -> dict:
+    return {k: v for k, v in (detail or {}).items() if not str(k).startswith("_")}
+
+
+def _pre_post_guard(c, card, meta: dict | None = None, *, blocking_rows) -> tuple[str, dict | None, dict]:
+    """게시·approve 이월 직전 공통 PR 상태 확인(Astra M5 · F2).
+
+    반환 decision:
+      proceed        — OPEN·동일 head (또는 pr_view 일시 실패이고 이미 관측한 이동·draft 가 없을 때: fail-open)
+      proceed_stale  — OPEN·head 이동이지만 차단 게시가 M6 무관 변경 증명을 통과(LGTM 은 계속 stale 차단)
+      closed         — CLOSED/MERGED: force 여부와 무관하게 게시·이월·대체 카드 0회
+      draft          — draft 전환(동일 head) 또는 draft 보류 중 조회 실패: 게시 보류, 자동 대체 카드 없음
+      supersede      — 그 밖의 head 이동: 게시 0회, 새 head 재리뷰로 인계
+
+    이미 확인한 원격 상태(monitor 가 본 새 head = payload monitor_observed_head, 저장된 draft_hold)는
+    조회 실패만으로 잊지 않는다. 그 해제에는 성공한 원격 관측이 필요하다.
+    """
+    meta = meta if isinstance(meta, dict) else {}
+    try:
+        info = ghclient.pr_view(card["repo"], card["pr_number"])
+    except ghclient.GhError as e:
+        db.log_event(c, "comment_pr_view_error", card["key"], {"error": str(e)[:200]})
+        if meta.get("draft_hold"):
+            return "draft", None, {"draft": True, "view_error": True}
+        observed = meta.get("monitor_observed_head") or ""
+        if observed and observed != (card["head_sha"] or ""):
+            info = {"state": "OPEN", "headRefOid": observed, "isDraft": False, "observed_by": "monitor"}
+        else:
+            return "proceed", None, {}
+    if not isinstance(info, dict):
+        return "proceed", None, {}
+    state = info.get("state") or ""
+    if state and state != "OPEN":
+        return "closed", info, {"state": state}
+    cur = info.get("headRefOid") or ""
+    if cur and meta.get("monitor_observed_head") and info.get("observed_by") != "monitor":
+        # 성공한 최신 관측이 monitor 의 이전 관측을 대체한다(다음 조회 실패 때 낡은 head 로 판단하지 않게).
+        meta.pop("monitor_observed_head", None)
+        _pop_payload_keys(c, card["id"], "monitor_observed_head")
+    moved = bool(cur) and cur != (card["head_sha"] or "")
+    if info.get("isDraft"):
+        return ("supersede" if moved else "draft"), info, {"draft": True}
+    if not moved:
+        return "proceed", info, {}
+    if blocking_rows:
+        ok, detail = _prove_unrelated_head_change(card, cur, blocking_rows)
+        db.log_event(c, "comment_stale_compare", card["key"], {**_public_detail(detail), "unrelated": ok})
+        return ("proceed_stale" if ok else "supersede"), info, detail
+    return "supersede", info, {"old": card["head_sha"], "new": cur}
+
+
+def _split_stale_rows(fresh: list, changed: set) -> tuple[list, list]:
+    """무관 예외 게시(proceed_stale)에서 행 단위 선별(Astra F7).
+
+    차단 행은 이미 증명을 통과했다. 비차단·nit 행은 자기 대상 경로가 식별되고 변경 경로와 겹치지
+    않을 때만 옛 SHA 묶음에 남기고, 나머지는 개별 제외한다.
+    """
+    keep, drop = [], []
+    for f in fresh:
+        if _is_blocking_row(f):
+            keep.append(f)
+            continue
+        tp = _blocking_target_paths(f)
+        if tp is None or any(_path_hits(t, changed) for t in tp):
+            drop.append(f)
+        else:
+            keep.append(f)
+    return keep, drop
+
+
+def _release_rows(c, card, rows, ts) -> tuple[list[int], list[int]]:
+    """이번 시도가 소유한 행만 조건부로 되돌린다(Astra M7).
+
+    - 내가 실제로 올린 지적(URL·posted·APPROVED)의 리마인드: 열린 상태일 때만 unresolved(URL 보존).
+    - 그 밖의 미게시 후보(comment_id 없음·DRYRUN·SILENT·SUPERSEDED)·이번 턴 중복: 관측 상태 그대로일 때만
+      superseded/SUPERSEDED. exists(foreign)는 호출자가 넘기지 않는다.
+    """
+    superseded_ids, restored_ids = [], []
+    for f in rows:
+        if f["comment_id"] == "exists":
+            continue
+        if db.is_my_post(f["comment_id"]):
+            cur = c.execute(
+                "UPDATE findings SET status='unresolved', updated_at=? "
+                "WHERE id=? AND card_id=? AND status IN ('confirmed','unresolved','pending_verify') AND comment_id=?",
+                (ts, f["id"], card["id"], f["comment_id"]),
+            )
+            if cur.rowcount:
+                restored_ids.append(int(f["id"]))
+        else:
+            cur = c.execute(
+                "UPDATE findings SET status='superseded', comment_id='SUPERSEDED', updated_at=? "
+                "WHERE id=? AND card_id=? AND status=? AND COALESCE(comment_id,'')=?",
+                (ts, f["id"], card["id"], f["status"], f["comment_id"] or ""),
+            )
+            if cur.rowcount:
+                superseded_ids.append(int(f["id"]))
+    return superseded_ids, restored_ids
+
+
+def _abandon_attempt(c, card, meta, *, fresh, new_dups, decision: str, pr_info, detail: dict,
+                     expected_status: str = "commenting", replacement: bool = True) -> bool:
+    """supersede/closed 정리(Astra M7 · S4) — 이번 시도가 소유한 상태만 조건부로 되돌린다.
+
+    카드 CAS·finding 갱신·attempt 마감(DB)은 짧은 BEGIN IMMEDIATE 하나로 묶고, manifest 파일 쓰기는
+    커밋 뒤에 한다(파일 실패가 DB 정리를 되돌리지 않음 — manifest 없는 partial_failed 는 복구 가능한
+    상태다). replacement 요청은 state.md projection 실패와 독립적으로 수행한다.
+    """
+    repo, pr = card["repo"], card["pr_number"]
+    ts = db.now()
+    manifest_job = None
+    try:
+        with db.immediate_tx(c):
+            cas = c.execute(
+                "UPDATE cards SET status='archived', updated_at=? WHERE id=? AND status=?",
+                (ts, card["id"], expected_status),
+            )
+            if cas.rowcount != 1:
+                raise _StaleCard()
+            superseded_ids, restored_ids = _release_rows(c, card, list(fresh) + list(new_dups), ts)
+            att = c.execute(
+                "SELECT seq, status, head_sha, tier, policy_version, guidelines_hash, file_diff_hashes, "
+                "included_file_hashes, manifest_path FROM review_attempts WHERE attempt_id=?",
+                (card["key"],),
+            ).fetchone()
+            # monitor 등이 이미 종료한 attempt(superseded/completed)는 덮어쓰지 않는다.
+            if att is not None and att["status"] == "running":
+                hashes = json.loads(att["file_diff_hashes"] or "{}") if att["file_diff_hashes"] else {}
+                inc_hashes = json.loads(att["included_file_hashes"] or "{}") if att["included_file_hashes"] else {}
+                mpath = att["manifest_path"] or ""
+                seq = att["seq"] or meta.get("hybrid_attempt_seq")
+                if seq:
+                    mpath = os.path.join(review_store.turn_dir(repo, pr, int(seq)), "manifest.json")
+                    manifest_job = (int(seq), {
+                        "attempt_id": card["key"],
+                        "head_sha": att["head_sha"] or card["head_sha"] or "",
+                        "tier": att["tier"] or meta.get("hybrid_tier") or "",
+                        "policy_version": att["policy_version"] or 1,
+                        "guidelines_hash": att["guidelines_hash"] or "",
+                        "file_diff_hashes": hashes,
+                        "included_files": sorted(inc_hashes.keys()),
+                        "pending_before": list(meta.get("pending_before") or []),
+                        "pending_after": list(meta.get("omitted_code_files") or []),
+                        "oversize_files": list(meta.get("oversize_files") or []),
+                        "status": "partial_failed",
+                        "blocking_posted": False,
+                    })
+                db.complete_attempt(
+                    c, card["key"], file_diff_hashes=hashes, included_file_hashes=inc_hashes,
+                    merge_coverage=False, blocking_posted=False,
+                    manifest_path=mpath, status="partial_failed",
+                )
+            event = "comment_pr_closed_skipped" if decision == "closed" else "comment_stale_head_superseded"
+            db.log_event(c, event, card["key"], {
+                "head": card["head_sha"], "new_head": (pr_info or {}).get("headRefOid") or "",
+                "state": (pr_info or {}).get("state") or "",
+                "fps": [f["fp"] for f in fresh] + [f["fp"] for f in new_dups],
+                "superseded_ids": superseded_ids, "restored_unresolved_ids": restored_ids,
+                "draft": bool((pr_info or {}).get("isDraft")),
+                "from_status": expected_status,
+                "compare": {k: v for k, v in (detail or {}).items() if k in ("reason", "status", "file_count", "hit")},
+            })
+    except _StaleCard:
+        actual = c.execute("SELECT status FROM cards WHERE id=?", (card["id"],)).fetchone()
+        db.log_event(c, "comment_abandon_card_moved", card["key"],
+                     {"decision": decision, "actual": actual["status"] if actual else None})
+        return False
+    if manifest_job is not None:
+        try:
+            review_store.finalize_turn_manifest(repo, pr, manifest_job[0], manifest_job[1])
+        except Exception as exc:  # noqa: BLE001 - DB 정리는 이미 커밋됨
+            db.log_event(c, "comment_abandon_manifest_error", card["key"], {"error": str(exc)[:200]})
+    if replacement and decision == "supersede" and not (pr_info or {}).get("isDraft"):
+        from . import router
+        try:
+            router.ensure_pr_cards(c, repo, pr, source="comment-superseded")
+        except Exception as exc:  # noqa: BLE001 - best-effort replacement card
+            db.log_event(c, "comment_superseded_refresh_error", card["key"], {"error": str(exc)[:200]})
+    try:
+        review_store.project_state_md(c, repo, pr)
+    except Exception as exc:  # noqa: BLE001 - projection 은 파생 산출물
+        db.log_event(c, "comment_abandon_projection_error", card["key"], {"error": str(exc)[:200]})
+    return True
+
+
+def close_out_review_card(c, card, pr_info, *, decision: str = "closed", detail: dict | None = None) -> bool:
+    """monitor 종료 경로(Astra F3): 어떤 상태의 review 카드든 게시 전 정리와 같은 소유권별 정리를 한다.
+
+    이 카드에 붙은 열린 후보(confirmed·unresolved·pending_verify) 중 foreign(exists)을 뺀 행을 넘겨
+    _abandon_attempt 와 같은 규칙으로 되돌리고, running attempt 를 partial_failed 로 닫는다.
+    replacement 는 만들지 않는다. 이미 archived 인 카드는 CAS 에서 걸러지므로 반복 처리해도 멱등이다.
+    """
+    if card["kind"] != "review" or card["status"] == "archived":
+        return False
+    meta = json.loads(card["payload"]) if card["payload"] else {}
+    meta = meta if isinstance(meta, dict) else {}
+    rows = c.execute(
+        "SELECT * FROM findings WHERE card_id=? AND status IN ('confirmed','unresolved','pending_verify') "
+        "AND COALESCE(comment_id,'') != 'exists' ORDER BY id",
+        (card["id"],),
+    ).fetchall()
+    return _abandon_attempt(c, card, meta, fresh=rows, new_dups=[], decision=decision, pr_info=pr_info,
+                            detail=detail or {}, expected_status=card["status"], replacement=False)
+
+
+def _draft_hold_gate(c, card, meta) -> str:
+    """draft 로 게시를 보류해 둔 카드의 재확인(Astra F2 · r2 M3).
+
+    반환:
+      hold     — 조회 실패·비정상 응답, 또는 같은 head 의 draft 가 여전함: 보류 유지(게시 0회).
+      stop     — 성공한 관측이 종료(MERGED/CLOSED) 또는 draft 인 채 head 이동: hold 를 풀어 게시 가드로
+                 넘기지 않고 이 자리에서 소유권별 정리(close_out)로 끝낸다. 직후 조회가 실패해도 댓글 0회.
+      release  — 성공한 OPEN·non-draft 관측: 이때만 보류를 풀고 일반 경로(가드)로 넘긴다.
+    """
+    try:
+        info = ghclient.pr_view(card["repo"], card["pr_number"])
+    except ghclient.GhError as e:
+        db.log_event(c, "comment_draft_hold_view_error", card["key"], {"error": str(e)[:200]})
+        return "hold"
+    if not isinstance(info, dict):
+        return "hold"
+    state = info.get("state") or ""
+    cur = info.get("headRefOid") or ""
+    moved = bool(cur) and cur != (card["head_sha"] or "")
+    if state and state != "OPEN":
+        close_out_review_card(c, card, info, decision="closed", detail={"state": state, "draft_hold": True})
+        return "stop"
+    if info.get("isDraft"):
+        if not moved:
+            return "hold"
+        close_out_review_card(c, card, info, decision="supersede",
+                              detail={"old": card["head_sha"], "new": cur, "draft_hold": True})
+        return "stop"
+    if not state:
+        return "hold"  # 상태를 확인하지 못한 응답은 해제 근거가 아니다
+    meta.pop("draft_hold", None)
+    _pop_payload_keys(c, card["id"], "draft_hold")
+    return "release"
+
+
+def _pop_payload_keys(c, card_id: int, *keys) -> None:
+    row = c.execute("SELECT payload FROM cards WHERE id=?", (card_id,)).fetchone()
+    try:
+        cur = json.loads(row["payload"]) if row and row["payload"] else {}
+    except (TypeError, ValueError):
+        cur = {}
+    if not isinstance(cur, dict):
+        return
+    changed = False
+    for k in keys:
+        if k in cur:
+            cur.pop(k)
+            changed = True
+    if changed:
+        c.execute("UPDATE cards SET payload=? WHERE id=?", (json.dumps(cur, ensure_ascii=False), card_id))
+
+
+def _mark_rows(c, card, rows, *, comment_id: str) -> list[int]:
+    """관측한 행 버전이 그대로일 때만 posted/<comment_id> 로 기록한다(카드·상태·comment_id CAS)."""
+    done = []
+    ts = db.now()
+    for f in rows:
+        cur = c.execute(
+            "UPDATE findings SET status='posted', comment_id=?, updated_at=? "
+            "WHERE id=? AND card_id=? AND status=? AND COALESCE(comment_id,'')=?",
+            (comment_id, ts, f["id"], card["id"], f["status"], f["comment_id"] or ""),
+        )
+        if cur.rowcount:
+            done.append(int(f["id"]))
+    return done
+
+
+_POST_NONCE_RE = "<!-- hermes:post={} -->"
+
+
+def _roundtrip_blocking(card, fresh_blocking_rows) -> bool:
+    cur_card_head = card["head_sha"] or ""
+    for f in fresh_blocking_rows:
+        try:
+            fdet = json.loads(f["body"]) if f["body"] else {}
+        except ValueError:
+            fdet = {}
+        is_created_first_look = (
+            isinstance(fdet, dict)
+            and bool(fdet.get("first_look"))
+            and (f["head_sha"] or "") == cur_card_head
+        )
+        if not is_created_first_look:
+            return True
+    return False
+
+
 def process(c, card):
     repo, pr = card["repo"], card["pr_number"]
     policy = profiles.policy_from_card(card)
@@ -563,6 +986,8 @@ def process(c, card):
     hybrid = profiles.pipeline_of(card, policy) == "hybrid"
     intro = meta.get("intro", "")
     force = bool(meta.get("force_post"))  # 미해결 리마인드 — 기존 댓글 있어도 다시 게시
+    if hybrid and meta.get("draft_hold") and _draft_hold_gate(c, card, meta) != "release":
+        return
     # A PR author can reply after review/verify but before this irreversible post.
     # Re-check only findings that have already been posted and can therefore have
     # a linked reply.
@@ -580,48 +1005,71 @@ def process(c, card):
     comment_policy = policy.get("comment_policy", "global")
     effective_dry_run = bool(CFG["dry_run_comments"]) or comment_policy == "dry_run"
     silent = comment_policy == "silent"
+    pending = meta.get("pending_post") if isinstance(meta.get("pending_post"), dict) else None
 
     posted_bodies = []
+    existing = []
     already = False
     if not silent:
-        existing = ghclient.list_review_comments(repo, pr)
+        # F4: 직전 전송의 성공 여부를 확인해야 하는 경우엔 조회 실패를 '댓글 없음'으로 보지 않는다.
+        existing = (ghclient.list_review_comments_strict(repo, pr) if pending
+                    else ghclient.list_review_comments(repo, pr))
         posted_bodies = [com["body"] for com in existing if com.get("body")]
         already = any("hermes:fp" in b for b in posted_bodies)
 
-    # force면 마커 중복 무시하고 전부 게시, 아니면 아직 안 올라간 것만.
+    if pending:
+        marker = _POST_NONCE_RE.format(pending.get("nonce") or "")
+        landed = next((com for com in existing if marker in (com.get("body") or "")), None)
+        if landed is not None:
+            # 성공 응답 유실: 이미 올라간 댓글을 재게시하지 않고 그 URL 로 기록만 마친다.
+            url = (f"https://github.com/{repo}/pull/{pr}#issuecomment-{landed['id']}"
+                   if landed.get("id") else "posted")
+            ids = {int(x) for x in (pending.get("ids") or [])}
+            _mark_rows(c, card, [f for f in postable if int(f["id"]) in ids], comment_id=url)
+            _pop_payload_keys(c, card["id"], "force_post", "pending_post")
+            db.log_event(c, "comment_post_recovered", card["key"], {"url": url, "ids": sorted(ids)})
+            if hybrid:
+                _hybrid_terminal(c, card, policy, blocking_posted=bool(pending.get("blocking_posted")))
+            else:
+                db.set_status(c, card["id"], "commented")
+            return
+        _pop_payload_keys(c, card["id"], "pending_post")
+        db.log_event(c, "comment_post_retry", card["key"], {"nonce": pending.get("nonce")})
+
+    # M5-1: DB 에 아무것도 쓰기 전에 메모리에서 소유권을 분류한다.
     #
-    # 다만 **남이 올려 우리가 받아만 둔 지적**(comment_id='exists')은 force 여도
-    # 제외한다. 리마인드는 "내가 올린 지적이 아직 안 고쳐졌다" 고 다시 말하는
-    # 장치인데, 남의 지적까지 태우면 내 이름으로 그 사람 지적을 전문 재게시하게
-    # 된다. 같은 PR 에 인스턴스가 여러 대 붙어 있어서(#10066 은 4대) 양쪽이 서로의
-    # 지적을 번갈아 재촉하는 모양이 된다.
-    #
-    # 이 조합은 2회차 리뷰에서만 나타난다 — 1회차엔 남의 지적을 그 자리에서
-    # exists 로 받고 끝나지만(force=false), 그다음 리뷰에서 closure 가 그걸
-    # unresolved 로 판정하면 force 가 켜지고 마커 검사를 통째로 건너뛴다.
-    #
-    # force 가 마커 검사를 건너뛰어도 되는 건 **내가 전에 올린** 지적뿐이다. 이번
-    # 리뷰에서 처음 나온 지적(comment_id 없음)은 force 여도 마커를 본다 — 남이 이미
-    # 올린 것이면 받아만 둔다. 안 그러면 리마인드 묶음에 실려 남의 지적이 "지난
-    # 리뷰의 아래 지적" 이라는 문구와 함께 내 이름으로 나간다(#10066: breadceo 가
-    # 2분 전에 올린 지적을 그대로 재게시했다).
+    # - existing_foreign: 이미 comment_id='exists'(남이 올려 받아만 둔 지적). GitHub 마커 조회
+    #   결과(빈 목록·조회 실패 포함)와 무관하게 내 게시 묶음에 절대 넣지 않는다(Astra M1).
+    # - 내 게시 이력(URL·posted·APPROVED, Astra F4): 영속 소유권이 마커 매칭보다 우선한다. 자기 마커가
+    #   보여도 절대 exists 로 바꾸지 않는다. force 면 리마인드로 다시 내고, force 가 아니면 이미 올린
+    #   지적이므로 그대로 둔다.
+    # - new_dups: 이번 턴 처음 나온 지적(또는 미게시 기록)인데 남의 마커가 이미 있으면 받아만 둔다.
+    existing_foreign = [f for f in postable if f["comment_id"] == "exists"]
+    mine_kept = []
+    new_dups = []
     fresh = []
     for f in postable:
-        reminding = force and f["comment_id"] not in (None, "", "exists")
-        if not reminding and any(
-                feedback.marker_matches(f["fp"], b) for b in posted_bodies):
-            db.set_finding_status(c, f["id"], "posted", comment_id="exists")
+        if f["comment_id"] == "exists":
+            continue
+        if db.is_my_post(f["comment_id"]):
+            (fresh if force else mine_kept).append(f)
+            continue
+        if any(feedback.marker_matches(f["fp"], b) for b in posted_bodies):
+            new_dups.append(f)
         else:
             fresh.append(f)
 
     # F5 + S5: large PR split notice emitted once per PR via dedicated marker
     large_notice = _hybrid_large_notice(meta, posted_bodies) if hybrid else ""
 
-    if not fresh and not large_notice:
+    if not fresh and not new_dups and not large_notice:
+        # M5-2 / S9: 실제 후보·마커 채택·규모 안내가 전혀 없는 순수 no-op.
         # 조용히 끝내면 "댓글 없이 댓글완료"로 남아 원인을 못 찾는다.
         db.log_event(c, "comment_nothing_to_post", card["key"],
                      {"force": force, "postable": len(postable),
                       "held_author_decision": len(held),
+                      "foreign_kept": len(existing_foreign),
+                      "mine_kept": len(mine_kept),
                       "card_findings": len(db.findings_for_card(c, card["id"]))})
         if hybrid:
             _hybrid_terminal(c, card, policy, blocking_posted=False)
@@ -629,16 +1077,57 @@ def process(c, card):
             db.set_status(c, card["id"], "commented")
         return
 
-    if force:  # 1회성 플래그 — 게시할 게 확정된 뒤에만 소진
-        meta.pop("force_post", None)
-        c.execute("UPDATE cards SET payload=? WHERE id=?",
-                  (json.dumps(meta, ensure_ascii=False), card["id"]))
+    fresh_blocking_rows = [f for f in fresh if _is_blocking_row(f)]
+    pr_info = None
+    stale_exception = False
+    if hybrid:
+        # M5-3: 게시 또는 approve 이월이 가능한 모든 hybrid 경로의 부작용 직전 공통 확인.
+        decision, pr_info, guard_detail = _pre_post_guard(c, card, meta, blocking_rows=fresh_blocking_rows)
+        if decision in ("closed", "supersede"):
+            _abandon_attempt(c, card, meta, fresh=fresh, new_dups=new_dups,
+                             decision=decision, pr_info=pr_info, detail=guard_detail)
+            return
+        if decision == "draft":
+            if not meta.get("draft_hold"):
+                db.merge_payload(c, card["id"], {"draft_hold": card["head_sha"] or ""})
+                db.log_event(c, "comment_draft_held", card["key"],
+                             {"head": card["head_sha"], "fps": [f["fp"] for f in fresh]})
+            return
+        if decision == "proceed_stale":
+            stale_exception = True
+            fresh, dropped = _split_stale_rows(fresh, guard_detail.get("_changed") or set())
+            if dropped:
+                with db.immediate_tx(c):
+                    sup, rest = _release_rows(c, card, dropped, db.now())
+                db.log_event(c, "comment_stale_rows_excluded", card["key"],
+                             {"fps": [f["fp"] for f in dropped], "superseded_ids": sup, "restored_ids": rest})
+            db.log_event(c, "comment_stale_head_exception_post", card["key"], {
+                "head": card["head_sha"], "new_head": (pr_info or {}).get("headRefOid") or "",
+                "fps": [f["fp"] for f in fresh_blocking_rows],
+            })
+
+    # M5-4: 허용된 경로에서만 중복(exists) 반영(관측 행 버전 CAS) → 게시 → 성공 뒤 force 소진.
+    _mark_rows(c, card, new_dups, comment_id="exists")
+
+    if not fresh and not large_notice:
+        # 신규 중복만 받아 둔 경우 — 게시 0회. foreign 차단이면 foreign_blocking_open 으로 LGTM 이 막힌다.
+        db.log_event(c, "comment_nothing_to_post", card["key"],
+                     {"force": force, "postable": len(postable),
+                      "held_author_decision": len(held),
+                      "new_duplicates": len(new_dups),
+                      "foreign_kept": len(existing_foreign),
+                      "mine_kept": len(mine_kept),
+                      "card_findings": len(db.findings_for_card(c, card["id"]))})
+        if hybrid:
+            _hybrid_terminal(c, card, policy, blocking_posted=False, pr_info=pr_info)
+        else:
+            db.set_status(c, card["id"], "commented")
+        return
 
     # "지난 리뷰의 아래 지적…" 은 묶음 전부가 내가 전에 올린 것일 때만 참이다.
     # 처음 올리는 지적이 섞이면 기본 인트로로 낸다.
-    if force and any(f["comment_id"] in (None, "", "exists") for f in fresh):
+    if force and not all(db.is_my_post(f["comment_id"]) for f in fresh):
         intro = ""
-    fresh_blocking_rows = [f for f in fresh if _is_blocking_row(f)]
     has_blocking = bool(fresh_blocking_rows)
     fresh_blocking_files = {f["file"] for f in fresh_blocking_rows if f["file"]}
 
@@ -648,9 +1137,14 @@ def process(c, card):
     )
     subject = _review_subject(policy)
     mention = (bool(fresh) if hybrid else False) or force or (not already)
-    targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent)
     if hybrid:
-        lgtm_ready = (not has_blocking) and (not db.lgtm_blockers(c, card))
+        targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent, pr_info=pr_info)
+    else:
+        targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent)
+    lgtm_ready = False
+    if hybrid:
+        canon = db.lgtm_blockers(c, card)
+        lgtm_ready = (not has_blocking) and (not stale_exception) and (not canon)
         rev_login = ""
         if has_blocking and not silent:
             try:
@@ -665,6 +1159,7 @@ def process(c, card):
             large_pr_notice=large_notice,
             circuit_breaker_banner=cb_banner,
             reviewer_login=rev_login,
+            blockers=canon + (["stale_head"] if stale_exception else []),
         )
     else:
         body = render_bundle(targets, fresh, mention=mention, intro=intro,
@@ -676,71 +1171,7 @@ def process(c, card):
         review_store.write_turn_text(repo, pr, int(meta["hybrid_attempt_seq"]), "comment-draft.md", body + "\n")
     fps = [f["fp"] for f in fresh]
     actually_posted = False
-    pr_info = None
-    pr_open = True
-    stale_head_now = False
-    if hybrid and lgtm_ready and not force:
-        try:
-            pr_info = ghclient.pr_view(repo, pr)
-            if isinstance(pr_info, dict):
-                if pr_info.get("state") and pr_info.get("state") != "OPEN":
-                    pr_open = False
-                cur_h = pr_info.get("headRefOid") or ""
-                if cur_h and cur_h != (card["head_sha"] or ""):
-                    stale_head_now = True
-        except ghclient.GhError:
-            pr_info = None
-
-    # 비차단만 있는 LGTM with comments 카드가 리뷰 도중 새 커밋/머지로 stale 된 경우:
-    # 댓글도 승인도 없는 유령 'commented' 카드를 남기지 않고 attempt를 마감 + archive + 새 커밋 카드 생성 (M4).
-    if hybrid and lgtm_ready and not force and (not pr_open or stale_head_now):
-        att = c.execute(
-            "SELECT seq, head_sha, tier, policy_version, guidelines_hash, file_diff_hashes, included_file_hashes, manifest_path "
-            "FROM review_attempts WHERE attempt_id=?",
-            (card["key"],),
-        ).fetchone()
-        hashes = json.loads(att["file_diff_hashes"] or "{}") if att and att["file_diff_hashes"] else {}
-        inc_hashes = json.loads(att["included_file_hashes"] or "{}") if att and att["included_file_hashes"] else {}
-        mpath = (att["manifest_path"] if att else "") or ""
-        seq = att["seq"] if att else meta.get("hybrid_attempt_seq")
-        if seq:
-            mpath = review_store.finalize_turn_manifest(repo, pr, int(seq), {
-                "attempt_id": card["key"],
-                "head_sha": (att["head_sha"] if att else card["head_sha"]) or "",
-                "tier": (att["tier"] if att else meta.get("hybrid_tier")) or "",
-                "policy_version": (att["policy_version"] if att else 1) or 1,
-                "guidelines_hash": (att["guidelines_hash"] if att else "") or "",
-                "file_diff_hashes": hashes,
-                "included_files": sorted(inc_hashes.keys()),
-                "pending_before": list(meta.get("pending_before") or []),
-                "pending_after": list(meta.get("omitted_code_files") or []),
-                "oversize_files": list(meta.get("oversize_files") or []),
-                "status": "partial_failed",
-                "blocking_posted": False,
-            })
-        db.complete_attempt(
-            c, card["key"], file_diff_hashes=hashes, included_file_hashes=inc_hashes,
-            merge_coverage=False, blocking_posted=False,
-            manifest_path=mpath or "", status="partial_failed",
-        )
-        for f in fresh:
-            db.set_finding_status(c, f["id"], "superseded", comment_id="SUPERSEDED")
-        db.set_status(c, card["id"], "archived")
-        review_store.project_state_md(c, repo, pr)
-        db.log_event(
-            c,
-            "comment_stale_head_superseded" if stale_head_now else "comment_pr_closed_skipped",
-            card["key"],
-            {"head": card["head_sha"], "new_head": (pr_info or {}).get("headRefOid") or "",
-             "state": (pr_info or {}).get("state") or "", "fps": fps},
-        )
-        if pr_open and stale_head_now and not (pr_info or {}).get("isDraft"):
-            from . import router
-            try:
-                router.ensure_pr_cards(c, repo, pr, source="comment-superseded")
-            except Exception as exc:  # noqa: BLE001 - best-effort replacement card
-                db.log_event(c, "comment_superseded_refresh_error", card["key"], {"error": str(exc)[:200]})
-        return
+    roundtrip_blocking = hybrid and _roundtrip_blocking(card, fresh_blocking_rows)
 
     is_own_pr = False
     if hybrid and lgtm_ready and policy.get("approval_allowed"):
@@ -758,50 +1189,39 @@ def process(c, card):
     )
     if defer_to_approve:
         # 1번 통합 Approve + M3: defer된 정확한 finding id 집합과 large_pr_notice를 payload에 기록해 approver로 전달한다.
-        meta["deferred_finding_ids"] = [int(f["id"]) for f in fresh]
-        if large_notice:
-            meta["deferred_large_notice"] = large_notice
-        else:
-            meta.pop("deferred_large_notice", None)
-        c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
-                  (json.dumps(meta, ensure_ascii=False), db.now(), card["id"]))
+        patch = {"deferred_finding_ids": [int(f["id"]) for f in fresh],
+                 "deferred_large_notice": large_notice or None}
+        db.merge_payload(c, card["id"], patch)
+        if not large_notice:
+            _pop_payload_keys(c, card["id"], "deferred_large_notice")
         db.log_event(c, "comment_deferred_to_approve", card["key"],
                      {"fps": fps, "count": len(fresh), "has_large_notice": bool(large_notice)})
     elif silent:
-        for f in fresh:
-            db.set_finding_status(c, f["id"], "posted", comment_id="SILENT")
+        _mark_rows(c, card, fresh, comment_id="SILENT")
         db.log_event(c, "comment_silent", card["key"], {"fps": fps, "body": body})
     elif effective_dry_run:
-        for f in fresh:
-            db.set_finding_status(c, f["id"], "posted", comment_id="DRYRUN")
+        _mark_rows(c, card, fresh, comment_id="DRYRUN")
         db.log_event(c, "comment_dryrun", card["key"], {"fps": fps, "body": body})
     else:
-        out = ghclient.pr_comment(repo, pr, body)
-        for f in fresh:
-            db.set_finding_status(c, f["id"], "posted", comment_id=out or "posted")
+        # F4: 전송 전에 nonce 를 남겨 '응답 유실(이미 게시됨)' 과 '확정 실패' 를 다음 시도에서 구분한다.
+        # 전송이 예외로 끝나면 force·행 상태(기존 URL 포함)를 그대로 두고 재시도에 맡긴다.
+        nonce = uuid.uuid4().hex[:16]
+        db.merge_payload(c, card["id"], {"pending_post": {
+            "nonce": nonce, "ids": [int(f["id"]) for f in fresh],
+            "blocking_posted": bool(roundtrip_blocking), "at": db.now()}})
+        out = ghclient.pr_comment(repo, pr, body + "\n" + _POST_NONCE_RE.format(nonce))
+        _mark_rows(c, card, fresh, comment_id=out or "posted")
+        _pop_payload_keys(c, card["id"], "pending_post")
         db.log_event(c, "comment_posted", card["key"], {"fps": fps, "url": out, "body": body})
         actually_posted = True
+    if force:  # 1회성 플래그 — 게시(또는 정책상 기록)가 확정된 뒤에만 소진
+        _pop_payload_keys(c, card["id"], "force_post")
 
     if hybrid:
         # S2 + M-1 A-1 + S-B: count toward roundtrip_count only when actually posted (or opt-in dryrun)
         # AND at least one blocking finding is NOT a first-look finding created on THIS head
         # (reminders of an unresolved first-look finding on later heads DO count toward roundtrip_count).
-        has_roundtrip_blocking = False
-        cur_card_head = card["head_sha"] or ""
-        for f in fresh_blocking_rows:
-            try:
-                fdet = json.loads(f["body"]) if f["body"] else {}
-            except ValueError:
-                fdet = {}
-            is_created_first_look = (
-                isinstance(fdet, dict)
-                and bool(fdet.get("first_look"))
-                and (f["head_sha"] or "") == cur_card_head
-            )
-            if not is_created_first_look:
-                has_roundtrip_blocking = True
-                break
-        count_for_roundtrip = has_roundtrip_blocking and (
+        count_for_roundtrip = roundtrip_blocking and (
             actually_posted or bool(CFG.get("count_dryrun_roundtrip", False))
         )
         _hybrid_terminal(c, card, policy, blocking_posted=count_for_roundtrip, pr_info=pr_info)
@@ -810,16 +1230,18 @@ def process(c, card):
 
 
 def publish_dryrun(c, card) -> bool:
-    """Operator override: publish a previously rendered dry-run bundle (hybrid-aware, S3)."""
+    """Operator override: publish a previously rendered dry-run bundle (hybrid-aware, S3).
+
+    Astra F5: 게시 대상은 아직 열린(posted·confirmed·unresolved) DRYRUN 행뿐이다 — 철회·수용·해결·결정
+    대기 행은 다시 열지 않는다. 경고 건수·버튼(db.publishable_dryrun_count)과 같은 조건이다.
+    중복 채택도 가드 뒤에서 카드·상태·comment_id CAS 로만 기록한다.
+    """
     repo, pr = card["repo"], card["pr_number"]
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}
     hybrid = profiles.pipeline_of(card, policy) == "hybrid"
     intro = meta.get("intro", "")
-    dry = c.execute(
-        "SELECT * FROM findings WHERE card_id=? AND comment_id='DRYRUN' ORDER BY id",
-        (card["id"],),
-    ).fetchall()
+    dry = db.publishable_dryrun_findings(c, card["id"])
     existing = ghclient.list_review_comments(repo, pr)
     posted_bodies = [com["body"] for com in existing if com.get("body")]
     large_notice = _hybrid_large_notice(meta, posted_bodies) if hybrid else ""
@@ -828,11 +1250,32 @@ def publish_dryrun(c, card) -> bool:
 
     already = any("hermes:fp" in b for b in posted_bodies)
     fresh = []
+    new_dups = []
     for f in dry:
         if any(feedback.marker_matches(f["fp"], b) for b in posted_bodies):
-            db.set_finding_status(c, f["id"], "posted", comment_id="exists")
+            new_dups.append(f)
         else:
             fresh.append(f)
+    # M5: 수동 게시도 자동 게시와 같은 PR 상태 가드를 쓴다(중복만 있는 경우 포함). 이미 끝난 attempt 의
+    # coverage 를 다시 마감하지 않도록, 가드를 통과하지 못하면 아무것도 쓰지 않고 거부만 한다.
+    pr_info = None
+    if hybrid:
+        decision, pr_info, guard_detail = _pre_post_guard(
+            c, card, meta, blocking_rows=[f for f in fresh if _is_blocking_row(f)])
+        if decision not in ("proceed", "proceed_stale"):
+            db.log_event(c, "publish_dryrun_refused", card["key"], {
+                "decision": decision,
+                "state": (pr_info or {}).get("state") or "",
+                "new_head": (pr_info or {}).get("headRefOid") or "",
+                "compare": {k: v for k, v in (guard_detail or {}).items() if k in ("reason", "status", "file_count", "hit")},
+            })
+            return False
+        if decision == "proceed_stale":
+            fresh, dropped = _split_stale_rows(fresh, guard_detail.get("_changed") or set())
+            db.log_event(c, "publish_dryrun_stale_exception", card["key"],
+                         {"head": card["head_sha"], "new_head": (pr_info or {}).get("headRefOid") or "",
+                          "excluded": [f["fp"] for f in dropped]})
+    _mark_rows(c, card, new_dups, comment_id="exists")
     if not fresh and not large_notice:
         if not hybrid or card["status"] not in ("lgtm", "archived", "done"):
             db.set_status(c, card["id"], "commented")
@@ -849,9 +1292,10 @@ def publish_dryrun(c, card) -> bool:
     )
     subject = _review_subject(policy)
     mention = (bool(fresh) if hybrid else False) or (not already)
-    targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
     if hybrid:
-        lgtm_ready = (not has_blocking) and (not db.lgtm_blockers(c, card))
+        targets = _resolve_mention_targets(repo, pr, meta, fetch=mention, pr_info=pr_info)
+        canon = db.lgtm_blockers(c, card)
+        lgtm_ready = (not has_blocking) and (not canon)
         rev_login = ""
         if has_blocking:
             try:
@@ -866,38 +1310,26 @@ def publish_dryrun(c, card) -> bool:
             large_pr_notice=large_notice,
             circuit_breaker_banner=cb_banner,
             reviewer_login=rev_login,
+            blockers=canon,
         )
     else:
+        targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
         body = render_bundle(targets, fresh, mention=mention, intro=intro,
                              subject=subject,
                              feedback_subject=_feedback_subject(policy, posted_bodies),
                              large_pr_notice=large_notice,
                              circuit_breaker_banner=cb_banner)
     out = ghclient.pr_comment(repo, pr, body)
-    for f in fresh:
-        db.set_finding_status(c, f["id"], "posted", comment_id=out or "posted")
-    if hybrid and has_blocking:
-        # nit-4: exclude creation-turn first_look findings from blocking_posted roundtrip count
-        cur_card_head = card["head_sha"] or ""
-        has_roundtrip_blocking = False
-        for f in fresh_blocking_rows:
-            try:
-                fdet = json.loads(f["body"]) if f["body"] else {}
-            except ValueError:
-                fdet = {}
-            is_created_first_look = (
-                isinstance(fdet, dict)
-                and bool(fdet.get("first_look"))
-                and (f["head_sha"] or "") == cur_card_head
-            )
-            if not is_created_first_look:
-                has_roundtrip_blocking = True
-                break
-        if has_roundtrip_blocking:
-            c.execute(
-                "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
-                (db.now(), card["key"]),
-            )
+    marked = _mark_rows(c, card, fresh, comment_id=out or "posted")
+    changed_during_send = [f["fp"] for f in fresh if int(f["id"]) not in marked]
+    if changed_during_send:
+        # 전송 도중 철회·수용된 행: 결정을 덮지 않는다(댓글에는 이미 포함됐음을 기록).
+        db.log_event(c, "publish_dryrun_row_changed", card["key"], {"fps": changed_during_send, "url": out})
+    if hybrid and has_blocking and _roundtrip_blocking(card, fresh_blocking_rows):
+        c.execute(
+            "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
+            (db.now(), card["key"]),
+        )
     db.log_event(c, "comment_dryrun_published", card["key"],
                  {"fps": [f["fp"] for f in fresh], "url": out, "body": body})
     # S3: never downgrade an already-terminal hybrid card (e.g. LGTM with comments or archived)

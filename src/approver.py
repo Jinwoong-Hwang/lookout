@@ -99,6 +99,253 @@ def _flush_deferred_as_comment(c, card, policy: dict, deferred_nb: list, reason:
         db.log_event(c, "deferred_flushed_comment", card["key"], {"reason": reason, "fps": fps, "url": out})
 
 
+# hybrid 승인 미리보기의 보류 heading("🤖 {head} " 뒤). 이 heading 인 본문은 절대 승인으로 전송하지 않는다.
+HOLD_HEADING_TAIL = "기준 승인 보류 — 잔여 차단 조건 해소 전에는 승인이 전송되지 않습니다"
+
+# 운영자가 남(exists)의 차단 지적을 로컬에서 수용·해제했을 때 decision_evidence 에 남기는 값.
+# 'operator override'(내 의견 철회)·작성자 결정과 구분해 이력·승인 본문에 다르게 표기한다(S1).
+LOCAL_ACCEPT_EVIDENCE = "operator local accept (foreign)"
+
+BLOCKER_LABELS = db.BLOCKER_LABELS
+
+
+def _payload_of(card) -> dict:
+    try:
+        meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+    except (TypeError, ValueError):
+        meta = {}
+    return meta if isinstance(meta, dict) else {}
+
+
+_GATE_SOURCE_STATUSES = ("archived", "done", "lgtm", "commented")
+
+
+def _review_completed(c, review) -> bool:
+    row = c.execute(
+        "SELECT 1 FROM review_attempts WHERE attempt_id=? AND status='completed' LIMIT 1",
+        (review["key"],),
+    ).fetchone()
+    return row is not None
+
+
+def gate_source_review(c, gate):
+    """approve 게이트의 근거 review 카드(M4 · Astra F8).
+
+    - 명시 연결(payload review_card_id): 같은 repo/PR/head 의 review 이고, review_attempt_id 가
+      있으면 그 카드 key 와 일치해야 한다. 하나라도 어긋나면 None(모호).
+    - 구 게이트(연결 없음): 게이트보다 먼저 생긴(id < gate.id) 같은 repo/PR/head review 중 완료
+      attempt 가 있는 것이 정확히 하나일 때만 그 카드. 게이트 뒤에 생긴 후발 재시도·중단 시도는
+      근거가 아니다. 0개·여러 개면 None.
+    - 재활성화된 구 게이트(Astra r2 M1): 같은 ID 가 `approve_gate_reactivated` 로 다시 열렸으면 위 규칙은
+      첫 개방의 근거(옛 review)를 고른다. 이때는 직전 개방 이벤트와 마지막 개방 이벤트 사이에 시작된
+      완료 review 가 정확히 하나일 때만 그 카드, 아니면 None.
+    None 은 0건이 아니라 '확인 불가' — 호출자는 경고를 미확인으로 표시하고 실제 승인을 보류한다.
+    """
+    if gate is None:
+        return None
+    if gate["kind"] == "review":
+        return gate
+    meta = _payload_of(gate)
+    rid = meta.get("review_card_id")
+    if rid is not None:
+        try:
+            rid = int(rid)
+        except (TypeError, ValueError):
+            return None
+        row = c.execute(
+            "SELECT * FROM cards WHERE id=? AND kind='review' AND repo=? AND pr_number=?",
+            (rid, gate["repo"], gate["pr_number"]),
+        ).fetchone()
+        if row is None or (row["head_sha"] or "") != (gate["head_sha"] or ""):
+            return None
+        att = meta.get("review_attempt_id")
+        if att and att != row["key"]:
+            return None
+        return row
+    opens = c.execute(
+        "SELECT type, ts FROM events WHERE key=? AND type IN ('approve_gate_created','approve_gate_reactivated') "
+        "ORDER BY id DESC LIMIT 2",
+        (gate["key"],),
+    ).fetchall()
+    if opens and opens[0]["type"] == "approve_gate_reactivated":
+        if len(opens) < 2:
+            return None  # 직전 개방 시점을 모르면 마지막 개방의 근거를 특정할 수 없다
+        rows = c.execute(
+            """SELECT cards.* FROM cards JOIN review_attempts a ON a.attempt_id = cards.key
+                 WHERE cards.kind='review' AND cards.repo=? AND cards.pr_number=? AND cards.head_sha=?
+                   AND cards.status IN ('archived','done','lgtm','commented') AND a.status='completed'
+                   AND a.created_at > ? AND a.created_at <= ?""",
+            (gate["repo"], gate["pr_number"], gate["head_sha"], float(opens[1]["ts"]), float(opens[0]["ts"])),
+        ).fetchall()
+        return rows[0] if len(rows) == 1 else None
+    rows = c.execute(
+        """SELECT * FROM cards WHERE kind='review' AND repo=? AND pr_number=? AND head_sha=?
+             AND id < ? AND status IN ('archived','done','lgtm','commented') ORDER BY id DESC""",
+        (gate["repo"], gate["pr_number"], gate["head_sha"], gate["id"]),
+    ).fetchall()
+    done = [r for r in rows if _review_completed(c, r)]
+    return done[0] if len(done) == 1 else None
+
+
+def gate_dryrun_findings_count(c, gate) -> int | None:
+    """게이트 근거 review 에 속한 미게시 DRYRUN 지적 수. 근거를 해석할 수 없으면 None(미확인)."""
+    src = gate_source_review(c, gate)
+    if src is None:
+        return None
+    return db.dryrun_findings_for_card(c, src["id"])
+
+
+def current_blockers(c, card) -> list[str]:
+    """approve 게이트·review 카드의 현재 canonical LGTM 차단 사유(M3).
+
+    게이트는 같은 head 의 근거 review 문맥(payload: partial_review·sync 등)으로 계산한다. hybrid
+    게이트의 근거를 해석할 수 없으면 'gate_source_unknown' 을 더해 승인을 막는다(F8).
+    """
+    if card["kind"] != "approve":
+        return db.lgtm_blockers(c, card)
+    src = gate_source_review(c, card)
+    if src is not None:
+        return db.lgtm_blockers(c, src)
+    blockers = db.lgtm_blockers(c, card)
+    if profiles.pipeline_of(card) == "hybrid":
+        blockers = blockers + ["gate_source_unknown"]
+    return blockers
+
+
+def _revive_review_for_blockers(c, review, head: str, ts: float) -> bool:
+    """차단이 재발한 head 의 review 카드를 해제 가능한 commented 로 돌린다.
+
+    archived(게이트가 보관한 원 카드)·lgtm 일 때만 CAS 로 바꾸고, 같은 PR 에 더 새 review
+    시도가 있으면 되살리지 않는다(다른 작업자가 진행·완료한 카드를 덮지 않음).
+    """
+    if review is None or (review["head_sha"] or "") != (head or ""):
+        return False
+    newer = c.execute(
+        """SELECT 1 FROM cards WHERE kind='review' AND repo=? AND pr_number=? AND id>?
+             AND status NOT IN ('archived','failed') LIMIT 1""",
+        (review["repo"], review["pr_number"], review["id"]),
+    ).fetchone()
+    if newer:
+        return False
+    cur = c.execute(
+        "UPDATE cards SET status='commented', updated_at=? WHERE id=? AND status IN ('archived','lgtm')",
+        (ts, review["id"]),
+    )
+    return cur.rowcount == 1
+
+
+def _hold_for_blockers(c, gate, review, blockers: list[str], event: str,
+                       outcome: dict | None = None) -> list[str]:
+    """blocker 재발: 승인·이월 flush 0회. 낡은 게이트를 닫고 review 를 commented 로 되돌린다.
+
+    Astra F1: 호출자가 본 blocker 는 트랜잭션 밖 관측이다. 쓰기 트랜잭션 안에서 게이트 상태·근거
+    review·blocker 를 다시 읽어, 그 사이 차단이 해소됐으면 아무것도 바꾸지 않는다(빈 리스트 반환 —
+    게이트·lgtm review 는 다음 fast loop 가 그대로 이어 처리). 그래야 'commented·게이트 archived·
+    blocker 없음' 으로 멈추는 상태가 생기지 않는다.
+
+    'gate_source_unknown'(근거 모호) 만 남은 게이트는 review 를 되살릴 대상이 없으므로 archive 하지
+    않고 approve_blocked 로 되돌려 운영자 재 리뷰를 기다린다.
+    반환: 트랜잭션 안에서 다시 계산한 blocker(비어 있으면 보류하지 않음). outcome dict 를 주면
+    실제 결과(review_restored: 근거 review 를 commented 로 되돌렸는가, gate_closed)를 채운다.
+    """
+    ts = db.now()
+    with db.immediate_tx(c):
+        gate_now = c.execute("SELECT * FROM cards WHERE id=?", (gate["id"],)).fetchone() if gate is not None else None
+        if gate is not None and (gate_now is None or gate_now["status"] not in ("approve_blocked", "approving")):
+            gate_now = None
+        if review is not None:
+            review = c.execute("SELECT * FROM cards WHERE id=?", (review["id"],)).fetchone()
+        elif gate_now is not None:
+            review = gate_source_review(c, gate_now)
+        if review is not None:
+            fresh = db.lgtm_blockers(c, review)
+        elif gate_now is not None:
+            fresh = current_blockers(c, gate_now)
+        else:
+            fresh = []
+        if not fresh:
+            db.log_event(c, event + "_cleared", (gate or review)["key"] if (gate or review) is not None else None,
+                         {"observed": blockers})
+            return []
+        closed = False
+        revived = False
+        source_unknown = fresh == ["gate_source_unknown"] or (review is None and "gate_source_unknown" in fresh)
+        if gate_now is not None:
+            if source_unknown:
+                cur = c.execute(
+                    "UPDATE cards SET status='approve_blocked', blocked=1, updated_at=? WHERE id=? "
+                    "AND status IN ('approve_blocked','approving')",
+                    (ts, gate_now["id"]),
+                )
+            else:
+                cur = c.execute(
+                    "UPDATE cards SET status='archived', blocked=1, updated_at=? WHERE id=? "
+                    "AND status IN ('approve_blocked','approving')",
+                    (ts, gate_now["id"]),
+                )
+                closed = cur.rowcount == 1
+        if not source_unknown:
+            head = (gate_now["head_sha"] if gate_now is not None else (review["head_sha"] if review is not None else "")) or ""
+            revived = _revive_review_for_blockers(c, review, head, ts)
+        src_card = gate_now if gate_now is not None else (gate if gate is not None else review)
+        db.log_event(c, event, src_card["key"] if src_card is not None else None, {
+            "blockers": fresh, "observed": blockers, "gate_closed": closed,
+            "review_card_id": review["id"] if review is not None else None,
+            "review_revived": revived,
+            "foreign_blocking": db.open_foreign_blocking_findings_count(
+                c, src_card["repo"], src_card["pr_number"]) if src_card is not None else 0,
+        })
+    if outcome is not None:
+        outcome["review_restored"] = bool(revived)
+        outcome["gate_closed"] = bool(closed)
+    src = review if review is not None else gate
+    if src is not None and profiles.pipeline_of(src) == "hybrid":
+        try:
+            from . import review_store
+            review_store.project_state_md(c, src["repo"], src["pr_number"])
+        except Exception:  # noqa: BLE001 - projection is best-effort
+            pass
+    return fresh
+
+
+def hold_unblock_if_blocked(c, gate, event: str = "operator_unblock_refused") -> dict:
+    """운영자 unblock(CLI·대시보드 공통, Astra N2) 직전의 known blocker 확인.
+
+    hybrid 게이트에 차단이 남아 있으면 전송 직전 재검사(F1)와 같은 hold(게이트 archive + review
+    commented 복귀, 근거 모호면 approve_blocked 유지)를 즉시 수행하고 그 사유를 돌려준다.
+    반환 {"blockers": [...], "review_restored": bool}. blockers 가 비면 unblock 을 진행해도 된다(차단
+    없음, 또는 트랜잭션 안에서 이미 해소됨). review_restored=False 이면 리뷰 카드로 돌아가지 않았다 —
+    근거 불명으로 게이트가 approve_blocked 에 머물며 재 리뷰가 필요하다(Astra r2 Nit 1).
+    """
+    out = {"blockers": [], "review_restored": False}
+    if gate is None or gate["kind"] != "approve" or profiles.pipeline_of(gate) != "hybrid":
+        return out
+    blockers = current_blockers(c, gate)
+    if not blockers:
+        return out
+    outcome: dict = {}
+    out["blockers"] = _hold_for_blockers(c, gate, gate_source_review(c, gate), blockers, event, outcome=outcome)
+    out["review_restored"] = bool(outcome.get("review_restored"))
+    return out
+
+
+def hold_notice(review_restored: bool) -> str:
+    """unblock 거부 안내의 꼬리 — 실제 상태와 맞춘다(Astra r2 Nit 1)."""
+    if review_restored:
+        return "해제 화면은 리뷰 카드로 돌아갔습니다"
+    return "승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다"
+
+
+def blocker_labels(blockers: list[str], foreign_count: int = 0) -> str:
+    out = []
+    for b in blockers:
+        if b == "foreign_blocking_open" and foreign_count:
+            out.append(f"미해결 타 리뷰어 차단 {foreign_count}건")
+        else:
+            out.append(BLOCKER_LABELS.get(b, b))
+    return ", ".join(out)
+
+
 def _build_hybrid_approve_body(c, card) -> str:
     """0-LLM fact-based pio-aligned LGTM / LGTM with comments approval body (preserves 🤖 prefix)."""
     repo, pr, head = card["repo"], card["pr_number"], card["head_sha"] or ""
@@ -133,12 +380,18 @@ def _build_hybrid_approve_body(c, card) -> str:
              AND COALESCE(blocking_level, 'blocking') IN ('', 'blocking')""",
         (repo, pr),
     ).fetchone()["n"]
-    decided_blocking = c.execute(
-        """SELECT COUNT(*) n FROM findings
+    decided_rows = c.execute(
+        """SELECT decision_evidence FROM findings
            WHERE repo=? AND pr_number=? AND status IN ('deferred', 'dismissed')
              AND COALESCE(blocking_level, 'blocking') IN ('', 'blocking')""",
         (repo, pr),
-    ).fetchone()["n"]
+    ).fetchall()
+    # S1: 작성자 결정 수용 · 운영자 철회(내 의견) · 타 리뷰어 차단 로컬 해제를 구분해 적는다.
+    operator_withdrawn = sum(1 for r in decided_rows if (r["decision_evidence"] or "").strip() == "operator override")
+    local_accepted = sum(1 for r in decided_rows if (r["decision_evidence"] or "").strip() == LOCAL_ACCEPT_EVIDENCE)
+    decided_blocking = len(decided_rows) - operator_withdrawn - local_accepted
+    foreign_open = db.open_foreign_blocking_findings_count(c, repo, pr)
+    blockers = current_blockers(c, card)
     deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head, meta)
     deferred_large_notice = (meta.get("deferred_large_notice") or "").strip()
     non_blocking_cur = c.execute(
@@ -150,7 +403,13 @@ def _build_hybrid_approve_body(c, card) -> str:
     ).fetchone()["n"]
 
     has_comments = (len(deferred_nb) + non_blocking_cur) > 0 or bool(deferred_large_notice)
-    heading = f"🤖 {head} 기준 LGTM with comments" if has_comments else f"🤖 {head} 기준 LGTM"
+    # M3: 잔여 차단이 있으면 이 본문은 전송되지 않는다 — 미리보기에서 LGTM·"신규 차단 결함 없음"을
+    # 단독으로 보여 주지 않고 보류 사유를 먼저 적는다.
+    held = bool(blockers) or foreign_open > 0
+    if held:
+        heading = f"🤖 {head} {HOLD_HEADING_TAIL}"
+    else:
+        heading = f"🤖 {head} 기준 LGTM with comments" if has_comments else f"🤖 {head} 기준 LGTM"
 
     # Line 1: - 검토:
     if cur_hashes:
@@ -174,12 +433,23 @@ def _build_hybrid_approve_body(c, card) -> str:
         confirm_bits.append(f"기존 차단 지적 {resolved_blocking}건 해소")
     if decided_blocking:
         confirm_bits.append(f"작성자 결정 {decided_blocking}건 수용")
+    if operator_withdrawn:
+        confirm_bits.append(f"운영자 철회 {operator_withdrawn}건")
+    if local_accepted:
+        confirm_bits.append(f"타 리뷰어 차단 로컬 해제(수용) {local_accepted}건")
     if deferred_nb:
         confirm_bits.append(f"참고용 비차단 {len(deferred_nb)}건 아래 기재")
     if non_blocking_cur:
         confirm_bits.append(f"참고용 비차단 {non_blocking_cur}건은 리뷰 댓글에 남김")
     suffix = f" ({', '.join(confirm_bits)})" if confirm_bits else ""
-    confirm_line = f"- 정적 확인: 신규 차단 결함 없음{suffix}."
+    if held:
+        reasons = []
+        if foreign_open:
+            reasons.append(f"미해결 타 리뷰어 차단 {foreign_open}건")
+        reasons += [BLOCKER_LABELS.get(b, b) for b in blockers if b != "foreign_blocking_open"]
+        confirm_line = f"- 승인 보류: {', '.join(reasons)}{suffix}."
+    else:
+        confirm_line = f"- 정적 확인: 신규 차단 결함 없음{suffix}."
 
     # Line 3: - 미검증:
     unverified_bits = ["테스트 실행 및 실기기·실서버 런타임 동작"]
@@ -256,6 +526,14 @@ def create_gate(c, review_card):
         db.log_event(c, "lgtm_no_gate", review_card["key"],
                      {"state": info.get("state"), "stale": info.get("headRefOid") != head})
         return
+    if profiles.pipeline_of(review_card, policy) == "hybrid":
+        # M3: lgtm 에 도달한 뒤에도 게이트를 열기 직전 canonical 차단을 다시 계산한다.
+        fresh_review = c.execute("SELECT * FROM cards WHERE id=?", (review_card["id"],)).fetchone()
+        blockers = db.lgtm_blockers(c, fresh_review)
+        if blockers:
+            open_gate = db.get_card(c, keys.approve_key(repo, pr, head))
+            _hold_for_blockers(c, open_gate, fresh_review, blockers, "approve_gate_blocked_recheck")
+            return
     # 본인 PR은 self-approve 불가 → 게이트 없이 'done'(완료·머지대기)으로. 머지되면
     # monitor/poller가 archive. (이전엔 archived로 바로 사라졌음)
     if (info.get("author") or {}).get("login") == ghclient.my_login():
@@ -266,6 +544,11 @@ def create_gate(c, review_card):
         return
     # payload comes off the DB row as a JSON string; parse so upsert re-encodes once
     meta = json.loads(review_card["payload"]) if review_card["payload"] else None
+    # M4: 게이트가 어느 review 시도의 판정으로 열렸는지 연결한다(DRYRUN 경고·재검사 문맥).
+    if isinstance(meta, dict) or meta is None:
+        meta = dict(meta or {})
+        meta["review_card_id"] = int(review_card["id"])
+        meta["review_attempt_id"] = review_card["key"]
     akey = keys.approve_key(repo, pr, head)
     gate = db.get_card(c, akey)
     opened = False
@@ -352,14 +635,47 @@ def _process_gate_locked(c, card):
             router.ensure_pr_cards(c, repo, pr, source="approve-superseded")
         return
 
+    if info.get("isDraft"):
+        # Astra F1: draft 로 돌아간 PR 에는 승인을 보내지 않는다. 게이트는 approve_blocked 로 되돌려
+        # ready 전환 뒤 운영자가 다시 승인하게 한다(자동 승인 0회).
+        db.gate(c, card, "approve_blocked", blocked=1, event="approve_refused_draft", detail={"head": head})
+        return
+
     is_hybrid = profiles.pipeline_of(card, policy) == "hybrid"
-    import json as _json
-    card_meta = _json.loads(card["payload"]) if card["payload"] else {}
-    deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head, card_meta) if is_hybrid else []
-    deferred_large_notice = (card_meta.get("deferred_large_notice") or "").strip() if is_hybrid else ""
+    if is_hybrid:
+        # M3: 원격 조회(my_approved) 전에 이미 아는 차단은 바로 거른다.
+        blockers = current_blockers(c, card)
+        if blockers:
+            _hold_for_blockers(c, card, gate_source_review(c, card), blockers, "approve_blocked_recheck")
+            return
 
     # 내가 이미 approve 한 경우에만 skip. (남이 승인했어도 내 명의로는 approve)
-    if ghclient.my_approved(repo, pr, head):
+    already_mine = ghclient.my_approved(repo, pr, head)
+
+    # Astra F1: 원격 조회를 모두 마친 뒤, 전송·flush 판단과 승인 본문을 **같은 최신 DB 스냅샷**에서
+    # 결정한다(짧은 BEGIN IMMEDIATE — 네트워크 호출 없음). 첫 검사와 my_approved 사이에 생긴 차단이
+    # '승인 보류' 본문을 단 실제 승인으로 나가는 일을 막는다.
+    held_blockers: list[str] = []
+    with db.immediate_tx(c):
+        card_now = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+        if not card_now or card_now["status"] != "approving" or card_now["head_sha"] != head:
+            return
+        if is_hybrid:
+            held_blockers = current_blockers(c, card_now)
+        if not held_blockers:
+            card_meta = json.loads(card_now["payload"]) if card_now["payload"] else {}
+            card_meta = card_meta if isinstance(card_meta, dict) else {}
+            deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head, card_meta) if is_hybrid else []
+            deferred_large_notice = (card_meta.get("deferred_large_notice") or "").strip() if is_hybrid else ""
+            body = "" if already_mine else preview_approve_body(c, card_now)
+            if is_hybrid and body.startswith(f"🤖 {head} {HOLD_HEADING_TAIL}"):
+                held_blockers = ["approve_body_held"]
+    if held_blockers:
+        _hold_for_blockers(c, card_now, gate_source_review(c, card_now), held_blockers, "approve_blocked_recheck")
+        return
+    card = card_now
+
+    if already_mine:
         if deferred_nb or deferred_large_notice:
             _flush_deferred_as_comment(
                 c, card, policy, deferred_nb, reason="approve_already_by_me",
@@ -377,16 +693,23 @@ def _process_gate_locked(c, card):
         db.log_event(c, "approve_checks_failing_proceed", card["key"],
                      {"note": "CI 실패하지만 사람이 승인 결정 → 진행"})
 
-    body = preview_approve_body(c, card)
     if CFG["dry_run_approve"]:
         for f in deferred_nb:
             db.set_finding_status(c, f["id"], "posted", comment_id="DRYRUN")
         db.log_event(c, "approve_dryrun", card["key"], {"would_approve": True, "body": body})
     else:
-        ghclient.pr_approve(repo, pr, body)
+        # Astra r2 M2: 승인을 검토한 SHA 에 서버 측으로 묶는다(REST reviews · commit_id).
+        resp = ghclient.pr_approve(repo, pr, body, commit_id=head)
+        approved_commit = ""
+        try:
+            parsed = json.loads(resp) if isinstance(resp, str) and resp.strip().startswith("{") else {}
+            approved_commit = (parsed.get("commit_id") or "") if isinstance(parsed, dict) else ""
+        except ValueError:
+            approved_commit = ""
         for f in deferred_nb:
             db.set_finding_status(c, f["id"], "posted", comment_id="APPROVED")
-        db.log_event(c, "approve_done", card["key"], {"body": body})
+        db.log_event(c, "approve_done", card["key"],
+                     {"body": body, "commit_id": head, "approved_commit_id": approved_commit})
     _attach_merge_status(c, card["id"], info)
     db.set_status(c, card["id"], "done")
     _archive_older_done_cards(c, repo, pr, card["id"])

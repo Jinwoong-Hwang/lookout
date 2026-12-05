@@ -2,6 +2,7 @@ import json
 import pathlib
 import sqlite3
 import unittest
+from unittest import mock
 
 from src import commenter, config, db, ghclient, prompt_tpl, reviewer, verifier, worktree
 
@@ -10,6 +11,11 @@ prompts_dir = pathlib.Path(config.path("prompts"))
 
 class ReviewerClosureTest(unittest.TestCase):
     def setUp(self):
+        # S1: 외부 네트워크(gh) 없이 결정적으로 돈다 — 모킹되지 않은 gh 호출은 실패, 로그인은 고정값.
+        for _p in (mock.patch.object(ghclient, "_run", side_effect=ghclient.GhError("network disabled in tests")),
+                   mock.patch.object(ghclient, "my_login", return_value="lookout-test")):
+            _p.start()
+            self.addCleanup(_p.stop)
         self.c = sqlite3.connect(":memory:")
         self.c.row_factory = sqlite3.Row
         self.c.executescript(db.SCHEMA)

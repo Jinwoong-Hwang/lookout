@@ -64,6 +64,33 @@ class ReviewStoreAndDbContractTest(unittest.TestCase):
             self.assertIn("차단 이슈", text)
             self.assertIn("last_completed_head" if False else "h1", text)
 
+    def test_state_md_splits_open_blocking_by_source_and_tags_foreign(self):
+        """S1: 합계는 유지하되 내 지적·타 리뷰어(exists)·작성자 결정 대기·검증 대기로 나누고 foreign 을 표시한다."""
+        repo, pr = "zigbang/ceo-client", 8
+        with db.connect() as c:
+            cid = db.upsert_card(c, f"review:{repo}#{pr}:h1", "review", repo, pr, "commented", "h1")
+            rows = (
+                ("mine", "posted", "blocking", "https://x#1"),
+                ("legacy", "unresolved", "", "https://x#2"),
+                ("foreign", "posted", None, "exists"),
+                ("pending", "defer_pending", "blocking", "https://x#3"),
+                ("verify", "pending_verify", "blocking", None),
+                ("nb-foreign", "posted", "non_blocking", "exists"),
+            )
+            for tail, status, level, comment_id in rows:
+                fp = f"{repo}#{pr}:a.ts:{tail}"
+                db.upsert_finding(c, cid, repo, pr, "h1", fp, f"t-{tail}", "{}", "a.ts", "1",
+                                  "high", "high", status, blocking_level="blocking")
+                c.execute("UPDATE findings SET blocking_level=?, comment_id=? WHERE fp=?", (level, comment_id, fp))
+            path = review_store.project_state_md(c, repo, pr)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("- **열린 차단 지적 수**: `5` (내 지적 `2` · 타 리뷰어 `1` · 작성자 결정 대기 `1` · 검증 대기 `1`)", text)
+        foreign_line = next(line for line in text.splitlines() if "t-foreign" in line)
+        self.assertIn("`[타 리뷰어]`", foreign_line)
+        mine_line = next(line for line in text.splitlines() if "t-mine" in line)
+        self.assertNotIn("타 리뷰어", mine_line)
+
     def test_slot_cache_reuse_requires_exact_prompt_and_model_match(self):
         review_store.save_slot_result(
             "zigbang/ceo-client", 10, 1, "primary",

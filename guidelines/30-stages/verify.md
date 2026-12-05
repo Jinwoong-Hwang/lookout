@@ -34,6 +34,8 @@ Your job is to INDEPENDENTLY verify whether it is a real, reachable, merge-block
   - `demote_category`: `"platform_runtime_assumption" | "base_unexpanded" | "debug_or_test_only_caller" | "documented_intended_tradeoff"` 중 하나
   - `demote_evidence`: 강등 근거가 되는 실제 코드 위치(`파일:행` 형식 필수)
   - `demote_reason`: 짧은 한국어 강등 사유
+- `base_unexpanded`는 위 원칙대로 이 PR이 직접 고치려던 동작의 잔여 실패에는 쓰지 않는다. 입력에 PR 본문·티켓이 없을 수 있으므로 diff와 작성자 글에서 드러난 수정 목표로 판단하고, 판단 근거를 `reason`에 적는다.
+- `platform_runtime_assumption`은 표준 HTTP 상태 코드(408·429·503 등)라는 사실만으로 쓰지 않는다. 상위 가드가 먼저 처리해 도달하지 않으면 그 가드의 `파일:행`을 근거로 판정한다.
 ```json
 {
   "confirmed": true,

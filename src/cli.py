@@ -20,7 +20,8 @@
 import json
 import sys
 
-from . import commenter, db, engines, feedback, tick
+from . import approver, commenter, db, engines, feedback, tick
+from .config import CFG
 
 
 def _fmt_ts(ts):
@@ -123,8 +124,28 @@ def cmd_unblock(card_id):
         if not card or card["kind"] != "approve":
             print("not an approve card")
             return
-        db.set_status(c, card["id"], "approving", blocked=0)
-        db.log_event(c, "operator_unblock", card["key"])
+        if card["status"] != "approve_blocked":
+            # M3: archived·done·approving 게이트를 다시 approving 으로 덮어쓰지 않는다.
+            print(f"cannot unblock #{card_id}: status is {card['status']} (only approve_blocked)",
+                  file=sys.stderr)
+            return
+        # N2: known blocker 면 대시보드와 같은 hold(게이트 archive + review 복귀)를 즉시 수행하고 사유를 알린다.
+        held = approver.hold_unblock_if_blocked(c, card)
+        if held["blockers"]:
+            foreign = db.open_foreign_blocking_findings_count(c, card["repo"], card["pr_number"])
+            print(f"refused #{card_id}: 잔여 차단 조건 — {approver.blocker_labels(held['blockers'], foreign)}"
+                  f" · {approver.hold_notice(held['review_restored'])}", file=sys.stderr)
+            return
+        # M4: 댓글은 DRYRUN 인데 승인은 실제로 나가는 분리 운용을 클릭 시점에 알린다.
+        dry_n = approver.gate_dryrun_findings_count(c, card)
+        approve_mode = "승인도 DRYRUN" if CFG.get("dry_run_approve") else "승인은 실제 전송"
+        if dry_n is None:
+            print(f"warning: 미게시 DRYRUN 지적 확인 불가(근거 review 미해석) · {approve_mode}", file=sys.stderr)
+        elif dry_n:
+            print(f"warning: 미게시 DRYRUN 지적 {dry_n}건 · {approve_mode}", file=sys.stderr)
+        if not db.gate(c, card, "approving", blocked=0, event="operator_unblock"):
+            print(f"cannot unblock #{card_id}: gate changed concurrently", file=sys.stderr)
+            return
         print(f"unblocked #{card_id}; will be re-verified + approved on next tick")
 
 

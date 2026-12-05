@@ -701,18 +701,115 @@ def open_findings_count(c, repo, pr) -> int:
     return int(row["n"] if row else 0)
 
 
-def open_blocking_findings_count(c, repo, pr) -> int:
-    """차단(blocking) 등급이거나 라벨이 없는 레거시(NULL) 열린 지적 수.
+# 차단 등급 판정의 단일 SQL 표현. Python 쪽(_is_blocking_row·_finding_blocking_level)은
+# NULL 과 구형 빈 문자열('')을 모두 차단으로 본다. COALESCE 만 쓰면 ''를 놓치므로 NULLIF 로 맞춘다.
+BLOCKING_SQL = "COALESCE(NULLIF(blocking_level, ''), 'blocking') = 'blocking'"
+# 열린(아직 닫히지 않은) 게시·확정 상태 — 차단 집계 대상.
+OPEN_POSTED_STATUSES = ("posted", "confirmed", "unresolved")
+# comment_id 가 '내가 GitHub 에 실제로 올린 댓글' 의 증거가 아닌 값들.
+#  - exists: 남(다른 리뷰어·인스턴스)의 같은 마커가 이미 있어 받아만 둔 지적(foreign 소유)
+#  - DRYRUN / SILENT: 정책상 게시하지 않은 기록
+#  - SUPERSEDED: head 이동·PR 종료로 게시 전에 폐기된 후보
+NON_POST_COMMENT_IDS = ("exists", "DRYRUN", "SILENT", "SUPERSEDED")
 
-    다른 인스턴스가 이미 게시해 중복 억제한 항목(comment_id='exists')은
-    내 인스턴스의 리마인드·LGTM 차단 대상에서 제외한다.
+
+def is_my_post(comment_id) -> bool:
+    """comment_id 가 내 인스턴스의 실제 게시(URL · 'posted' 폴백 · 'APPROVED' 승인 본문)인가."""
+    cid = str(comment_id or "").strip()
+    return bool(cid) and cid not in NON_POST_COMMENT_IDS
+
+
+_SAVEPOINT_SEQ = [0]
+
+
+@contextmanager
+def immediate_tx(c):
+    """짧은 쓰기 트랜잭션(BEGIN IMMEDIATE).
+
+    호출자가 이미 트랜잭션 안이면 SAVEPOINT 로 격리한다(Astra S2): 내부 예외는 그 SAVEPOINT 까지만
+    되돌린 뒤 다시 올리므로, 바깥이 예외를 잡고 commit 해도 내부의 반쪽 쓰기는 남지 않는다.
+    """
+    if c.in_transaction:
+        _SAVEPOINT_SEQ[0] += 1
+        sp = f"lookout_sp_{_SAVEPOINT_SEQ[0]}"
+        c.execute(f"SAVEPOINT {sp}")
+        try:
+            yield
+        except BaseException:
+            c.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            c.execute(f"RELEASE SAVEPOINT {sp}")
+            raise
+        else:
+            c.execute(f"RELEASE SAVEPOINT {sp}")
+        return
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        if c.in_transaction:
+            c.execute("ROLLBACK")
+        raise
+    else:
+        if c.in_transaction:
+            c.execute("COMMIT")
+
+
+def open_blocking_findings_count(c, repo, pr) -> int:
+    """내 인스턴스가 소유한 열린 차단 지적 수(차단 등급 또는 라벨 없는 레거시 NULL/'').
+
+    다른 리뷰어가 이미 올려 중복 억제한 항목(comment_id='exists')은 여기서 세지 않고
+    open_foreign_blocking_findings_count 가 따로 센다 — 리마인드 대상은 아니지만
+    LGTM 차단에서는 사라지면 안 된다(#1330 F128).
     """
     row = c.execute(
         "SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=? "
         "AND status IN ('posted','confirmed','unresolved') "
-        "AND COALESCE(blocking_level, 'blocking') = 'blocking' "
+        f"AND {BLOCKING_SQL} "
         "AND COALESCE(comment_id, '') != 'exists'",
         (repo, pr),
+    ).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def open_foreign_blocking_findings(c, repo, pr):
+    """다른 리뷰어가 먼저 올려 중복 억제한(comment_id='exists') 열린 차단 지적."""
+    return c.execute(
+        "SELECT * FROM findings WHERE repo=? AND pr_number=? "
+        "AND status IN ('posted','confirmed','unresolved') "
+        f"AND {BLOCKING_SQL} "
+        "AND comment_id = 'exists' ORDER BY id",
+        (repo, pr),
+    ).fetchall()
+
+
+def open_foreign_blocking_findings_count(c, repo, pr) -> int:
+    row = c.execute(
+        "SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=? "
+        "AND status IN ('posted','confirmed','unresolved') "
+        f"AND {BLOCKING_SQL} "
+        "AND comment_id = 'exists'",
+        (repo, pr),
+    ).fetchone()
+    return int(row["n"] if row else 0)
+
+
+# 수동 DRYRUN 게시 가능 조건(Astra F5) — publish_dryrun·승인 경고 건수·게시 버튼이 같은 조건을 쓴다.
+# 철회·수용(dismissed/deferred)·해결(resolved)·결정 대기(*_pending)·superseded 행은 다시 열지 않는다.
+PUBLISHABLE_DRYRUN_SQL = "status IN ('posted','confirmed','unresolved') AND comment_id='DRYRUN'"
+
+
+def publishable_dryrun_findings(c, card_id):
+    return c.execute(
+        f"SELECT * FROM findings WHERE card_id=? AND {PUBLISHABLE_DRYRUN_SQL} ORDER BY id",
+        (card_id,),
+    ).fetchall()
+
+
+def dryrun_findings_for_card(c, card_id) -> int:
+    """이 review 카드 소속으로 DRYRUN 기록만 남고 실제로 게시되지 않은(아직 게시 가능한) 지적 수."""
+    row = c.execute(
+        f"SELECT COUNT(*) n FROM findings WHERE card_id=? AND {PUBLISHABLE_DRYRUN_SQL}",
+        (card_id,),
     ).fetchone()
     return int(row["n"] if row else 0)
 
@@ -726,11 +823,16 @@ def pending_verify_count(c, repo, pr) -> int:
 
 
 def pending_blocking_decision_findings(c, repo, pr):
+    """작성자 결정(dismiss/defer) 수용을 기다리는 차단 지적 — 소유자(내 댓글·exists) 무관.
+
+    exists 행도 closure·converge 가 *_pending 으로 바꿀 수 있다. 여기서 빼면 그 순간
+    차단이 모든 게이트에서 증발한다(Astra M1). 한 행은 status 로 갈리므로
+    foreign_blocking_open 과 이중 집계되지 않는다.
+    """
     return c.execute(
-        """SELECT * FROM findings WHERE repo=? AND pr_number=?
+        f"""SELECT * FROM findings WHERE repo=? AND pr_number=?
            AND status IN ('dismiss_pending','defer_pending')
-           AND COALESCE(blocking_level, 'blocking') = 'blocking'
-           AND COALESCE(comment_id, '') != 'exists'""",
+           AND {BLOCKING_SQL}""",
         (repo, pr),
     ).fetchall()
 
@@ -796,6 +898,22 @@ def set_sync_human_check_override(
     )
 
 
+# canonical blocker 의 사람용 이름(승인 본문·CLI·댓글 보류 문구 공통).
+BLOCKER_LABELS = {
+    "open_blocking": "미해결 차단 지적",
+    "foreign_blocking_open": "미해결 타 리뷰어 차단",
+    "author_decision_pending": "작성자 결정 확인 대기",
+    "pending_verify": "검증 대기",
+    "stale_head": "PR head 이동",
+    "partial_review": "부분 검토 미완료",
+    "sync_human_check": "Sync 사람 확인 필요",
+    "slot_failed": "AI 분석 실행 실패",
+    "audit_invalid": "경로 감사 실패",
+    "gate_source_unknown": "승인 근거 review 확인 불가(재 리뷰 필요)",
+    "approve_body_held": "승인 본문 보류 상태",
+}
+
+
 def lgtm_blockers(c, card, *, stale_head: bool = False) -> list[str]:
     """Single canonical LGTM gate predicate shared by reviewer, verifier, commenter, and dashboard.
 
@@ -834,6 +952,8 @@ def lgtm_blockers(c, card, *, stale_head: bool = False) -> list[str]:
         blockers.append("pending_verify")
     if open_blocking_findings_count(c, repo, pr) > 0:
         blockers.append("open_blocking")
+    if open_foreign_blocking_findings_count(c, repo, pr) > 0:
+        blockers.append("foreign_blocking_open")
     if pending_blocking_decision_findings(c, repo, pr):
         blockers.append("author_decision_pending")
     return blockers

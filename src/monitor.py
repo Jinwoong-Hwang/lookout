@@ -6,7 +6,7 @@ closed/merged PRs are archived, stale commented cards are superseded.
 """
 import json
 
-from . import db, feedback, ghclient, router, worktree
+from . import commenter, db, feedback, ghclient, profiles, router, worktree
 
 
 def _supersede_running_attempt(c, card_key: str):
@@ -28,16 +28,22 @@ def process_root(c, card, info=None):
         feedback.snapshot_pr(c, card["repo"], card["pr_number"], "pr_closed", pr_info=info)
         # PR 머지/닫힘 → 그 PR의 모든 카드 archive (done 포함 — 머지됐으니 목록서 제거)
         rows = c.execute(
-            "SELECT id, key, kind, status, head_sha FROM cards"
-            " WHERE repo=? AND pr_number=? AND status != 'archived'",
+            "SELECT * FROM cards WHERE repo=? AND pr_number=? AND status != 'archived'",
             (card["repo"], card["pr_number"]),
         ).fetchall()
         for r in rows:
-            db.set_status(c, r["id"], "archived")
             if r["kind"] == "review" and r["status"] in ("reviewing", "verifying"):
                 _supersede_running_attempt(c, r["key"])
                 if r["head_sha"]:
                     worktree.kill_review_process(card["repo"], card["pr_number"], head_sha=r["head_sha"])
+            # Astra F3: 진행 중·게시 직전 review 카드는 게시 전 정리와 같은 소유권별 정리로 닫는다
+            # (running attempt·고아 confirmed/NULL 후보 0, replacement 0). 이미 처리된 카드는 CAS 로 멱등.
+            if r["kind"] == "review" and r["status"] in ("intake", "reviewing", "verifying", "commenting"):
+                if commenter.close_out_review_card(c, r, info):
+                    continue
+                if c.execute("SELECT status FROM cards WHERE id=?", (r["id"],)).fetchone()["status"] == "archived":
+                    continue
+            db.set_status(c, r["id"], "archived")
         db.log_event(c, "pr_closed_archived", card["key"], {"state": info.get("state")})
         return
     # keep root head fresh
@@ -66,14 +72,36 @@ def process_active_stale(c, card, info=None):
     info = info or ghclient.pr_view(card["repo"], card["pr_number"])
     if info.get("state") != "OPEN":
         feedback.snapshot_pr(c, card["repo"], card["pr_number"], "pr_closed", pr_info=info)
-        db.set_status(c, card["id"], "archived")
-        _supersede_running_attempt(c, card["key"])
+        if card["status"] in ("reviewing", "verifying"):
+            _supersede_running_attempt(c, card["key"])
+        # Astra F3: 종료 PR 은 소유권별 정리(미게시 후보 superseded·내 리마인드 unresolved·running attempt 마감).
+        if not commenter.close_out_review_card(c, card, info):
+            db.set_status(c, card["id"], "archived")
+            _supersede_running_attempt(c, card["key"])
         db.log_event(c, "review_superseded", card["key"],
                      {"old": card["head_sha"], "new": info.get("headRefOid"),
                       "state": info.get("state"), "status": card["status"]})
         _kill_if_active_llm(card)
         return
+    if (info.get("isDraft") and info["headRefOid"] == card["head_sha"]
+            and card["status"] == "commenting" and profiles.pipeline_of(card) == "hybrid"):
+        # Astra r2 M3: 같은 head 의 draft 관측을 payload 에 남긴다 — 직후 commenter 의 PR 조회가
+        # 실패해도(fail-open) 이 관측으로 게시를 보류한다. 해제는 commenter 의 성공한 OPEN·non-draft 관측뿐.
+        meta = json.loads(card["payload"]) if card["payload"] else {}
+        if not (isinstance(meta, dict) and meta.get("draft_hold")):
+            db.merge_payload(c, card["id"], {"draft_hold": card["head_sha"] or ""})
+            db.log_event(c, "monitor_draft_observed", card["key"], {"head": card["head_sha"]})
+        return
     if info["headRefOid"] != card["head_sha"]:
+        if card["status"] == "commenting" and profiles.pipeline_of(card) == "hybrid":
+            # M5: hybrid 게시 직전 카드는 commenter 가 같은 fast loop 에서 head 이동을 판정한다
+            # (무관 변경 증명 시 옛 SHA 기준 차단 게시 예외, 그 밖엔 소유권별 정리 + supersede).
+            # Astra F2: 본 head 를 payload 에 남겨, commenter 의 PR 조회가 실패해도 이 관측을 잊지 않게 한다.
+            # legacy 는 게시 직전 가드가 없으므로 아래 기존 archive + replacement 를 그대로 탄다.
+            db.merge_payload(c, card["id"], {"monitor_observed_head": info.get("headRefOid") or ""})
+            db.log_event(c, "monitor_commenting_delegated", card["key"],
+                         {"old": card["head_sha"], "new": info.get("headRefOid")})
+            return
         db.set_status(c, card["id"], "archived")
         _supersede_running_attempt(c, card["key"])
         db.log_event(c, "review_superseded", card["key"],

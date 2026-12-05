@@ -122,16 +122,30 @@ def build_board():
                 "SELECT repo, pr_number, COUNT(*) n FROM cards WHERE (kind='review' AND status IN ('commented','lgtm','done')) OR kind='approve' GROUP BY repo, pr_number"
             ).fetchall()
         }
-        open_blocking_counts = {
-            (r["repo"], r["pr_number"]): int(r["n"])
-            for r in c.execute(
-                "SELECT repo, pr_number, COUNT(*) n FROM findings "
-                "WHERE status IN ('posted','confirmed','unresolved') "
-                "AND COALESCE(blocking_level, 'blocking') = 'blocking' "
-                "AND COALESCE(comment_id, '') != 'exists' "
-                "GROUP BY repo, pr_number"
-            ).fetchall()
-        }
+        # S1: 내 열린 차단 · 타 리뷰어(exists) 열린 차단 · 차단 작성자 결정 대기를 따로 센다(행당 1개 사유).
+        open_blocking_counts: dict[tuple[str, int], int] = {}
+        foreign_blocking_counts: dict[tuple[str, int], int] = {}
+        pending_blocking_counts: dict[tuple[str, int], int] = {}
+        for r in c.execute(
+            "SELECT repo, pr_number, "
+            "SUM(CASE WHEN status IN ('posted','confirmed','unresolved') AND COALESCE(comment_id,'') != 'exists' THEN 1 ELSE 0 END) mine, "
+            "SUM(CASE WHEN status IN ('posted','confirmed','unresolved') AND comment_id = 'exists' THEN 1 ELSE 0 END) foreign_n, "
+            "SUM(CASE WHEN status IN ('dismiss_pending','defer_pending') THEN 1 ELSE 0 END) pending_n "
+            f"FROM findings WHERE {db.BLOCKING_SQL} "
+            "AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending') "
+            "GROUP BY repo, pr_number"
+        ).fetchall():
+            k = (r["repo"], r["pr_number"])
+            open_blocking_counts[k] = int(r["mine"] or 0)
+            foreign_blocking_counts[k] = int(r["foreign_n"] or 0)
+            pending_blocking_counts[k] = int(r["pending_n"] or 0)
+        # M2: PR 단위 차단(타 리뷰어 열린 차단·차단 결정 대기)은 원래 카드가 보관(archived)돼도
+        # 현재 카드에서 보이고 처리할 수 있어야 한다 — PR 마다 가장 최근 review 카드에 함께 싣는다.
+        newest_review_by_pr: dict[tuple[str, int], int] = {}
+        for card in cards:
+            if card["kind"] == "review":
+                k = (card["repo"], card["pr_number"])
+                newest_review_by_pr[k] = max(newest_review_by_pr.get(k, 0), int(card["id"]))
         closure_history_by_pr: dict[tuple[str, int], list[dict]] = {}
         dismissed_split_by_pr: dict[tuple[str, int], list[int]] = {}  # [accepted, withdrawn]
         active_prs = {(card["repo"], card["pr_number"]) for card in cards}
@@ -147,9 +161,12 @@ def build_board():
                 if k not in active_prs:
                     continue
                 if r["status"] == "dismissed":
-                    sp = dismissed_split_by_pr.setdefault(k, [0, 0])
-                    if (r["decision_evidence"] or "").strip() == "operator override":
+                    sp = dismissed_split_by_pr.setdefault(k, [0, 0, 0])
+                    ev_s = (r["decision_evidence"] or "").strip()
+                    if ev_s == "operator override":
                         sp[1] += 1
+                    elif ev_s == approver.LOCAL_ACCEPT_EVIDENCE:
+                        sp[2] += 1
                     else:
                         sp[0] += 1
                 bucket = closure_history_by_pr.setdefault(k, [])
@@ -179,9 +196,21 @@ def build_board():
                        ORDER BY id""",
                     (card["repo"], card["pr_number"], card["head_sha"]),
                 ).fetchall()
+            pr_key0 = (card["repo"], card["pr_number"])
+            if card["kind"] == "review" and newest_review_by_pr.get(pr_key0) == card["id"]:
+                seen_ids = {int(f["id"]) for f in f_rows}
+                extra_rows = list(db.open_foreign_blocking_findings(c, card["repo"], card["pr_number"]))
+                extra_rows += list(db.pending_blocking_decision_findings(c, card["repo"], card["pr_number"]))
+                f_rows = list(f_rows)
+                for xr in extra_rows:
+                    if int(xr["id"]) not in seen_ids:
+                        seen_ids.add(int(xr["id"]))
+                        f_rows.append(xr)
             for f in f_rows:
                 detail = json.loads(f["body"]) if f["body"] else {}
                 findings.append({
+                    "card_id": f["card_id"],
+                    "foreign": f["comment_id"] == "exists",
                     "id": f["id"], "status": f["status"], "severity": f["severity"],
                     "confidence": f["confidence"], "file": f["file"], "line": f["line"],
                     "title": f["title"], "problem": detail.get("problem", ""),
@@ -195,6 +224,7 @@ def build_board():
                     "decision_comment_id": f["decision_comment_id"],
                     "decision_evidence": f["decision_evidence"],
                     "decision_follow_up": f["decision_follow_up"],
+                    "updated_at": f["updated_at"],
                 })
             # 마지막 게시 시도가 조용히 끝났으면 그 사유를 카드가 말해야 한다 —
             # "댓글완료" 만 보이면 운영자가 DB 를 열어야 이유를 안다(실사용 지적)
@@ -233,10 +263,24 @@ def build_board():
                         approve_comment = approver.preview_approve_body(c, card)
                     except Exception:  # noqa: BLE001 - tolerate minimal test schemas
                         approve_comment = ""
-            dryrun_pending = c.execute(
-                "SELECT 1 FROM findings WHERE card_id=? AND comment_id='DRYRUN' LIMIT 1",
-                (card["id"],),
-            ).fetchone() is not None
+            # review 전용 publish_dryrun 버튼 근거. approve 카드에는 절대 켜지 않는다(M4).
+            dryrun_pending = card["kind"] == "review" and db.dryrun_findings_for_card(c, card["id"]) > 0
+            # M4: 승인 게이트의 근거 review 에 남은 미게시 DRYRUN 지적 수(None = 근거 미해석·미확인).
+            dryrun_findings_count = None
+            gate_source_id = None
+            approve_blockers: list[str] = []
+            if card["kind"] == "approve" and card["status"] in ("approve_blocked", "approving"):
+                try:
+                    dryrun_findings_count = approver.gate_dryrun_findings_count(c, card)
+                    src_row = approver.gate_source_review(c, card)
+                    gate_source_id = int(src_row["id"]) if src_row is not None else None
+                except Exception:  # noqa: BLE001 - tolerate minimal test schemas
+                    dryrun_findings_count = None
+                if profiles.pipeline_of(card) == "hybrid":
+                    try:
+                        approve_blockers = approver.current_blockers(c, card)
+                    except Exception:  # noqa: BLE001
+                        approve_blockers = []
             clo = db.closure_counts(c, card["repo"], card["pr_number"])
             err = ""
             if card["status"] == "failed":
@@ -334,7 +378,14 @@ def build_board():
                 "insights": insights,
                 "prior_reviews": int(prior_reviews),
                 "open_blocking": int(open_blocking_n),
+                "foreign_blocking": int(foreign_blocking_counts.get(pr_key, 0)),
+                "pending_blocking": int(pending_blocking_counts.get(pr_key, 0)),
                 "lgtm_blockers": blockers,
+                "approve_blockers": approve_blockers,
+                "dryrun_findings_count": dryrun_findings_count,
+                "gate_source_review_id": gate_source_id,
+                "dry_run_approve": bool(CFG.get("dry_run_approve")),
+                "head_sha": card["head_sha"] or "",
                 "partial_review": bool(meta.get("partial_review")),
                 "sync_human_check": bool(meta.get("sync_human_check")),
                 "omitted_code_files": list(meta.get("omitted_code_files") or []),
@@ -360,8 +411,9 @@ def build_board():
                 "quiet": quiet,
                 "closure": {"resolved": clo.get("resolved", 0),
                             "dismissed": clo.get("dismissed", 0),
-                            "accepted": dismissed_split_by_pr.get(pr_key, [0, 0])[0],
-                            "withdrawn": dismissed_split_by_pr.get(pr_key, [0, 0])[1],
+                            "accepted": dismissed_split_by_pr.get(pr_key, [0, 0, 0])[0],
+                            "withdrawn": dismissed_split_by_pr.get(pr_key, [0, 0, 0])[1],
+                            "local_accepted": dismissed_split_by_pr.get(pr_key, [0, 0, 0])[2],
                             "deferred": clo.get("deferred", 0),
                             "unresolved": clo.get("unresolved", 0),
                             "pending": clo.get("dismiss_pending", 0) + clo.get("defer_pending", 0)},
@@ -394,6 +446,20 @@ def kick_approve_async(card_id: int):
             except Exception:
                 pass
     threading.Thread(target=_run, name=f"approve-{card_id}", daemon=True).start()
+
+
+# 마지막 거부 사유(unblock 즉시 피드백용, N2). 대시보드 프로세스 메모리에만 둔다.
+_LAST_ACTION_REASON: dict[int, tuple[str, bool]] = {}
+
+
+def do_action_detail(action, card_id, engine=None) -> dict:
+    _LAST_ACTION_REASON.pop(card_id, None)
+    ok = do_action(action, card_id, engine)
+    out = {"ok": bool(ok)}
+    held = _LAST_ACTION_REASON.pop(card_id, None)
+    if held:
+        out["reason"], out["review_restored"] = held
+    return out
 
 
 def do_action(action, card_id, engine=None):
@@ -437,6 +503,13 @@ def do_action(action, card_id, engine=None):
                              {"engine": card["engine"], "to": "intake"})
                 kick = True
         elif action == "unblock" and card["kind"] == "approve" and card["status"] == "approve_blocked":
+            # N2: known blocker 면 CLI 와 같은 hold(게이트 archive + review 복귀)를 즉시 수행하고 거부한다.
+            held = approver.hold_unblock_if_blocked(c, card)
+            if held["blockers"]:
+                _LAST_ACTION_REASON[card_id] = (approver.blocker_labels(
+                    held["blockers"], db.open_foreign_blocking_findings_count(c, card["repo"], card["pr_number"])),
+                    bool(held["review_restored"]))
+                return False
             if not db.gate(c, card, "approving", blocked=0, event="operator_unblock"):
                 return False
             approve_card_id = card["id"]
@@ -561,69 +634,222 @@ def do_action(action, card_id, engine=None):
     return True
 
 
-def do_finding_action_detail(action, finding_id) -> dict:
-    if action not in {"accept_author_decision", "operator_dismiss"}:
-        return {"ok": False}
-    kick = False
-    remaining_blockers: list[str] = []
-    remaining_open_blocking = 0
-    stale_head = False
-    with db.connect() as c:
-        finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
-        allowed = ({"dismiss_pending", "defer_pending"} if action == "accept_author_decision"
-                   else {"posted", "confirmed", "unresolved", "dismiss_pending", "defer_pending"})
-        if not finding or finding["status"] not in allowed:
-            return {"ok": False}
+_ACTIVE_OR_NEWER_REVIEW = ("intake", "triage", "reviewing", "verifying", "commenting", "commented", "lgtm")
+
+
+def _resolve_action_card(c, finding, card_id=None):
+    """finding 결정을 기록할 '현재' review 카드(M2).
+
+    - 화면이 보낸 card_id 가 있으면 그 카드만 본다(finding 과 같은 repo·PR 이어야 한다). 틀리면
+      다른 카드로 대체하지 않고 거부한다(F6).
+    - 없으면(구 API 하위호환) finding 의 원 카드가 commented 일 때만 허용한다. 대체 카드 탐색은 하지
+      않는다 — 화면이 본 카드가 아닐 수 있다(`card_required`).
+    - 그 카드보다 더 새 review 시도(triage·진행 중·완료 대기)가 같은 PR 에 있으면 거부한다 — 옛 commented
+      카드가 선택돼 새 시도와 엇갈린 전이를 만들지 않게.
+    반환: (card_row | None, reason)
+    """
+    repo, pr = finding["repo"], finding["pr_number"]
+    if card_id:
+        card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+        if not card or card["kind"] != "review" or card["repo"] != repo or card["pr_number"] != pr:
+            return None, "card_mismatch"
+    else:
         card = c.execute("SELECT * FROM cards WHERE id=?", (finding["card_id"],)).fetchone()
         if not card or card["kind"] != "review" or card["status"] != "commented":
-            return {"ok": False}
+            return None, "card_required"
+    if card["status"] != "commented":
+        return None, "card_not_commented"
+    newer = c.execute(
+        f"""SELECT 1 FROM cards WHERE kind='review' AND repo=? AND pr_number=? AND id>?
+             AND status IN ({','.join('?' * len(_ACTIVE_OR_NEWER_REVIEW))}) LIMIT 1""",
+        (repo, pr, card["id"], *_ACTIVE_OR_NEWER_REVIEW),
+    ).fetchone()
+    if newer:
+        return None, "newer_attempt"
+    return card, ""
+
+
+def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, expected_status=None,
+                             expected_comment_id=None, expected_updated_at=None) -> dict:
+    """운영자 finding 결정(답변 수용 · 내 의견 철회 · 타 리뷰어 차단 로컬 해제).
+
+    M2: 화면에서 본 대상 review 카드·head·finding 관측 상태를 검증하고, 원격 PR 이 현재 OPEN·비draft·
+    같은 head 일 때만 결정한다. 조회 실패·불일치·모호성이면 결정을 기록하지 않고 거부한다. 기록은
+    짧은 BEGIN IMMEDIATE 안에서 finding·카드·더 새 시도를 다시 읽고 조건부 UPDATE → blocker 재계산 →
+    commented→terminal CAS → 이벤트까지 원자적으로 하며, commit 이 성공한 전이만 kick 한다.
+
+    F6: head_sha 는 접두가 아니라 전체 SHA 일치만 받는다. finding 버전(status·comment_id·updated_at)은
+    화면이 보낸 값(없으면 원격 조회 전에 읽은 값)과 tx 안에서 조건부 UPDATE 로 다시 대조한다.
+    """
+    if action not in {"accept_author_decision", "operator_dismiss"}:
+        return {"ok": False, "reason": "bad_action"}
+    allowed = ({"dismiss_pending", "defer_pending"} if action == "accept_author_decision"
+               else {"posted", "confirmed", "unresolved", "dismiss_pending", "defer_pending"})
+    kick = False
+    remaining_blockers: list[str] = []
+    counts = {"open": 0, "foreign": 0, "pending": 0}
+    with db.connect() as c:
+        finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+        if not finding or finding["status"] not in allowed:
+            return {"ok": False, "reason": "finding_state"}
+        if expected_status and finding["status"] != expected_status:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_comment_id is not None and (finding["comment_id"] or "") != expected_comment_id:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_updated_at is not None:
+            try:
+                if float(finding["updated_at"]) != float(expected_updated_at):
+                    return {"ok": False, "reason": "finding_changed"}
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "finding_changed"}
+        card, why = _resolve_action_card(c, finding, card_id)
+        if card is None:
+            return {"ok": False, "reason": why}
+        if head_sha is not None and (card["head_sha"] or "") != str(head_sha):
+            return {"ok": False, "reason": "head_mismatch"}
+        repo, pr = finding["repo"], finding["pr_number"]
+        try:
+            info = ghclient.pr_view(repo, pr)
+        except ghclient.GhError:
+            return {"ok": False, "reason": "pr_view_failed"}
+        if not isinstance(info, dict) or info.get("state") != "OPEN" or info.get("isDraft"):
+            return {"ok": False, "reason": "pr_not_open"}
+        if info.get("headRefOid") != card["head_sha"]:
+            return {"ok": False, "reason": "head_moved", "stale_head": True}
+
+        observed_status = finding["status"]
+        observed_cid = finding["comment_id"] or ""
+        observed_updated = finding["updated_at"]
+        foreign = observed_cid == "exists"
         accepted = ("deferred" if action == "accept_author_decision"
-                    and finding["status"] == "defer_pending" else "dismissed")
-        if action == "operator_dismiss":
-            dec_file_hash = None
-            att_row = c.execute(
-                "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
-                (card["key"],),
-            ).fetchone()
-            if att_row and att_row["file_diff_hashes"]:
-                try:
-                    dec_file_hash = json.loads(att_row["file_diff_hashes"]).get(finding["file"])
-                except ValueError:
+                    and observed_status == "defer_pending" else "dismissed")
+        try:
+            with db.immediate_tx(c):
+                cur_card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if (not cur_card or cur_card["status"] != "commented"
+                        or cur_card["head_sha"] != card["head_sha"]):
+                    raise _FindingActionStale("card_changed")
+                cur_card2, why2 = _resolve_action_card(c, finding, card["id"])
+                if cur_card2 is None:
+                    raise _FindingActionStale(why2)
+                if int(finding["card_id"]) != int(cur_card["id"]):
+                    # Astra r2 M9: 원 카드 밖의 행은 보드가 현재 카드에 합쳐 보여 주는 집합(타 리뷰어
+                    # 미해결 차단 · 차단 결정 대기)일 때만 결정할 수 있다. 다른 head 구 카드의 자기
+                    # nit·비차단 행 등은 화면에 없으므로 거부한다.
+                    shown = {int(r["id"]) for r in db.open_foreign_blocking_findings(c, repo, pr)}
+                    shown |= {int(r["id"]) for r in db.pending_blocking_decision_findings(c, repo, pr)}
+                    if int(finding_id) not in shown:
+                        raise _FindingActionStale("not_on_board")
+                ts = db.now()
+                if action == "operator_dismiss":
+                    # 판단 SHA·파일 해시는 실제로 판정한 현재 review attempt 에서 읽는다.
                     dec_file_hash = None
-            db.set_finding_decision(c, finding_id, accepted, card["head_sha"], "",
-                                    "operator override", decision_file_hash=dec_file_hash)
-        else:
-            db.set_finding_status(c, finding_id, accepted)
-        db.log_event(c, "operator_author_decision", card["key"],
-                     {"finding_id": finding_id, "status": accepted,
-                      "comment_id": finding["decision_comment_id"],
-                      "manual_override": action == "operator_dismiss"})
-        meta = json.loads(card["payload"] or "{}")
-        remaining_blockers = db.lgtm_blockers(c, card)
-        remaining_open_blocking = db.open_blocking_findings_count(c, finding["repo"], finding["pr_number"])
-        if not remaining_blockers:
-            info = ghclient.pr_view(finding["repo"], finding["pr_number"])
-            if (info.get("state") == "OPEN" and not info.get("isDraft")
-                    and info.get("headRefOid") == card["head_sha"]):
-                db.set_status(c, card["id"], profiles.policy_from_card(card)["no_finding_terminal"])
-                kick = True
-            elif info.get("headRefOid") and info.get("headRefOid") != card["head_sha"]:
-                stale_head = True
-        if meta.get("review_pipeline") == "hybrid":
-            review_store.project_state_md(c, finding["repo"], finding["pr_number"])
+                    att_row = c.execute(
+                        "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
+                        (cur_card["key"],),
+                    ).fetchone()
+                    if att_row and att_row["file_diff_hashes"]:
+                        try:
+                            dec_file_hash = json.loads(att_row["file_diff_hashes"]).get(finding["file"])
+                        except ValueError:
+                            dec_file_hash = None
+                    evidence = approver.LOCAL_ACCEPT_EVIDENCE if foreign else "operator override"
+                    upd = c.execute(
+                        """UPDATE findings SET status=?,decision_head=?,decision_comment_id='',
+                             decision_evidence=?,decision_follow_up=NULL,
+                             decision_file_hash=COALESCE(?, decision_file_hash),
+                             updated_at=? WHERE id=? AND status=?
+                             AND COALESCE(comment_id,'')=? AND updated_at=?""",
+                        (accepted, cur_card["head_sha"], evidence, dec_file_hash, ts,
+                         finding_id, observed_status, observed_cid, observed_updated),
+                    )
+                else:
+                    upd = c.execute(
+                        "UPDATE findings SET status=?, updated_at=? WHERE id=? AND status=? "
+                        "AND COALESCE(comment_id,'')=? AND updated_at=?",
+                        (accepted, ts, finding_id, observed_status, observed_cid, observed_updated),
+                    )
+                if upd.rowcount != 1:
+                    raise _FindingActionStale("finding_changed")
+                db.log_event(c, "operator_author_decision", cur_card["key"],
+                             {"finding_id": finding_id, "status": accepted,
+                              "comment_id": finding["decision_comment_id"],
+                              "manual_override": action == "operator_dismiss",
+                              "foreign_local_accept": bool(foreign and action == "operator_dismiss"),
+                              "source_card_id": finding["card_id"]})
+                remaining_blockers = db.lgtm_blockers(c, cur_card)
+                if not remaining_blockers:
+                    terminal = profiles.policy_from_card(cur_card)["no_finding_terminal"]
+                    cas = c.execute(
+                        "UPDATE cards SET status=?, updated_at=? WHERE id=? AND status='commented'",
+                        (terminal, ts, cur_card["id"]),
+                    )
+                    kick = cas.rowcount == 1
+                    if kick:
+                        db.log_event(c, "operator_decision_lgtm", cur_card["key"],
+                                     {"finding_id": finding_id, "terminal": terminal})
+        except _FindingActionStale as stale:
+            return {"ok": False, "reason": str(stale)}
+        counts = {
+            "open": db.open_blocking_findings_count(c, repo, pr),
+            "foreign": db.open_foreign_blocking_findings_count(c, repo, pr),
+            "pending": len(db.pending_blocking_decision_findings(c, repo, pr)),
+        }
+        try:
+            meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+        except ValueError:
+            meta = {}
+        if isinstance(meta, dict) and meta.get("review_pipeline") == "hybrid":
+            review_store.project_state_md(c, repo, pr)
     if kick:
         _kick_fast_stages()
     return {
         "ok": True,
         "transitioned": kick,
+        "card_id": int(card["id"]),
         "remaining_blockers": remaining_blockers,
-        "remaining_open_blocking": remaining_open_blocking,
-        "stale_head": stale_head,
+        "remaining_open_blocking": counts["open"],
+        "remaining_foreign_blocking": counts["foreign"],
+        "remaining_pending_blocking": counts["pending"],
+        "stale_head": False,
     }
 
 
-def do_finding_action(action, finding_id):
-    return bool(do_finding_action_detail(action, finding_id).get("ok"))
+class _FindingActionStale(Exception):
+    pass
+
+
+def do_finding_action(action, finding_id, card_id=None, head_sha=None, expected_status=None):
+    return bool(do_finding_action_detail(action, finding_id, card_id, head_sha, expected_status).get("ok"))
+
+
+def _finding_action_from_post(data) -> dict:
+    """/api/finding-action 요청 해석(F6). 화면은 card_id·head_sha 를 항상 보낸다 — 값이 있는데
+    해석할 수 없으면 대체 카드로 넘어가지 않고 거부한다."""
+    raw_card = data.get("card_id")
+    target_card = None
+    if raw_card not in (None, ""):
+        try:
+            target_card = int(raw_card)
+        except (TypeError, ValueError):
+            return {"ok": False, "reason": "card_mismatch"}
+        if target_card <= 0:
+            return {"ok": False, "reason": "card_mismatch"}
+    try:
+        fid = int(data.get("finding_id", 0))
+    except (TypeError, ValueError):
+        return {"ok": False, "reason": "finding_state"}
+    cid = data.get("expected_comment_id")
+    upd = data.get("expected_updated_at")
+    head = data.get("head_sha")
+    return do_finding_action_detail(
+        data.get("action"), fid,
+        card_id=target_card,
+        head_sha=None if head in (None, "") else str(head),
+        expected_status=str(data.get("expected_status") or "") or None,
+        expected_comment_id=None if cid is None else str(cid),
+        expected_updated_at=None if upd in (None, "") else upd,
+    )
 
 
 AUTHOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]/]{0,63}$")
@@ -874,16 +1100,21 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
             if prev_row:
                 prev_head = prev_row["head_sha"] or ""
 
+        # S1: 타 리뷰어(exists) 미해결 차단도 이전 회차 차단에 포함하되 출처를 표시한다.
+        # 목록은 최근 10건까지만 보여 주고 전체 건수는 따로 전달한다.
+        open_blocking_where = (
+            "WHERE repo=? AND pr_number=? "
+            "AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending') "
+            f"AND {db.BLOCKING_SQL}"
+        )
         open_blocking_rows = c.execute(
-            """SELECT id, title, file, line, status, head_sha
-               FROM findings
-               WHERE repo=? AND pr_number=?
-                 AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending')
-                 AND COALESCE(blocking_level, 'blocking') = 'blocking'
-                 AND COALESCE(comment_id, '') != 'exists'
-               ORDER BY id DESC LIMIT 10""",
+            "SELECT id, title, file, line, status, head_sha, comment_id FROM findings "
+            f"{open_blocking_where} ORDER BY id DESC LIMIT 10",
             (repo, pr),
         ).fetchall()
+        open_blocking_total = int(c.execute(
+            f"SELECT COUNT(*) n FROM findings {open_blocking_where}", (repo, pr),
+        ).fetchone()["n"])
         timing_stats = progress.load_timing_stats(c)
         gpolicy = guidelines.load_policy()
         auto_preview = meta.get("auto_preview") if isinstance(meta.get("auto_preview"), dict) else None
@@ -963,7 +1194,7 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
                 head_ref=brief_raw.get("headRefName") or meta.get("head_ref") or "",
                 head_sha=head, raw_diff="", files_override=files_list,
                 roundtrip_count=int(pr_st.get("roundtrip_count") or 0),
-                open_blocking_count=len(open_blocking_rows),
+                open_blocking_count=open_blocking_total,
             )
             focus_points = list(cls_meta.get("focus_points") or [])[:5]
         except Exception:  # noqa: BLE001
@@ -998,15 +1229,17 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
                     "file": r["file"] or "",
                     "line": r["line"] or "",
                     "status": r["status"] or "",
+                    "foreign": (r["comment_id"] or "") == "exists",
                 }
                 for r in open_blocking_rows
             ],
+            "open_blocking_total": open_blocking_total,
         }
 
     # Empirical duration estimate
     dur = progress.estimate_triage_duration(
         timing_stats, tier, models=models, changed_lines=changed_lines,
-        is_followup=turns > 0, open_blocking=len(open_blocking_rows),
+        is_followup=turns > 0, open_blocking=open_blocking_total,
     )
 
     # Human pre-inspection recommendation signals
@@ -1017,8 +1250,8 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
         hc_reasons.append(f"대형 변경 ({files_count}파일, +{additions}/-{deletions})")
     if risk_signals:
         hc_reasons.append(f"민감 경로 감지 ({', '.join(risk_signals)})")
-    if open_blocking_rows:
-        hc_reasons.append(f"이전 회차 미해결 차단 {len(open_blocking_rows)}건")
+    if open_blocking_total:
+        hc_reasons.append(f"이전 회차 미해결 차단 {open_blocking_total}건")
     if turns >= 3 or int(pr_st.get("roundtrip_count") or 0) >= 2:
         hc_reasons.append(f"반복 리뷰 진행 중 ({turns}회차)")
 
@@ -2149,7 +2382,7 @@ const STATUS_META={
   approving:{c:'#a78bfa',ko:'승인 중'}, done:{c:'#6b7688',ko:'머지 대기'},
   failed:{c:'#fb7185',ko:'실패'}};
 function smeta(s){return STATUS_META[s]||{c:'#6b7688',ko:s};}
-function esc(s){return (s||"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}
+function esc(s){return (s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function repoShort(r){return (r||'').split('/')[1]||r;}
 const REPO_COLORS=['#2dd4bf','#a78bfa','#fbbf24','#60a5fa','#4ade80','#fb7185'];
 function repoColor(r){let h=0;for(const ch of (r||''))h=(h*31+ch.charCodeAt(0))>>>0;return REPO_COLORS[h%REPO_COLORS.length];}
@@ -3080,8 +3313,12 @@ function tile(c){
   const dup=c.quiet&&c.quiet.postable||0;
   if(todo||dup)
     sigs.push(`<span class="stag" style="${pill(todo?'#a78bfa':'#6b7688')}">${todo?`👀 확인 대기 ${todo}건`:''}${todo&&dup?' · ':''}${dup?`다른 리뷰어 ${dup}`:''}</span>`);
+  if(c.foreign_blocking)
+    sigs.push(`<span class="stag" data-focus="them" style="${pill('#fb7185')};cursor:pointer" title="${escA('다른 리뷰어가 먼저 올려 중복 게시를 생략한 미해결 차단 '+c.foreign_blocking+'건 — 해소·로컬 해제 전까지 승인 차단')}">🧷 타 리뷰어 차단 ${c.foreign_blocking}건</span>`);
   if(c.feedback&&c.feedback.needs_inspection)
     sigs.push(`<span class="stag" style="${pill('#fbbf24')}">피드백 확인</span>`);
+  if(c.kind==='approve'&&(c.approve_blockers||[]).length)
+    sigs.push(`<span class="stag" style="${pill('#fb7185')}" title="승인 전송 전 재검사에서 잔여 차단이 확인되어 승인되지 않습니다">⛔ 승인 보류 · ${esc((c.approve_blockers||[]).map(b=>BLK_LABEL[b]||b).join(', '))}</span>`);
   const blk=Array.isArray(c.lgtm_blockers)?c.lgtm_blockers:[];
   if((c.status==='commented'||c.status==='approve_blocked')&&(c.partial_review||blk.includes('partial_review')))
     sigs.push(`<span class="stag" style="${pill('#fbbf24')}" title="변경 규모가 커서 핵심 파일 우선 부분 검토됨 (비차단 안내)">📦 부분검토 (${(c.omitted_code_files||[]).length}개 미검토)</span>`);
@@ -3124,6 +3361,7 @@ function tile(c){
     if(c.closure.resolved)clBits.push(`<span style="color:var(--good);font-weight:700">✓</span>${c.closure.resolved}`);
     if(clAcc)clBits.push(`🤝${clAcc}`);
     if(clWdr)clBits.push(`↩️${clWdr}`);
+    if(c.closure.local_accepted)clBits.push(`🧷${c.closure.local_accepted}`);
     if(c.closure.deferred)clBits.push(`📌${c.closure.deferred}`);
     if(c.closure.unresolved)clBits.push(`⚠️${c.closure.unresolved}`);
     if(c.closure.pending)clBits.push(`👀${c.closure.pending}`);
@@ -3171,15 +3409,18 @@ function tile(c){
     const actBtns=[];
     if(c.status==='failed')
       actBtns.push(`<button class="go" onclick="act(event,'retry',${c.id})">↻ 재시도</button>`);
-    if(c.status==='approve_blocked')
+    if(c.status==='approve_blocked'){
       actBtns.push(`<button class="go" onclick="act(event,'unblock',${c.id})">✅ 승인 (Approve)</button>`);
+      const dw=dryrunApproveWarn(c);
+      if(dw)actBtns.push(`<span class="stag dryrun-warn" style="${pill('#fbbf24')}" title="리뷰 댓글은 GitHub에 게시되지 않았습니다. 승인 버튼은 설정에 따라 실제로 전송됩니다.">🧪 ${esc(dw)}</span>`);
+    }
     if(['intake','reviewing','verifying','commenting'].includes(c.status))
       actBtns.push(`<button class="stop" onclick="stopReview(event,${c.id})">🛑 리뷰 중단</button>`);
     if(c.status==='done'&&c.url)
       actBtns.push(`<a class="cact-link go" href="${escA(c.url)}" target="_blank" onclick="event.stopPropagation()" title="GitHub PR에서 머지 진행">↗ PR 열기</a>`);
     if((c.kind==='review'&&['commented','lgtm','done'].includes(c.status))||(c.kind==='approve'&&['approve_blocked','done'].includes(c.status)))
       actBtns.push(`<button class="csec" onclick="reReview(event,${c.id})">🔄 재 리뷰</button>`);
-    if(c.dryrun_pending)
+    if(c.kind==='review'&&c.dryrun_pending)
       actBtns.push(`<button class="go" onclick="publishDryRun(event,${c.id})">💬 dry-run 게시</button>`);
     if(c.kind==='review'&&c.status==='commented'){
       if(blk.includes('partial_review')){
@@ -3202,6 +3443,7 @@ function tile(c){
     ${progHtml}
     ${c.error?`<div class="errline ${c.status==='triage'?'warn':''}" title="${esc(c.error)}">${esc(c.error)}</div>`:''}${btns}`;
   el.onclick=()=>openModal(c);
+  el.querySelectorAll('[data-focus]').forEach(b=>{b.onclick=ev=>{ev.stopPropagation();openModal(c,b.dataset.focus);};});
   return el;
 }
 function fmtDur(sec){
@@ -3468,12 +3710,15 @@ function renderTriageBriefBody(c,b){
           :`이전 회차(<code>${esc(fu.prev_head)}</code>) 이후 새 커밋으로 갱신되었습니다.`)
         :`이전 회차(${fu.turns}회차)와 동일한 커밋입니다.`;
       const obList=fu.open_blocking||[];
+      const obShown=obList.slice(0,3);
+      const obTotal=Math.max(fu.open_blocking_total||0,obList.length);
       const clAcc=c.closure?(c.closure.accepted!==undefined?c.closure.accepted:(c.closure.dismissed||0)):0;
       const clWdr=c.closure?(c.closure.withdrawn||0):0;
       const clItems=c.closure?[
         [c.closure.resolved,'✓','해결','#4ade80'],
         [clAcc,'🤝','답변 수용','#38bdf8'],
         [clWdr,'↩️','철회','#fb7185'],
+        [c.closure.local_accepted||0,'🧷','로컬 해제','#f59e0b'],
         [c.closure.deferred,'📌','추후 반영','#38bdf8'],
         [c.closure.unresolved,'⚠️','미해결','#fb7185'],
         [c.closure.pending,'👀','확인 대기','#a78bfa'],
@@ -3482,8 +3727,8 @@ function renderTriageBriefBody(c,b){
         <div class="msec-box">
           <div style="font-size:12.5px;color:var(--ink)">${deltaMeta}</div>
           ${obList.length?`<div style="margin-top:10px;display:flex;flex-direction:column;gap:5px">
-            <div style="font-size:11.5px;font-weight:700;color:var(--bad)">남은 이전 미해결 차단 (${obList.length}건)</div>
-            ${obList.slice(0,3).map(ob=>`<div class="tblk-item"><div>${esc(ob.title)}</div>${ob.file?`<div class="tblk-loc"><code>${esc(ob.file)}${ob.line?':'+esc(ob.line):''}</code></div>`:''}</div>`).join('')}
+            <div style="font-size:11.5px;font-weight:700;color:var(--bad)">남은 이전 미해결 차단 (${obTotal}건${obTotal>obShown.length?` · 최근 ${obShown.length}건만 표시`:''})</div>
+            ${obShown.map(ob=>`<div class="tblk-item"><div>${ob.foreign?'🧷 [타 리뷰어] ':''}${esc(ob.title)}</div>${ob.file?`<div class="tblk-loc"><code>${esc(ob.file)}${ob.line?':'+esc(ob.line):''}</code></div>`:''}</div>`).join('')}
           </div>`:''}
           ${clItems.length?`<div class="mchips" style="margin-top:9px">${clItems.map(([n,ic,lb,col])=>`<span class="mchip" style="${pill(col)};font-size:11.5px;padding:2px 8px">${ic} ${lb} ${n}</span>`).join('')}</div>`:''}
         </div></div>`;
@@ -3572,10 +3817,24 @@ function toggleTrackHist(btn){
   const cnt=btn.dataset.cnt||'';
   btn.textContent=open?'이력 접기 ▴':`이력 보기${cnt?` (${cnt})`:''} ▾`;
 }
+const LOCAL_ACCEPT_EV='operator local accept (foreign)';
+// M4: 승인 게이트 카드에서 '댓글은 DRYRUN 인데 승인은 실제로 나간다'를 클릭 전에 알린다.
+// 실제 GitHub 승인 본문(approve_comment)에는 절대 섞지 않는다.
+function dryrunApproveWarn(c){
+  if(c.kind!=='approve'||!['approve_blocked','approving'].includes(c.status))return '';
+  const mode=c.dry_run_approve?'승인도 DRYRUN':'승인은 실제 전송';
+  const n=c.dryrun_findings_count;
+  if(n===null||n===undefined)return `미게시 DRYRUN 지적 확인 불가 · ${mode}`;
+  if(n>0)return `미게시 DRYRUN 지적 ${n}건 · ${mode}`;
+  return '';
+}
+const BLK_LABEL={partial_review:'부분검토 미완료',sync_human_check:'Sync 확인 필요',open_blocking:'미해결 차단',foreign_blocking_open:'타 리뷰어 차단',author_decision_pending:'답변 확인 대기',pending_verify:'검증 대기',stale_head:'PR head 이동',slot_failed:'AI 분석 실행 실패',audit_invalid:'경로 감사 실패',gate_source_unknown:'승인 근거 확인 불가(재 리뷰 필요)'};
 function findingOutcomeBadge(f){
   const st=f.status||'';
   if(st==='dismissed'){
-    const isOp=(f.decision_evidence||'').trim()==='operator override';
+    const ev=(f.decision_evidence||'').trim();
+    if(ev===LOCAL_ACCEPT_EV)return ['로컬 차단 해제','#f59e0b'];
+    const isOp=ev==='operator override';
     return isOp?['철회됨','#fb7185']:['답변 수용','#38bdf8'];
   }
   if(st==='deferred')return ['추후 반영','#38bdf8'];
@@ -3587,7 +3846,7 @@ function findingOutcomeBadge(f){
   if(st==='pending_verify')return ['검증 대기','#fbbf24'];
   return null;
 }
-function openModal(c){
+function openModal(c,focus){
   const m=document.getElementById('modal');const sm=smeta(c.status);
   const rc=repoColor(c.repo);
   const repoPill=`<span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(repoShort(c.repo))}</span>`;
@@ -3647,7 +3906,9 @@ function openModal(c){
   const showCov=c.pipeline==='hybrid'&&(hasRealCov||(!isInProgress&&mblk.length));
   if(showCov){
     const openBlkLbl=c.open_blocking?`미해결 차단 ${c.open_blocking}건`:'미해결 차단';
-    const blkLabels={partial_review:'부분검토 미완료',sync_human_check:'Sync 확인 필요',open_blocking:openBlkLbl,author_decision_pending:'답변 확인 대기',pending_verify:'검증 대기',stale_head:'PR head 이동',slot_failed:'AI 분석 실행 실패',audit_invalid:'경로 감사 실패'};
+    const blkLabels={...BLK_LABEL,open_blocking:openBlkLbl,
+      foreign_blocking_open:c.foreign_blocking?`타 리뷰어 차단 ${c.foreign_blocking}건`:'타 리뷰어 차단',
+      author_decision_pending:c.pending_blocking?`답변 확인 대기 ${c.pending_blocking}건`:'답변 확인 대기'};
     const covParts=[];
     if(c.hybrid_tier)covParts.push(`<span class="tf-tier" title="리뷰 티어">⚡ ${esc(c.hybrid_tier)}</span>`);
     if(turns)covParts.push(`<span class="tf-mod">${turns}회차${c.roundtrip_count?` (왕복 ${c.roundtrip_count}회)`:''}</span>`);
@@ -3711,6 +3972,13 @@ function openModal(c){
     </div>`;
   }
 
+  // M4/M3: 운영자 경고는 승인 본문 '바깥' 배너로만 — 실제 GitHub 승인 본문에는 섞지 않는다.
+  if(c.kind==='approve'){
+    const dw=dryrunApproveWarn(c);
+    if(dw)bodyHtml+=`<div class="msec"><div class="tbanner dryrun-warn"><span class="tbanner-h" style="color:var(--warn)">🧪 ${esc(dw)}</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${c.gate_source_review_id?`리뷰 댓글은 GitHub에 게시되지 않았습니다. 필요하면 CLI <code>./hermes publish-dryrun ${Number(c.gate_source_review_id)}</code> 로 근거 리뷰 #${Number(c.gate_source_review_id)} 의 지적을 먼저 게시하세요.`:'승인 근거 리뷰를 확인할 수 없어 미게시 여부를 판단하지 못했습니다 — 재 리뷰로 근거를 다시 만드세요.'}</span></div></div>`;
+    const ab=c.approve_blockers||[];
+    if(ab.length)bodyHtml+=`<div class="msec"><div class="tbanner approve-hold"><span class="tbanner-h" style="color:var(--bad,#fb7185)">⛔ 승인 보류</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${esc(ab.map(b=>b==='foreign_blocking_open'&&c.foreign_blocking?`미해결 타 리뷰어 차단 ${c.foreign_blocking}건`:(BLK_LABEL[b]||b)).join(', '))} — 승인을 눌러도 전송 전 재검사에서 보류되고 리뷰 카드로 돌아갑니다.</span></div></div>`;
+  }
   // Approval comment preview (approve_blocked/approving) or posted approval comment (done) — above 이전 리뷰
   if(c.kind==='approve'&&c.approve_comment){
     const cleanAp=stripHtmlComments(c.approve_comment);
@@ -3735,6 +4003,7 @@ function openModal(c){
       [c.closure.resolved,'<span style="color:var(--good);font-weight:700">✓</span>','해결'],
       [clAcc,'🤝','답변 수용'],
       [clWdr,'↩️','철회'],
+      [c.closure.local_accepted||0,'🧷','로컬 해제'],
       [c.closure.deferred,'📌','추후 반영'],
       [c.closure.unresolved,'⚠️','미해결'],
       [c.closure.pending,'👀','확인 대기'],
@@ -3744,7 +4013,9 @@ function openModal(c){
         ?`<button type="button" class="tfocus-btn" data-cnt="${clHist.length}" onclick="toggleTrackHist(this)">이력 보기 (${clHist.length}) ▾</button>`:'';
       const histRows=clHist.map(h=>{
         const b=findingOutcomeBadge(h)||[h.status,'#9fabbe'];
-        const ev=(h.decision_evidence&&h.decision_evidence!=='operator override')
+        const ev=h.decision_evidence===LOCAL_ACCEPT_EV
+          ?'운영자 로컬 차단 해제(수용) — 타 리뷰어 지적, 코드 수정 확인 아님'
+          :(h.decision_evidence&&h.decision_evidence!=='operator override')
           ?h.decision_evidence
           :(h.decision_evidence==='operator override'?'운영자 직접 철회':'');
         const loc=h.file?`<code>${esc(h.file)}${h.line?':'+esc(h.line):''}</code>`:'';
@@ -3789,14 +4060,18 @@ function openModal(c){
     const mine=f=>['dismiss_pending','defer_pending'].includes(f.status);
     const others=f=>f.comment_id==='exists';
     const rejected=f=>f.status==='rejected';
+    // M2: 결정 버튼은 처리 가능한 카드(피드백 완료 review)에서만, 열린 차단 행에만 노출한다.
+    const actionable=c.kind==='review'&&c.status==='commented';
+    const openBlk=f=>['posted','confirmed','unresolved'].includes(f.status)&&(!f.blocking_level||f.blocking_level==='blocking');
+    const themBlk=c.findings.filter(f=>!mine(f)&&others(f)&&!rejected(f)&&openBlk(f)).length;
     const groups=[
       {k:'gate', t:'답변 확인 필요', rows:c.findings.filter(mine)},
       {k:'ours', t:'내 의견', rows:c.findings.filter(f=>!mine(f)&&!others(f)&&!rejected(f))},
-      {k:'them', t:'다른 리뷰어 의견 — 할 일 없음', rows:c.findings.filter(f=>!mine(f)&&others(f)&&!rejected(f))},
+      {k:'them', t:themBlk?`다른 리뷰어 의견 — 미해결 차단 ${themBlk}건 (승인 차단 중)`:'다른 리뷰어 의견 — 할 일 없음', rows:c.findings.filter(f=>!mine(f)&&others(f)&&!rejected(f))},
       {k:'rej', t:'검증 기각 (미게시)', rows:c.findings.filter(rejected)},
     ].filter(g=>g.rows.length);
     groups.forEach(g=>{
-      const open=g.k==='gate'?' open':'';
+      const open=(g.k==='gate'||g.k===focus||(g.k==='them'&&themBlk))?' open':'';
       bodyHtml+=`<details class="grp"${open}><summary>${g.k==='gate'?'👀 ':''}${g.t} · ${g.rows.length}건</summary>`;
       g.rows.forEach(f=>{const sc=SEVC[f.severity]||'#6b7688';
         const ob=findingOutcomeBadge(f);
@@ -3812,10 +4087,12 @@ function openModal(c){
           ${f.demoted_from==='blocking'&&f.demote_reason?`<div class="tbody" style="margin-bottom:6px;color:var(--muted)">검증 강등 근거 (${esc(f.demote_category||'verified')}): ${esc(f.demote_reason)}</div>`:''}
           <div class="tbody">${renderMiniMd(f.problem||'')}</div>
           ${f.fix?`<div class="lbl2">제안</div><div class="tbody">${renderMiniMd(f.fix)}</div>`:''}
-          ${g.k==='them'?`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 의견을 이미 올렸습니다. 중복 게시를 피하려고 묶음에서 뺐습니다.</div>`:''}
-          ${g.k==='gate'?`<div class="lbl2">작성자 답변</div><div class="tbody">${renderMiniMd(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">추후 반영 참조</div><div class="tbody">${renderMiniMd(f.decision_follow_up||'참조 없음')}</div>`:''}<div class="btns"><button class="go" onclick="acceptAuthorDecision(event,${f.id},'accept_author_decision')">답변 수용</button></div>`:''}
-          ${(f.status==='deferred'||f.status==='dismissed')&&f.decision_evidence?`<div class="lbl2">${f.decision_evidence==='operator override'?'처리 이력':'작성자 결정 근거'}</div><div class="tbody">${renderMiniMd(f.decision_evidence==='operator override'?'운영자가 직접 의견을 철회했습니다.':f.decision_evidence)}</div>`:''}
-          ${g.k==='ours'&&['posted','confirmed','unresolved'].includes(f.status)?`<div class="btns"><button class="btn-withdraw" onclick="acceptAuthorDecision(event,${f.id},'operator_dismiss')">의견 철회</button></div>`:''}
+          ${g.k==='them'?(openBlk(f)
+            ?`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 지적을 이미 올려 중복 게시는 생략했습니다. 그 스레드가 해소되거나 운영자가 로컬에서 수용·해제하기 전까지 이 인스턴스의 승인을 막습니다.</div>${actionable?`<div class="btns"><button class="btn-withdraw foreign-dismiss" ${fadAttrs(f,c,'operator_dismiss',true)}>로컬 차단 해제(수용)</button></div>`:''}`
+            :`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 의견을 이미 올렸습니다. 중복 게시를 피하려고 묶음에서 뺐습니다.</div>`):''}
+          ${g.k==='gate'?`<div class="lbl2">작성자 답변</div><div class="tbody">${renderMiniMd(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">추후 반영 참조</div><div class="tbody">${renderMiniMd(f.decision_follow_up||'참조 없음')}</div>`:''}${actionable?`<div class="btns"><button class="go" ${fadAttrs(f,c,'accept_author_decision',false)}>답변 수용</button></div>`:''}`:''}
+          ${(f.status==='deferred'||f.status==='dismissed')&&f.decision_evidence?`<div class="lbl2">${['operator override',LOCAL_ACCEPT_EV].includes(f.decision_evidence)?'처리 이력':'작성자 결정 근거'}</div><div class="tbody">${renderMiniMd(f.decision_evidence==='operator override'?'운영자가 직접 의견을 철회했습니다.':f.decision_evidence===LOCAL_ACCEPT_EV?'운영자가 다른 리뷰어의 차단 지적을 로컬에서 수용·해제했습니다(코드 수정 확인 아님).':f.decision_evidence)}</div>`:''}
+          ${g.k==='ours'&&actionable&&['posted','confirmed','unresolved'].includes(f.status)?`<div class="btns"><button class="btn-withdraw" ${fadAttrs(f,c,'operator_dismiss',false)}>의견 철회</button></div>`:''}
         </div>`});
       bodyHtml+='</details>';
     });
@@ -3904,11 +4181,13 @@ function openFeedbackModal(f){
 }
 function closeM(){closeSplitMenu();document.getElementById('ov').classList.remove('show')}
 document.getElementById('ov').onclick=e=>{if(e.target.id==='ov')closeM()};
-const ACT_MSG={start:'대기열에 등록됨 — 곧 리뷰를 시작합니다 ⏳',rereview:'재 리뷰 대기열에 등록됨 — 곧 분석을 시작합니다 🔄',unblock:'승인 전송 중 ✅',ignore:'목록에서 제외됨',stop:'리뷰 중단됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 대기열 등록 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
+const ACT_MSG={start:'대기열에 등록됨 — 곧 리뷰를 시작합니다 ⏳',rereview:'재 리뷰 대기열에 등록됨 — 곧 분석을 시작합니다 🔄',unblock:'승인 요청 확인 중 ✅',ignore:'목록에서 제외됨',stop:'리뷰 중단됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 대기열 등록 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
 async function act(e,action,id,engine){e.stopPropagation();
   showToast(ACT_MSG[action]||'처리됨', action!=='ignore');
   let j={};
   try{const body=engine?{action,card_id:id,engine}:{action,card_id:id};const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(body)});j=await r.json();}catch(err){}
+  if(action==='unblock'&&j&&j.ok===false)
+    showToast(j.reason?'승인 보류 — '+esc(j.reason)+(j.review_restored?' · 리뷰 카드로 돌아갔습니다':' · 승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다'):'승인할 수 없습니다 — 게이트 상태를 확인하세요',false);
   if(['start','rereview','drain_coverage','override_partial_review','override_sync_human_check'].includes(action)&&j&&j.ok===false)
     showToast(action==='rereview'||action==='drain_coverage'?'요청을 시작할 수 없습니다 — PR/head 상태를 확인하세요':action==='start'?'시작할 수 없습니다 — '+(engine?engReason(engine)||'엔진 상태 확인':'엔진 상태 확인'):'상태를 변경할 수 없습니다 — 카드 상태를 확인하세요',false);
   closeM();load();}
@@ -3933,19 +4212,42 @@ function overridePartialReview(e,id){e.stopPropagation();
   if(confirm('현재 미검토 프로덕션 파일들을 이 해시 기준으로 면제(waive)하고 부분검토 LGTM 차단을 해제할까요?'))act(e,'override_partial_review',id);}
 function overrideSyncCheck(e,id){e.stopPropagation();
   if(confirm('이 sync/릴리즈 PR의 사람 확인을 완료하고 LGTM 차단을 해제할까요?'))act(e,'override_sync_human_check',id);}
-async function acceptAuthorDecision(e,id,action){e.stopPropagation();
-  if(!confirm(action==='operator_dismiss'?'이 의견을 철회할까요? 철회된 의견은 더 이상 머지(LGTM)를 막지 않습니다.':'작성자의 답변을 수용할까요? 이 코멘트는 더 이상 머지(LGTM)를 막지 않습니다.'))return;
-  const r=await fetch('/api/finding-action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action,finding_id:id})});
-  const j=await r.json();
+// F9: finding 결정 버튼은 인라인 onclick 문자열 대신 data-* 속성 + 위임 리스너로 연결한다.
+function fadAttrs(f,c,action,foreign){
+  return `data-fad="${escA(action)}" data-finding-id="${escA(String(f.id))}" data-card-id="${escA(String(c.id))}" data-head="${escA(c.head_sha||'')}" data-status="${escA(f.status||'')}" data-cid="${escA(f.comment_id==null?'':String(f.comment_id))}" data-updated="${escA(f.updated_at==null?'':String(f.updated_at))}" data-foreign="${foreign?1:0}"`;
+}
+document.addEventListener('click',e=>{
+  const b=e.target&&e.target.closest?e.target.closest('[data-fad]'):null;
+  if(!b)return;
+  const d=b.dataset;
+  acceptAuthorDecision(e,Number(d.findingId),d.fad,Number(d.cardId),d.head,d.status,d.foreign==='1',d.cid,d.updated);
+});
+async function acceptAuthorDecision(e,id,action,cardId,head,status,foreign,cid,updated){e.stopPropagation();
   const isWdr=action==='operator_dismiss';
-  const verb=isWdr?'철회됨':'수용됨';
-  let msg=isWdr?'철회할 수 없습니다':'수용할 수 없습니다';
+  const q=foreign
+    ?'다른 리뷰어가 올린 이 차단 지적을 로컬에서 수용(해제)할까요?\\n코드 수정 확인이 아니라, 이 Lookout 인스턴스의 승인 차단에서만 제외합니다. 원 리뷰어의 GitHub 스레드는 그대로 남습니다.'
+    :(isWdr?'이 의견을 철회할까요? 철회된 의견은 더 이상 머지(LGTM)를 막지 않습니다.':'작성자의 답변을 수용할까요? 이 코멘트는 더 이상 머지(LGTM)를 막지 않습니다.');
+  if(!confirm(q))return;
+  const payload={action,finding_id:id};
+  if(cardId)payload.card_id=cardId;
+  if(head)payload.head_sha=head;
+  if(status)payload.expected_status=status;
+  if(cid!==undefined)payload.expected_comment_id=cid;
+  if(updated!==undefined&&updated!=='')payload.expected_updated_at=Number(updated);
+  const r=await fetch('/api/finding-action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(payload)});
+  const j=await r.json();
+  const verb=foreign?'로컬 해제됨':(isWdr?'철회됨':'수용됨');
+  const REJ={head_moved:'PR에 새 커밋이 올라와 처리하지 않았습니다 — 새 리뷰 카드에서 다시 확인하세요',newer_attempt:'같은 PR의 더 새 리뷰가 있어 처리하지 않았습니다',finding_changed:'그 사이 지적 상태가 바뀌어 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',card_changed:'그 사이 카드 상태가 바뀌어 처리하지 않았습니다',card_not_commented:'피드백 완료 카드에서만 처리할 수 있습니다',card_required:'대상 리뷰 카드를 확인할 수 없어 처리하지 않았습니다 — 새로 고침 후 다시 시도하세요',card_mismatch:'대상 리뷰 카드가 이 지적과 맞지 않아 처리하지 않았습니다',not_on_board:'이 카드에서 처리할 수 있는 지적이 아니어서 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',head_mismatch:'화면의 커밋과 카드의 커밋이 달라 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',pr_view_failed:'PR 상태를 확인할 수 없어 처리하지 않았습니다',pr_not_open:'열린(비draft) PR이 아니라 처리하지 않았습니다'};
+  let msg=REJ[j.reason]||(foreign?'로컬 해제할 수 없습니다':(isWdr?'철회할 수 없습니다':'수용할 수 없습니다'));
   if(j.ok){
+    const rest=[];
+    if(j.remaining_open_blocking>0)rest.push(`내 미해결 차단 ${j.remaining_open_blocking}건`);
+    if(j.remaining_foreign_blocking>0)rest.push(`타 리뷰어 차단 ${j.remaining_foreign_blocking}건`);
+    if(j.remaining_pending_blocking>0)rest.push(`답변 확인 대기 ${j.remaining_pending_blocking}건`);
     if(j.transitioned)msg=`${verb} — 모든 차단 해소, LGTM/승인 단계로 이동합니다 ✅`;
-    else if(j.remaining_open_blocking>0)msg=`${verb} — 남은 미해결 차단 ${j.remaining_open_blocking}건이 있어 피드백 완료 유지`;
-    else if(j.stale_head)msg=`${verb} — PR에 새 커밋이 올라와 LGTM 전환 생략`;
-    else if((j.remaining_blockers||[]).length)msg=`${verb} — 남은 LGTM 차단 사유: ${j.remaining_blockers.join(', ')}`;
-    else msg=isWdr?'의견이 철회되었습니다':'작성자 답변이 수용되었습니다';
+    else if(rest.length)msg=`${verb} — 남은 차단(${rest.join(' · ')})이 있어 피드백 완료 유지`;
+    else if((j.remaining_blockers||[]).length)msg=`${verb} — 남은 LGTM 차단 사유: ${j.remaining_blockers.map(b=>BLK_LABEL[b]||b).join(', ')}`;
+    else msg=foreign?'타 리뷰어 차단을 로컬에서 해제했습니다':(isWdr?'의견이 철회되었습니다':'작성자 답변이 수용되었습니다');
   }
   showToast(msg,!!j.transitioned);closeM();load();}
 async function refresh(){
@@ -4061,12 +4363,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(refresh_poll(data.get("scope", "review"))))
             return
         if self.path == "/api/action":
-            ok = do_action(data.get("action"), int(data.get("card_id", 0)),
-                           data.get("engine"))
+            self._send(200, json.dumps(do_action_detail(
+                data.get("action"), int(data.get("card_id", 0)), data.get("engine")), ensure_ascii=False))
+            return
         elif self.path == "/api/finding-action":
-            self._send(200, json.dumps(do_finding_action_detail(
-                data.get("action"), int(data.get("finding_id", 0))
-            )))
+            self._send(200, json.dumps(_finding_action_from_post(data)))
             return
         elif self.path == "/api/mention-action":
             ok = do_mention_action(data.get("action"), int(data.get("mention_id", 0)))

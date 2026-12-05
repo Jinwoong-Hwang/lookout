@@ -1283,7 +1283,8 @@ def synthesize_review(
             and row.get("head_sha")
             and row.get("head_sha") != plan.get("head_sha")
             and (row.get("blocking_level") or "blocking") == "blocking"
-            and row.get("status") not in ("rejected", "pending_verify")
+            # S3: superseded 는 head 이동·PR 종료로 게시 전에 폐기된 후보 — 실제 반복 차단 이력이 아니다.
+            and row.get("status") not in ("rejected", "pending_verify", "superseded")
         ):
             prior_blocking_by_file.setdefault(rfile, set()).add(rfp)
     circuit_breaker_files = sorted({

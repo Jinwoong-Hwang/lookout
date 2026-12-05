@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from src import (approver, cli, commenter, config, dashboard, db, engines,
+from src import (approver, cli, commenter, config, dashboard, db, engines, keys,
                  ghclient, guidelines, handler, pr_classifier, prdiff,
                  profiles, review_store, reviewer, router, tick, verifier,
                  worktree)
@@ -66,6 +66,11 @@ SIMPLE_DIFF_H2 = (
 
 class HybridRegressionsTest(unittest.TestCase):
     def setUp(self):
+        # S1: 외부 네트워크(gh) 없이 결정적으로 돈다 — 모킹되지 않은 gh 호출은 실패, 로그인은 고정값.
+        for _p in (mock.patch.object(ghclient, "_run", side_effect=ghclient.GhError("network disabled in tests")),
+                   mock.patch.object(ghclient, "my_login", return_value="lookout-test")):
+            _p.start()
+            self.addCleanup(_p.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.saved_cfg = dict(config.CFG)
         config.CFG["db_path"] = os.path.join(self.tmp.name, "test.sqlite")
@@ -1649,6 +1654,7 @@ class HybridRegressionsTest(unittest.TestCase):
         posted_bodies = []
         with db.connect() as c, \
              mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+             mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "headRefOid": h1, "isDraft": False}), \
              mock.patch.object(ghclient, "pr_comment", side_effect=lambda _r, _p, b: (posted_bodies.append(b), "url1")[1]):
             card = c.execute("SELECT * FROM cards WHERE id=?", (c1["id"],)).fetchone()
             self.assertTrue(commenter.publish_dryrun(c, card))
@@ -1785,6 +1791,7 @@ class HybridRegressionsTest(unittest.TestCase):
         posted_bodies = []
         with db.connect() as c, \
              mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+             mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "headRefOid": h1, "isDraft": False}), \
              mock.patch.object(ghclient, "pr_comment", side_effect=lambda _r, _p, b: (posted_bodies.append(b), "url2")[1]):
             card = c.execute("SELECT * FROM cards WHERE id=?", (c1["id"],)).fetchone()
             self.assertTrue(commenter.publish_dryrun(c, card))
@@ -1792,13 +1799,13 @@ class HybridRegressionsTest(unittest.TestCase):
             att = c.execute("SELECT blocking_posted FROM review_attempts WHERE attempt_id=?", (c1["key"],)).fetchone()
             self.assertEqual(att["blocking_posted"], 1)
 
-        # m4: is_ready=False blocks drain_coverage
-        with mock.patch.object(engines, "is_ready", return_value=False):
+        # m4: 리뷰 모드 준비 안 됨 → drain_coverage 차단 (S1: 실제 검사 함수를 stub 한다)
+        with mock.patch.object(engines, "is_review_mode_ready", return_value=False):
             self.assertFalse(dashboard.do_action("drain_coverage", c1["id"]))
 
         # m4: is_ready=True creates drain card inheriting card["engine"] ("codex") even if caller sends default "claude"
         with mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
-             mock.patch.object(engines, "is_ready", return_value=True), \
+             mock.patch.object(engines, "is_review_mode_ready", return_value=True), \
              mock.patch.object(dashboard, "kick_tick"):
             self.assertTrue(dashboard.do_action("drain_coverage", c1["id"]))  # default engine="claude"
         with db.connect() as c:
@@ -1947,6 +1954,7 @@ class HybridRegressionsTest(unittest.TestCase):
                 status="completed",
             )
             db.set_partial_review_override(c, repo, pr, True, head_sha=h1, waived_hashes={"src/c.ts": "hc"})
+            db.set_status(c, c1["id"], "lgtm")  # F8: 게이트 근거 = 같은 head 의 완료된 lgtm review
             db.upsert_finding(
                 c, c1["id"], repo, pr, h1, f"{repo}#{pr}:src/a.ts:old-blk", "기존 차단",
                 json.dumps({"problem": "p"}), "src/a.ts", "1", "high", "high", "resolved", blocking_level="blocking",
@@ -1992,15 +2000,21 @@ class HybridRegressionsTest(unittest.TestCase):
         repo, pr, h1 = "zigbang/ceo-client", 742, "e" * 40
         config.CFG["dry_run_approve"] = False
         with db.connect() as c:
+            # F8: 승인 근거 review(같은 head·완료 시도)를 명시한 게이트만 승인된다.
+            rv = self._create_card(c, repo, pr, h1)
+            db.reserve_attempt(c, rv["key"], rv["id"], repo, pr, h1)
+            db.complete_attempt(c, rv["key"], status="completed")
+            db.set_status(c, rv["id"], "lgtm")
             ap_id = db.upsert_card(
                 c, f"approve:{repo}#{pr}:{h1}", "approve", repo, pr, "approve_blocked", h1, "main",
-                blocked=1, payload={"review_pipeline": "hybrid"},
+                blocked=1, payload={"review_pipeline": "hybrid", "review_card_id": rv["id"],
+                                    "review_attempt_id": rv["key"]},
             )
         approved_calls = []
         pr_info = {"state": "OPEN", "isDraft": False, "headRefOid": h1, "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}
         with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
              mock.patch.object(ghclient, "my_approved", return_value=False), \
-             mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b: approved_calls.append((r, p, b))), \
+             mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b, commit_id=None: approved_calls.append((r, p, b, commit_id))), \
              mock.patch.object(dashboard, "kick_tick") as mock_kick:
             self.assertTrue(dashboard.do_action("unblock", ap_id))
             # Duplicate unblock on already-approving/done card must be rejected by CAS gate
@@ -2015,6 +2029,7 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertEqual(st, "done")
         self.assertEqual(len(approved_calls), 1)
         self.assertTrue(approved_calls[0][2].startswith(f"🤖 {h1} 기준 LGTM\n"))
+        self.assertEqual(approved_calls[0][3], h1)  # Astra r2 M2: 검토한 head 에 승인 바인딩
         mock_kick.assert_not_called()
 
     def test_auto_mode_vs_single_engine_start_and_plan_pinning(self):
@@ -2119,7 +2134,7 @@ class HybridRegressionsTest(unittest.TestCase):
                  mock.patch.object(ghclient, "my_approved", return_value=False), \
                  mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
                  mock.patch.object(ghclient, "pr_comment") as m_comment, \
-                 mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b: approved_bodies.append(b)), \
+                 mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b, commit_id=None: approved_bodies.append(b)), \
                  mock.patch("src.approver._notify_gate"):
                 # 1) commenter defers non-blocking finding (0 pr_comment calls) and marks card lgtm
                 commenter.process(c, rev_card)
@@ -2385,7 +2400,7 @@ class HybridRegressionsTest(unittest.TestCase):
                  mock.patch.object(ghclient, "my_approved", return_value=False), \
                  mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
                  mock.patch.object(ghclient, "pr_comment") as m_comment, \
-                 mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b: approved_bodies.append(b)), \
+                 mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b, commit_id=None: approved_bodies.append(b)), \
                  mock.patch("src.approver._notify_gate"):
                 commenter.process(c, rev_row)
                 m_comment.assert_not_called()
@@ -2583,7 +2598,7 @@ class HybridRegressionsTest(unittest.TestCase):
                  mock.patch.object(ghclient, "my_approved", return_value=False), \
                  mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
                  mock.patch.object(ghclient, "pr_comment") as m_comment, \
-                 mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b: approved_bodies.append(b)), \
+                 mock.patch.object(ghclient, "pr_approve", side_effect=lambda r, p, b, commit_id=None: approved_bodies.append(b)), \
                  mock.patch("src.approver._notify_gate"):
                 commenter.process(c, c.execute("SELECT * FROM cards WHERE id=?", (big_id,)).fetchone())
                 m_comment.assert_not_called()
@@ -3094,9 +3109,10 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertIn("openFeedbackPromptModal(", dashboard.HTML)
         self.assertIn("fbAction(", dashboard.HTML)
 
-    def test_exists_finding_does_not_deadlock_lgtm_and_finding_action_reports_remaining_blockers(self):
-        """A duplicate-suppressed finding (comment_id='exists') must NOT block LGTM,
-        and do_finding_action_detail reports remaining open blockers vs LGTM transition."""
+    def test_exists_blocking_finding_gates_lgtm_until_local_accept_and_finding_action_reports_remaining_blockers(self):
+        """Astra M1 (구 계약 갱신): 타 리뷰어가 이미 올린 열린 차단(comment_id='exists')은 LGTM 을
+        막는다(`foreign_blocking_open`). 내 마지막 차단을 철회해도 전이하지 않고, 그 차단을 운영자가
+        로컬 해제(수용)했을 때만 정확히 1회 전이한다. remaining_* 는 출처별로 나뉘어 보고된다."""
         from src import dashboard
 
         repo, pr, h1 = "zigbang/ceo-client", 998, "e" * 40
@@ -3123,34 +3139,63 @@ class HybridRegressionsTest(unittest.TestCase):
             )
             f_defer = c.execute("SELECT id FROM findings WHERE fp=?", (f"{repo}#{pr}:src/a.ts:mine-defer",)).fetchone()["id"]
             f_posted = c.execute("SELECT id FROM findings WHERE fp=?", (f"{repo}#{pr}:src/a.ts:mine-posted",)).fetchone()["id"]
+            f_foreign = c.execute("SELECT id FROM findings WHERE fp=?", (f"{repo}#{pr}:src/a.ts:dup-other",)).fetchone()["id"]
             c.commit()
 
         pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h1}
         with mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
              mock.patch.object(dashboard, "_kick_fast_stages") as mock_kick:
-            # Accept defer_pending while mine-posted is still open -> stays commented, reports remaining_open_blocking=1 (NOT 2!)
+            # 작성자 후속 결정 수용: 내 열린 차단 1 + 타 리뷰어 차단 1 이 남는다.
             r1 = dashboard.do_finding_action_detail("accept_author_decision", f_defer)
             self.assertTrue(r1["ok"])
             self.assertFalse(r1["transitioned"])
             self.assertEqual(r1["remaining_open_blocking"], 1)
-            self.assertEqual(r1["remaining_blockers"], ["open_blocking"])
+            self.assertEqual(r1["remaining_foreign_blocking"], 1)
+            self.assertEqual(r1["remaining_pending_blocking"], 0)
+            self.assertEqual(r1["remaining_blockers"], ["open_blocking", "foreign_blocking_open"])
             mock_kick.assert_not_called()
 
-            # Dismiss our last posted blocking finding -> transitions to lgtm even though 'exists' finding is still posted!
+            # 내 마지막 차단 철회 → 타 리뷰어 차단이 열려 있으므로 전이하지 않는다.
             r2 = dashboard.do_finding_action_detail("operator_dismiss", f_posted)
             self.assertTrue(r2["ok"])
-            self.assertTrue(r2["transitioned"])
+            self.assertFalse(r2["transitioned"])
             self.assertEqual(r2["remaining_open_blocking"], 0)
-            self.assertEqual(r2["remaining_blockers"], [])
+            self.assertEqual(r2["remaining_foreign_blocking"], 1)
+            self.assertEqual(r2["remaining_blockers"], ["foreign_blocking_open"])
+            mock_kick.assert_not_called()
+
+            # 타 리뷰어 차단 로컬 해제(수용) → 정확히 1회 전이.
+            r3 = dashboard.do_finding_action_detail("operator_dismiss", f_foreign, card_id=cid,
+                                                    head_sha=h1, expected_status="posted")
+            self.assertTrue(r3["ok"])
+            self.assertTrue(r3["transitioned"])
+            self.assertEqual(r3["remaining_foreign_blocking"], 0)
+            self.assertEqual(r3["remaining_blockers"], [])
+            mock_kick.assert_called_once()
+
+            # 같은 결정을 다시 보내도 상태 불일치로 거부 · 추가 전이 없음.
+            r4 = dashboard.do_finding_action_detail("operator_dismiss", f_foreign)
+            self.assertFalse(r4["ok"])
             mock_kick.assert_called_once()
 
         with db.connect() as c:
             st = c.execute("SELECT status FROM cards WHERE id=?", (cid,)).fetchone()["status"]
+            fr = c.execute("SELECT status, comment_id, decision_evidence FROM findings WHERE id=?",
+                           (f_foreign,)).fetchone()
+            mine = c.execute("SELECT decision_evidence FROM findings WHERE id=?", (f_posted,)).fetchone()
+            lgtm_events = c.execute("SELECT COUNT(*) FROM events WHERE type='operator_decision_lgtm'").fetchone()[0]
         self.assertEqual(st, "lgtm")
+        self.assertEqual(fr["status"], "dismissed")
+        self.assertEqual(fr["comment_id"], "exists")
+        self.assertEqual(fr["decision_evidence"], approver.LOCAL_ACCEPT_EVIDENCE)
+        self.assertEqual(mine["decision_evidence"], "operator override")
+        self.assertEqual(lgtm_events, 1)
 
     def test_triage_brief_zero_llm_overview_eta_cache_and_followup_delta(self):
         """build_triage_brief returns human_check signals, empirical ETA, cleaned PR overview,
-        cached review_lens reuse, and follow-up compare delta + open blocking (excluding 'exists')."""
+        cached review_lens reuse, and follow-up compare delta + open blocking.
+        Astra M1/S1 (구 계약 갱신): 타 리뷰어 열린 차단('exists')도 LGTM 을 막으므로 open_blocking 에
+        `foreign` 표시와 함께 포함하고, 목록 상한과 별개로 전체 수(open_blocking_total)를 보고한다."""
         from src import dashboard, review_store
 
         repo, pr = "zigbang/ceo-client", 999
@@ -3168,7 +3213,7 @@ class HybridRegressionsTest(unittest.TestCase):
                 included_file_hashes={"src/auth/token.ts": "ha"},
                 status="completed",
             )
-            # 1 own open blocking + 1 'exists' duplicate (must be excluded)
+            # 1 own open blocking + 1 'exists' foreign blocking (included, flagged foreign)
             db.upsert_finding(
                 c, c1, repo, pr, h1, f"{repo}#{pr}:src/auth/token.ts:r-open", "토큰 만료 분기 누락",
                 "{}", "src/auth/token.ts", "42", "high", "high", status="posted", blocking_level="blocking",
@@ -3227,13 +3272,1311 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertTrue(b1["overview"]["lens_cached"])
         self.assertEqual(b1["followup"]["turns"], 1)
         self.assertEqual(b1["followup"]["delta_commits_count"], 1)
-        self.assertEqual(len(b1["followup"]["open_blocking"]), 1)
-        self.assertEqual(b1["followup"]["open_blocking"][0]["title"], "토큰 만료 분기 누락")
+        ob = b1["followup"]["open_blocking"]
+        self.assertEqual(len(ob), 2)
+        self.assertEqual(b1["followup"]["open_blocking_total"], 2)
+        by_title = {x["title"]: x for x in ob}
+        self.assertFalse(by_title["토큰 만료 분기 누락"]["foreign"])
+        self.assertTrue(by_title["남이 올린 항목"]["foreign"])
         self.assertIn("/files", b1["links"]["files_url"])
         self.assertIn("/compare/", b1["links"]["compare_url"])
         self.assertIn("renderTriageBriefBody(", dashboard.HTML)
         self.assertIn("loadTriageBrief(", dashboard.HTML)
 
+    # ── Slice A (Astra M1~M7 · S1~S4) ────────────────────────────────────────
+    def _commenting_card(self, c, repo, pr, head, extra_payload=None):
+        card = self._create_card(c, repo, pr, head, extra_payload=extra_payload)
+        db.reserve_attempt(c, card["key"], card["id"], repo, pr, head)
+        db.set_status(c, card["id"], "commenting")
+        return c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+
+    def _add_finding(self, c, card, fp_tail, *, status="confirmed", level="blocking",
+                     comment_id=None, file="src/a.ts", line="10", body=None, title=None):
+        repo, pr, head = card["repo"], card["pr_number"], card["head_sha"]
+        fp = f"{repo}#{pr}:{file}:{fp_tail}"
+        db.upsert_finding(c, card["id"], repo, pr, head, fp, title or fp_tail,
+                          json.dumps(body or {"problem": "p", "fix": "f"}, ensure_ascii=False),
+                          file, line, "high", "high", status, blocking_level=level)
+        if comment_id is not None:
+            c.execute("UPDATE findings SET comment_id=? WHERE fp=?", (comment_id, fp))
+        return c.execute("SELECT * FROM findings WHERE fp=?", (fp,)).fetchone()
+
+    def _card(self, c, cid):
+        return c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+
+    def _events(self, c, typ, key=None):
+        rows = c.execute("SELECT key, detail FROM events WHERE type=? ORDER BY id", (typ,)).fetchall()
+        return [json.loads(r["detail"] or "{}") for r in rows if key is None or r["key"] == key]
+
+    def test_slice_a_m1_foreign_open_and_pending_gate_lgtm_with_null_and_empty_level(self):
+        repo, pr, h = "zigbang/ceo-client", 801, "a" * 40
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, h)
+            db.set_status(c, card["id"], "commented")
+            card = self._card(c, card["id"])
+            self.assertEqual(db.lgtm_blockers(c, card), [])
+            f = self._add_finding(c, card, "foreign", status="posted", comment_id="exists")
+            for level in (None, "", "blocking"):
+                c.execute("UPDATE findings SET blocking_level=? WHERE id=?", (level, f["id"]))
+                self.assertEqual(db.lgtm_blockers(c, card), ["foreign_blocking_open"], level)
+                self.assertEqual(db.open_foreign_blocking_findings_count(c, repo, pr), 1)
+                self.assertEqual(db.open_blocking_findings_count(c, repo, pr), 0)
+            c.execute("UPDATE findings SET blocking_level='non_blocking' WHERE id=?", (f["id"],))
+            self.assertEqual(db.lgtm_blockers(c, card), [])
+            # 작성자 결정 대기(dismiss/defer_pending) 중인 foreign 차단도 LGTM 을 막는다.
+            c.execute("UPDATE findings SET blocking_level='blocking', status='dismiss_pending' WHERE id=?", (f["id"],))
+            self.assertEqual(db.lgtm_blockers(c, card), ["author_decision_pending"])
+            c.execute("UPDATE findings SET status='resolved' WHERE id=?", (f["id"],))
+            self.assertEqual(db.lgtm_blockers(c, card), [])
+            # 라벨 없는('') 내 차단도 차단으로 센다.
+            self._add_finding(c, card, "mine", status="posted", level="", comment_id="https://x/1")
+            self.assertEqual(db.lgtm_blockers(c, card), ["open_blocking"])
+            self.assertTrue(db.is_my_post("https://x/1"))
+            for cid in ("exists", "DRYRUN", "SILENT", "SUPERSEDED", "", None):
+                self.assertFalse(db.is_my_post(cid), cid)
+            self.assertTrue(db.is_my_post("posted"))
+            self.assertTrue(db.is_my_post("APPROVED"))
+
+    def test_slice_a_m1_commenter_never_posts_existing_foreign_and_dup_only_stays_commented(self):
+        config.CFG["dry_run_comments"] = False
+        repo, pr, h = "zigbang/ceo-client", 802, "b" * 40
+        posted = []
+        pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}}
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, pr, h, extra_payload={"force_post": True})
+            # 이전 턴에 받아만 둔 foreign 차단이 confirmed 로 재부착 — 마커 목록이 비어도 게시 금지.
+            self._add_finding(c, card, "foreign", status="confirmed", comment_id="exists")
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
+                 mock.patch.object(ghclient, "my_login", return_value="lookout"), \
+                 mock.patch.object(reviewer, "refresh_author_decisions"), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "url"):
+                commenter.process(c, card)
+            self.assertEqual(posted, [])
+            after = self._card(c, card["id"])
+            self.assertEqual(after["status"], "commented")
+            self.assertEqual(db.lgtm_blockers(c, after), ["foreign_blocking_open"])
+            self.assertEqual(c.execute("SELECT comment_id FROM findings WHERE card_id=?", (card["id"],)).fetchone()[0], "exists")
+
+        # 이번 턴 처음 나온 지적인데 남의 마커가 이미 있음(dup-only) → exists 로 받아 두고 게시 0회, commented.
+        repo2, pr2, h2 = "zigbang/ceo-client", 803, "c" * 40
+        with db.connect() as c:
+            card2 = self._commenting_card(c, repo2, pr2, h2, extra_payload={"force_post": True})
+            f2 = self._add_finding(c, card2, "dup", status="confirmed")
+            other_body = f"남의 리뷰 <!-- hermes:fp={f2['fp']} -->"
+            with mock.patch.object(ghclient, "pr_view", return_value={**pr_open, "headRefOid": h2}), \
+                 mock.patch.object(ghclient, "my_login", return_value="lookout"), \
+                 mock.patch.object(reviewer, "refresh_author_decisions"), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[{"body": other_body}]), \
+                 mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "url"):
+                commenter.process(c, card2)
+            self.assertEqual(posted, [])
+            row = c.execute("SELECT status, comment_id FROM findings WHERE id=?", (f2["id"],)).fetchone()
+            self.assertEqual((row["status"], row["comment_id"]), ("posted", "exists"))
+            self.assertEqual(self._card(c, card2["id"])["status"], "commented")
+
+    def test_slice_a_m1_large_notice_only_intro_does_not_claim_no_blockers(self):
+        kw = dict(mention=False, force=False, has_blocking=False, partial_review=False)
+        held = commenter._hybrid_intro_line("dev", "d" * 40, [], lgtm_ready=False, **kw)
+        self.assertIn("PR 규모 관련 안내", held)
+        self.assertIn("승인을 보류", held)
+        self.assertNotIn("차단 결함은 확인되지 않았습니다", held)
+        ready = commenter._hybrid_intro_line("dev", "d" * 40, [], lgtm_ready=True, **kw)
+        self.assertIn("차단 결함은 확인되지 않았습니다", ready)
+        # force 리마인드 문구는 내가 실제로 올린 지적일 때만(DRYRUN·exists 는 리마인드 아님).
+        mine = [{"comment_id": "https://x#1"}]
+        dry = [{"comment_id": "DRYRUN"}]
+        kw2 = dict(mention=False, force=True, has_blocking=True, lgtm_ready=False, partial_review=False)
+        self.assertIn("이전 라운드의 미해결", commenter._hybrid_intro_line("dev", "d" * 40, mine, **kw2))
+        self.assertNotIn("이전 라운드의 미해결", commenter._hybrid_intro_line("dev", "d" * 40, dry, **kw2))
+
+    def _guard_case(self, pr, *, info, compare=None, compare_exc=None, fresh_body=None,
+                    fresh_file="src/a.ts", force=False, prior_my_post=False):
+        """하나의 hybrid commenting 카드를 만들고 게시 직전 가드를 통과시킨 결과를 돌려준다."""
+        config.CFG["dry_run_comments"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        posted = []
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, pr, h, extra_payload={"force_post": True} if force else None)
+            f = self._add_finding(c, card, "blk", status="confirmed", file=fresh_file, body=fresh_body,
+                                  comment_id="https://github.com/x#c1" if prior_my_post else None)
+            nb = self._add_finding(c, card, "nb", status="confirmed", level="non_blocking", file="src/z.ts")
+            patches = [
+                mock.patch.object(reviewer, "refresh_author_decisions"),
+                mock.patch.object(ghclient, "pr_view", return_value=info),
+                mock.patch.object(ghclient, "my_login", return_value="lookout"),
+                mock.patch.object(ghclient, "list_review_comments", return_value=[]),
+                mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "url-new"),
+                mock.patch.object(router, "ensure_pr_cards"),
+            ]
+            if compare_exc is not None:
+                patches.append(mock.patch.object(ghclient, "compare_changed_paths", side_effect=compare_exc))
+            else:
+                patches.append(mock.patch.object(ghclient, "compare_changed_paths", return_value=compare or {}))
+            for p in patches:
+                p.start()
+            try:
+                commenter.process(c, card)
+                m_router = router.ensure_pr_cards
+                router_calls = m_router.call_count
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+            out = {
+                "posted": posted,
+                "card": self._card(c, card["id"]),
+                "f": c.execute("SELECT * FROM findings WHERE id=?", (f["id"],)).fetchone(),
+                "nb": c.execute("SELECT * FROM findings WHERE id=?", (nb["id"],)).fetchone(),
+                "att": c.execute("SELECT status FROM review_attempts WHERE attempt_id=?", (card["key"],)).fetchone(),
+                "router_calls": router_calls,
+                "c_events": {t: self._events(c, t, card["key"]) for t in (
+                    "comment_stale_compare", "comment_stale_head_superseded", "comment_pr_closed_skipped",
+                    "comment_stale_head_exception_post", "comment_pr_view_error", "comment_draft_held")},
+            }
+        return out, h
+
+    def test_slice_a_m6_compare_changed_paths_strict_parsing(self):
+        def run_with(stdout):
+            return mock.patch.object(ghclient, "_run", return_value=mock.Mock(stdout=stdout))
+        payload = {"status": "ahead", "files": [
+            {"filename": "src/new.ts", "previous_filename": "src/old.ts", "status": "renamed"},
+            {"filename": "src/gone.ts", "status": "removed"},
+        ]}
+        with run_with(json.dumps(payload)) as m:
+            out = ghclient.compare_changed_paths("o/r", "a" * 40, "b" * 40)
+        self.assertEqual(m.call_args[0][0], ["api", f"repos/o/r/compare/{'a' * 40}...{'b' * 40}"])
+        self.assertEqual(out, {"status": "ahead", "complete": True, "file_count": 2,
+                               "paths": {"src/new.ts", "src/old.ts", "src/gone.ts"}})
+        with run_with(json.dumps({"status": "ahead"})):
+            out = ghclient.compare_changed_paths("o/r", "a", "b")
+        self.assertEqual((out["complete"], out["file_count"]), (False, None))
+        with run_with(json.dumps({"status": "ahead", "files": [{"status": "modified"}]})):
+            self.assertFalse(ghclient.compare_changed_paths("o/r", "a", "b")["complete"])
+        with run_with(json.dumps({"status": "ahead", "files": [{"filename": f"f{i}.ts"} for i in range(300)]})):
+            self.assertEqual(ghclient.compare_changed_paths("o/r", "a", "b")["file_count"], 300)
+        for bad in ("not json", json.dumps([1, 2])):
+            with run_with(bad), self.assertRaises(ghclient.GhError):
+                ghclient.compare_changed_paths("o/r", "a", "b")
+        with self.assertRaises(ghclient.GhError):
+            ghclient.compare_changed_paths("o/r", "", "b")
+
+    def test_slice_a_m5_m7_closed_pr_with_force_posts_nothing_and_cleans_ownership(self):
+        out, _h = self._guard_case(820, info={"state": "MERGED", "isDraft": False, "headRefOid": "1" * 40},
+                                   force=True, prior_my_post=True)
+        self.assertEqual(out["posted"], [])
+        self.assertEqual(out["card"]["status"], "archived")
+        self.assertEqual(out["router_calls"], 0)
+        # 내가 전에 실제로 올린 지적의 리마인드는 unresolved 로 복원(원 URL 보존), 미게시 후보는 SUPERSEDED.
+        self.assertEqual((out["f"]["status"], out["f"]["comment_id"]), ("unresolved", "https://github.com/x#c1"))
+        self.assertEqual((out["nb"]["status"], out["nb"]["comment_id"]), ("superseded", "SUPERSEDED"))
+        self.assertEqual(out["att"]["status"], "partial_failed")
+        self.assertEqual(len(out["c_events"]["comment_pr_closed_skipped"]), 1)
+
+    def test_slice_a_m5_m6_head_moved_matrix(self):
+        new = "2" * 40
+        moved = {"state": "OPEN", "isDraft": False, "headRefOid": new}
+        ok_cmp = {"status": "ahead", "complete": True, "file_count": 1, "paths": {"src/other.ts"}}
+
+        # 무관 변경 증명 → 옛 SHA 기준 차단 게시 예외: 게시 1회, LGTM·defer 0회.
+        out, _ = self._guard_case(830, info=moved, compare=ok_cmp)
+        self.assertEqual(len(out["posted"]), 1)
+        self.assertEqual(out["card"]["status"], "commented")
+        self.assertEqual(len(out["c_events"]["comment_stale_head_exception_post"]), 1)
+        self.assertNotIn("deferred_finding_ids", json.loads(out["card"]["payload"]))
+
+        # 20개까지는 증명 가능, 21개는 거부.
+        files20 = {f"src/x{i}.ts" for i in range(20)}
+        out, _ = self._guard_case(831, info=moved, compare={"status": "ahead", "complete": True,
+                                                              "file_count": 20, "paths": files20})
+        self.assertEqual(len(out["posted"]), 1)
+        files21 = {f"src/x{i}.ts" for i in range(21)}
+        out, _ = self._guard_case(832, info=moved, compare={"status": "ahead", "complete": True,
+                                                              "file_count": 21, "paths": files21})
+        self.assertEqual(out["posted"], [])
+        self.assertEqual(out["card"]["status"], "archived")
+        self.assertEqual(out["c_events"]["comment_stale_compare"][0]["reason"], "too_many_files")
+        self.assertEqual(out["router_calls"], 1)
+        self.assertEqual(out["att"]["status"], "partial_failed")
+
+        # 0개 변경(빈 compare)이라도 ahead·완전하면 무관.
+        out, _ = self._guard_case(833, info=moved, compare={"status": "ahead", "complete": True,
+                                                              "file_count": 0, "paths": set()})
+        self.assertEqual(len(out["posted"]), 1)
+
+        # rename 옛 이름(previous_filename)이 대상과 겹치면 무관 아님.
+        out, _ = self._guard_case(834, info=moved, compare={"status": "ahead", "complete": True, "file_count": 1,
+                                                              "paths": {"src/renamed.ts", "src/a.ts"}})
+        self.assertEqual(out["posted"], [])
+        self.assertEqual(out["c_events"]["comment_stale_compare"][0]["reason"], "target_changed")
+
+        # 근거 file:line 에 적힌 다른 파일이 바뀌어도 무관 아님.
+        out, _ = self._guard_case(835, info=moved, fresh_body={"problem": "p", "evidence": "src/b.ts:12 에서 호출"},
+                                  compare={"status": "ahead", "complete": True, "file_count": 1, "paths": {"src/b.ts"}})
+        self.assertEqual(out["posted"], [])
+
+        # diverged/behind, 파일 목록 누락, compare 실패, 대상 파일 불명 → 모두 supersede(게시 0회).
+        for pr, kw, reason in (
+            (836, {"compare": {"status": "diverged", "complete": True, "file_count": 1, "paths": {"x.ts"}}}, "not_ahead"),
+            (837, {"compare": {"status": "behind", "complete": True, "file_count": 1, "paths": {"x.ts"}}}, "not_ahead"),
+            (838, {"compare": {"status": "ahead", "complete": False, "file_count": None, "paths": set()}}, "incomplete"),
+            (839, {"compare_exc": ghclient.GhError("404")}, "compare_error"),
+            (840, {"compare": ok_cmp, "fresh_file": ""}, "target_unknown"),
+        ):
+            out, _ = self._guard_case(pr, info=moved, **kw)
+            self.assertEqual(out["posted"], [], reason)
+            self.assertEqual(out["card"]["status"], "archived", reason)
+            self.assertEqual(out["c_events"]["comment_stale_compare"][0]["reason"], reason)
+            self.assertEqual(len(out["c_events"]["comment_stale_head_superseded"]), 1, reason)
+
+        # 비차단만 있는데 head 이동 → 예외 없이 supersede + 대체 카드 요청.
+        config.CFG["dry_run_comments"] = False
+        repo = "zigbang/ceo-client"
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, 841, "1" * 40)
+            self._add_finding(c, card, "nb-only", status="confirmed", level="non_blocking")
+            with mock.patch.object(ghclient, "pr_view", return_value=moved), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post, \
+                 mock.patch.object(ghclient, "compare_changed_paths") as m_cmp, \
+                 mock.patch.object(router, "ensure_pr_cards") as m_router:
+                commenter.process(c, card)
+            m_post.assert_not_called()
+            m_cmp.assert_not_called()
+            m_router.assert_called_once()
+            self.assertEqual(self._card(c, card["id"])["status"], "archived")
+
+    def test_slice_a_m5_pr_view_failure_fails_open_and_draft_holds(self):
+        # 최초 pr_view 일시 실패 → fail-open 게시 + 이벤트.
+        config.CFG["dry_run_comments"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        posted = []
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, 850, h)
+            self._add_finding(c, card, "blk", status="confirmed")
+            with mock.patch.object(ghclient, "pr_view", side_effect=ghclient.GhError("timeout")), \
+                 mock.patch.object(ghclient, "my_login", return_value="lookout"), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "u"):
+                commenter.process(c, card)
+            self.assertEqual(len(posted), 1)
+            self.assertTrue(self._events(c, "comment_pr_view_error"))
+
+        # draft 전환(같은 head) → 게시 보류, 카드는 commenting 유지, 다음 루프는 pr_view 만 보고 멈춘다.
+        posted.clear()
+        draft = {"state": "OPEN", "isDraft": True, "headRefOid": h}
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, 851, h)
+            self._add_finding(c, card, "blk", status="confirmed")
+            with mock.patch.object(ghclient, "pr_view", return_value=draft), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]) as m_list, \
+                 mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "u"), \
+                 mock.patch.object(router, "ensure_pr_cards") as m_router:
+                commenter.process(c, card)
+                card = self._card(c, card["id"])
+                self.assertEqual(card["status"], "commenting")
+                self.assertEqual(json.loads(card["payload"])["draft_hold"], h)
+                calls_before = m_list.call_count
+                commenter.process(c, card)
+                self.assertEqual(m_list.call_count, calls_before)
+            self.assertEqual(posted, [])
+            m_router.assert_not_called()
+            # ready 로 돌아오면 보류가 풀리고 게시한다.
+            with mock.patch.object(ghclient, "pr_view", return_value={**draft, "isDraft": False}), \
+                 mock.patch.object(ghclient, "my_login", return_value="lookout"), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "u"):
+                commenter.process(c, self._card(c, card["id"]))
+            self.assertEqual(len(posted), 1)
+
+    def test_slice_a_m5_publish_dryrun_refused_on_closed_or_moved_head(self):
+        repo, h = "zigbang/ceo-client", "1" * 40
+        with db.connect() as c:
+            card = self._create_card(c, repo, 860, h)
+            db.reserve_attempt(c, card["key"], card["id"], repo, 860, h)
+            db.set_status(c, card["id"], "commented")
+            f = self._add_finding(c, card, "blk", status="posted", comment_id="DRYRUN")
+            card = self._card(c, card["id"])
+            for info in ({"state": "CLOSED", "headRefOid": h, "isDraft": False},
+                         {"state": "OPEN", "headRefOid": "9" * 40, "isDraft": False}):
+                with mock.patch.object(ghclient, "pr_view", return_value=info), \
+                     mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                     mock.patch.object(ghclient, "compare_changed_paths",
+                                       return_value={"status": "ahead", "complete": True, "file_count": 1,
+                                                     "paths": {"src/a.ts"}}), \
+                     mock.patch.object(ghclient, "pr_comment") as m_post:
+                    self.assertFalse(commenter.publish_dryrun(c, card))
+                    m_post.assert_not_called()
+            self.assertEqual(len(self._events(c, "publish_dryrun_refused")), 2)
+            self.assertEqual(c.execute("SELECT comment_id FROM findings WHERE id=?", (f["id"],)).fetchone()[0], "DRYRUN")
+
+    def test_slice_a_m5_monitor_delegates_commenting_card_to_commenter(self):
+        from src import monitor
+        repo, h = "zigbang/ceo-client", "1" * 40
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, 870, h)
+            with mock.patch.object(router, "ensure_pr_cards") as m_router, \
+                 mock.patch.object(monitor.feedback, "snapshot_pr"), \
+                 mock.patch.object(worktree, "kill_review_process") as m_kill:
+                monitor.process_active_stale(c, card, info={"state": "OPEN", "headRefOid": "2" * 40})
+                self.assertEqual(self._card(c, card["id"])["status"], "commenting")
+                m_router.assert_not_called()
+                m_kill.assert_not_called()
+                self.assertEqual(len(self._events(c, "monitor_commenting_delegated")), 1)
+                # 닫힌 PR 은 기존처럼 바로 archive.
+                monitor.process_active_stale(c, card, info={"state": "MERGED", "headRefOid": "2" * 40})
+                self.assertEqual(self._card(c, card["id"])["status"], "archived")
+
+    def test_slice_a_m7_supersede_keeps_foreign_and_concurrent_decisions(self):
+        """supersede 정리는 현재 시도가 소유한 상태만 바꾼다(동시 수용·foreign·이전 턴 행 보존)."""
+        config.CFG["dry_run_comments"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        moved = {"state": "OPEN", "isDraft": False, "headRefOid": "2" * 40}
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, 880, h, extra_payload={"force_post": True})
+            mine = self._add_finding(c, card, "mine", status="confirmed", comment_id="https://x#1")
+            dry = self._add_finding(c, card, "dry", status="confirmed", comment_id="DRYRUN")
+            silent = self._add_finding(c, card, "silent", status="confirmed", comment_id="SILENT")
+            foreign = self._add_finding(c, card, "foreign", status="confirmed", comment_id="exists")
+            newdup = self._add_finding(c, card, "newdup", status="confirmed")
+            dup_body = f"<!-- hermes:fp={newdup['fp']} -->"
+            real_guard = commenter._pre_post_guard
+
+            def guard_then_operator_accepts(c_, card_, meta_=None, *, blocking_rows):
+                # 가드 판정 직후 운영자가 mine 을 수용해 dismissed 로 바꾼 경합.
+                c_.execute("UPDATE findings SET status='dismissed' WHERE id=?", (mine["id"],))
+                return real_guard(c_, card_, meta_, blocking_rows=blocking_rows)
+
+            with mock.patch.object(ghclient, "pr_view", return_value=moved), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[{"body": dup_body}]), \
+                 mock.patch.object(ghclient, "compare_changed_paths", side_effect=ghclient.GhError("x")), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post, \
+                 mock.patch.object(commenter, "_pre_post_guard", side_effect=guard_then_operator_accepts), \
+                 mock.patch.object(reviewer, "refresh_author_decisions"), \
+                 mock.patch.object(router, "ensure_pr_cards") as m_router:
+                commenter.process(c, card)
+            m_post.assert_not_called()
+            m_router.assert_called_once()
+            st = {r["id"]: (r["status"], r["comment_id"]) for r in c.execute("SELECT * FROM findings").fetchall()}
+            self.assertEqual(st[mine["id"]], ("dismissed", "https://x#1"))
+            self.assertEqual(st[dry["id"]], ("superseded", "SUPERSEDED"))
+            self.assertEqual(st[silent["id"]], ("superseded", "SUPERSEDED"))
+            self.assertEqual(st[foreign["id"]], ("confirmed", "exists"))
+            self.assertEqual(st[newdup["id"]], ("superseded", "SUPERSEDED"))
+            self.assertEqual(self._card(c, card["id"])["status"], "archived")
+
+            # 다른 작업자가 먼저 카드를 옮겼으면(CAS 실패) finding·attempt 를 전혀 건드리지 않는다.
+            card2 = self._commenting_card(c, repo, 881, h)
+            f2 = self._add_finding(c, card2, "x", status="confirmed")
+            db.set_status(c, card2["id"], "archived")
+            commenter._abandon_attempt(c, card2, {}, fresh=[f2], new_dups=[], decision="supersede",
+                                       pr_info=moved, detail={})
+            self.assertEqual(c.execute("SELECT status FROM findings WHERE id=?", (f2["id"],)).fetchone()[0], "confirmed")
+            self.assertEqual(len(self._events(c, "comment_abandon_card_moved")), 1)
+
+    def test_slice_a_s3_circuit_breaker_ignores_superseded_prior_candidates(self):
+        policy = guidelines.load_policy()
+        plan, _ = handler.plan_review(
+            policy, repo="zigbang/ceo-client", pr_number=897, title="feat: auth", author="dev",
+            base_ref="main", head_ref="feat/auth", head_sha="2" * 40, raw_diff=CODE_DIFF_A_V2,
+        )
+        cand = {
+            "file": "src/auth/session.ts", "line": "12", "rule": "new-bug",
+            "blocking_level": "blocking", "severity": "high", "confidence": "high",
+            "title": "t", "evidence": "if (!token) throw new Error('unauthorized');", "problem": "p", "fix": "f",
+            "evidence_level": "code_verified", "unverified_assumptions": [], "exit_criteria": "예외 처리",
+        }
+        prior = {"fp": "zigbang/ceo-client#897:src/auth/session.ts:old-bug", "file": "src/auth/session.ts",
+                 "head_sha": "1" * 40, "blocking_level": "blocking"}
+        outs = {}
+        for status in ("superseded", "posted"):
+            syn = handler.synthesize_review(
+                policy, plan, {"primary": {"findings": [dict(cand)]}, "adversarial": {"findings": []}},
+                raw_diff=CODE_DIFF_A_V2, existing_findings=[{**prior, "status": status}],
+            )
+            outs[status] = syn["circuit_breaker_files"]
+        self.assertEqual(outs["superseded"], [])
+        self.assertEqual(outs["posted"], ["src/auth/session.ts"])
+
+    def test_slice_a_m3_existing_gate_rechecks_blockers_before_approve_or_flush(self):
+        config.CFG["dry_run_approve"] = False
+        repo, pr, h = "zigbang/ceo-client", 890, "1" * 40
+        pr_info = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"},
+                   "statusCheckRollup": []}
+        with db.connect() as c:
+            review = self._create_card(c, repo, pr, h)
+            db.reserve_attempt(c, review["key"], review["id"], repo, pr, h)
+            db.complete_attempt(c, review["key"], status="completed")
+            db.set_status(c, review["id"], "archived")
+            review = self._card(c, review["id"])
+            # 배포 전에 생성돼 review_card_id 가 없는 구 게이트 + unblock 후 새로 생긴 foreign 차단.
+            gid = db.upsert_card(c, keys.approve_key(repo, pr, h), "approve", repo, pr, "approving", h, "main",
+                                 payload={"review_pipeline": "hybrid", "deferred_finding_ids": []})
+            self._add_finding(c, review, "foreign", status="posted", comment_id="exists")
+            gate = self._card(c, gid)
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(ghclient, "my_approved", return_value=True), \
+                 mock.patch.object(ghclient, "pr_approve") as m_approve, \
+                 mock.patch.object(ghclient, "pr_comment") as m_flush:
+                approver.process_gate(c, gate)
+                m_approve.assert_not_called()
+                m_flush.assert_not_called()
+            self.assertEqual(self._card(c, gid)["status"], "archived")
+            self.assertEqual(self._card(c, review["id"])["status"], "commented")
+            ev = self._events(c, "approve_blocked_recheck")
+            self.assertEqual(ev[0]["blockers"], ["foreign_blocking_open"])
+            self.assertTrue(ev[0]["review_revived"])
+
+            # CLI unblock: archived/done 게이트는 거부(상태 덮어쓰기 0회).
+            import io, contextlib
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                cli.cmd_unblock(gid)
+            self.assertIn("only approve_blocked", err.getvalue())
+            self.assertEqual(self._card(c, gid)["status"], "archived")
+
+            # 운영자가 foreign 차단을 로컬 해제 → review 가 lgtm → 같은 head 게이트 1개만 재활성화.
+            c.execute("UPDATE findings SET status='dismissed' WHERE repo=? AND pr_number=?", (repo, pr))
+            db.set_status(c, review["id"], "lgtm")
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(ghclient, "my_login", return_value="lookout"), \
+                 mock.patch.object(approver, "_notify_gate"):
+                approver.create_gate(c, self._card(c, review["id"]))
+            gates = c.execute("SELECT * FROM cards WHERE kind='approve' AND repo=? AND pr_number=?", (repo, pr)).fetchall()
+            self.assertEqual(len(gates), 1)
+            self.assertEqual(gates[0]["status"], "approve_blocked")
+            self.assertEqual(json.loads(gates[0]["payload"])["review_card_id"], review["id"])
+
+            # approve_blocked 상태에서 다시 차단이 생기면 CLI unblock 은 거부하고(N2) 대시보드와 같은
+            # 보류 처리 — 게이트 보관 + 리뷰 카드 되살림 — 를 한다. 승인 전송 0회.
+            self._add_finding(c, review, "foreign2", status="posted", comment_id="exists")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(ghclient, "pr_approve") as m_approve2:
+                cli.cmd_unblock(gates[0]["id"])
+            m_approve2.assert_not_called()
+            self.assertIn("타 리뷰어 차단 1건", err.getvalue())
+            self.assertEqual(self._card(c, gates[0]["id"])["status"], "archived")
+            self.assertEqual(self._card(c, review["id"])["status"], "commented")
+            self.assertEqual(len(self._events(c, "operator_unblock_refused")), 1)
+
+    def test_slice_a_m3_create_gate_rechecks_blockers_on_lgtm_card(self):
+        repo, pr, h = "zigbang/ceo-client", 891, "1" * 40
+        pr_info = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}}
+        with db.connect() as c:
+            review = self._create_card(c, repo, pr, h)
+            db.set_status(c, review["id"], "lgtm")
+            review = self._card(c, review["id"])
+            self._add_finding(c, review, "pending", status="defer_pending")
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(ghclient, "my_login", return_value="lookout"), \
+                 mock.patch.object(approver, "_notify_gate") as m_notify:
+                approver.create_gate(c, review)
+                m_notify.assert_not_called()
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM cards WHERE kind='approve'").fetchone()[0], 0)
+            self.assertEqual(self._card(c, review["id"])["status"], "commented")
+            self.assertEqual(self._events(c, "approve_gate_blocked_recheck")[0]["blockers"], ["author_decision_pending"])
+
+    def test_slice_a_m4_dryrun_count_reaches_approve_card_and_body_has_no_leak(self):
+        config.CFG["dry_run_approve"] = False
+        repo, pr, h = "zigbang/ceo-client", 892, "1" * 40
+        with db.connect() as c:
+            review = self._create_card(c, repo, pr, h)
+            db.set_status(c, review["id"], "archived")
+            review = self._card(c, review["id"])
+            self._add_finding(c, review, "d1", status="posted", level="non_blocking", comment_id="DRYRUN")
+            self._add_finding(c, review, "d2", status="posted", level="non_blocking", comment_id="DRYRUN")
+            self._add_finding(c, review, "s1", status="posted", level="non_blocking", comment_id="SILENT")
+            self._add_finding(c, review, "u1", status="posted", level="non_blocking", comment_id="https://x#2")
+            self._add_finding(c, review, "a1", status="posted", level="non_blocking", comment_id="APPROVED")
+            gid = db.upsert_card(c, keys.approve_key(repo, pr, h), "approve", repo, pr, "approve_blocked", h, "main",
+                                 blocked=1, payload={"review_pipeline": "hybrid", "review_card_id": review["id"]})
+            gate = self._card(c, gid)
+            self.assertEqual(approver.gate_dryrun_findings_count(c, gate), 2)
+            body = approver.preview_approve_body(c, gate)
+            self.assertNotIn("DRYRUN", body)
+            self.assertNotIn("미게시", body)
+            # 근거 review 를 못 찾는 게이트는 0건이 아니라 '확인 불가'(None).
+            orphan = db.upsert_card(c, keys.approve_key(repo, pr, "9" * 40), "approve", repo, pr, "approve_blocked",
+                                    "9" * 40, "main", blocked=1, payload={"review_pipeline": "hybrid"})
+            self.assertIsNone(approver.gate_dryrun_findings_count(c, self._card(c, orphan)))
+        board = dashboard.build_board()
+        row = next(x for x in board if x["id"] == gid)
+        self.assertEqual(row["dryrun_findings_count"], 2)
+        self.assertFalse(row["dry_run_approve"])
+        self.assertIn("dryrunApproveWarn(", dashboard.HTML)
+
+    def test_slice_a_m3_hold_heading_when_foreign_blocking_open(self):
+        repo, pr, h = "zigbang/ceo-client", 893, "1" * 40
+        with db.connect() as c:
+            review = self._create_card(c, repo, pr, h)
+            db.set_status(c, review["id"], "archived")
+            review = self._card(c, review["id"])
+            self._add_finding(c, review, "foreign", status="posted", comment_id="exists")
+            self._add_finding(c, review, "accepted", status="dismissed", comment_id="exists")
+            c.execute("UPDATE findings SET decision_evidence=? WHERE fp LIKE '%accepted'",
+                      (approver.LOCAL_ACCEPT_EVIDENCE,))
+            gid = db.upsert_card(c, keys.approve_key(repo, pr, h), "approve", repo, pr, "approve_blocked", h, "main",
+                                 blocked=1, payload={"review_pipeline": "hybrid", "review_card_id": review["id"]})
+            body = approver.preview_approve_body(c, self._card(c, gid))
+        self.assertIn("승인 보류", body)
+        self.assertNotIn("기준 LGTM", body)
+        self.assertIn("타 리뷰어 차단 로컬 해제(수용) 1건", body)
+
+    def test_slice_a_m2_finding_action_rejections(self):
+        repo, pr, h = "zigbang/ceo-client", 895, "1" * 40
+        with db.connect() as c:
+            old = self._create_card(c, repo, pr, "0" * 40)
+            db.set_status(c, old["id"], "archived")
+            old = self._card(c, old["id"])
+            cur = self._create_card(c, repo, pr, h)
+            db.set_status(c, cur["id"], "commented")
+            foreign = self._add_finding(c, old, "foreign", status="posted", comment_id="exists")
+            other_repo = self._create_card(c, "zigbang/zigbang-client", pr, h)
+            db.set_status(c, other_repo["id"], "commented")
+        pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h}
+        with mock.patch.object(dashboard, "_kick_fast_stages") as m_kick:
+            # 새 head 로 이동
+            with mock.patch.object(ghclient, "pr_view", return_value={**pr_open, "headRefOid": "2" * 40}):
+                r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"])
+                self.assertEqual(r["reason"], "head_moved")
+            with mock.patch.object(ghclient, "pr_view", side_effect=ghclient.GhError("x")):
+                self.assertEqual(dashboard.do_finding_action_detail(
+                    "operator_dismiss", foreign["id"], card_id=cur["id"])["reason"], "pr_view_failed")
+            with mock.patch.object(ghclient, "pr_view", return_value={**pr_open, "isDraft": True}):
+                self.assertEqual(dashboard.do_finding_action_detail(
+                    "operator_dismiss", foreign["id"], card_id=cur["id"])["reason"], "pr_not_open")
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_open):
+                # 다른 repo 의 같은 PR 번호 카드로는 해제 불가
+                r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=other_repo["id"])
+                self.assertFalse(r["ok"])
+                # 화면에서 본 상태와 다르면 거부
+                r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"],
+                                                       expected_status="confirmed")
+                self.assertEqual(r["reason"], "finding_changed")
+                # 화면의 head 와 다르면 거부
+                r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"],
+                                                       head_sha="2" * 10)
+                self.assertEqual(r["reason"], "head_mismatch")
+                # 같은 PR 에 더 새 시도가 진행 중이면 거부
+                with db.connect() as c:
+                    newer = self._create_card(c, repo, pr, "3" * 40)
+                    db.set_status(c, newer["id"], "reviewing")
+                r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"])
+                self.assertFalse(r["ok"])
+                with db.connect() as c:
+                    db.set_status(c, newer["id"], "archived")
+                # 구 카드(archived)의 finding 을 현재 commented 카드에서 해제 → 1회 전이
+                # F6: head 접두는 거부(전체 SHA 만 허용)
+                r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"],
+                                                       head_sha=h[:12], expected_status="posted")
+                self.assertEqual(r["reason"], "head_mismatch")
+                r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"],
+                                                       head_sha=h, expected_status="posted")
+                self.assertTrue(r["ok"], r)
+                self.assertTrue(r["transitioned"])
+                self.assertEqual(r["card_id"], cur["id"])
+                # 두 번째 클릭은 상태 불일치로 거부
+                self.assertFalse(dashboard.do_finding_action_detail(
+                    "operator_dismiss", foreign["id"], card_id=cur["id"])["ok"])
+            m_kick.assert_called_once()
+
+    def test_slice_a_m1_m2_board_exposes_pr_wide_foreign_on_newest_review(self):
+        repo, pr, h = "zigbang/ceo-client", 896, "1" * 40
+        with db.connect() as c:
+            old = self._create_card(c, repo, pr, "0" * 40)
+            db.set_status(c, old["id"], "archived")
+            old = self._card(c, old["id"])
+            cur = self._create_card(c, repo, pr, h)
+            db.set_status(c, cur["id"], "commented")
+            self._add_finding(c, old, "foreign", status="posted", comment_id="exists")
+            self._add_finding(c, old, "pending", status="dismiss_pending", comment_id="https://x#3")
+        board = dashboard.build_board()
+        row = next(x for x in board if x["id"] == cur["id"])
+        self.assertEqual(row["foreign_blocking"], 1)
+        self.assertEqual(row["pending_blocking"], 1)
+        fs = {f["title"]: f for f in row["findings"]}
+        self.assertTrue(fs["foreign"]["foreign"])
+        self.assertEqual(fs["foreign"]["card_id"], old["id"])
+        self.assertFalse(fs["pending"]["foreign"])
+        self.assertEqual(set(row["lgtm_blockers"]), {"foreign_blocking_open", "author_decision_pending"})
+
+
+    # ── Astra 최종 리뷰 2차 보완(F1~F9 · S2~S4 · N1~N2) 회귀 ──────────────────────
+    def _gate_with_source(self, c, repo, pr, h, *, status="approving", payload_extra=None):
+        review = self._create_card(c, repo, pr, h)
+        db.reserve_attempt(c, review["key"], review["id"], repo, pr, h)
+        db.complete_attempt(c, review["key"], status="completed")
+        db.set_status(c, review["id"], "archived")
+        review = self._card(c, review["id"])
+        payload = {"review_pipeline": "hybrid", "review_card_id": review["id"],
+                   "review_attempt_id": review["key"]}
+        payload.update(payload_extra or {})
+        gid = db.upsert_card(c, keys.approve_key(repo, pr, h), "approve", repo, pr, status, h, "main",
+                             blocked=1 if status == "approve_blocked" else 0, payload=payload)
+        return review, self._card(c, gid)
+
+    def test_astra_f1_blocker_after_remote_lookup_holds_with_zero_approve_and_flush(self):
+        config.CFG["dry_run_approve"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        pr_info = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"},
+                   "statusCheckRollup": []}
+        for pr, mine in ((1901, False), (1902, True)):
+            with db.connect() as c:
+                review, gate = self._gate_with_source(c, repo, pr, h)
+                nb = self._add_finding(c, review, "nb", status="posted", level="non_blocking")
+                db.merge_payload(c, gate["id"], {"deferred_finding_ids": [nb["id"]]})
+
+                def my_approved_then_foreign(*_a, **_k):
+                    # 첫 blocker 검사 뒤 · 원격 조회 중에 foreign 차단이 생긴 경합.
+                    self._add_finding(c, review, "foreign", status="posted", comment_id="exists")
+                    return mine
+
+                with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                     mock.patch.object(ghclient, "my_approved", side_effect=my_approved_then_foreign), \
+                     mock.patch.object(ghclient, "pr_approve") as m_approve, \
+                     mock.patch.object(ghclient, "pr_comment") as m_flush:
+                    approver.process_gate(c, self._card(c, gate["id"]))
+                m_approve.assert_not_called()
+                m_flush.assert_not_called()
+                self.assertEqual(self._card(c, gate["id"])["status"], "archived")
+                self.assertEqual(self._card(c, review["id"])["status"], "commented")
+                row = c.execute("SELECT status, comment_id FROM findings WHERE id=?", (nb["id"],)).fetchone()
+                self.assertEqual((row["status"], row["comment_id"]), ("posted", None))
+                self.assertEqual(self._events(c, "approve_blocked_recheck")[-1]["blockers"], ["foreign_blocking_open"])
+
+    def test_astra_f1_hold_rechecks_inside_tx_and_draft_refuses(self):
+        config.CFG["dry_run_approve"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        with db.connect() as c:
+            review, gate = self._gate_with_source(c, repo, 1903, h)
+            db.set_status(c, review["id"], "lgtm")
+            # 호출자가 본 blocker 는 이미 해소됨 → 아무것도 바꾸지 않는다(commented/archived/[] 정지 없음).
+            out = approver._hold_for_blockers(c, gate, review, ["foreign_blocking_open"], "approve_blocked_recheck")
+            self.assertEqual(out, [])
+            self.assertEqual(self._card(c, gate["id"])["status"], "approving")
+            self.assertEqual(self._card(c, review["id"])["status"], "lgtm")
+            self.assertEqual(len(self._events(c, "approve_blocked_recheck_cleared")), 1)
+            self.assertEqual(len(self._events(c, "approve_blocked_recheck")), 0)
+            # draft 로 돌아간 PR: 승인 0회, approve_blocked 로 복귀.
+            draft = {"state": "OPEN", "isDraft": True, "headRefOid": h, "statusCheckRollup": []}
+            with mock.patch.object(ghclient, "pr_view", return_value=draft), \
+                 mock.patch.object(ghclient, "my_approved", return_value=False) as m_mine, \
+                 mock.patch.object(ghclient, "pr_approve") as m_approve:
+                approver.process_gate(c, self._card(c, gate["id"]))
+            m_approve.assert_not_called()
+            m_mine.assert_not_called()
+            self.assertEqual(self._card(c, gate["id"])["status"], "approve_blocked")
+
+    def test_astra_f2_monitor_legacy_commenting_not_delegated_and_shared_pr_info(self):
+        from src import monitor
+        config.CFG["dry_run_comments"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        with db.connect() as c:
+            legacy = self._create_card(c, repo, 1910, h, pipeline="legacy")
+            db.set_status(c, legacy["id"], "commenting")
+            with mock.patch.object(router, "ensure_pr_cards") as m_router, \
+                 mock.patch.object(monitor.feedback, "snapshot_pr"), \
+                 mock.patch.object(worktree, "kill_review_process"):
+                monitor.process_active_stale(c, self._card(c, legacy["id"]),
+                                             info={"state": "OPEN", "headRefOid": "2" * 40})
+            self.assertEqual(self._card(c, legacy["id"])["status"], "archived")
+            m_router.assert_called_once()
+            self.assertEqual(len(self._events(c, "monitor_commenting_delegated")), 0)
+
+            # hybrid: 가드가 본 PR 응답 하나로 멘션까지 — MERGED 면 게시 0회, pr_view 1회.
+            for pr, state in ((1911, "MERGED"), (1912, "OPEN")):
+                card = self._commenting_card(c, repo, pr, h)
+                self._add_finding(c, card, "blk", status="confirmed")
+                info = {"state": state, "isDraft": False, "headRefOid": h, "author": {"login": "dev"},
+                        "assignees": []}
+                with mock.patch.object(reviewer, "refresh_author_decisions"), \
+                     mock.patch.object(ghclient, "pr_view", return_value=info) as m_view, \
+                     mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                     mock.patch.object(ghclient, "pr_comment", return_value="https://x#new") as m_post, \
+                     mock.patch.object(router, "ensure_pr_cards"):
+                    commenter.process(c, card)
+                self.assertEqual(m_view.call_count, 1)
+                self.assertEqual(m_post.call_count, 0 if state == "MERGED" else 1)
+
+    def test_astra_f2_draft_hold_survives_pr_view_failure(self):
+        config.CFG["dry_run_comments"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, 1913, h, extra_payload={"draft_hold": h})
+            self._add_finding(c, card, "blk", status="confirmed")
+            with mock.patch.object(reviewer, "refresh_author_decisions") as m_refresh, \
+                 mock.patch.object(ghclient, "pr_view", side_effect=ghclient.GhError("x")), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post:
+                commenter.process(c, card)
+                # monitor 가 새 head 를 이미 봤어도 조회 실패는 draft 보류를 풀지 않는다.
+                db.merge_payload(c, card["id"], {"monitor_observed_head": "2" * 40})
+                commenter.process(c, self._card(c, card["id"]))
+            m_post.assert_not_called()
+            m_refresh.assert_not_called()
+            meta = json.loads(self._card(c, card["id"])["payload"])
+            self.assertEqual(meta.get("draft_hold"), h)
+            self.assertEqual(self._card(c, card["id"])["status"], "commenting")
+            # 성공한 non-draft 관측에서만 해제.
+            ok = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}, "assignees": []}
+            with mock.patch.object(reviewer, "refresh_author_decisions"), \
+                 mock.patch.object(ghclient, "pr_view", return_value=ok), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                 mock.patch.object(ghclient, "pr_comment", return_value="https://x#n") as m_post2:
+                commenter.process(c, self._card(c, card["id"]))
+            m_post2.assert_called_once()
+            meta2 = json.loads(self._card(c, card["id"])["payload"])
+            self.assertNotIn("draft_hold", meta2)
+            self.assertNotIn("monitor_observed_head", meta2)  # 성공한 최신 관측이 이전 monitor 관측을 대체
+
+    def test_astra_f3_monitor_closed_paths_clean_up_ownership_idempotently(self):
+        from src import monitor
+        repo, h = "zigbang/ceo-client", "1" * 40
+        merged = {"state": "MERGED", "headRefOid": h}
+        with db.connect() as c:
+            root_id = db.upsert_card(c, keys.root_key(repo, 1920), "root", repo, 1920, "monitoring", h, "main",
+                                     payload={})
+            rev = self._create_card(c, repo, 1920, h)
+            db.reserve_attempt(c, rev["key"], rev["id"], repo, 1920, h)
+            db.set_status(c, rev["id"], "reviewing")
+            orphan = self._add_finding(c, self._card(c, rev["id"]), "orphan", status="confirmed")
+            com = self._commenting_card(c, repo, 1920, "3" * 40)
+            mine = self._add_finding(c, com, "mine", status="unresolved", comment_id="https://x#1")
+            fresh = self._add_finding(c, com, "fresh", status="confirmed")
+            foreign = self._add_finding(c, com, "foreign", status="confirmed", comment_id="exists")
+            with mock.patch.object(router, "ensure_pr_cards") as m_router, \
+                 mock.patch.object(monitor.feedback, "snapshot_pr"), \
+                 mock.patch.object(worktree, "kill_review_process"):
+                for _ in range(2):
+                    monitor.process_root(c, self._card(c, root_id), info=merged)
+            m_router.assert_not_called()
+            running = c.execute("SELECT COUNT(*) FROM review_attempts WHERE repo=? AND pr_number=1920 "
+                                "AND status='running'", (repo,)).fetchone()[0]
+            self.assertEqual(running, 0)
+            st = {r["id"]: (r["status"], r["comment_id"]) for r in c.execute(
+                "SELECT * FROM findings WHERE pr_number=1920").fetchall()}
+            self.assertEqual(st[orphan["id"]], ("superseded", "SUPERSEDED"))
+            self.assertEqual(st[fresh["id"]], ("superseded", "SUPERSEDED"))
+            self.assertEqual(st[mine["id"]], ("unresolved", "https://x#1"))
+            self.assertEqual(st[foreign["id"]], ("confirmed", "exists"))
+            orphan_left = c.execute("SELECT COUNT(*) FROM findings WHERE pr_number=1920 AND status='confirmed' "
+                                    "AND comment_id IS NULL").fetchone()[0]
+            self.assertEqual(orphan_left, 0)
+            self.assertEqual(len(self._events(c, "comment_pr_closed_skipped")), 2)  # 카드당 1회(멱등)
+
+            # active 경로(intake 카드)도 같은 정리.
+            intake = self._create_card(c, repo, 1921, h)
+            f_in = self._add_finding(c, intake, "in", status="confirmed")
+            with mock.patch.object(router, "ensure_pr_cards") as m_router2, \
+                 mock.patch.object(monitor.feedback, "snapshot_pr"), \
+                 mock.patch.object(worktree, "kill_review_process"):
+                monitor.process_active_stale(c, self._card(c, intake["id"]), info=merged)
+            m_router2.assert_not_called()
+            self.assertEqual(self._card(c, intake["id"])["status"], "archived")
+            self.assertEqual(c.execute("SELECT status FROM findings WHERE id=?", (f_in["id"],)).fetchone()[0],
+                             "superseded")
+
+    def test_astra_f4_own_post_priority_and_force_consumed_only_after_send(self):
+        config.CFG["dry_run_comments"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        ok = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}, "assignees": []}
+        with db.connect() as c:
+            # (a) 내 게시 이력은 내 마커가 보여도 exists 로 바뀌지 않는다(force 아님 → 그대로 둠).
+            card = self._commenting_card(c, repo, 1930, h)
+            mine = self._add_finding(c, card, "mine", status="confirmed", comment_id="https://x#1")
+            with mock.patch.object(reviewer, "refresh_author_decisions"), \
+                 mock.patch.object(ghclient, "pr_view", return_value=ok), \
+                 mock.patch.object(ghclient, "list_review_comments",
+                                   return_value=[{"body": f"<!-- hermes:fp={mine['fp']} -->"}]), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post:
+                commenter.process(c, card)
+            m_post.assert_not_called()
+            self.assertEqual(c.execute("SELECT comment_id FROM findings WHERE id=?", (mine["id"],)).fetchone()[0],
+                             "https://x#1")
+
+            # (b) force 리마인드 전송 실패 → force·URL 보존, 응답 유실은 nonce 로 회수(재게시 0회).
+            card2 = self._commenting_card(c, repo, 1931, h, extra_payload={"force_post": True})
+            rem = self._add_finding(c, card2, "rem", status="unresolved", comment_id="https://x#old")
+            with mock.patch.object(reviewer, "refresh_author_decisions"), \
+                 mock.patch.object(ghclient, "pr_view", return_value=ok), \
+                 mock.patch.object(ghclient, "list_review_comments",
+                                   return_value=[{"body": f"<!-- hermes:fp={rem['fp']} -->"}]), \
+                 mock.patch.object(ghclient, "pr_comment", side_effect=ghclient.GhError("timeout")):
+                with self.assertRaises(ghclient.GhError):
+                    commenter.process(c, card2)
+            meta = json.loads(self._card(c, card2["id"])["payload"])
+            self.assertTrue(meta.get("force_post"))
+            self.assertIn("pending_post", meta)
+            self.assertEqual(c.execute("SELECT comment_id FROM findings WHERE id=?", (rem["id"],)).fetchone()[0],
+                             "https://x#old")
+            nonce = meta["pending_post"]["nonce"]
+            landed = [{"id": 777, "body": f"reminder\n<!-- hermes:post={nonce} -->"}]
+            with mock.patch.object(reviewer, "refresh_author_decisions"), \
+                 mock.patch.object(ghclient, "pr_view", return_value=ok), \
+                 mock.patch.object(ghclient, "list_review_comments_strict", return_value=landed), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post2:
+                commenter.process(c, self._card(c, card2["id"]))
+            m_post2.assert_not_called()
+            row = c.execute("SELECT status, comment_id FROM findings WHERE id=?", (rem["id"],)).fetchone()
+            self.assertEqual(row["status"], "posted")
+            self.assertTrue(row["comment_id"].endswith("#issuecomment-777"))
+            meta = json.loads(self._card(c, card2["id"])["payload"])
+            self.assertNotIn("force_post", meta)
+            self.assertNotIn("pending_post", meta)
+
+            # (c) 확인이 필요한데 목록 조회가 실패하면 '댓글 없음' 으로 보지 않는다(게시 0회).
+            card3 = self._commenting_card(c, repo, 1932, h, extra_payload={
+                "pending_post": {"nonce": "abc", "ids": [], "blocking_posted": False, "at": 0}})
+            self._add_finding(c, card3, "x", status="confirmed")
+            with mock.patch.object(reviewer, "refresh_author_decisions"), \
+                 mock.patch.object(ghclient, "pr_view", return_value=ok), \
+                 mock.patch.object(ghclient, "list_review_comments_strict", side_effect=ghclient.GhError("x")), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post3:
+                with self.assertRaises(ghclient.GhError):
+                    commenter.process(c, card3)
+            m_post3.assert_not_called()
+
+    def test_astra_f5_publish_dryrun_scope_matches_count_and_dups_after_guard(self):
+        repo, h = "zigbang/ceo-client", "1" * 40
+        with db.connect() as c:
+            card = self._create_card(c, repo, 1940, h)
+            db.set_status(c, card["id"], "commented")
+            card = self._card(c, card["id"])
+            live = self._add_finding(c, card, "live", status="posted", comment_id="DRYRUN")
+            gone = self._add_finding(c, card, "gone", status="dismissed", comment_id="DRYRUN")
+            dup = self._add_finding(c, card, "dup", status="unresolved", comment_id="DRYRUN")
+            self.assertEqual(db.dryrun_findings_for_card(c, card["id"]), 2)
+            self.assertEqual({r["id"] for r in db.publishable_dryrun_findings(c, card["id"])},
+                             {live["id"], dup["id"]})
+            dup_body = [{"body": f"<!-- hermes:fp={dup['fp']} -->"}]
+            closed = {"state": "CLOSED", "isDraft": False, "headRefOid": h}
+            with mock.patch.object(ghclient, "pr_view", return_value=closed), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=dup_body), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post:
+                self.assertFalse(commenter.publish_dryrun(c, card))
+            m_post.assert_not_called()
+            self.assertEqual(c.execute("SELECT comment_id FROM findings WHERE id=?", (dup["id"],)).fetchone()[0],
+                             "DRYRUN")  # 가드 거부 시 중복 채택도 0회
+            ok = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}, "assignees": []}
+            bodies = []
+            with mock.patch.object(ghclient, "pr_view", return_value=ok), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=dup_body), \
+                 mock.patch.object(ghclient, "pr_comment", side_effect=lambda r, p, b: bodies.append(b) or "https://x#p"):
+                self.assertTrue(commenter.publish_dryrun(c, card))
+            self.assertEqual(len(bodies), 1)
+            self.assertIn(live["fp"], bodies[0])
+            self.assertNotIn(gone["fp"], bodies[0])
+            st = {r["id"]: (r["status"], r["comment_id"]) for r in c.execute(
+                "SELECT * FROM findings WHERE pr_number=1940").fetchall()}
+            self.assertEqual(st[gone["id"]], ("dismissed", "DRYRUN"))
+            self.assertEqual(st[dup["id"]], ("posted", "exists"))
+            self.assertEqual(st[live["id"]], ("posted", "https://x#p"))
+            self.assertEqual(db.dryrun_findings_for_card(c, card["id"]), 0)
+
+    def test_astra_f6_finding_action_exact_card_head_and_version(self):
+        repo, pr, h = "zigbang/ceo-client", 1950, "1" * 40
+        with db.connect() as c:
+            old = self._create_card(c, repo, pr, "0" * 40)
+            db.set_status(c, old["id"], "archived")
+            old = self._card(c, old["id"])
+            cur = self._create_card(c, repo, pr, h)
+            db.set_status(c, cur["id"], "commented")
+            foreign = self._add_finding(c, old, "foreign", status="posted", comment_id="exists")
+        pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h}
+        with mock.patch.object(dashboard, "_kick_fast_stages") as m_kick, \
+             mock.patch.object(ghclient, "pr_view", return_value=pr_open):
+            # card_id 없음 + 원 카드가 archived → 다른 카드로 대체하지 않는다.
+            self.assertEqual(dashboard.do_finding_action_detail("operator_dismiss", foreign["id"])["reason"],
+                             "card_required")
+            # 해석 불가 card_id 는 대체 없이 거부.
+            self.assertEqual(dashboard._finding_action_from_post(
+                {"action": "operator_dismiss", "finding_id": foreign["id"], "card_id": "abc"})["reason"],
+                "card_mismatch")
+            self.assertEqual(dashboard._finding_action_from_post(
+                {"action": "operator_dismiss", "finding_id": foreign["id"], "card_id": 0})["reason"],
+                "card_mismatch")
+            # finding 버전 불일치(comment_id · updated_at)
+            r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"], head_sha=h,
+                                                   expected_comment_id="https://x#1")
+            self.assertEqual(r["reason"], "finding_changed")
+            r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"], head_sha=h,
+                                                   expected_updated_at=float(foreign["updated_at"]) - 1)
+            self.assertEqual(r["reason"], "finding_changed")
+            # 같은 PR 의 더 새 triage 시도가 있으면 거부.
+            with db.connect() as c:
+                tri = self._create_card(c, repo, pr, "4" * 40)
+                db.set_status(c, tri["id"], "triage")
+            r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"], head_sha=h)
+            self.assertEqual(r["reason"], "newer_attempt")
+            with db.connect() as c:
+                db.set_status(c, tri["id"], "archived")
+
+            # 원격 조회 중 finding 이 바뀌면(같은 status, 다른 updated_at) tx 안 CAS 가 거부.
+            def view_then_touch(*a, **k):
+                with db.connect() as c2:
+                    c2.execute("UPDATE findings SET updated_at=updated_at+1 WHERE id=?", (foreign["id"],))
+                return pr_open
+
+            with mock.patch.object(ghclient, "pr_view", side_effect=view_then_touch):
+                r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"],
+                                                       head_sha=h, expected_status="posted")
+            self.assertEqual(r["reason"], "finding_changed")
+            m_kick.assert_not_called()
+            # 정확한 값으로는 1회 성공(POST 경로).
+            with db.connect() as c:
+                fr = c.execute("SELECT * FROM findings WHERE id=?", (foreign["id"],)).fetchone()
+            r = dashboard._finding_action_from_post({
+                "action": "operator_dismiss", "finding_id": foreign["id"], "card_id": cur["id"], "head_sha": h,
+                "expected_status": "posted", "expected_comment_id": "exists",
+                "expected_updated_at": fr["updated_at"]})
+            self.assertTrue(r["ok"], r)
+            m_kick.assert_called_once()
+
+    def test_astra_f7_rename_without_previous_and_extensionless_and_stale_nit_split(self):
+        payload = {"status": "ahead", "files": [{"filename": "src/new.ts", "status": "renamed"}]}
+        with mock.patch.object(ghclient, "_run", return_value=mock.Mock(stdout=json.dumps(payload))):
+            out = ghclient.compare_changed_paths("o/r", "a" * 40, "b" * 40)
+        self.assertFalse(out["complete"])
+        row = {"fp": "x", "file": "src/a.ts", "body": json.dumps(
+            {"evidence": "Makefile:12 과 bin/run:3 에서 호출"})}
+        paths = commenter._blocking_target_paths(row)
+        self.assertIn("Makefile", paths)
+        self.assertIn("bin/run", paths)
+        blk = {"fp": "b", "file": "src/a.ts", "body": "{}", "blocking_level": "blocking",
+               "evidence_level": "code_verified", "unverified_assumptions": "[]", "exit_criteria": "x"}
+        nit_changed = {"fp": "n1", "file": "src/changed.ts", "body": "{}", "blocking_level": "nit"}
+        nb_safe = {"fp": "n2", "file": "src/other.ts", "body": "{}", "blocking_level": "non_blocking"}
+        with mock.patch.object(commenter, "_is_blocking_row", side_effect=lambda f: f["fp"] == "b"):
+            keep, drop = commenter._split_stale_rows([blk, nit_changed, nb_safe], {"src/changed.ts"})
+        self.assertEqual([f["fp"] for f in keep], ["b", "n2"])
+        self.assertEqual([f["fp"] for f in drop], ["n1"])
+
+    def test_astra_f8_gate_source_exact_and_ambiguous_holds_approval(self):
+        config.CFG["dry_run_approve"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        pr_info = {"state": "OPEN", "isDraft": False, "headRefOid": h, "statusCheckRollup": []}
+        with db.connect() as c:
+            review, gate = self._gate_with_source(c, repo, 1960, h, payload_extra={"review_attempt_id": "other"})
+            self.assertIsNone(approver.gate_source_review(c, gate))
+            self.assertIsNone(approver.gate_dryrun_findings_count(c, gate))
+            self.assertIn("gate_source_unknown", approver.current_blockers(c, gate))
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(ghclient, "my_approved", return_value=False), \
+                 mock.patch.object(ghclient, "pr_approve") as m_approve:
+                approver.process_gate(c, gate)
+            m_approve.assert_not_called()
+            self.assertEqual(self._card(c, gate["id"])["status"], "approve_blocked")
+            # 구 게이트(연결 없음): 게이트보다 뒤에 생긴 archived 재시도는 근거가 아니다.
+            r1 = self._create_card(c, repo, 1961, h)
+            db.reserve_attempt(c, r1["key"], r1["id"], repo, 1961, h)
+            db.complete_attempt(c, r1["key"], status="completed")
+            db.set_status(c, r1["id"], "archived")
+            gid = db.upsert_card(c, keys.approve_key(repo, 1961, h), "approve", repo, 1961, "approve_blocked",
+                                 h, "main", blocked=1, payload={"review_pipeline": "hybrid"})
+            later = db.upsert_card(c, f"pr-auto-review:{repo}#1961:review:{h}:retry", "review", repo, 1961,
+                                   "archived", h, "main", payload={"review_pipeline": "hybrid"})
+            lk = self._card(c, later)["key"]
+            db.reserve_attempt(c, lk, later, repo, 1961, h)
+            db.complete_attempt(c, lk, status="completed")
+            self.assertEqual(approver.gate_source_review(c, self._card(c, gid))["id"], r1["id"])
+            # 같은 조건의 완료 review 가 둘이면 모호 → None.
+            r2 = db.upsert_card(c, f"pr-auto-review:{repo}#1961:review:{h}:dup", "review", repo, 1961,
+                                "lgtm", h, "main", payload={"review_pipeline": "hybrid"})
+            c.execute("UPDATE cards SET id=? WHERE id=?", (0, r2))
+            k2 = self._card(c, 0)["key"]
+            db.reserve_attempt(c, k2, 0, repo, 1961, h)
+            db.complete_attempt(c, k2, status="completed")
+            self.assertIsNone(approver.gate_source_review(c, self._card(c, gid)))
+            self.assertIsNone(approver.gate_dryrun_findings_count(c, self._card(c, gid)))
+
+    def test_astra_s2_nested_immediate_tx_uses_savepoint(self):
+        with db.connect() as c:
+            card = self._create_card(c, "zigbang/ceo-client", 1970, "1" * 40)
+            with db.immediate_tx(c):
+                c.execute("UPDATE cards SET status='lgtm' WHERE id=?", (card["id"],))
+                with self.assertRaises(RuntimeError):
+                    with db.immediate_tx(c):
+                        c.execute("UPDATE cards SET status='archived' WHERE id=?", (card["id"],))
+                        raise RuntimeError("inner")
+                self.assertEqual(self._card(c, card["id"])["status"], "lgtm")
+            self.assertFalse(c.in_transaction)
+        with db.connect() as c:
+            self.assertEqual(self._card(c, card["id"])["status"], "lgtm")
+
+    def test_astra_s3_notice_wording_follows_canonical_blockers(self):
+        both = commenter._hybrid_intro_line(["dev"], "a" * 40, [], mention=False, force=False, has_blocking=False,
+                                            lgtm_ready=False, partial_review=True,
+                                            blockers=["partial_review", "foreign_blocking_open"])
+        self.assertIn("미검토 프로덕션 파일", both)
+        self.assertIn(db.BLOCKER_LABELS["foreign_blocking_open"], both)
+        waived = commenter._hybrid_intro_line(["dev"], "a" * 40, [], mention=False, force=False, has_blocking=False,
+                                              lgtm_ready=False, partial_review=True,
+                                              blockers=["foreign_blocking_open"])
+        self.assertNotIn("미검토 프로덕션 파일", waived)
+        self.assertIn(db.BLOCKER_LABELS["foreign_blocking_open"], waived)
+        none = commenter._hybrid_intro_line(["dev"], "a" * 40, [], mention=False, force=False, has_blocking=False,
+                                            lgtm_ready=True, partial_review=False, blockers=[])
+        self.assertIn("확인되지 않았습니다", none)
+
+    def test_astra_s4_manifest_and_projection_failures_do_not_undo_cleanup_or_replacement(self):
+        repo, h = "zigbang/ceo-client", "1" * 40
+        moved = {"state": "OPEN", "isDraft": False, "headRefOid": "2" * 40}
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, 1980, h, extra_payload={"hybrid_attempt_seq": 1})
+            f = self._add_finding(c, card, "x", status="confirmed")
+            meta = json.loads(card["payload"])
+            with mock.patch.object(review_store, "finalize_turn_manifest", side_effect=OSError("disk")), \
+                 mock.patch.object(review_store, "project_state_md", side_effect=RuntimeError("proj")), \
+                 mock.patch.object(router, "ensure_pr_cards") as m_router:
+                ok = commenter._abandon_attempt(c, card, meta, fresh=[f], new_dups=[], decision="supersede",
+                                                pr_info=moved, detail={})
+            self.assertTrue(ok)
+            m_router.assert_called_once()
+            self.assertEqual(self._card(c, card["id"])["status"], "archived")
+            att = c.execute("SELECT status, manifest_path FROM review_attempts WHERE attempt_id=?",
+                            (card["key"],)).fetchone()
+            self.assertEqual(att["status"], "partial_failed")
+            self.assertTrue(att["manifest_path"].endswith("manifest.json"))
+            self.assertEqual(c.execute("SELECT status FROM findings WHERE id=?", (f["id"],)).fetchone()[0],
+                             "superseded")
+            self.assertEqual(len(self._events(c, "comment_abandon_manifest_error")), 1)
+            self.assertEqual(len(self._events(c, "comment_abandon_projection_error")), 1)
+
+    def test_astra_n2_dashboard_unblock_holds_with_reason_and_board_source_id(self):
+        repo, h = "zigbang/ceo-client", "1" * 40
+        with db.connect() as c:
+            review, gate = self._gate_with_source(c, repo, 1990, h, status="approve_blocked")
+            self._add_finding(c, review, "foreign", status="posted", comment_id="exists")
+        board = dashboard.build_board()
+        row = next(x for x in board["cards"] if x["id"] == gate["id"]) if isinstance(board, dict) else \
+            next(x for x in board if x["id"] == gate["id"])
+        self.assertEqual(row["gate_source_review_id"], review["id"])
+        with mock.patch.object(dashboard, "kick_approve_async") as m_kick, \
+             mock.patch.object(ghclient, "pr_approve") as m_approve:
+            r = dashboard.do_action_detail("unblock", gate["id"], None)
+        self.assertFalse(r["ok"])
+        self.assertIn("타 리뷰어", r["reason"])
+        m_kick.assert_not_called()
+        m_approve.assert_not_called()
+        self.assertTrue(r["review_restored"])
+        with db.connect() as c:
+            self.assertEqual(self._card(c, gate["id"])["status"], "archived")
+            self.assertEqual(self._card(c, review["id"])["status"], "commented")
+
+
+    # ── Astra r2 재검증 핵심 보완(M1 · M2 commit_id · M3 · M6 · M9 · Nit 1) 회귀 ──────────────
+    def _completed_review(self, c, repo, pr, h, suffix, *, status="archived", created_at=None):
+        key = f"pr-auto-review:{repo}#{pr}:review:{h}{suffix}"
+        cid = db.upsert_card(c, key, "review", repo, pr, status, h, "main",
+                             payload={"review_pipeline": "hybrid", "author": "dev"})
+        db.reserve_attempt(c, key, cid, repo, pr, h)
+        db.complete_attempt(c, key, status="completed")
+        if created_at is not None:
+            c.execute("UPDATE review_attempts SET created_at=? WHERE attempt_id=?", (created_at, key))
+        return self._card(c, cid)
+
+    def _open_event(self, c, gate_key, typ, ts):
+        db.log_event(c, typ, gate_key, {"head": "x"})
+        c.execute("UPDATE events SET ts=? WHERE id=(SELECT MAX(id) FROM events)", (ts,))
+
+    def test_astra_r2_m1_reactivated_legacy_gate_uses_last_opening_review(self):
+        config.CFG["dry_run_approve"] = False
+        repo, pr, h = "zigbang/ceo-client", 2001, "1" * 40
+        pr_info = {"state": "OPEN", "isDraft": False, "headRefOid": h, "statusCheckRollup": []}
+        with db.connect() as c:
+            r6 = self._completed_review(c, repo, pr, h, "", created_at=100.0)
+            gkey = keys.approve_key(repo, pr, h)
+            gid = db.upsert_card(c, gkey, "approve", repo, pr, "approve_blocked", h, "main", blocked=1,
+                                 payload={"review_pipeline": "hybrid"})  # 구 형식: review_card_id 없음
+            self._open_event(c, gkey, "approve_gate_created", 200.0)
+            # 재리뷰 #8 (게이트 생성 뒤 시작) — 실제 근거에는 DRYRUN 1건
+            r8 = self._completed_review(c, repo, pr, h, ":rr", created_at=300.0)
+            self._add_finding(c, r8, "dry", status="posted", level="non_blocking", comment_id="DRYRUN")
+            self._open_event(c, gkey, "approve_gate_reactivated", 400.0)
+            gate = self._card(c, gid)
+            self.assertEqual(approver.gate_source_review(c, gate)["id"], r8["id"])
+            self.assertEqual(approver.gate_dryrun_findings_count(c, gate), 1)
+            # 마지막 개방 구간에 완료 review 가 둘이면 모호 → None · 승인 0회
+            self._completed_review(c, repo, pr, h, ":rr2", created_at=350.0)
+            self.assertIsNone(approver.gate_source_review(c, gate))
+            self.assertIsNone(approver.gate_dryrun_findings_count(c, gate))
+            self.assertIn("gate_source_unknown", approver.current_blockers(c, gate))
+            db.set_status(c, gid, "approving", blocked=0)
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(ghclient, "my_approved", return_value=False), \
+                 mock.patch.object(ghclient, "pr_approve") as m_approve:
+                approver.process_gate(c, self._card(c, gid))
+            m_approve.assert_not_called()
+            self.assertEqual(self._card(c, gid)["status"], "approve_blocked")
+            self.assertEqual(self._card(c, r6["id"])["status"], "archived")
+            # 재활성화 이벤트만 있고 직전 개방 이벤트가 없으면 특정 불가 → None
+            gkey2 = keys.approve_key(repo, 2002, h)
+            gid2 = db.upsert_card(c, gkey2, "approve", repo, 2002, "approve_blocked", h, "main", blocked=1,
+                                  payload={"review_pipeline": "hybrid"})
+            self._completed_review(c, repo, 2002, h, "", created_at=100.0)
+            self._open_event(c, gkey2, "approve_gate_reactivated", 400.0)
+            self.assertIsNone(approver.gate_source_review(c, self._card(c, gid2)))
+
+    def test_astra_r2_m2_approve_binds_reviewed_commit_id(self):
+        calls = []
+
+        def fake_run(args, check=True, input_text=None):
+            calls.append((list(args), input_text))
+            return mock.Mock(stdout='{"id": 1, "commit_id": "' + "a" * 40 + '"}', returncode=0)
+
+        with mock.patch.object(ghclient, "_run", side_effect=fake_run):
+            out = ghclient.pr_approve("o/r", 7, "LGTM \"q\"", commit_id="a" * 40)
+            ghclient.pr_approve("o/r", 7, "legacy")
+        args, payload = calls[0]
+        self.assertEqual(args, ["api", "--method", "POST", "repos/o/r/pulls/7/reviews", "--input", "-"])
+        self.assertEqual(json.loads(payload), {"event": "APPROVE", "commit_id": "a" * 40, "body": "LGTM \"q\""})
+        self.assertIn('"commit_id"', out)
+        self.assertEqual(calls[1][0][:2], ["pr", "review"])  # commit_id 없으면 기존 동작
+        self.assertIn("--approve", calls[1][0])
+        self.assertIsNone(calls[1][1])
+        # process_gate 는 검토한 head 를 commit_id 로 넘기고 응답의 commit_id 를 이벤트에 남긴다.
+        config.CFG["dry_run_approve"] = False
+        repo, h = "zigbang/ceo-client", "a" * 40
+        pr_info = {"state": "OPEN", "isDraft": False, "headRefOid": h, "statusCheckRollup": []}
+        with db.connect() as c:
+            _review, gate = self._gate_with_source(c, repo, 2010, h)
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_info), \
+                 mock.patch.object(ghclient, "my_approved", return_value=False), \
+                 mock.patch.object(ghclient, "pr_approve",
+                                   return_value='{"commit_id": "' + h + '"}') as m_approve:
+                approver.process_gate(c, gate)
+            self.assertEqual(m_approve.call_args.kwargs.get("commit_id"), h)
+            ev = self._events(c, "approve_done")[-1]
+            self.assertEqual((ev["commit_id"], ev["approved_commit_id"]), (h, h))
+
+    def test_astra_r2_m3_observed_merged_or_draft_never_posts(self):
+        from src import monitor
+        config.CFG["dry_run_comments"] = False
+        repo, h = "zigbang/ceo-client", "1" * 40
+        common = [mock.patch.object(reviewer, "refresh_author_decisions"),
+                  mock.patch.object(ghclient, "list_review_comments", return_value=[]),
+                  mock.patch.object(router, "ensure_pr_cards")]
+        with db.connect() as c:
+            # (a) draft_hold 재조회가 MERGED → hold 만 풀고 가드로 넘기지 않는다(직후 조회 실패해도 0회).
+            card = self._commenting_card(c, repo, 2020, h, extra_payload={"draft_hold": h})
+            f = self._add_finding(c, card, "blk", status="confirmed")
+            merged = {"state": "MERGED", "isDraft": False, "headRefOid": h}
+            with common[0], common[1], common[2], \
+                 mock.patch.object(ghclient, "pr_view", side_effect=[merged, ghclient.GhError("x")]), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post:
+                commenter.process(c, card)
+            m_post.assert_not_called()
+            self.assertEqual(self._card(c, card["id"])["status"], "archived")
+            self.assertEqual(c.execute("SELECT status FROM findings WHERE id=?", (f["id"],)).fetchone()[0],
+                             "superseded")
+            self.assertEqual(len(self._events(c, "comment_pr_closed_skipped", card["key"])), 1)
+
+            # (b) draft 인 채 head 이동 → 정리로 끝(게시 0회, 대체 카드 0).
+            card2 = self._commenting_card(c, repo, 2021, h, extra_payload={"draft_hold": h})
+            self._add_finding(c, card2, "blk", status="confirmed")
+            moved_draft = {"state": "OPEN", "isDraft": True, "headRefOid": "2" * 40}
+            with common[0], common[1], mock.patch.object(router, "ensure_pr_cards") as m_router, \
+                 mock.patch.object(ghclient, "pr_view", side_effect=[moved_draft, ghclient.GhError("x")]), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post2:
+                commenter.process(c, card2)
+            m_post2.assert_not_called()
+            m_router.assert_not_called()
+            self.assertEqual(self._card(c, card2["id"])["status"], "archived")
+
+            # (c) monitor 가 같은 head 의 draft 를 관측 → payload 보존 → commenter 조회 실패여도 0회.
+            card3 = self._commenting_card(c, repo, 2022, h)
+            self._add_finding(c, card3, "blk", status="confirmed")
+            with mock.patch.object(monitor.feedback, "snapshot_pr"), \
+                 mock.patch.object(worktree, "kill_review_process"):
+                monitor.process_active_stale(c, self._card(c, card3["id"]),
+                                             info={"state": "OPEN", "isDraft": True, "headRefOid": h})
+            self.assertEqual(json.loads(self._card(c, card3["id"])["payload"]).get("draft_hold"), h)
+            self.assertEqual(self._card(c, card3["id"])["status"], "commenting")
+            with common[0], common[1], common[2], \
+                 mock.patch.object(ghclient, "pr_view", side_effect=ghclient.GhError("x")), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post3:
+                commenter.process(c, self._card(c, card3["id"]))
+            m_post3.assert_not_called()
+            # (d) 해제는 성공한 OPEN·non-draft 관측에서만 — 상태를 모르는 응답은 보류 유지.
+            with common[0], common[1], common[2], \
+                 mock.patch.object(ghclient, "pr_view", return_value={"headRefOid": h}), \
+                 mock.patch.object(ghclient, "pr_comment") as m_post4:
+                commenter.process(c, self._card(c, card3["id"]))
+            m_post4.assert_not_called()
+            self.assertEqual(json.loads(self._card(c, card3["id"])["payload"]).get("draft_hold"), h)
+            ok = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}, "assignees": []}
+            with common[0], common[1], common[2], \
+                 mock.patch.object(ghclient, "pr_view", return_value=ok), \
+                 mock.patch.object(ghclient, "pr_comment", return_value="https://x#n") as m_post5:
+                commenter.process(c, self._card(c, card3["id"]))
+            m_post5.assert_called_once()
+
+    def test_astra_r2_m6_bracketed_route_paths_close_stale_exception(self):
+        row = {"fp": "x", "file": "src/a.ts", "body": json.dumps({"evidence": (
+            "src/app/[slug]/page.tsx:7 · app/[...id]/x.ts:L2 · app/[[...opt]]/page.tsx:9 · "
+            "app/(group)/@modal/page.tsx:4 · (src/b.ts:3) · 12:30")})}
+        paths = commenter._blocking_target_paths(row)
+        self.assertEqual(paths, {"src/a.ts", "src/app/[slug]/page.tsx", "app/[...id]/x.ts",
+                                 "app/[[...opt]]/page.tsx", "app/(group)/@modal/page.tsx", "src/b.ts"})
+        card = {"head_sha": "1" * 40, "repo": "o/r"}
+        cmp = {"status": "ahead", "complete": True, "file_count": 1, "paths": {"src/app/[slug]/page.tsx"}}
+        with mock.patch.object(ghclient, "compare_changed_paths", return_value=cmp):
+            ok, detail = commenter._prove_unrelated_head_change(card, "2" * 40, [row])
+        self.assertFalse(ok)
+        self.assertEqual(detail["reason"], "target_changed")
+
+    def test_astra_r2_m9_finding_action_limited_to_board_set(self):
+        repo, pr, h = "zigbang/ceo-client", 2030, "1" * 40
+        with db.connect() as c:
+            old = self._create_card(c, repo, pr, "0" * 40)
+            db.set_status(c, old["id"], "archived")
+            old = self._card(c, old["id"])
+            cur = self._create_card(c, repo, pr, h)
+            db.set_status(c, cur["id"], "commented")
+            own_nit = self._add_finding(c, old, "nit", status="posted", level="nit", comment_id="https://x#9")
+            foreign = self._add_finding(c, old, "foreign", status="posted", comment_id="exists")
+        board = dashboard.build_board()
+        rows = board["cards"] if isinstance(board, dict) else board
+        shown = {f["id"] for f in next(x for x in rows if x["id"] == cur["id"])["findings"]}
+        self.assertNotIn(own_nit["id"], shown)
+        self.assertIn(foreign["id"], shown)
+        pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h}
+        with mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
+             mock.patch.object(dashboard, "_kick_fast_stages") as m_kick:
+            r = dashboard.do_finding_action_detail("operator_dismiss", own_nit["id"], card_id=cur["id"], head_sha=h)
+            self.assertEqual(r["reason"], "not_on_board")
+            m_kick.assert_not_called()
+            with db.connect() as c:
+                self.assertEqual(self._card(c, cur["id"])["status"], "commented")
+                self.assertEqual(c.execute("SELECT status FROM findings WHERE id=?", (own_nit["id"],)).fetchone()[0],
+                                 "posted")
+            r = dashboard.do_finding_action_detail("operator_dismiss", foreign["id"], card_id=cur["id"], head_sha=h)
+            self.assertTrue(r["ok"], r)
+
+    def test_astra_r2_nit1_unknown_source_hold_notice_matches_state(self):
+        import io, contextlib
+        repo, h = "zigbang/ceo-client", "1" * 40
+        with db.connect() as c:
+            review, gate = self._gate_with_source(c, repo, 2040, h, status="approve_blocked",
+                                                  payload_extra={"review_attempt_id": "other"})
+            held = approver.hold_unblock_if_blocked(c, gate)
+            self.assertEqual(held["blockers"], ["gate_source_unknown"])
+            self.assertFalse(held["review_restored"])
+            self.assertEqual(self._card(c, gate["id"])["status"], "approve_blocked")
+            self.assertEqual(self._card(c, review["id"])["status"], "archived")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(ghclient, "pr_approve") as m_approve:
+                cli.cmd_unblock(gate["id"])
+            m_approve.assert_not_called()
+            self.assertIn("재 리뷰가 필요합니다", err.getvalue())
+            self.assertNotIn("리뷰 카드로 돌아갔습니다", err.getvalue())
+        with mock.patch.object(dashboard, "kick_approve_async") as m_kick:
+            r = dashboard.do_action_detail("unblock", gate["id"], None)
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["review_restored"])
+        m_kick.assert_not_called()
+        self.assertEqual(approver.hold_notice(False), "승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다")
 
 if __name__ == "__main__":
     unittest.main()

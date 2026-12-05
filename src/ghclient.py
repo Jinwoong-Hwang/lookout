@@ -39,8 +39,9 @@ class DiffTooLarge(GhError):
     local `git diff` in the cached clone."""
 
 
-def _run(args, check=True):
-    proc = subprocess.run([GH, *args], capture_output=True, text=True, env=config.subprocess_env())
+def _run(args, check=True, input_text=None):
+    proc = subprocess.run([GH, *args], capture_output=True, text=True, env=config.subprocess_env(),
+                          input=input_text)
     if check and proc.returncode != 0:
         raise GhError(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc
@@ -112,6 +113,47 @@ def compare_commits(repo: str, base_sha: str, head_sha: str) -> dict:
         "files": files,
         "html_url": raw.get("html_url") or f"https://github.com/{repo}/compare/{base_sha[:10]}...{head_sha[:10]}",
     }
+
+
+def compare_changed_paths(repo: str, base_sha: str, head_sha: str) -> dict:
+    """Stale-head 판정용 엄격 비교(표시용 compare_commits 와 별개, Astra M6).
+
+    반환: {"status": GitHub compare status ("ahead"/"behind"/"diverged"/"identical"/""),
+           "complete": 응답 files 필드가 존재하고 모든 항목에 filename 이 있는가,
+           "file_count": files 길이(필드 누락 시 None),
+           "paths": 변경 경로 + rename 이전 경로(previous_filename) 집합}
+    조회·파싱 실패는 GhError 로 올린다 — 호출자는 이를 '무관 증명 실패'로 다룬다.
+    GitHub compare 는 변경 파일을 첫 페이지에만, 최대 300개까지 돌려준다.
+    """
+    if not base_sha or not head_sha:
+        raise GhError("compare_changed_paths: missing sha")
+    proc = _run(["api", f"repos/{repo}/compare/{base_sha}...{head_sha}"])
+    try:
+        raw = json.loads(proc.stdout or "")
+    except ValueError as e:
+        raise GhError(f"compare_changed_paths: invalid JSON: {e}") from e
+    if not isinstance(raw, dict):
+        raise GhError("compare_changed_paths: unexpected payload")
+    files = raw.get("files")
+    if not isinstance(files, list):
+        return {"status": str(raw.get("status") or ""), "complete": False,
+                "file_count": None, "paths": set()}
+    paths: set[str] = set()
+    complete = True
+    for f in files:
+        name = f.get("filename") if isinstance(f, dict) else None
+        if not name:
+            complete = False
+            continue
+        paths.add(str(name))
+        prev = f.get("previous_filename")
+        if prev:
+            paths.add(str(prev))
+        elif f.get("status") == "renamed":
+            # Astra F7: rename 인데 이전 경로가 없으면 옛 이름에 걸린 지적과의 교집합을 증명할 수 없다.
+            complete = False
+    return {"status": str(raw.get("status") or ""), "complete": complete,
+            "file_count": len(files), "paths": paths}
 
 
 def approval_state_from_pr_view(info: dict | None, *, my_login_fn=None) -> dict:
@@ -506,7 +548,17 @@ def my_approved(repo: str, pr: int, head_sha: str = None) -> bool:
     return not head_sha or latest.get("commit_id") == head_sha
 
 
-def pr_approve(repo: str, pr: int, body: str) -> str:
+def pr_approve(repo: str, pr: int, body: str, commit_id: str | None = None) -> str:
+    """PR 승인. commit_id 가 있으면 REST reviews API 로 그 커밋에 서버 측 바인딩한다(Astra r2 M2).
+
+    `gh pr review --approve` 는 대상 커밋을 지정할 수 없어 전송 시점의 최신 커밋에 승인이 붙는다.
+    commit_id 가 없으면 기존 동작(하위 호환). 반환: CLI/API 표준 출력(REST 는 review JSON).
+    """
+    if commit_id:
+        payload = json.dumps({"event": "APPROVE", "commit_id": commit_id, "body": body}, ensure_ascii=False)
+        proc = _run(["api", "--method", "POST", f"repos/{repo}/pulls/{int(pr)}/reviews", "--input", "-"],
+                    input_text=payload)
+        return proc.stdout.strip()
     proc = _run(["pr", "review", str(pr), "--repo", repo, "--approve", "--body", body])
     return proc.stdout.strip()
 
@@ -691,6 +743,23 @@ def list_review_comments(repo: str, pr: int) -> list:
         line = line.strip()
         if line:
             out.append(json.loads(line))
+    return out
+
+
+def list_review_comments_strict(repo: str, pr: int) -> list:
+    """list_review_comments 와 같지만 조회 실패를 GhError 로 올린다(빈 목록과 구분 — 재게시 판단용)."""
+    proc = _run([
+        "api", f"repos/{repo}/issues/{pr}/comments",
+        "--paginate", "-q", ".[] | {id, body}",
+    ])
+    out = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line:
+            try:
+                out.append(json.loads(line))
+            except ValueError as e:
+                raise GhError(f"list_review_comments_strict: invalid JSON: {e}") from e
     return out
 
 
