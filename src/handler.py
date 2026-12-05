@@ -346,6 +346,7 @@ def plan_review(
     previous_file_hashes: dict[str, str] | None = None,
     reviewed_file_hashes: dict[str, str] | None = None,
     waived_file_hashes: dict[str, str] | None = None,
+    legacy_hash_aliases: prdiff.FileHashAliases | None = None,
     drain_mode: bool = False,
     extra_focus_points: list[str] | None = None,
     approval_state: dict | None = None,
@@ -368,11 +369,13 @@ def plan_review(
     Returns (plan_dict, {slot_name: assembled_prompt_text}).
     """
     current_hashes = prdiff.file_diff_hashes(raw_diff or "")
+    if legacy_hash_aliases is None:
+        legacy_hash_aliases = prdiff.legacy_file_hash_aliases(raw_diff)
     is_followup_turn = bool(previous_file_hashes)
     incremental_files = (
         list(current_hashes.keys())
         if force_full_scan
-        else prdiff.changed_files_by_hash(current_hashes, previous_file_hashes)
+        else prdiff.changed_files_by_hash(current_hashes, previous_file_hashes, legacy_hash_aliases)
     )
     exclude_globs = policy.get("exclude_globs") or []
 
@@ -410,11 +413,12 @@ def plan_review(
     # Backward-compat: callers that only pass previous_file_hashes without reviewed_file_hashes
     # inherit previous_file_hashes; reviewer._process_hybrid always passes explicit dict.
     effective_reviewed = (
-        dict(previous_file_hashes or {})
+        previous_file_hashes or {}
         if reviewed_file_hashes is None
-        else dict(reviewed_file_hashes)
+        else reviewed_file_hashes
     )
-    effective_waived = dict(waived_file_hashes or {})
+    effective_reviewed = prdiff.normalize_stored_file_hashes(effective_reviewed, current_hashes, legacy_hash_aliases)
+    effective_waived = prdiff.normalize_stored_file_hashes(waived_file_hashes or {}, current_hashes, legacy_hash_aliases)
 
     pending_before = [
         p for p in coverage_targets
@@ -981,6 +985,7 @@ def synthesize_review(
     raw_diff: str,
     existing_findings: list[dict] | None = None,
     previous_file_hashes: dict[str, str] | None = None,
+    legacy_hash_aliases: prdiff.FileHashAliases | None = None,
     post_approval_changed_hunks: dict[str, list[tuple[int, int]]] | None = None,
     post_approval_changed_files: set[str] | None = None,
     repo_policy: dict | None = None,
@@ -997,7 +1002,9 @@ def synthesize_review(
     pr = plan["pr_number"]
     hunks_by_file = prdiff.hunk_line_ranges(raw_diff or "")
     current_hashes = plan.get("file_diff_hashes") or prdiff.file_diff_hashes(raw_diff or "")
-    prev_hashes = previous_file_hashes or {}
+    if legacy_hash_aliases is None:
+        legacy_hash_aliases = prdiff.legacy_file_hash_aliases(raw_diff)
+    prev_hashes = prdiff.normalize_stored_file_hashes(previous_file_hashes or {}, current_hashes, legacy_hash_aliases)
     approval_state = plan.get("approval_state") or {}
 
     existing_by_fp: dict[str, dict] = {}
@@ -1032,12 +1039,12 @@ def synthesize_review(
             prior = existing_by_fp.get(fp)
             if prior and prior.get("status") in CLOSED_DECISION_STATUSES:
                 f_path = cand["file"]
-                dec_hash = prior.get("decision_file_hash")
-                if dec_hash:
-                    if dec_hash == current_hashes.get(f_path):
-                        rejected.append({"fp": fp, "slot": slot, "reason": "closed_by_decision"})
-                        continue
-                elif prev_hashes and prev_hashes.get(f_path) == current_hashes.get(f_path):
+                stored = prior.get("decision_file_hash") or prev_hashes.get(f_path)
+                absent_from_both = (
+                    stored is None and prev_hashes
+                    and f_path not in prev_hashes and f_path not in current_hashes
+                )
+                if absent_from_both or prdiff.file_hash_matches(f_path, stored, current_hashes, legacy_hash_aliases):
                     rejected.append({"fp": fp, "slot": slot, "reason": "closed_by_decision"})
                     continue
 

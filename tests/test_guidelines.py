@@ -4,6 +4,8 @@ import os
 import shutil
 import tempfile
 import unittest
+from itertools import product
+from pathlib import Path
 
 from src import guidelines, profiles
 
@@ -243,7 +245,7 @@ class GuidelinesTest(unittest.TestCase):
         v = guidelines.assemble_verify_prompt(
             self.policy,
             tokens={
-                "REPO": "o/r", "PR": 1, "HEAD": "abc", "FILE": "a.ts", "LINE": "1",
+                "REPO": "o/r", "PR": 1, "HEAD": "abc", "MERGE_BASE": "base-123", "FILE": "a.ts", "LINE": "1",
                 "BLOCKING_LEVEL": "blocking", "EVIDENCE_LEVEL": "code_verified",
                 "UNVERIFIED_ASSUMPTIONS": "[]", "EXIT_CRITERIA": "guard",
                 "TITLE": "t", "PROBLEM": "p", "FIX": "f", "DIFF": "",
@@ -252,16 +254,48 @@ class GuidelinesTest(unittest.TestCase):
         )
         self.assertEqual(v["files_included"], ["00-core/verification-and-closure.md", "30-stages/verify.md"])
         self.assertIn("3갈래 독립 검증 기준", v["prompt"])
+        self.assertIn("`git show <merge-base>:<path>`", v["prompt"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(v["prompt"]), [])
+        verify_order = (
+            "Merge base: base-123", "## 변경 파일 (전체 목록)", "## 이미 지적된 것 (원장)",
+            "## 작성자가 쓴 글 (PR 본문 · 회신)", "## 검증 대상 Finding", "## 대상 파일 Diff",
+            "## Output — JSON ONLY",
+        )
+        positions = [v["prompt"].index(marker) for marker in verify_order]
+        self.assertEqual(positions, sorted(positions))
 
         cl = guidelines.assemble_closure_prompt(
             self.policy,
             tokens={
+                "REPO": "o/r", "PR": 1, "HEAD": "abc", "MERGE_BASE": "base-123",
                 "FILE": "a.ts", "LINE": "1", "TITLE": "t", "PROBLEM": "p",
                 "DIFF": "", "FILES": "", "STATUS": "posted", "AUTHOR": "dev", "REPLIES_JSON": "[]",
             },
         )
         self.assertEqual(cl["files_included"], ["00-core/verification-and-closure.md", "30-stages/closure.md"])
         self.assertIn("proof_requested", cl["prompt"])
+        self.assertIn("`git show <merge-base>:<path>`", cl["prompt"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(cl["prompt"]), [])
+        closure_order = (
+            "Merge base: base-123", "## 변경 파일 (전체 목록)", "## Backend-verified PR author",
+            "## Previously-raised finding", "## Current diff", "## Output — JSON ONLY",
+        )
+        positions = [cl["prompt"].index(marker) for marker in closure_order]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_all_portable_export_combinations_are_placeholder_free(self):
+        combinations = product(("skill", "rules"), ("both", "reviewer", "author"),
+                               ("generic", "claude", "codex", "agy"))
+        with tempfile.TemporaryDirectory() as tmp:
+            for fmt, role, target in combinations:
+                with self.subTest(fmt=fmt, role=role, target=target):
+                    out = str(Path(tmp, f"{fmt}-{role}-{target}"))
+                    result = guidelines.export_agent_bundle(
+                        self.policy, fmt=fmt, role=role, target=target, domains="all", out_path=out)
+                    self.assertTrue(result["written_files"])
+                    for path in result["written_files"]:
+                        content = Path(path).read_text(encoding="utf-8")
+                        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(content), [], path)
 
     def test_export_agent_bundle_skill_and_rules_for_claude_codex_agy(self):
         from src import cli
@@ -305,7 +339,7 @@ class GuidelinesTest(unittest.TestCase):
         """A4/S4: base_unexpanded·platform_runtime_assumption 의 정례(F37·F38)와 반례(F68·상위 가드)가
         verify·closure 프롬프트와 reviewer/both export 에 함께 들어가고 author-only 에는 새지 않는다."""
         tokens = {
-            "REPO": "o/r", "PR": 1, "HEAD": "abc", "FILE": "a.ts", "LINE": "1",
+            "REPO": "o/r", "PR": 1, "HEAD": "abc", "MERGE_BASE": "base-123", "FILE": "a.ts", "LINE": "1",
             "BLOCKING_LEVEL": "blocking", "EVIDENCE_LEVEL": "code_verified",
             "UNVERIFIED_ASSUMPTIONS": "[]", "EXIT_CRITERIA": "guard",
             "TITLE": "t", "PROBLEM": "p", "FIX": "f", "DIFF": "",
@@ -313,6 +347,7 @@ class GuidelinesTest(unittest.TestCase):
         }
         v = guidelines.assemble_verify_prompt(self.policy, tokens=tokens)["prompt"]
         cl = guidelines.assemble_closure_prompt(self.policy, tokens={
+            "REPO": "o/r", "PR": 1, "HEAD": "abc", "MERGE_BASE": "base-123",
             "FILE": "a.ts", "LINE": "1", "TITLE": "t", "PROBLEM": "p",
             "DIFF": "", "FILES": "", "STATUS": "posted", "AUTHOR": "dev", "REPLIES_JSON": "[]",
         })["prompt"]

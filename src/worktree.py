@@ -47,6 +47,7 @@ def kill_review_process(repo: str, pr: int, head_sha: str | None = None):
 
 def _git_env():
     env = config.subprocess_env()
+    env["LC_ALL"] = "C"
     token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN")
     if token:
         # Launchd cannot answer GitHub credential prompts. Feed git the same
@@ -59,10 +60,14 @@ def _git_env():
     return env
 
 
-def _git(repo_dir, *args, check=True, timeout=600):
+def _git(repo_dir, *args, check=True, timeout=600, offline=False):
+    env = _git_env()
+    if offline:
+        # The cache is a partial clone. Even cat-file or diff can fetch a missing object.
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     proc = subprocess.run(["git", "-C", repo_dir, *args],
                           capture_output=True, text=True, timeout=timeout,
-                          env=_git_env())
+                          env=env)
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()[:300]}")
     return proc
@@ -201,30 +206,76 @@ def changed_hunks_between(repo: str, a: str, b: str) -> dict[str, list[tuple[int
     return prdiff.hunk_line_ranges(proc.stdout or "")
 
 
-def local_diff(repo: str, pr: int, head_sha: str, base_ref: str) -> str:
-    """Three-dot diff computed in the cached clone — the fallback for PRs whose
-    diff GitHub's API refuses (>20k lines).
+def _diff_args(merge_base_sha: str, head_sha: str, context_lines: int) -> tuple[str, ...]:
+    return ("diff", "--no-ext-diff", "--no-textconv", "--no-color",
+            "--src-prefix=a/", "--dst-prefix=b/", "--full-index", f"-U{context_lines}",
+            merge_base_sha, head_sha, "--")
 
-    Same semantics as the PR page: merge-base(base tip, head)..head. The base tip
-    is fetched into a throwaway ref (deleted after) so nothing pins objects; if the
-    base branch is gone (renamed/deleted after the PR opened) we fall back to the
-    clone's default branch, which is wrong-but-readable rather than a hard failure.
-    """
+
+def local_diff_with_base(
+    repo: str, pr: int, head_sha: str, base_ref: str, *,
+    cached_merge_base: str = "", context_lines: int = 3,
+) -> tuple[str, str]:
+    """Return the merge-base-to-head diff and the merge base used to compute it."""
+    repo_dir = os.path.join(config.path(CFG["repo_cache_dir"]), _slug(repo))
+    if head_sha and cached_merge_base and os.path.exists(os.path.join(repo_dir, ".git")):
+        with _repo_lock(repo):
+            if all(_git(repo_dir, "cat-file", "-e", f"{sha}^{{commit}}",
+                        check=False, offline=True).returncode == 0
+                   for sha in (head_sha, cached_merge_base)):
+                args = _diff_args(cached_merge_base, head_sha, context_lines)
+                diff = _git(repo_dir, *args, check=False, timeout=900, offline=True)
+                if diff.returncode == 0:
+                    return diff.stdout, cached_merge_base
+                # A partial clone can have both commits but lack their blobs.
+                # The normal local path below allows Git to hydrate those objects.
+
     repo_dir = ensure_clone(repo)
     tmp_ref = f"refs/lookout/base/pr{pr}"
     with _repo_lock(repo):
-        _git(repo_dir, "fetch", "--quiet", "origin", f"pull/{pr}/head")
-        fetched = _git(repo_dir, "fetch", "--quiet", "origin",
-                       f"+{base_ref}:{tmp_ref}", check=False)
-        base = tmp_ref
-        if fetched.returncode != 0:
-            _git(repo_dir, "remote", "set-head", "origin", "--auto", check=False)
-            base = "origin/HEAD"
         try:
+            _git(repo_dir, "fetch", "--quiet", "origin", f"pull/{pr}/head")
+            fetched = _git(repo_dir, "fetch", "--quiet", "origin",
+                           f"+{base_ref}:{tmp_ref}", check=False)
+            base = tmp_ref
+            if fetched.returncode != 0:
+                if "couldn't find remote ref" not in fetched.stderr:
+                    raise RuntimeError(f"git fetch {base_ref} failed: {fetched.stderr.strip()[:300]}")
+                _git(repo_dir, "remote", "set-head", "origin", "--auto", check=False)
+                base = "origin/HEAD"
             mb = _git(repo_dir, "merge-base", base, head_sha).stdout.strip()
-            return _git(repo_dir, "diff", mb, head_sha, timeout=900).stdout
+            return _git(repo_dir, *_diff_args(mb, head_sha, context_lines), timeout=900).stdout, mb
         finally:
             _git(repo_dir, "update-ref", "-d", tmp_ref, check=False)
+
+
+def local_diff(repo: str, pr: int, head_sha: str, base_ref: str) -> str:
+    """Three-dot diff for callers that only need the diff text."""
+    diff, _ = local_diff_with_base(repo, pr, head_sha, base_ref)
+    return diff
+
+
+def local_file_diff(
+    repo: str, merge_base_sha: str, head_sha: str, path: str, *,
+    context_lines: int = 8, old_path: str = "",
+) -> str | None:
+    """Read the target patch from cached objects, including both paths for a rename."""
+    repo_dir = os.path.join(config.path(CFG["repo_cache_dir"]), _slug(repo))
+    if not (merge_base_sha and head_sha and path and os.path.exists(os.path.join(repo_dir, ".git"))):
+        return None
+    args = _diff_args(merge_base_sha, head_sha, context_lines)
+    paths = (old_path, path) if old_path else (path,)
+    if old_path:
+        args = ("diff", "-M", *args[1:])
+    try:
+        with _repo_lock(repo):
+            diff = _git(repo_dir, "--literal-pathspecs", *args, *paths,
+                        check=False, offline=True)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if diff.returncode != 0 or (old_path and "\nrename from " not in diff.stdout):
+        return None
+    return diff.stdout
 
 
 def remove_worktree(repo: str, wt: str):

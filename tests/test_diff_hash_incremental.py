@@ -44,6 +44,52 @@ SAMPLE_DIFF_V2 = (
 
 
 class DiffHashAndWorktreeIsolationTest(unittest.TestCase):
+    def test_index_width_does_not_change_hash_but_patch_content_does(self):
+        base = SAMPLE_DIFF_V1
+        variants = [
+            base.replace("--- a/src/auth.ts", f"index {'ab12cd3456'[:width]}..{'de12fa3456'[:width]} 100644\r\n"
+                         "--- a/src/auth.ts")
+            for width in (7, 8, 10)
+        ]
+        normalized = prdiff.file_diff_hashes(base)
+        for variant in variants:
+            self.assertEqual(prdiff.file_diff_hashes(variant), normalized)
+        self.assertEqual(len({prdiff.legacy_file_diff_hashes(diff)["src/auth.ts"] for diff in variants}), 3)
+        changed = variants[-1].replace("+check(token);", "+check(other);")
+        self.assertEqual(prdiff.changed_files_by_hash(prdiff.file_diff_hashes(changed), normalized), ["src/auth.ts"])
+
+    def test_legacy_quoted_path_can_be_upgraded_to_canonical_path(self):
+        header = 'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"'
+        raw = f"{header}\nold mode 100644\nnew mode 100755\n"
+        stored = prdiff.legacy_file_diff_hashes(raw)
+        self.assertEqual(list(stored), [header])
+        current = prdiff.file_diff_hashes(raw)
+        self.assertEqual(list(current), ["café.py"])
+        aliases = prdiff.legacy_file_hash_aliases(raw)
+        self.assertEqual(prdiff.normalize_stored_file_hashes(stored, current, aliases), current)
+        self.assertEqual(prdiff.changed_files_by_hash(current, stored, aliases), [])
+
+    def test_legacy_index_aliases_cover_every_available_width(self):
+        path = "src/auth.ts"
+        old, new = "ab" * 20, "cd" * 20
+
+        def diff_at_width(width, new_width=None):
+            header = f"index {old[:width]}..{new[:new_width or width]} 100644\n"
+            return SAMPLE_DIFF_V1.replace(f"--- a/{path}", f"{header}--- a/{path}")
+
+        full_diff = diff_at_width(40)
+        current = prdiff.file_diff_hashes(full_diff)
+        aliases = prdiff.legacy_file_hash_aliases(full_diff)
+        for width in range(7, 41):
+            with self.subTest(width=width):
+                stored = prdiff.legacy_file_diff_hashes(diff_at_width(width))
+                self.assertEqual(aliases.get((path, stored[path])), path)
+                self.assertEqual(prdiff.changed_files_by_hash(current, stored, aliases), [])
+
+        shortened = prdiff.legacy_file_diff_hashes(diff_at_width(8))
+        self.assertEqual(prdiff.legacy_file_hash_aliases(diff_at_width(8, 9)).get(
+            (path, shortened[path])), path)
+
     def test_file_diff_hashes_and_incremental_detection(self):
         h1 = prdiff.file_diff_hashes(SAMPLE_DIFF_V1)
         h2 = prdiff.file_diff_hashes(SAMPLE_DIFF_V2)

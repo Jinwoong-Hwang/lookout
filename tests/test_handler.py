@@ -233,6 +233,36 @@ class HandlerTest(unittest.TestCase):
         self.assertEqual(syn["findings"], [])
         self.assertEqual(syn["rejected"][0]["reason"], "closed_by_decision")
 
+    def test_closed_decision_outside_both_diffs_requires_previous_snapshot(self):
+        plan, _ = self._plan(AUTH_DIFF)
+        path = "src/auth/caller.ts"
+        existing = [{
+            "fp": f"zigbang/ceo-client#200:{path}:old-rule",
+            "file": path,
+            "status": "dismissed",
+        }]
+        outputs = {"primary": {"findings": [{
+            "file": path, "line": "12", "rule": "old-rule", "title": "caller finding",
+            "blocking_level": "blocking", "severity": "high", "confidence": "high",
+        }]}}
+        hashes = prdiff.file_diff_hashes(AUTH_DIFF)
+        cases = (
+            (hashes, True),
+            ({}, False),
+            ({**hashes, path: "previous caller patch"}, False),
+        )
+        for previous, protected in cases:
+            with self.subTest(previous=previous):
+                syn = handler.synthesize_review(
+                    self.policy, plan, outputs, raw_diff=AUTH_DIFF,
+                    existing_findings=existing, previous_file_hashes=previous,
+                )
+                self.assertEqual(
+                    [r["reason"] for r in syn["rejected"] if r["reason"] == "closed_by_decision"],
+                    ["closed_by_decision"] if protected else [],
+                )
+                self.assertEqual(len(syn["findings"]), 0 if protected else 1)
+
     def test_multi_slot_merge_llm_called_only_on_overlap_and_never_upgrades_level(self):
         plan, _ = self._plan(AUTH_DIFF)
         f_primary = {

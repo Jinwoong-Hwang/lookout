@@ -48,15 +48,13 @@ def _payload(card) -> dict:
 
 
 def _save_payload(c, card_id: int, meta: dict):
-    if "progress" not in meta:
-        row = c.execute("SELECT payload FROM cards WHERE id=?", (card_id,)).fetchone()
-        if row and row["payload"]:
-            try:
-                cur = _json.loads(row["payload"])
-                if isinstance(cur, dict) and "progress" in cur:
-                    meta = {**meta, "progress": cur["progress"]}
-            except ValueError:
-                pass
+    row = c.execute("SELECT payload FROM cards WHERE id=?", (card_id,)).fetchone()
+    cur = _payload(row) if row else {}
+    if isinstance(cur, dict):
+        # Diff acquisition and progress updates can happen after meta was read.
+        for key in ("progress", "merge_base_sha", "merge_base_head", "merge_base_base_ref"):
+            if key in cur and (key != "progress" or key not in meta):
+                meta = {**meta, key: cur[key]}
     c.execute("UPDATE cards SET payload=? WHERE id=?",
               (_json.dumps(meta, ensure_ascii=False), card_id))
 
@@ -175,11 +173,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
     """
     prompt_file = profiles.prompt_name(policy, "closure")
     opts = opts or engines.run_opts(c, card)
-    # diff 는 **자르지 않은 원본**이어야 한다. 리뷰 프롬프트용으로 이미 패킹한 것을
-    # 넘기면 아래 prefer 가 무력해진다 — 그 파일이 앞 단계에서 이미 빠졌으면
-    # 되살릴 수 없다. #10066 재현 실측: 리뷰 패킹이 57개 파일을 떨궜고 그 안에
-    # 판정 대상 2개가 들어 있어, prefer 를 넣고도 대상 파일 없이 판정했다.
-    # 문자로 자르면 파일 중간에서 끊기므로 여기서도 파일 단위로 다시 담는다
+    # Use the raw diff so the manifest and target lookup cover the entire PR.
     sources = {}
     for r in all_replies:
         sources[r["source"]] = sources.get(r["source"], 0) + 1
@@ -189,6 +183,12 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
     # 시각이 아니라 내용 지문 — 본문·댓글 '수정' 도 새 답변으로 잡아야 한다
     newest_reply = ghclient.replies_digest(all_replies)
     head = card["head_sha"]
+    if hybrid:
+        shared_manifest = prdiff.file_manifest(diff)
+        renamed = prdiff.rename_sources(diff)
+        current = db.get_card(c, card["key"]) or card
+        merge_base = prdiff.merge_base_for_head(_payload(current), head, current["base_sha"] or "HEAD")
+        gp = gpolicy or guidelines.load_policy()
     changed_cache = {}
     judged = set()
     for pf in priors:
@@ -208,7 +208,6 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
         # 이미 근거로 쓴 회신은 예산과 무관하게 남긴다
         replies = ghclient.trim_author_replies(
             all_replies, pinned=str(pf["decision_comment_id"] or ""))
-        cdiff, cfiles, _ = prdiff.pack(diff, CLOSURE_DIFF_CHARS, prefer=[pf["file"]])
         detail = _json.loads(pf["body"]) if pf["body"] else {}
         author_login = (author.get("login") or "").strip()
         extra_assignees = [
@@ -220,18 +219,27 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
             if extra_assignees else author_login
         )
         if hybrid:
-            gp = gpolicy or guidelines.load_policy()
+            target_file = pf["file"] or ""
+            old_path = renamed.get(target_file, "")
+            local_target = (worktree.local_file_diff(card["repo"], merge_base, head, target_file,
+                                                    context_lines=8, old_path=old_path)
+                            if merge_base and target_file and old_path is not None else None)
+            cdiff, _ = prdiff.pack_target_file(
+                diff, target_file, budget=CLOSURE_DIFF_CHARS, local_target_diff=local_target)
             cprompt = guidelines.assemble_closure_prompt(
                 gp,
                 tokens={
+                    "REPO": card["repo"], "PR": card["pr_number"], "HEAD": head,
+                    "MERGE_BASE": merge_base or "(미확인)",
                     "FILE": pf["file"] or "", "LINE": pf["line"] or "",
                     "TITLE": pf["title"] or "", "PROBLEM": detail.get("problem", ""),
-                    "DIFF": cdiff, "FILES": cfiles,
+                    "DIFF": cdiff, "FILES": shared_manifest,
                     "STATUS": pf["status"], "AUTHOR": author_label,
                     "REPLIES_JSON": _json.dumps(replies, ensure_ascii=False),
                 },
             )["prompt"]
         else:
+            cdiff, cfiles, _ = prdiff.pack(diff, CLOSURE_DIFF_CHARS, prefer=[pf["file"]])
             cprompt = prompt_tpl.render(
                 prompt_file, FILE=pf["file"], LINE=pf["line"], TITLE=pf["title"],
                 PROBLEM=detail.get("problem", ""), DIFF=cdiff, FILES=cfiles,
@@ -423,6 +431,8 @@ def _process_hybrid(c, card, repo_policy: dict):
 
     raw_diff = prdiff.fetch(c, card)
     current_hashes = prdiff.file_diff_hashes(raw_diff)
+    legacy_hash_aliases = prdiff.legacy_file_hash_aliases(raw_diff)
+    db.normalize_review_file_hashes(c, repo, pr, current_hashes, legacy_hash_aliases)
     prev_state = db.get_pr_review_state(c, repo, pr)
     prev_hashes = prev_state["last_file_diff_hashes"] if prev_state else None
     reviewed_hashes = prev_state["reviewed_file_hashes"] if prev_state else {}
@@ -433,7 +443,8 @@ def _process_hybrid(c, card, repo_policy: dict):
         policy_version=gpolicy["version"], guidelines_hash=ghash,
     )
     seq = att["seq"]
-    roundtrip_count = db.record_roundtrip_if_due(c, repo, pr, card["key"], current_hashes)
+    roundtrip_count = db.record_roundtrip_if_due(
+        c, repo, pr, card["key"], current_hashes, legacy_hash_aliases=legacy_hash_aliases)
 
     priors = db.prior_open_findings(c, repo, pr, card["id"])
     open_blocking_rows = [
@@ -590,6 +601,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         previous_file_hashes=prev_hashes,
         reviewed_file_hashes=reviewed_hashes,
         waived_file_hashes=waived_hashes,
+        legacy_hash_aliases=legacy_hash_aliases,
         drain_mode=drain_mode,
         extra_focus_points=lens_focus_bullets,
         approval_state=approval_state,
@@ -813,6 +825,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         raw_diff=raw_diff,
         existing_findings=existing_rows,
         previous_file_hashes=prev_hashes,
+        legacy_hash_aliases=legacy_hash_aliases,
         post_approval_changed_hunks=post_approval_changed_hunks,
         repo_policy=repo_policy,
         merge_stage_cfg_override=(

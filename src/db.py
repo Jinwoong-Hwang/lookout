@@ -853,6 +853,45 @@ def get_pr_review_state(c, repo: str, pr: int) -> dict | None:
     return out
 
 
+def normalize_review_file_hashes(c, repo, pr, current_hashes, legacy_aliases):
+    """Upgrade matching legacy coverage and decisions without changing their meaning."""
+    if not legacy_aliases:
+        return
+    from . import prdiff
+
+    row = c.execute(
+        "SELECT reviewed_file_hashes, waived_file_hashes FROM pr_review_state WHERE repo=? AND pr_number=?",
+        (repo, pr),
+    ).fetchone()
+    if row:
+        for col in ("reviewed_file_hashes", "waived_file_hashes"):
+            raw = row[col]
+            try:
+                stored = json.loads(raw or "{}")
+            except ValueError:
+                continue
+            if not isinstance(stored, dict):
+                continue
+            normalized = prdiff.normalize_stored_file_hashes(stored, current_hashes, legacy_aliases)
+            if normalized != stored:
+                c.execute(
+                    f"UPDATE pr_review_state SET {col}=? WHERE repo=? AND pr_number=? AND {col} IS ?",
+                    (json.dumps(normalized, sort_keys=True, ensure_ascii=False), repo, pr, raw),
+                )
+
+    decisions = c.execute(
+        "SELECT id, file, decision_file_hash FROM findings "
+        "WHERE repo=? AND pr_number=? AND decision_file_hash IS NOT NULL",
+        (repo, pr),
+    ).fetchall()
+    for decision in decisions:
+        stored = decision["decision_file_hash"]
+        path = legacy_aliases.get((decision["file"], stored))
+        if path and current_hashes[path] != stored:
+            c.execute("UPDATE findings SET decision_file_hash=? WHERE id=? AND decision_file_hash=?",
+                      (current_hashes[path], decision["id"], stored))
+
+
 def set_partial_review_override(
     c,
     repo: str,
@@ -1057,6 +1096,8 @@ def record_roundtrip_if_due(
     pr: int,
     new_attempt_id: str,
     current_file_hashes: dict[str, str],
+    *,
+    legacy_hash_aliases=None,
 ) -> int:
     """Increment roundtrip_count once iff the previous completed attempt posted/reminded >=1 blocking
     finding AND the PR's file diff hashes actually changed. Idempotent per (repo, pr, base_attempt_id).
@@ -1077,6 +1118,11 @@ def record_roundtrip_if_due(
         prev_hashes = json.loads(prev_attempt["file_diff_hashes"] or "{}")
     except ValueError:
         prev_hashes = {}
+    if legacy_hash_aliases and isinstance(prev_hashes, dict):
+        from . import prdiff
+
+        prev_hashes = prdiff.normalize_stored_file_hashes(
+            prev_hashes, current_file_hashes, legacy_hash_aliases)
     if prev_hashes == (current_file_hashes or {}):
         return int(st["roundtrip_count"])
     ts = now()

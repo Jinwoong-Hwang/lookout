@@ -117,6 +117,57 @@ class HybridRegressionsTest(unittest.TestCase):
         cid = db.upsert_card(c, key, "review", repo, pr, "intake", head, "main", payload=payload)
         return c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
 
+    def test_closure_shared_prefix_precedes_pinned_replies_and_uses_local_target_diff(self):
+        repo, pr, head, base = "zigbang/ceo-client", 600, "new-head", "merge-base"
+        targets = ("src/a.ts", "src/b.ts")
+        diffs = {path: f"diff --git a/{path} b/{path}\n@@ -8 +8 @@\n+target {path}\n"
+                 for path in targets}
+        unrelated = "diff --git a/huge.ts b/huge.ts\n@@ -1 +1 @@\n+" + "x" * 20000 + "\n"
+        raw = "".join(diffs.values()) + unrelated
+        raw = raw.replace("a/src/a.ts b/src/a.ts\n",
+                          "a/src/old.ts b/src/a.ts\nrename from src/old.ts\nrename to src/a.ts\n")
+        replies = [{"id": f"issue:{i}", "source": "issue", "created_at": str(i), "body": f"reply {i}"}
+                   for i in (1, 2)]
+        with db.connect() as c:
+            card = self._create_card(c, repo, pr, head)
+            # The review keeps a payload snapshot from before diff acquisition.
+            snapshot = json.loads(card["payload"])
+            db.merge_payload(c, card["id"], {"merge_base_sha": base, "merge_base_head": head,
+                                             "merge_base_base_ref": "main"})
+            reviewer._save_payload(c, card["id"], snapshot)
+            for i, path in enumerate(targets, 1):
+                fp = f"{repo}#{pr}:{path}:bug"
+                db.upsert_finding(c, card["id"], repo, pr, head, fp, f"finding {i}", "{}", path,
+                                  "8", "high", "high", "posted", blocking_level="blocking")
+                c.execute("UPDATE findings SET decision_comment_id=? WHERE fp=?", (f"issue:{i}", fp))
+
+            trim = ghclient.trim_author_replies
+            with mock.patch.object(ghclient, "trim_author_replies",
+                                   side_effect=lambda replies, pinned: trim(replies, pinned, budget=0)), \
+                 mock.patch.object(worktree, "local_file_diff",
+                                   side_effect=lambda _repo, _base, _head, path, **_: diffs[path]) as local, \
+                 mock.patch.object(engines, "run_json", return_value={"status": "unresolved"}) as run:
+                priors = db.findings_for_card(c, card["id"], status="posted")
+                reviewer._run_closure(c, card, priors, raw, "claude", "/tmp/wt", {"profile_type": "code"},
+                                      {"login": "dev"}, replies, opts={"model": None}, hybrid=True)
+
+        self.assertCountEqual(local.call_args_list, [
+            mock.call(repo, base, head, "src/a.ts", context_lines=8, old_path="src/old.ts"),
+            mock.call(repo, base, head, "src/b.ts", context_lines=8, old_path=""),
+        ])
+        prompts = [call.args[0] for call in run.call_args_list]
+        parts = [prompt.split("```json\n", 1) for prompt in prompts]
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(parts[0][0].encode("utf-8"), parts[1][0].encode("utf-8"))
+        for marker in (f"PR #{pr} in {repo}", f"Head: {head}", f"Merge base: {base}", prdiff.file_manifest(raw)):
+            self.assertIn(marker, parts[0][0])
+        self.assertCountEqual([part[1].split("\n```", 1)[0] for part in parts],
+                              [json.dumps([reply]) for reply in replies])
+        for prompt in prompts:
+            target = next(p for p in targets if f"- file: {p}:8" in prompt)
+            diff = prompt.split("## Current diff\n```diff\n", 1)[1].split("\n```", 1)[0]
+            self.assertEqual(diff, diffs[target])
+
     # ── M1 + S12 + S13 ────────────────────────────────────────────────────────
     def test_m1_verifier_reject_all_completes_attempt_and_suppresses_next_turn_nit(self):
         repo, pr, h1, h2 = "zigbang/ceo-client", 601, "a" * 40, "b" * 40
@@ -439,6 +490,80 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertTrue(captured_cwds[0] and "lookout-merge-" in captured_cwds[0])
 
     # ── S1 + S15 ──────────────────────────────────────────────────────────────
+    def test_b1_legacy_api_hashes_preserve_f8_coverage_and_roundtrip_on_local_diff(self):
+        repo, pr, head = "zigbang/ceo-client", 6500, "1" * 40
+        path, waived_path = "src/auth/session.ts", "src/a.ts"
+        old_blob, new_blob = "1a" * 20, "2b" * 20
+        patch = CODE_DIFF_A + SIMPLE_DIFF_H1
+
+        def diff_at_width(width):
+            return patch.replace(f"--- a/{path}", f"index {old_blob[:width]}..{new_blob[:width]} 100644\n--- a/{path}").replace(
+                f"--- a/{waived_path}", f"index {new_blob[:width]}..{old_blob[:width]} 100644\n--- a/{waived_path}")
+
+        stored = prdiff.legacy_file_diff_hashes(diff_at_width(8))
+        legacy_local = prdiff.legacy_file_diff_hashes(diff_at_width(10))
+        local_diff = diff_at_width(40)
+        normalized = prdiff.file_diff_hashes(local_diff)
+        policy = guidelines.load_policy()
+        with db.connect() as c:
+            original = self._create_card(c, repo, pr, head)
+            db.reserve_attempt(c, original["key"], original["id"], repo, pr, head)
+            db.complete_attempt(c, original["key"], file_diff_hashes=stored,
+                                included_file_hashes={path: stored[path]}, blocking_posted=True)
+            db.set_status(c, original["id"], "commented")
+            db.set_partial_review_override(c, repo, pr, head_sha=head, waived_hashes={
+                waived_path: legacy_local[waived_path],
+            })
+            finding_id = db.upsert_finding(
+                c, original["id"], repo, pr, head, f"{repo}#{pr}:{path}:r1", "t", "{}",
+                path, "11", "high", "high", "posted", blocking_level="blocking")
+            db.set_finding_decision(c, finding_id, "dismissed", head, "issue:1", "accepted",
+                                    decision_file_hash=stored[path])
+            candidate = {"file": path, "line": "11", "rule": "r1", "title": "t"}
+            saved_finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+            syn = handler.synthesize_review(
+                policy, {"repo": repo, "pr_number": pr, "head_sha": head, "tier": "deep_single",
+                         "reviewers": [{"slot": "primary"}]},
+                {"primary": {"findings": [candidate]}}, raw_diff=local_diff,
+                existing_findings=[dict(saved_finding)], previous_file_hashes=stored,
+            )
+            self.assertEqual([r["reason"] for r in syn["rejected"]], ["closed_by_decision"])
+
+            new_key = "review:b1-hash-migration"
+            db.upsert_card(c, new_key, "review", repo, pr, "intake", head, "main",
+                           payload={"review_pipeline": "hybrid", "title": "feat: stable"})
+            plan_review = handler.plan_review
+            plans = []
+
+            def record_plan(*args, **kwargs):
+                plan, prompts = plan_review(*args, **kwargs)
+                plans.append(plan)
+                return plan, prompts
+
+            with mock.patch.object(ghclient, "pr_view", return_value={
+                "state": "OPEN", "headRefOid": head, "headRefName": "feat/a", "reviews": [],
+            }), mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev"}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=local_diff), \
+                 mock.patch.object(handler, "plan_review", side_effect=record_plan), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", side_effect=AssertionError("should stay incremental")) as llm:
+                reviewer.process(c, db.get_card(c, new_key))
+            llm.assert_not_called()
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0]["incremental_files"], [])
+            self.assertEqual(plans[0]["pending_before"], [])
+            st = db.get_pr_review_state(c, repo, pr)
+            self.assertEqual(st["last_completed_attempt_id"], new_key)
+            self.assertEqual(st["last_file_diff_hashes"], normalized)
+            self.assertEqual(st["reviewed_file_hashes"], {path: normalized[path]})
+            self.assertEqual(st["waived_file_hashes"], {waived_path: normalized[waived_path]})
+            self.assertEqual(st["roundtrip_count"], 0)
+            row = c.execute("SELECT status, decision_file_hash FROM findings WHERE id=?", (finding_id,)).fetchone()
+            self.assertEqual(tuple(row), ("dismissed", normalized[path]))
+
     def test_s1_closed_by_decision_uses_decision_file_hash_and_s15_sticky_ignores_slots(self):
         policy = guidelines.load_policy()
         h_dec = prdiff.file_diff_hashes(CODE_DIFF_A)["src/auth/session.ts"]

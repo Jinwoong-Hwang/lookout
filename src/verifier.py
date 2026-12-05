@@ -10,6 +10,7 @@ from . import db, engines, ghclient, guidelines, ledger, prdiff, profiles, progr
 
 # finding 하나만 재검증하므로 리뷰보다 적은 예산으로 충분
 VERIFY_DIFF_CHARS = 40000
+VERIFY_TARGET_DIFF_CHARS = 12000
 
 VALID_DEMOTE_CATEGORIES = frozenset({
     "platform_runtime_assumption",
@@ -85,6 +86,12 @@ def process(c, card):
     prior_findings, author_notes = ledger.build(c, repo, pr, replies)
     conversation = ghclient.pr_conversation(repo, pr) if is_doc else ""
     if hybrid:
+        shared_manifest = prdiff.file_manifest(raw_diff)
+        renamed = prdiff.rename_sources(raw_diff)
+        # fetch may have just persisted the merge base on this card.
+        current = db.get_card(c, card["key"]) or card
+        meta = json.loads(current["payload"] or "{}")
+        merge_base = prdiff.merge_base_for_head(meta, head, current["base_sha"] or "HEAD")
         gpolicy = guidelines.load_policy()
         single_eng, single_opts = engines.single_engine_spec(c, card)
         if single_eng:
@@ -154,23 +161,24 @@ def process(c, card):
                 "done": idx, "total": len(pending),
                 "item_started_at": t_item, "current_file": f["file"] or "",
             })
-            # 판정할 지적의 파일은 예산과 무관하게 넣는다. 안 그러면 정작 그 파일이
-            # 빠진 채로 판정한다 — #10066 실측: diff 537KB/81파일에 예산 40,000 이라
-            # 10개만 들어갔고 검증한 3건의 파일이 **전부** 빠져 있었다. closure 는
-            # 이미 같은 방식을 쓴다(reviewer._run_closure).
-            diff, manifest, omitted = prdiff.pack(
-                raw_diff, VERIFY_DIFF_CHARS, prefer=[f["file"]])
-            if omitted:
-                db.log_event(c, "diff_truncated", card["key"],
-                             {"fp": f["fp"], "omitted_files": omitted,
-                              "total_chars": len(raw_diff), "budget": VERIFY_DIFF_CHARS})
             detail = json.loads(f["body"]) if f["body"] else {}
             if hybrid:
+                target_file = f["file"] or ""
+                old_path = renamed.get(target_file, "")
+                local_target = (worktree.local_file_diff(repo, merge_base, head, target_file,
+                                                       context_lines=8, old_path=old_path)
+                                if merge_base and target_file and old_path is not None else None)
+                diff, truncated = prdiff.pack_target_file(
+                    raw_diff, target_file, budget=VERIFY_TARGET_DIFF_CHARS, local_target_diff=local_target)
+                if truncated:
+                    db.log_event(c, "diff_truncated", card["key"],
+                                 {"fp": f["fp"], "file": target_file, "budget": VERIFY_TARGET_DIFF_CHARS})
                 cur_bl = (f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking"
                 v_prompt = guidelines.assemble_verify_prompt(
                     gpolicy,
                     tokens={
                         "REPO": repo, "PR": pr, "HEAD": head,
+                        "MERGE_BASE": merge_base or "(미확인)",
                         "FILE": f["file"] or "", "LINE": f["line"] or "",
                         "BLOCKING_LEVEL": cur_bl,
                         "EVIDENCE_LEVEL": detail.get("evidence_level") or "(미기재)",
@@ -182,13 +190,20 @@ def process(c, card):
                         "PROBLEM": detail.get("problem", ""),
                         "FIX": detail.get("fix", ""),
                         "DIFF": diff,
-                        "FILES": manifest,
+                        "FILES": shared_manifest,
                         "PRIOR_FINDINGS": prior_findings,
                         "AUTHOR_NOTES": author_notes,
                     },
                 )
                 prompt = v_prompt["prompt"]
             else:
+                # Keep legacy's preferred file even when it exceeds the full-diff budget.
+                diff, manifest, omitted = prdiff.pack(
+                    raw_diff, VERIFY_DIFF_CHARS, prefer=[f["file"]])
+                if omitted:
+                    db.log_event(c, "diff_truncated", card["key"],
+                                 {"fp": f["fp"], "omitted_files": omitted,
+                                  "total_chars": len(raw_diff), "budget": VERIFY_DIFF_CHARS})
                 prompt = prompt_tpl.render(
                     profiles.prompt_name(policy, "verify"), REPO=repo, PR=pr, HEAD=head,
                     FILE=f["file"], LINE=f["line"], TITLE=f["title"],

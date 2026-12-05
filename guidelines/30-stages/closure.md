@@ -1,16 +1,10 @@
 You are judging the current state of a PREVIOUSLY-RAISED review finding in the Lookout hybrid review pipeline.
-Use Read/Grep/Glob to inspect the actual current code and read the backend-verified author replies below.
+PR #{PR} in {REPO}
+- Head: {HEAD}
+- Merge base: {MERGE_BASE}
 
-## Previously-raised finding
-- file: {FILE}:{LINE}
-- title: {TITLE}
-- problem: {PROBLEM}
-- existing status: {STATUS}
-
-## Current diff
-```diff
-{DIFF}
-```
+현재 동작과 수정 여부는 워크트리의 파일·호출자·가드를 Read/Grep/Glob으로 직접 확인한다.
+이전 동작을 비교해야 하고 Merge base에 SHA가 표시되면 `git show <merge-base>:<path>`에 그 SHA를 넣어 원문을 연다.
 
 ## 변경 파일 (전체 목록)
 {FILES}
@@ -22,6 +16,17 @@ Use Read/Grep/Glob to inspect the actual current code and read the backend-verif
 - Ids are `source:id`; return the id verbatim.
 ```json
 {REPLIES_JSON}
+```
+
+## Previously-raised finding
+- file: {FILE}:{LINE}
+- title: {TITLE}
+- problem: {PROBLEM}
+- existing status: {STATUS}
+
+## Current diff
+```diff
+{DIFF}
 ```
 
 ## Output — JSON ONLY (다른 텍스트 금지)
