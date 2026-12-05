@@ -10,7 +10,7 @@ import json
 import os
 import threading
 
-from . import commenter, db, ghclient, keys, notify, profiles, router
+from . import commenter, db, ghclient, keys, notify, profiles, router, settings
 from .config import CFG, path as cfg_path
 
 _APPROVE_THREAD_LOCK = threading.Lock()
@@ -76,7 +76,7 @@ def _flush_deferred_as_comment(c, card, policy: dict, deferred_nb: list, reason:
     comment_policy = policy.get("comment_policy", "global")
     silent = comment_policy == "silent"
     # N5: align with commenter.py dry-run precedence
-    effective_dry_run = bool(CFG["dry_run_comments"]) or comment_policy == "dry_run"
+    effective_dry_run = bool(CFG["dry_run_comments"]) or settings.is_post_paused(c) or comment_policy == "dry_run"
     targets = commenter._resolve_mention_targets(repo, pr, meta, fetch=not silent)
     body = commenter.render_hybrid_bundle(
         targets, deferred_nb, repo=repo, head_sha=head, meta=meta,
@@ -699,7 +699,7 @@ def _process_gate_locked(c, card):
         db.log_event(c, "approve_checks_failing_proceed", card["key"],
                      {"note": "CI 실패하지만 사람이 승인 결정 → 진행"})
 
-    if CFG["dry_run_approve"]:
+    if CFG["dry_run_approve"] or settings.is_post_paused(c):
         for f in deferred_nb:
             db.set_finding_status(c, f["id"], "posted", comment_id="DRYRUN")
         db.log_event(c, "approve_dryrun", card["key"], {"would_approve": True, "body": body})

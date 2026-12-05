@@ -10,7 +10,7 @@ import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 
-from . import approver, config, db, ghclient, worktree
+from . import approver, config, db, ghclient, settings, worktree
 
 CFG = config.CFG
 LOG = logging.getLogger(__name__)
@@ -363,7 +363,7 @@ def _repeated_reminders(c, repo, pr):
 def evaluate_card_risks(c, card, health_row, *, open_blocking=None, thresholds=None):
     if card["status"] not in BOARD_STATUSES:
         return {"risks": [], "metrics": {}}
-    limits = {**CFG["risk_filter_thresholds"], **(thresholds or {})}
+    limits = {**(settings.risk_thresholds(c) if thresholds is None else CFG["risk_filter_thresholds"]), **(thresholds or {})}
     repo, pr = card["repo"], card["pr_number"]
     meta = _card_evidence(c, card)
     current = health_row if health_row is not None and health_row["head_sha"] == card["head_sha"] else None

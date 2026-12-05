@@ -9,7 +9,7 @@ import plistlib
 import subprocess
 import urllib.parse
 
-from . import config
+from . import config, settings
 
 CFG = config.CFG
 
@@ -41,7 +41,7 @@ def send(title: str, message: str, subtitle: str = "", group: str = "lookout",
     """알림 1건. 성공하면 True. 어떤 예외도 밖으로 내보내지 않는다.
     open_url 은 Lookout.app·terminal-notifier 일 때만 붙는다(클릭하면 그 주소를 연다).
     Lookout.app 은 로컬 대시보드 주소만 받아 앱 창에서 연다."""
-    if not CFG.get("notify_enabled", True):
+    if not settings.effective_notify_enabled():
         return False
     env = config.subprocess_env()
     try:

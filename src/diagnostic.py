@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import config, db, engines, ghclient, guidelines, health, profiles, review_store
+from . import config, db, engines, ghclient, guidelines, health, profiles, review_store, settings
 
 CFG = config.CFG
 PROMPT_PATH = "guidelines/30-stages/diagnostic.md"
@@ -260,7 +260,7 @@ def start_diagnostic(c, card_id: int, *, engine: str = "", use_advanced: bool = 
                         AND status IN ('running','posting')""", (repo, pr)).fetchone():
                 return _error("diagnostic_active")
             running = c.execute("SELECT COUNT(*) FROM pr_diagnostics WHERE status='running'").fetchone()[0]
-            if running >= CFG["max_concurrent_diagnostics"]:
+            if running >= settings.effective(c, "max_concurrent_diagnostics"):
                 return _error("diagnostic_limit")
             now = db.now()
             diag_id = c.execute("""
@@ -726,7 +726,7 @@ def _post_locked(c, diag_id, body, confirmed_remote_head, force_publish_dryrun):
     modes = {policy.get("comment_policy") for policy in policies}
     if "silent" in modes:
         return hold("silent")
-    if (CFG["dry_run_comments"] or "dry_run" in modes) and not force_publish_dryrun:
+    if (CFG["dry_run_comments"] or settings.is_post_paused(c) or "dry_run" in modes) and not force_publish_dryrun:
         return hold("dry_run_active")
     try:
         login = ghclient.my_login(timeout=15)

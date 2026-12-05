@@ -10,7 +10,7 @@ import re
 import uuid
 from urllib.parse import quote
 
-from . import db, feedback, ghclient, guidelines, profiles, review_store, reviewer
+from . import db, feedback, ghclient, guidelines, profiles, review_store, reviewer, settings
 from .config import CFG
 
 BOT_PREFIX = "🤖 "
@@ -1048,7 +1048,7 @@ def process(c, card):
 
     postable = db.postable_findings_for_card(c, card["id"])
     comment_policy = policy.get("comment_policy", "global")
-    effective_dry_run = bool(CFG["dry_run_comments"]) or comment_policy == "dry_run"
+    effective_dry_run = bool(CFG["dry_run_comments"]) or settings.is_post_paused(c) or comment_policy == "dry_run"
     silent = comment_policy == "silent"
     pending = meta.get("pending_post") if isinstance(meta.get("pending_post"), dict) else None
 

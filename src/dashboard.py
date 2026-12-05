@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (approver, commenter, config, db, diagnostic, engines, feedback, ghclient, health,
-               guidelines, handler, poller, pr_classifier, profiles, progress, recap, review_store, router, tick, worktree)
+               guidelines, handler, poller, pr_classifier, profiles, progress, recap, review_store, router, settings, tick, worktree)
 from .config import CFG
 
 
@@ -409,7 +409,7 @@ def build_board():
                 "approve_blockers": approve_blockers,
                 "dryrun_findings_count": dryrun_findings_count,
                 "gate_source_review_id": gate_source_id,
-                "dry_run_approve": bool(CFG.get("dry_run_approve")),
+                "dry_run_approve": bool(CFG.get("dry_run_approve")) or settings.is_post_paused(c),
                 "head_sha": card["head_sha"] or "",
                 "partial_review": bool(meta.get("partial_review")),
                 "sync_human_check": bool(meta.get("sync_human_check")),
@@ -991,7 +991,7 @@ UI_REFRESH_OPTIONS = (5, 10, 20, 30)
 
 
 def build_settings():
-    """⚙ 일반 설정 — PR 갱신 주기(1~30분) · 브라우저 화면 새로고침(5/10/20/30초) · 마지막 폴링 시각."""
+    """⚙ 일반 설정 — 폴링/새로고침 + db.meta 핫리로드 1순위 5종 + 안전 실효 상태."""
     with db.connect() as c:
         poll_min = tick.poll_interval_minutes(c)
         raw_ui = db.get_meta(c, "ui_refresh_seconds")
@@ -1009,6 +1009,8 @@ def build_settings():
             poll_started = float(db.get_meta(c, "poll_started_at", "0") or 0)
         except (TypeError, ValueError):
             poll_started = 0.0
+        overrides, defaults, sources = settings.snapshot_overrides(c)
+        safety = settings.dry_run_status(c)
     now_ts = time.time()
     return {
         "poller_interval_minutes": poll_min,
@@ -1017,35 +1019,81 @@ def build_settings():
         "last_poll": last_poll,
         "polling": bool(poll_started > 0 and (now_ts - poll_started) < 180),
         "server_ts": now_ts,
+        "overrides": overrides,
+        "defaults": defaults,
+        "sources": sources,
+        "safety": safety,
     }
 
 
 def do_settings(data):
-    """⚙ 일반 설정 저장 — PR 폴링 주기(1~30분) 및 브라우저 새로고침 주기(5/10/20/30초)."""
+    """⚙ 일반 설정 저장 — 폴링/새로고침 및 db.meta 핫리로드 1순위 5종 부분 업데이트."""
     if not isinstance(data, dict):
         return False
-    poll_in = data.get("poller_interval_minutes")
-    ui_in = data.get("ui_refresh_seconds")
-    if isinstance(poll_in, bool) or isinstance(ui_in, bool):
+    has_poll = "poller_interval_minutes" in data
+    has_ui = "ui_refresh_seconds" in data
+    poll_min = None
+    ui_sec = None
+    if has_poll:
+        poll_in = data.get("poller_interval_minutes")
+        if isinstance(poll_in, bool):
+            return False
+        try:
+            poll_min = int(poll_in)
+        except (TypeError, ValueError):
+            return False
+        if not (1 <= poll_min <= 30):
+            return False
+    if has_ui:
+        ui_in = data.get("ui_refresh_seconds")
+        if isinstance(ui_in, bool):
+            return False
+        try:
+            ui_sec = int(ui_in)
+        except (TypeError, ValueError):
+            return False
+        if ui_sec not in UI_REFRESH_OPTIONS:
+            return False
+    ov_updates = {}
+    if "overrides" in data:
+        if not isinstance(data["overrides"], dict):
+            return False
+        ov_updates.update(data["overrides"])
+    for key in settings.SCHEMA:
+        if key in data:
+            ov_updates[key] = data[key]
+    reset_keys = data.get("reset") or ()
+    if not isinstance(reset_keys, (list, tuple)):
         return False
-    try:
-        poll_min = int(poll_in)
-        ui_sec = int(ui_in)
-    except (TypeError, ValueError):
+    if not (has_poll or has_ui or ov_updates or reset_keys):
         return False
-    if not (1 <= poll_min <= 30) or ui_sec not in UI_REFRESH_OPTIONS:
-        return False
+    for key, val in ov_updates.items():
+        if key not in settings.SCHEMA:
+            return False
+        if val is not None:
+            try:
+                settings.validate_value(key, val)
+            except ValueError:
+                return False
+    for key in reset_keys:
+        if not isinstance(key, str) or key not in settings.SCHEMA:
+            return False
     with db.connect() as c:
-        before = {
-            "poller_interval_minutes": tick.poll_interval_minutes(c),
-            "ui_refresh_seconds": int(db.get_meta(c, "ui_refresh_seconds", "5") or 5),
-        }
-        db.set_meta(c, "poller_interval_minutes", str(poll_min))
-        db.set_meta(c, "ui_refresh_seconds", str(ui_sec))
-        db.log_event(c, "operator_dashboard_settings", None, {
-            "from": before,
-            "to": {"poller_interval_minutes": poll_min, "ui_refresh_seconds": ui_sec},
-        })
+        before = {}
+        after = {}
+        if has_poll:
+            before["poller_interval_minutes"] = tick.poll_interval_minutes(c)
+            db.set_meta(c, "poller_interval_minutes", str(poll_min))
+            after["poller_interval_minutes"] = poll_min
+        if has_ui:
+            before["ui_refresh_seconds"] = int(db.get_meta(c, "ui_refresh_seconds", "5") or 5)
+            db.set_meta(c, "ui_refresh_seconds", str(ui_sec))
+            after["ui_refresh_seconds"] = ui_sec
+        if ov_updates or reset_keys:
+            ov_before, ov_after = settings.apply_updates(c, ov_updates, reset_keys=reset_keys)
+            before.update(ov_before)
+            after.update(ov_after)
+        db.log_event(c, "operator_dashboard_settings", None, {"from": before, "to": after})
     return True
 
 
@@ -1441,8 +1489,42 @@ def refresh_poll(scope: str = "review"):
     return {"added": max(0, after - before), "total": after}
 
 
+def _host_allowed(client_ip_obj, host: str) -> bool:
+    """Validate Host header to block DNS rebinding on local mutation endpoints."""
+    if not isinstance(host, str) or not host.strip():
+        return False
+    try:
+        parsed = urlparse(f"http://{host.strip()}")
+    except ValueError:
+        return False
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return False
+    allowed = {"127.0.0.1", "localhost", "::1"}
+    cfg_host = str(CFG.get("dashboard_host") or "").strip().lower()
+    if cfg_host and cfg_host not in ("0.0.0.0", "::", "*"):
+        allowed.add(cfg_host)
+    for extra in CFG.get("dashboard_allowed_hosts") or ():
+        if isinstance(extra, str) and extra.strip():
+            allowed.add(extra.strip().lower())
+    if hostname in allowed:
+        return True
+    try:
+        host_ip = ipaddress.ip_address(hostname)
+        if getattr(host_ip, "ipv4_mapped", None):
+            host_ip = host_ip.ipv4_mapped
+        return host_ip.is_loopback if client_ip_obj.is_loopback else any(host_ip in net for net in WRITE_NETWORKS)
+    except ValueError:
+        pass
+    # Loopback clients must never accept arbitrary external domains (DNS rebinding).
+    if client_ip_obj.is_loopback:
+        return False
+    # Explicit LAN clients may use dotless LAN hostnames or mDNS `.local`.
+    return "." not in hostname or hostname.endswith(".local")
+
+
 def mutation_allowed(client_ip: str, action_header: str, origin: str, host: str) -> bool:
-    """Writes are local-operator only; custom header blocks browser CSRF."""
+    """Writes are local-operator only; Host allowlist + custom header block CSRF/DNS rebinding."""
     try:
         ip = ipaddress.ip_address(client_ip)
         if getattr(ip, "ipv4_mapped", None):
@@ -1451,7 +1533,9 @@ def mutation_allowed(client_ip: str, action_header: str, origin: str, host: str)
         return False
     if not any(ip in network for network in WRITE_NETWORKS) or action_header != "1":
         return False
-    return not origin or urlparse(origin).netloc == host
+    if host and not _host_allowed(ip, host):
+        return False
+    return not origin or (bool(host) and urlparse(origin).netloc == host)
 
 
 def build_mentions():
@@ -1747,6 +1831,26 @@ background:var(--header-bg);backdrop-filter:blur(10px);border-bottom:1px solid v
 .set-pill:hover{border-color:var(--accent);color:var(--ink);filter:none}
 .set-pill.on{background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);color:var(--btn-accent-fg);font-weight:700}
 .set-link{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.set-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 10px;margin-top:10px}
+@media (max-width:560px){.set-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.set-num{display:flex;flex-direction:column;gap:4px;font-size:11.5px;font-weight:600;color:var(--muted)}
+.set-num input{font:inherit;font-size:12.5px;font-weight:700;color:var(--ink);background:var(--bg);
+  border:1px solid var(--line);border-radius:8px;height:30px;padding:0 9px;width:100%;font-variant-numeric:tabular-nums}
+.set-num input:focus{outline:none;border-color:var(--accent)}
+.set-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.set-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:7px;font-size:11.5px;font-weight:650;
+  background:var(--bg);border:1px solid var(--line);color:var(--ink)}
+.set-badge.warn{border-color:rgba(251,191,36,.45);background:rgba(251,191,36,.10);color:var(--warn)}
+.set-badge.bad{border-color:rgba(251,113,133,.45);background:rgba(251,113,133,.10);color:var(--bad)}
+.set-badge.good{border-color:rgba(74,222,128,.40);background:rgba(74,222,128,.10);color:var(--good)}
+.set-src{font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:6px;border:1px solid var(--line);color:var(--muted);background:var(--bg)}
+.set-src.ov{border-color:var(--btn-accent-bd);background:var(--btn-accent-bg);color:var(--btn-accent-fg)}
+.set-reset{border:none;background:transparent;color:var(--accent);font-size:11.5px;font-weight:650;padding:2px 4px;cursor:pointer}
+.set-reset:hover{text-decoration:underline;filter:none}
+.set-repos{display:flex;flex-direction:column;gap:5px;margin-top:8px}
+.set-repo-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:6px 9px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px}
+.set-repo-name{font-family:ui-monospace,Menlo,monospace;font-weight:700;color:var(--ink)}
 h1{font-size:17px;margin:0;font-weight:750;letter-spacing:-.01em}
 .sub{color:var(--muted);font-size:12.5px}
 .shell{flex:1 1 auto;min-height:0;display:flex}
@@ -2490,7 +2594,35 @@ function updatePollCountdownUI(){
   const mcd=document.getElementById('setPollNext');
   if(mcd)mcd.textContent=fmtPollCountdown(rem);
 }
-function settingsSaved(){return {poller_interval_minutes:Number(SETTINGS.poller_interval_minutes)||5,ui_refresh_seconds:Number(SETTINGS.ui_refresh_seconds)||5};}
+const RISK_SETTING_META=[
+  {k:'min_file_churn',l:'파일 재수정 (회귀)',min:1,max:50,u:'회'},
+  {k:'min_churn_turns',l:'재수정 턴 (회귀)',min:1,max:50,u:'턴'},
+  {k:'min_review_turns',l:'리뷰 턴 (폭주)',min:1,max:50,u:'턴'},
+  {k:'min_distinct_reviewers',l:'리뷰어 수 (폭주)',min:1,max:20,u:'명'},
+  {k:'min_large_files',l:'변경 파일 (범위)',min:1,max:500,u:'개'},
+  {k:'min_commits',l:'커밋 수 (범위)',min:1,max:200,u:'개'},
+];
+function settingsSaved(){
+  const ov=SETTINGS.overrides||{};
+  const def=SETTINGS.defaults||{};
+  return {
+    poller_interval_minutes:Number(SETTINGS.poller_interval_minutes)||5,
+    ui_refresh_seconds:Number(SETTINGS.ui_refresh_seconds)||5,
+    overrides:{
+      ui_post_pause:Boolean(ov.ui_post_pause??def.ui_post_pause??false),
+      max_concurrent_diagnostics:Number(ov.max_concurrent_diagnostics??def.max_concurrent_diagnostics??3),
+      notify_enabled:ov.notify_enabled!==undefined?Boolean(ov.notify_enabled):(def.notify_enabled!==false),
+      diagnostic_default_engine:String(ov.diagnostic_default_engine??def.diagnostic_default_engine??''),
+      diagnostic_use_advanced_default:ov.diagnostic_use_advanced_default!==undefined?Boolean(ov.diagnostic_use_advanced_default):(def.diagnostic_use_advanced_default!==false),
+      min_review_turns:Number(ov.min_review_turns??def.min_review_turns??5),
+      min_commits:Number(ov.min_commits??def.min_commits??15),
+      min_distinct_reviewers:Number(ov.min_distinct_reviewers??def.min_distinct_reviewers??3),
+      min_file_churn:Number(ov.min_file_churn??def.min_file_churn??4),
+      min_churn_turns:Number(ov.min_churn_turns??def.min_churn_turns??3),
+      min_large_files:Number(ov.min_large_files??def.min_large_files??25),
+    },
+  };
+}
 function settingsDirty(){return !!SETTINGS_DRAFT&&JSON.stringify(SETTINGS_DRAFT)!==JSON.stringify(settingsSaved());}
 function openSettings(){
   closeDiag();
@@ -2503,19 +2635,92 @@ function setDraftVal(key,val){
   SETTINGS_DRAFT[key]=Number(val);
   renderSettingsModal();
 }
+function setDraftOv(key,val){
+  if(!SETTINGS_DRAFT)return;
+  SETTINGS_DRAFT.overrides[key]=val;
+  renderSettingsModal();
+}
+function resetDraftOv(keys){
+  if(!SETTINGS_DRAFT)return;
+  const def=SETTINGS.defaults||{};
+  for(const k of keys){
+    if(Object.hasOwn(def,k))SETTINGS_DRAFT.overrides[k]=def[k];
+  }
+  renderSettingsModal();
+}
+function resetRiskOv(){resetDraftOv(RISK_SETTING_META.map(x=>x.k));}
 function renderSettingsModal(){
   closeDiag();
   const m=document.getElementById('modal');
   m.className='modal rdmodal';
   const d=SETTINGS_DRAFT||settingsSaved();
+  const ov=d.overrides;
+  const def=SETTINGS.defaults||{};
+  const src=SETTINGS.sources||{};
+  const saf=SETTINGS.safety||{};
+  const isOv=k=>Object.hasOwn(def,k)?(ov[k]!==def[k]):(src[k]==='override');
+  const srcBadge=k=>isOv(k)?'<span class="set-src ov">덮어씀</span>':'<span class="set-src">config</span>';
   const pollOpts=Array.from({length:30},(_,i)=>i+1)
     .map(v=>`<option value="${v}"${d.poller_interval_minutes===v?' selected':''}>${v}분${v===5?' (기본)':''}</option>`).join('');
   const pollPresets=[1,3,5,10,15,30].map(v=>`<button type="button" class="set-pill${d.poller_interval_minutes===v?' on':''}" onclick="setDraftVal('poller_interval_minutes',${v})">${v}분</button>`).join('');
   const uiBtns=UI_REFRESH_OPTS.map(v=>`<button type="button" class="set-pill${d.ui_refresh_seconds===v?' on':''}" onclick="setDraftVal('ui_refresh_seconds',${v})">${v}초${v===5?' (기본)':''}</button>`).join('');
+  const diagConcBtns=[1,2,3].map(v=>`<button type="button" class="set-pill${ov.max_concurrent_diagnostics===v?' on':''}" onclick="setDraftOv('max_concurrent_diagnostics',${v})">${v}개${v===(def.max_concurrent_diagnostics??3)?' (기본)':''}</button>`).join('');
+  const diagEngOpts=[['','기본값'],['claude','Claude'],['codex','Codex'],['agy','Antigravity']]
+    .map(([v,l])=>`<option value="${v}"${ov.diagnostic_default_engine===v?' selected':''}>${l}</option>`).join('');
+  const effCmt=Boolean(saf.global_dry_run_comments)||ov.ui_post_pause;
+  const effApp=Boolean(saf.global_dry_run_approve)||ov.ui_post_pause;
+  const cmtLbl=ov.ui_post_pause?'⏸ 일시중지':(saf.global_dry_run_comments?'Dry-run (config)':'실전송 (config)');
+  const appLbl=ov.ui_post_pause?'⏸ 일시중지':(saf.global_dry_run_approve?'Dry-run (config)':'실전송 (config)');
+  const repos=(saf.repo_exceptions||[]);
+  const repoRows=repos.length?`<div class="set-repos">${repos.map(r=>{
+    const polLbl=r.comment_policy==='dry_run'?'comment_policy: dry_run':(r.comment_policy==='silent'?'silent':r.comment_policy);
+    const appTxt=r.approval_allowed?'승인 허용':'승인 비허용';
+    return `<div class="set-repo-row"><span class="set-repo-name">${esc(r.repo)}</span><span>${esc(r.profile_type)} · ${esc(polLbl)} · ${appTxt}</span></div>`;
+  }).join('')}</div>`:'<div class="rdnow">저장소별 별도 dry-run 예외 없음 (모든 저장소가 전역 설정을 따름)</div>';
+  const riskChanged=RISK_SETTING_META.some(x=>isOv(x.k));
+  const riskInputs=RISK_SETTING_META.map(x=>`<label class="set-num"><span>${x.l} (${x.u})</span><input type="number" min="${x.min}" max="${x.max}" value="${ov[x.k]}" onchange="setDraftOv('${x.k}',Math.max(${x.min},Math.min(${x.max},parseInt(this.value,10)||${ov[x.k]})))"></label>`).join('');
   const lastTxt=SETTINGS.last_poll?new Date(SETTINGS.last_poll*1000).toLocaleTimeString('ko-KR',{hour12:false}):'기록 없음';
   const rdSummary=(RD&&RD.resolved)?rdLabel(RD.engine,RD.resolved[RD.engine]):'불러오는 중…';
   m.innerHTML=`<div class="mhead-simple"><h3>⚙️ 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
-    <div class="rdlead">GitHub PR 자동 수집 주기와 브라우저 화면 새로고침 간격을 설정합니다.</div>
+    <div class="rdlead">저장하면 프로세스 재시작 없이 대시보드·데몬·원인 분석에 즉시 반영됩니다.</div>
+    <div class="rdeng on">
+      <div class="rdhead" style="cursor:default"><span class="rdname">🛡️ 안전 · 외부 게시 상태</span>${srcBadge('ui_post_pause')}</div>
+      <div class="set-badges">
+        <span class="set-badge ${ov.ui_post_pause?'bad':(effCmt?'warn':'good')}">전역 댓글: ${cmtLbl}</span>
+        <span class="set-badge ${ov.ui_post_pause?'bad':(effApp?'warn':'good')}">전역 승인: ${appLbl}</span>
+      </div>
+      ${repoRows}
+      <div class="set-row">
+        <button type="button" class="rcsw${ov.ui_post_pause?' on':''}" onclick="setDraftOv('ui_post_pause',${!ov.ui_post_pause})"><span class="track"><span class="knob"></span></span><span>외부 게시 일시중지 (긴급 정지)</span></button>
+        ${isOv('ui_post_pause')?`<button type="button" class="set-reset" onclick="resetDraftOv(['ui_post_pause'])">기본값으로</button>`:''}
+      </div>
+      <div class="rdnow">일시중지를 켜면 모든 자동 댓글·승인이 즉시 DRYRUN으로 전환됩니다. 해제 시 config.json 설정으로 복귀하며, 실전송 전환은 config.json에서만 변경합니다.</div>
+    </div>
+    <div class="rdeng on">
+      <div class="rdhead" style="cursor:default"><span class="rdname">🔎 원인 분석 · 동시 실행 및 기본값</span><span class="rdtag">최대 ${ov.max_concurrent_diagnostics}개 동시</span></div>
+      <div class="set-row">
+        <div class="set-pills">${diagConcBtns}</div>
+        ${isOv('max_concurrent_diagnostics')?`<button type="button" class="set-reset" onclick="resetDraftOv(['max_concurrent_diagnostics'])">기본값으로</button>`:''}
+      </div>
+      <div class="set-row">
+        <select onchange="setDraftOv('diagnostic_default_engine',this.value)">${diagEngOpts}</select>
+        <button type="button" class="rcsw${ov.diagnostic_use_advanced_default?' on':''}" onclick="setDraftOv('diagnostic_use_advanced_default',${!ov.diagnostic_use_advanced_default})"><span class="track"><span class="knob"></span></span><span>고급 모델 우선 기본값</span></button>
+      </div>
+      <div class="rdnow">원인 분석 모달을 열 때 초기 선택값으로 적용됩니다. 동시 실행을 낮춰도 이미 실행 중인 진단은 끝까지 진행됩니다.</div>
+    </div>
+    <div class="rdeng on">
+      <div class="rdhead" style="cursor:default"><span class="rdname">⚠️ 위험 신호 필터 임계값</span>${riskChanged?'<span class="set-src ov">덮어씀</span>':'<span class="set-src">config</span>'}</div>
+      <div class="set-grid">${riskInputs}</div>
+      <div class="rdnow">저장 즉시 다음 보드 갱신에서 4종 위험 필터를 재평가합니다 (GitHub 재조회 불필요). ${riskChanged?`<button type="button" class="set-reset" onclick="resetRiskOv()">임계값 기본값으로</button>`:''}</div>
+    </div>
+    <div class="rdeng on">
+      <div class="rdhead" style="cursor:default"><span class="rdname">🔔 데스크톱 알림</span>${srcBadge('notify_enabled')}</div>
+      <div class="set-row">
+        <button type="button" class="rcsw${ov.notify_enabled?' on':''}" onclick="setDraftOv('notify_enabled',${!ov.notify_enabled})"><span class="track"><span class="knob"></span></span><span>macOS 알림 사용</span></button>
+        ${isOv('notify_enabled')?`<button type="button" class="set-reset" onclick="resetDraftOv(['notify_enabled'])">기본값으로</button>`:''}
+      </div>
+      <div class="rdnow">엔진 쿼터 소진·리뷰 중단 등 macOS 데스크톱 알림을 즉시 켜거나 끕니다.</div>
+    </div>
     <div class="rdeng on">
       <div class="rdhead" style="cursor:default"><span class="rdname">🔄 PR 갱신 주기 (GitHub 폴링)</span><span class="rdtag">${d.poller_interval_minutes}분마다</span></div>
       <div class="set-row">
@@ -2539,7 +2744,7 @@ function renderSettingsModal(){
       </div>
     </div>
     <div class="rdfoot">
-      <span class="rdhint">저장하면 PR 갱신 주기와 화면 새로고침 간격이 즉시 적용됩니다.</span>
+      <span class="rdhint">저장하면 프로세스 재시작 없이 즉시 반영됩니다.</span>
       <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="setSave"${settingsDirty()?'':' disabled'} onclick="saveSettings(event)">저장</button></span>
     </div>`;
 }
@@ -2558,7 +2763,9 @@ async function saveSettings(e){e.stopPropagation();
   restartLoadTimer(SETTINGS.ui_refresh_seconds);
   updatePollCountdownUI();
   closeM();
-  showToast(`저장됨 — PR 갱신 ${SETTINGS.poller_interval_minutes}분 · 화면 ${SETTINGS.ui_refresh_seconds}초`,false);
+  load();
+  const paused=Boolean(SETTINGS.overrides&&SETTINGS.overrides.ui_post_pause);
+  showToast(paused?'저장됨 — 외부 게시 일시중지 적용 중 ⏸':`저장됨 — PR 갱신 ${SETTINGS.poller_interval_minutes}분 · 화면 ${SETTINGS.ui_refresh_seconds}초`,false);
 }
 function applyTheme(){document.documentElement.setAttribute('data-theme',resolveTheme(themePref()));renderThemeBtn();}
 function repaintBoard(){try{render();}catch(e){}}
@@ -4800,6 +5007,10 @@ function openDiagnostic(ev,cardId){
   if(hm.distinct_reviewers!=null)mParts.push(`리뷰어 ${hm.distinct_reviewers}명`);
   const metaTag=mParts.length?`<span class="diag-meta">${esc(mParts.join(' · '))}</span>`:'';
   const ctxHtml=[prTag,headTag,riskTags,metaTag].filter(Boolean).join('');
+  const defDiagEng=(SETTINGS&&SETTINGS.overrides&&SETTINGS.overrides.diagnostic_default_engine)||'';
+  const defDiagAdv=(SETTINGS&&SETTINGS.overrides&&SETTINGS.overrides.diagnostic_use_advanced_default!==undefined)?Boolean(SETTINGS.overrides.diagnostic_use_advanced_default):true;
+  const diagEngSelOpts=[['','기본값'],['claude','Claude'],['codex','Codex'],['agy','Antigravity']]
+    .map(([v,l])=>`<option value="${v}"${defDiagEng===v?' selected':''}>${l}</option>`).join('');
   modal.innerHTML=`<div class="mhead">
       <div class="mhead-simple"><h3>🔎 원인 분석</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()" aria-label="닫기">✕</button></div>
       ${ctxHtml?`<div class="diag-ctx">${ctxHtml}</div>`:''}
@@ -4808,10 +5019,9 @@ function openDiagnostic(ev,cardId){
     <div class="mbody">
       <div class="diag-bar">
         <div class="diag-opts">
-          <label class="diag-field">실행 엔진 <select class="diag-select" id="diagEngine"><option value="">기본값</option>
-            <option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">Antigravity</option></select></label>
+          <label class="diag-field">실행 엔진 <select class="diag-select" id="diagEngine">${diagEngSelOpts}</select></label>
           <span class="diag-sep" aria-hidden="true"></span>
-          <label class="diag-sw"><input type="checkbox" id="diagAdvanced" checked><span class="diag-track"><span class="diag-knob"></span></span><span class="diag-sw-lbl">고급 모델 우선</span></label>
+          <label class="diag-sw"><input type="checkbox" id="diagAdvanced"${defDiagAdv?' checked':''}><span class="diag-track"><span class="diag-knob"></span></span><span class="diag-sw-lbl">고급 모델 우선</span></label>
         </div>
         <div class="diag-actions">
           <button class="diag-run" id="diagStart">${DIAG_ICON_PLAY}<span>분석 실행</span></button>
