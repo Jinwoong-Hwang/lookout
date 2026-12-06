@@ -46,7 +46,7 @@ _INVISIBLE = re.compile(
     r"[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
 )
 _MENTION = re.compile(r"(?<![\w`/])@[A-Za-z0-9][A-Za-z0-9-]*(?![\w/-])")
-_RESERVED = re.compile(r"hermes:|lookout:fb|\[fb:|<!--|-->", re.I)
+_RESERVED = re.compile(r"hermes:|lookout:fb|lookout:relax|\[fb:|<!--|-->", re.I)
 _SHA = re.compile(r"[0-9a-f]{40}", re.I)
 # An independently invoked start may observe the committed reservation before Popen returns.
 _STARTUP_GRACE_SECONDS = 15

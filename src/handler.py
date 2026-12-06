@@ -445,6 +445,8 @@ def plan_review(
     guidelines_dir: str | None = None,
     availability_fn: Callable[[], dict] | None = None,
     codex_models_fn: Callable[[], list] | None = None,
+    relax_converge_active: bool = False,
+    relax_converge_files: dict[str, str] | None = None,
 ) -> tuple[dict, dict[str, str]]:
     """Deterministically plan a review attempt (0 LLM calls across all tiers).
 
@@ -532,47 +534,91 @@ def plan_review(
     oversize_set = set(oversize_files)
 
     # Determine which files enter new-defect exploration diff & exact pack order.
-    # S-G: explicit operator drain_mode takes precedence over converge_deep so pending files can always drain.
-    converge_deep = False if drain_mode else meta["converge_deep"]
-    allowed_converge_files = sorted(set(eff_open_blocking_files) | inc_set)
-    if drain_mode:
-        scoped_files = list(pending_before)
-        pack_order = list(pending_before)
-        scoped_diff = prdiff.filter_diff_by_files(raw_diff, set(scoped_files))
-        incremental_label = (
-            "미검토 소진(drain): " + ", ".join(pending_before[:15])
-            + (f" 외 {len(pending_before) - 15}개" if len(pending_before) > 15 else "")
-        ) if pending_before else "(미검토 파일 없음)"
-    elif converge_deep:
-        scoped_files = allowed_converge_files
-        pack_order = [p for p in meta["priority_ordered_files"] if p in set(scoped_files)]
-        scoped_diff = prdiff.filter_diff_by_files(raw_diff, set(scoped_files))
-        incremental_label = ", ".join(allowed_converge_files) or "(변경 없음)"
-    elif is_followup_turn and not force_full_scan:
-        # A-1 Drain: strictly prioritize author's incremental edits FIRST, then drain pending unreviewed files
-        inc_ordered = [p for p in meta["priority_ordered_files"] if p in inc_set]
-        scoped_files = inc_ordered + pending_only
-        pack_order = inc_ordered + pending_only
-        scoped_diff = prdiff.filter_diff_by_files(raw_diff, set(scoped_files))
-        parts_lbl: list[str] = []
-        if inc_ordered:
-            parts_lbl.append("증분 변경: " + ", ".join(inc_ordered))
-        if pending_only:
-            parts_lbl.append(
-                "미검토 이어보기(첫 검토): " + ", ".join(pending_only[:10])
-                + (f" 외 {len(pending_only) - 10}개" if len(pending_only) > 10 else "")
+    # M8: relax converge_only unifies with converge_deep: skip unchanged files already in R,
+    # while escaping to normal review for new files, risk_signals hits, or oversize diffs.
+    relax_converge_skipped_files: list[str] = []
+    relax_converge_escaped_files: list[str] = []
+    relax_converge_applied = bool(relax_converge_active) and not drain_mode and not force_full_scan
+    if relax_converge_applied:
+        relax_r = prdiff.normalize_stored_file_hashes(
+            relax_converge_files or {}, current_hashes, legacy_hash_aliases,
+        )
+        prev_known_files = set(relax_r.keys()) | set((previous_file_hashes or {}).keys())
+        risk_file_set = set(meta.get("risk_files") or [])
+        scoped_relax: list[str] = []
+        for p in meta["priority_ordered_files"]:
+            cur_h = current_hashes.get(p)
+            unchanged_in_r = (p in relax_r) and (relax_r.get(p) == cur_h)
+            # MF-2: advance coverage using effective_reviewed/waived so files already reviewed on a
+            # post-accept head are NOT re-explored or re-flagged as escaped on subsequent heads.
+            already_reviewed_cur = (
+                (effective_reviewed.get(p) == cur_h) or (effective_waived.get(p) == cur_h)
             )
-        incremental_label = " | ".join(parts_lbl) or "(해시 변경·미검토 파일 없음)"
-    elif force_full_scan:
-        # Put pending unreviewed files ahead of already-reviewed files so manual-rereview drains forward
-        pending_set = set(pending_before)
-        pack_order = list(pending_before) + [p for p in meta["priority_ordered_files"] if p not in pending_set]
-        scoped_diff = raw_diff
-        incremental_label = "(명시적 전체 재리뷰 — 미검토 파일 우선)"
+            if unchanged_in_r:
+                relax_converge_skipped_files.append(p)
+                continue
+            if already_reviewed_cur:
+                continue
+            scoped_relax.append(p)
+            # N-10: only treat genuinely newly added files (not in R and not in previous head) as new_file escape
+            is_new_file = p not in prev_known_files
+            is_risk_hit = p in risk_file_set
+            is_oversize_inc = chunk_lens.get(p, 0) > effective_diff_budget
+            if is_new_file or is_risk_hit or is_oversize_inc:
+                relax_converge_escaped_files.append(p)
+        converge_deep = False
+        allowed_converge_files = sorted(set(eff_open_blocking_files) | inc_set)
+        scoped_files = list(scoped_relax)
+        pack_order = list(scoped_relax)
+        scoped_diff = prdiff.filter_diff_by_files(raw_diff, set(scoped_files)) if scoped_files else ""
+        if relax_converge_escaped_files:
+            incremental_label = "완화 수렴 이탈(정상 리뷰): " + ", ".join(relax_converge_escaped_files[:10])
+        elif scoped_files:
+            incremental_label = "완화 수렴 증분 변경: " + ", ".join(scoped_files[:10])
+        else:
+            incremental_label = "(완화 수렴 모드 — 기존 리뷰 파일 변경 없음, 신규 탐색 생략)"
     else:
-        pack_order = meta["priority_ordered_files"]
-        scoped_diff = raw_diff
-        incremental_label = "(초기 전체 PR 변경 파일)"
+        # S-G: explicit operator drain_mode takes precedence over converge_deep so pending files can always drain.
+        converge_deep = False if drain_mode else meta["converge_deep"]
+        allowed_converge_files = sorted(set(eff_open_blocking_files) | inc_set)
+        if drain_mode:
+            scoped_files = list(pending_before)
+            pack_order = list(pending_before)
+            scoped_diff = prdiff.filter_diff_by_files(raw_diff, set(scoped_files))
+            incremental_label = (
+                "미검토 소진(drain): " + ", ".join(pending_before[:15])
+                + (f" 외 {len(pending_before) - 15}개" if len(pending_before) > 15 else "")
+            ) if pending_before else "(미검토 파일 없음)"
+        elif converge_deep:
+            scoped_files = allowed_converge_files
+            pack_order = [p for p in meta["priority_ordered_files"] if p in set(scoped_files)]
+            scoped_diff = prdiff.filter_diff_by_files(raw_diff, set(scoped_files))
+            incremental_label = ", ".join(allowed_converge_files) or "(변경 없음)"
+        elif is_followup_turn and not force_full_scan:
+            # A-1 Drain: strictly prioritize author's incremental edits FIRST, then drain pending unreviewed files
+            inc_ordered = [p for p in meta["priority_ordered_files"] if p in inc_set]
+            scoped_files = inc_ordered + pending_only
+            pack_order = inc_ordered + pending_only
+            scoped_diff = prdiff.filter_diff_by_files(raw_diff, set(scoped_files))
+            parts_lbl: list[str] = []
+            if inc_ordered:
+                parts_lbl.append("증분 변경: " + ", ".join(inc_ordered))
+            if pending_only:
+                parts_lbl.append(
+                    "미검토 이어보기(첫 검토): " + ", ".join(pending_only[:10])
+                    + (f" 외 {len(pending_only) - 10}개" if len(pending_only) > 10 else "")
+                )
+            incremental_label = " | ".join(parts_lbl) or "(해시 변경·미검토 파일 없음)"
+        elif force_full_scan:
+            # Put pending unreviewed files ahead of already-reviewed files so manual-rereview drains forward
+            pending_set = set(pending_before)
+            pack_order = list(pending_before) + [p for p in meta["priority_ordered_files"] if p not in pending_set]
+            scoped_diff = raw_diff
+            incremental_label = "(명시적 전체 재리뷰 — 미검토 파일 우선)"
+        else:
+            pack_order = meta["priority_ordered_files"]
+            scoped_diff = raw_diff
+            incremental_label = "(초기 전체 PR 변경 파일)"
 
     packed_diff, _raw_manifest, included_files, omitted_files = prdiff.pack_ordered(
         scoped_diff,
@@ -639,7 +685,9 @@ def plan_review(
     # S-C: never spin empty-diff LLM calls when 0 files could be packed (e.g., pure rebase with 0
     # drainable pending files, or incremental changes consisting solely of oversize files > budget).
     drainable_pending = [p for p in pending_only if p not in oversize_set]
-    if converge_deep:
+    if relax_converge_applied:
+        skip_new_exploration = len(included_files) == 0
+    elif converge_deep:
         skip_new_exploration = False
     elif drain_mode:
         skip_new_exploration = len(included_files) == 0
@@ -773,6 +821,10 @@ def plan_review(
         "risk_signals": meta["risk_signals"],
         "is_followup_turn": is_followup_turn,
         "skip_new_exploration": skip_new_exploration,
+        "relax_converge_active": relax_converge_applied,
+        "relax_converge_skipped_files": relax_converge_skipped_files,
+        "relax_converge_escaped": bool(relax_converge_escaped_files),
+        "relax_converge_escaped_files": relax_converge_escaped_files,
         "incremental_files": incremental_files,
         "converge_deep": converge_deep,
         "allowed_converge_files": allowed_converge_files if converge_deep else [],

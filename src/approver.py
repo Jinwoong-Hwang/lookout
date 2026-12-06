@@ -412,10 +412,14 @@ def _build_hybrid_approve_body(c, card) -> str:
              AND COALESCE(blocking_level, 'blocking') IN ('', 'blocking')""",
         (repo, pr),
     ).fetchall()
-    # S1: 작성자 결정 수용 · 운영자 철회(내 의견) · 타 리뷰어 차단 로컬 해제를 구분해 적는다.
+    # S1 + M11: 작성자 결정 수용 · 운영자 철회(내 의견) · 타 리뷰어 차단 로컬 해제 · 완화 요청 수용을 구분해 적는다.
     operator_withdrawn = sum(1 for r in decided_rows if (r["decision_evidence"] or "").strip() == "operator override")
     local_accepted = sum(1 for r in decided_rows if (r["decision_evidence"] or "").strip() == LOCAL_ACCEPT_EVIDENCE)
-    decided_blocking = len(decided_rows) - operator_withdrawn - local_accepted
+    relax_accepted = sum(
+        1 for r in decided_rows
+        if (r["decision_evidence"] or "").strip().startswith(("relax_request:", "self_relax:"))
+    )
+    decided_blocking = len(decided_rows) - operator_withdrawn - local_accepted - relax_accepted
     foreign_open = db.open_foreign_blocking_findings_count(c, repo, pr)
     blockers = current_blockers(c, card)
     deferred_nb = _deferred_non_blocking_findings(c, repo, pr, head, meta)
@@ -461,6 +465,8 @@ def _build_hybrid_approve_body(c, card) -> str:
         confirm_bits.append(f"작성자 결정 {decided_blocking}건 수용")
     if operator_withdrawn:
         confirm_bits.append(f"운영자 철회 {operator_withdrawn}건")
+    if relax_accepted:
+        confirm_bits.append(f"완화 요청 수용 {relax_accepted}건")
     if local_accepted:
         confirm_bits.append(f"타 리뷰어 차단 로컬 해제(수용) {local_accepted}건")
     if deferred_nb:
@@ -494,9 +500,15 @@ def _build_hybrid_approve_body(c, card) -> str:
         unverified_bits.append("sync PR 병합 영향(검수자 확인으로 해제)")
     if meta.get("slot_reduced"):
         unverified_bits.append("단일 등록 에이전트로 2-슬롯 교차 검토 축소")
+    relax_skipped = int(st.get("relax_converge_skipped_count") or 0)
+    if st.get("relax_mode") == "converge_only" and relax_skipped > 0:
+        unverified_bits.append(f"완화(수렴 모드)로 신규 탐색 생략 파일 {relax_skipped}개")
     unverified_line = f"- 미검증: {', '.join(unverified_bits)}."
 
     lines = [heading, "", review_line, confirm_line, unverified_line]
+    relax_line = _active_relax_approve_line(c, repo, pr, st, active_dismiss_count=relax_accepted)
+    if relax_line:
+        lines.append(relax_line)
     if deferred_large_notice or deferred_nb:
         lines.append("")
     if deferred_large_notice:
@@ -531,12 +543,52 @@ def _attach_merge_status(c, card_id: int, info: dict | None):
         db.merge_payload(c, card_id, {"merge_status": ms})
 
 
+def _active_relax_approve_line(c, repo: str, pr: int, st: dict, *, active_dismiss_count: int | None = None) -> str:
+    """M11: Render `- 완화 적용:` only for currently active relaxations (excluding reopened findings)."""
+    if active_dismiss_count is None:
+        rows = c.execute(
+            """SELECT decision_evidence FROM findings
+               WHERE repo=? AND pr_number=? AND status='dismissed'
+                 AND COALESCE(blocking_level, 'blocking') IN ('', 'blocking')""",
+            (repo, pr),
+        ).fetchall()
+        active_dismiss_count = sum(
+            1 for r in rows
+            if (r["decision_evidence"] or "").strip().startswith(("relax_request:", "self_relax:"))
+        )
+    active_mode = st.get("relax_mode") or ""
+    if active_dismiss_count <= 0 and active_mode not in ("converge_only", "paused"):
+        return ""
+    bits = []
+    if active_dismiss_count > 0:
+        bits.append(f"의견 철회 {active_dismiss_count}건")
+    if active_mode == "converge_only":
+        bits.append("수렴 모드(신규 탐색 중단)")
+    elif active_mode == "paused":
+        bits.append("PR 자동 리뷰 일시 중단")
+    ref_row = c.execute(
+        """SELECT source_comment_url, request_id, decision_mode FROM pr_relax_requests
+           WHERE repo=? AND pr_number=? AND status='accepted'
+           ORDER BY id DESC LIMIT 1""",
+        (repo, pr),
+    ).fetchone()
+    ref_txt = ""
+    if ref_row:
+        url = (ref_row["source_comment_url"] or "").strip()
+        ref_txt = f"({url})" if url else f"({ref_row['request_id']})"
+    mode_lbl = "자기 완화" if (ref_row and ref_row["decision_mode"] == "self") else "완화 요청"
+    return f"- 완화 적용: {mode_lbl}{ref_txt}에 따라 {', '.join(bits)} 적용 후 승인."
+
+
 def preview_approve_body(c, card) -> str:
     """Return the exact approval comment body that will be posted when approved (0-LLM)."""
     policy = profiles.policy_from_card(card)
     if profiles.pipeline_of(card, policy) == "hybrid":
         return _build_hybrid_approve_body(c, card)
-    return "🤖 LGTM — Lookout 자동 리뷰 통과 후 검수자 승인."
+    base = "🤖 LGTM — Lookout 자동 리뷰 통과 후 검수자 승인."
+    st = db.get_pr_review_state(c, card["repo"], card["pr_number"]) or {}
+    rline = _active_relax_approve_line(c, card["repo"], card["pr_number"], st)
+    return f"{base}\n{rline}" if rline else base
 
 
 def create_gate(c, review_card):

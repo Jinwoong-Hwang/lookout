@@ -1,0 +1,1598 @@
+"""Public GitHub comment-based review relax request/response protocol (v2, Phase 1 MVP).
+
+Design contract:
+- Only PR issue comments (`issues/{pr}/comments`) are accepted (never review bodies or hidden HTML comments).
+- Sender identity is verified via immutable GitHub `user.id` (PR author or assignee), rejecting bots and `my_login`.
+- Local decisions are atomic (`immediate_tx`) and decoupled from GitHub reply publishing (`dry_run`/`silent`/`ui_post_pause`).
+- Permanent PR relax history is derived from `pr_relax_requests`; active PR mode (`converge_only`/`paused`) lives on `pr_review_state`.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import subprocess
+from typing import Any
+
+from . import approver, commenter, config, db, ghclient, keys, notify, prdiff, profiles, review_store, settings, worktree
+
+CFG = config.CFG
+
+PROTOCOL_VERSION = "1"
+VALID_SCOPES = frozenset({"finding", "pr"})
+VALID_ACTIONS_BY_SCOPE = {
+    "finding": frozenset({"dismiss"}),
+    "pr": frozenset({"converge_only", "pause_pr"}),
+}
+VALID_REASONS = frozenset({
+    "oscillation",
+    "out_of_scope_base",
+    "unverified_assumption",
+    "duplicate_answered",
+    "nit_over_blocking",
+})
+REASON_LABELS = {
+    "oscillation": "수정 후 회귀·진동",
+    "out_of_scope_base": "기존 동작·PR 범위 밖",
+    "unverified_assumption": "미검증 런타임 추정",
+    "duplicate_answered": "기답변 지적 재제기",
+    "nit_over_blocking": "사소·과잉 차단",
+}
+ACTION_LABELS = {
+    "dismiss": "의견 철회",
+    "converge_only": "수렴 모드(신규 탐색 중단)",
+    "pause_pr": "PR 자동 리뷰 일시 중단",
+    "none": "유지(거절)",
+}
+VALID_FINDING_STATUSES = frozenset({
+    "posted", "confirmed", "unresolved", "dismiss_pending", "defer_pending",
+})
+MAX_PENDING_PER_PR = 5
+NOTIFY_COOLDOWN_SEC = 600
+PERIODIC_SCAN_SEC = 1200
+MIN_EVIDENCE_CHARS = 15
+
+_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+_PATH_OR_RULE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,240}$")
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,40}$")
+_HEAD_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_KV_RE = re.compile(r"^([a-z_]+)=([^\s]+)$")
+_MENTION_RE = re.compile(r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+_BOILERPLATE_RE = re.compile(
+    r"(?:🤝|\*\*리뷰 완화 요청\*\*|리뷰 완화 요청|- \*\*근거\*\*:?|- \*\*요청\*\*:?|\*\*근거\*\*:?|\*\*요청\*\*:?|<근거 작성>)",
+    re.U,
+)
+
+
+class FindingDecisionStale(Exception):
+    """Raised inside an immediate_tx when card/finding CAS checks fail."""
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _normalize_path(path: str) -> str:
+    p = (path or "").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _valid_safe_path(value: str) -> bool:
+    if not value or not _PATH_OR_RULE_RE.fullmatch(value):
+        return False
+    if value.startswith("/") or ".." in value.split("/"):
+        return False
+    return True
+
+
+def _extract_evidence_text(cleaned_body: str, token_span: tuple[int, int]) -> tuple[str, str]:
+    """Return (display_evidence, substantive_text_for_length_check)."""
+    start, end = token_span
+    without_token = (cleaned_body[:start] + " " + cleaned_body[end:]).strip()
+    # Clean inline backticks left directly around removed token
+    without_token = re.sub(r"`\s*`", "", without_token).strip()
+    lines = []
+    for ln in without_token.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        lines.append(s)
+    display = "\n".join(lines).strip()[:1200]
+    substantive = _MENTION_RE.sub("", without_token)
+    substantive = _BOILERPLATE_RE.sub("", substantive)
+    substantive = re.sub(r"[`*_·•\-:|\[\]()]+", " ", substantive)
+    substantive = re.sub(r"\s+", "", substantive)
+    return display, substantive
+
+
+def parse_relax_token(body: str) -> dict | None:
+    """Parse a single `[lookout:relax ...]` token from a comment body (M3).
+
+    Returns:
+      - None if the comment is not a relax request (or not v=1, or is bot/diagnostic/reply)
+      - dict with `valid: True/False`, parsed fields, `invalid_reason`, `evidence_text`
+    """
+    raw = body or ""
+    if not raw.strip():
+        return None
+    if ghclient.is_bot_body(raw) or ghclient.is_diagnostic_comment(raw) or ghclient.is_relax_reply_comment(raw):
+        return None
+    cleaned = ghclient.strip_ignored_markdown(raw)
+    matches = list(ghclient.RELAX_TOKEN_RE.finditer(cleaned))
+    if not matches:
+        return None
+    if len(matches) > 1:
+        return {
+            "valid": False,
+            "invalid_reason": "invalid_multi",
+            "fields": {},
+            "evidence_text": "",
+        }
+    match = matches[0]
+    parts = match.group(1).strip().split()
+    fields: dict[str, str] = {}
+    for part in parts:
+        km = _KV_RE.fullmatch(part)
+        if not km:
+            return {
+                "valid": False,
+                "invalid_reason": "invalid_syntax",
+                "fields": fields,
+                "evidence_text": "",
+            }
+        k, v = km.group(1), km.group(2)
+        if k in fields:
+            return {
+                "valid": False,
+                "invalid_reason": "invalid_duplicate_key",
+                "fields": fields,
+                "evidence_text": "",
+            }
+        fields[k] = v
+
+    if fields.get("v") != PROTOCOL_VERSION:
+        # M3: ignore tokens whose protocol version is not v=1
+        return None
+
+    scope = fields.get("scope", "")
+    action = fields.get("action", "")
+    reason = fields.get("reason", "")
+    to = fields.get("to", "")
+    target_file = _normalize_path(fields.get("file", ""))
+    rule = fields.get("rule", "")
+    custom_id = fields.get("id", "")
+    head = fields.get("head", "")
+
+    display_ev, substantive_ev = _extract_evidence_text(cleaned, match.span())
+
+    def _invalid(why: str) -> dict:
+        return {
+            "valid": False,
+            "invalid_reason": why,
+            "fields": fields,
+            "scope": scope or "pr",
+            "action": action or "converge_only",
+            "reason": reason or "oscillation",
+            "to": to,
+            "file": target_file,
+            "rule": rule,
+            "custom_id": custom_id,
+            "head": head,
+            "evidence_text": display_ev,
+        }
+
+    if scope not in VALID_SCOPES:
+        return _invalid("invalid_scope")
+    if action not in VALID_ACTIONS_BY_SCOPE[scope]:
+        return _invalid("invalid_action")
+    if reason not in VALID_REASONS:
+        return _invalid("invalid_reason")
+    if to != "*" and not _LOGIN_RE.fullmatch(to):
+        return _invalid("invalid_target")
+    if scope == "finding" and to == "*":
+        return _invalid("invalid_target_wildcard")
+    if custom_id and not _ID_RE.fullmatch(custom_id):
+        return _invalid("invalid_id")
+    if head and not _HEAD_RE.fullmatch(head):
+        return _invalid("invalid_head")
+    if scope == "finding":
+        if not rule or not _valid_safe_path(rule):
+            return _invalid("invalid_rule")
+        if target_file and not _valid_safe_path(target_file):
+            return _invalid("invalid_file")
+    elif target_file or rule:
+        # pr scope should not carry malformed file/rule
+        if target_file and not _valid_safe_path(target_file):
+            return _invalid("invalid_file")
+        if rule and not _valid_safe_path(rule):
+            return _invalid("invalid_rule")
+
+    if len(substantive_ev) < MIN_EVIDENCE_CHARS:
+        return _invalid("invalid_no_evidence")
+
+    return {
+        "valid": True,
+        "invalid_reason": "",
+        "fields": fields,
+        "scope": scope,
+        "action": action,
+        "reason": reason,
+        "to": to,
+        "file": target_file,
+        "rule": rule,
+        "custom_id": custom_id,
+        "head": head,
+        "evidence_text": display_ev,
+    }
+
+
+def _resolve_sender_role(
+    comment: dict,
+    *,
+    pr_author_id: str,
+    pr_author_login: str,
+    pr_assignees: list[dict],
+    my_login: str,
+) -> tuple[str, str, str]:
+    """Authenticate comment sender against PR author/assignees using immutable user_id (M1/M2).
+
+    Returns (role, user_id, user_login) where role is:
+      - 'author' | 'assignee' when authorized
+      - 'self_rejected' when sender == my_login (M1/S4/T19)
+      - '' when unauthorized (3rd party or Bot — ignored without DB row, T1)
+    """
+    user_type = str(comment.get("user_type") or "").strip()
+    if user_type.casefold() == "bot":
+        return "", "", ""
+    login = str(comment.get("user") or comment.get("login") or "").strip()
+    uid = str(comment.get("user_id") or "").strip()
+    if my_login and login and login.casefold() == my_login.casefold():
+        return "self_rejected", uid, login
+
+    if uid and pr_author_id:
+        if uid == str(pr_author_id):
+            return "author", uid, login
+    elif login and pr_author_login and login.casefold() == pr_author_login.casefold():
+        return "author", uid, login
+
+    for item in pr_assignees or []:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("id") or "").strip()
+        alogin = str(item.get("login") or "").strip()
+        if uid and aid:
+            if uid == aid:
+                return "assignee", uid, login
+        elif login and alogin and login.casefold() == alogin.casefold():
+            return "assignee", uid, login
+    return "", uid, login
+
+
+def parse_relax_comments(
+    comments: list[dict],
+    *,
+    pr_author_id: str = "",
+    pr_author_login: str = "",
+    pr_assignees: list[dict] | None = None,
+    my_login: str = "",
+) -> list[dict]:
+    """Filter and parse PR issue comments into authenticated relax candidates (M1/M2/M3).
+
+    Unauthorized (3rd-party/bot) comments and comments addressed to another reviewer are excluded.
+    `self_rejected` (sender == my_login) is also excluded from executable candidates.
+    """
+    out: list[dict] = []
+    assignees = list(pr_assignees or [])
+    for cm in comments or []:
+        if not isinstance(cm, dict):
+            continue
+        body = str(cm.get("body") or "")
+        parsed = parse_relax_token(body)
+        if parsed is None:
+            continue
+        role, uid, login = _resolve_sender_role(
+            cm,
+            pr_author_id=str(pr_author_id or ""),
+            pr_author_login=str(pr_author_login or ""),
+            pr_assignees=assignees,
+            my_login=str(my_login or ""),
+        )
+        if role not in ("author", "assignee"):
+            continue
+        to = parsed.get("to") or ""
+        if my_login and to and to != "*" and to.casefold() != my_login.casefold():
+            continue
+        cid = str(cm.get("id") or "").strip()
+        if not cid:
+            continue
+        out.append({
+            "source_comment_id": cid,
+            "source_comment_url": str(cm.get("html_url") or ""),
+            "body_sha256": _sha256(body),
+            "comment_updated_at": str(cm.get("updated_at") or cm.get("created_at") or ""),
+            "requester_id": uid,
+            "requester_login": login,
+            "requester_role": role,
+            "assignees_snapshot": assignees,
+            **parsed,
+        })
+    return out
+
+
+def _finding_rule(fp: str) -> str:
+    return (fp or "").rsplit(":", 1)[-1]
+
+
+def _match_finding(c, repo: str, pr: int, *, rule: str, target_file: str = "") -> tuple[int | None, str]:
+    """Match an open finding owned by this reviewer (M4, T20)."""
+    rows = c.execute(
+        """SELECT id, fp, file, status, comment_id FROM findings
+           WHERE repo=? AND pr_number=?
+             AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending')
+             AND COALESCE(comment_id, '') != 'exists'
+           ORDER BY id DESC""",
+        (repo, pr),
+    ).fetchall()
+    norm_file = _normalize_path(target_file)
+    matched = []
+    for r in rows:
+        if _finding_rule(r["fp"]) != rule:
+            continue
+        if norm_file and _normalize_path(r["file"] or "") != norm_file:
+            continue
+        matched.append(r)
+    if len(matched) == 1:
+        return int(matched[0]["id"]), "matched"
+    if len(matched) > 1:
+        return None, "ambiguous_target"
+    return None, "unmatched_target"
+
+
+def _can_notify_pr(c, repo: str, pr: int) -> bool:
+    """Enforce per-PR notification cooldown (M14)."""
+    key = f"relax:{repo}#{pr}"
+    row = c.execute(
+        "SELECT ts FROM events WHERE key=? AND type='relax_notified' ORDER BY ts DESC LIMIT 1",
+        (key,),
+    ).fetchone()
+    if row and (db.now() - float(row["ts"])) < NOTIFY_COOLDOWN_SEC:
+        return False
+    return True
+
+
+def _ensure_pr_state_row(c, repo: str, pr: int):
+    ts = db.now()
+    c.execute(
+        """INSERT INTO pr_review_state(repo, pr_number, updated_at)
+           VALUES(?, ?, ?)
+           ON CONFLICT(repo, pr_number) DO NOTHING""",
+        (repo, pr, ts),
+    )
+
+
+def sync_pr_relax_requests(
+    c,
+    repo: str,
+    pr: int,
+    *,
+    pr_info: dict | None = None,
+    author_identity: dict | None = None,
+    comments: list[dict] | None = None,
+    my_login: str | None = None,
+    notify_enabled: bool = True,
+) -> dict:
+    """Idempotently ingest, update, supersede, or withdraw PR relax requests from GitHub issue comments."""
+    if my_login is None:
+        try:
+            my_login = ghclient.my_login() or ""
+        except Exception:  # noqa: BLE001
+            my_login = ""
+    # SF-1: fail-closed when reviewer identity cannot be resolved (never bypass self/target checks)
+    if not str(my_login).strip():
+        return {
+            "ok": False,
+            "reason": "identity_unavailable",
+            "created_ids": [],
+            "superseded_ids": [],
+            "withdrawn_ids": [],
+            "post_edited_ids": [],
+        }
+    if author_identity is None:
+        author_obj = pr_info.get("author") if isinstance(pr_info, dict) else None
+        if (
+            isinstance(author_obj, dict)
+            and author_obj.get("id")
+            and isinstance(pr_info, dict)
+            and "assignees" in pr_info
+        ):
+            raw_assignees = pr_info.get("assignees") or []
+            assignees = []
+            for a in raw_assignees:
+                if isinstance(a, dict) and a.get("login"):
+                    assignees.append({"login": a["login"], "id": str(a.get("id") or "")})
+                elif isinstance(a, str) and a:
+                    assignees.append({"login": a, "id": ""})
+            author_identity = {
+                "login": author_obj.get("login") or "",
+                "id": str(author_obj.get("id") or ""),
+                "assignees": assignees,
+            }
+        else:
+            author_identity = ghclient.pr_author_identity(repo, pr)
+    if comments is None:
+        comments = ghclient.issue_comments(repo, pr)
+
+    pr_author_id = str(author_identity.get("id") or "")
+    pr_author_login = str(author_identity.get("login") or "")
+    pr_assignees = list(author_identity.get("assignees") or [])
+    assignees_json = json.dumps(pr_assignees, ensure_ascii=False)
+
+    candidates = parse_relax_comments(
+        comments,
+        pr_author_id=pr_author_id,
+        pr_author_login=pr_author_login,
+        pr_assignees=pr_assignees,
+        my_login=my_login,
+    )
+    # Record explicit self-rejected events for observability (M1/T19)
+    for cm in comments or []:
+        if not isinstance(cm, dict):
+            continue
+        if parse_relax_token(str(cm.get("body") or "")) is None:
+            continue
+        role, _uid, login = _resolve_sender_role(
+            cm,
+            pr_author_id=pr_author_id,
+            pr_author_login=pr_author_login,
+            pr_assignees=pr_assignees,
+            my_login=my_login,
+        )
+        if role == "self_rejected":
+            db.log_event(c, "relax_self_rejected", f"relax:{repo}#{pr}", {
+                "comment_id": str(cm.get("id") or ""), "login": login,
+            })
+
+    active_cand_cids = {cand["source_comment_id"] for cand in candidates}
+    ts = db.now()
+    created_ids: list[int] = []
+    superseded_ids: list[int] = []
+    withdrawn_ids: list[int] = []
+    post_edited_ids: list[int] = []
+
+    with db.immediate_tx(c):
+        # 1. Pre-decision deletion, token removal, retargeting, or lost authorization -> withdrawn (M13/SF-3/T24)
+        pend_rows = c.execute(
+            """SELECT id, source_comment_id FROM pr_relax_requests
+               WHERE repo=? AND pr_number=? AND status='pending_manual' AND requester_role != 'self'""",
+            (repo, pr),
+        ).fetchall()
+        for prow in pend_rows:
+            if prow["source_comment_id"] not in active_cand_cids:
+                c.execute(
+                    "UPDATE pr_relax_requests SET status='withdrawn', updated_at=? WHERE id=? AND status='pending_manual'",
+                    (ts, prow["id"]),
+                )
+                withdrawn_ids.append(int(prow["id"]))
+
+        # 2. Upsert/supersede candidates
+        for cand in candidates:
+            cid = cand["source_comment_id"]
+            latest = c.execute(
+                """SELECT * FROM pr_relax_requests
+                   WHERE repo=? AND pr_number=? AND source_comment_id=?
+                   ORDER BY revision DESC LIMIT 1""",
+                (repo, pr, cid),
+            ).fetchone()
+
+            if latest is not None:
+                if latest["body_sha256"] == cand["body_sha256"]:
+                    continue
+                if latest["status"] in ("accepted", "declined"):
+                    # M13 + N-5: post-decision edit logs audit flag and advances stored sha so subsequent syncs stay quiet
+                    c.execute(
+                        """UPDATE pr_relax_requests
+                           SET edited_after_decision=1, body_sha256=?, comment_updated_at=?, updated_at=?
+                           WHERE id=?""",
+                        (cand["body_sha256"], cand["comment_updated_at"], ts, latest["id"]),
+                    )
+                    post_edited_ids.append(int(latest["id"]))
+                    continue
+                # Pre-decision edit (pending_manual / invalid / withdrawn) -> supersede & insert rev+1
+                c.execute(
+                    "UPDATE pr_relax_requests SET status='superseded', updated_at=? WHERE id=?",
+                    (ts, latest["id"]),
+                )
+                superseded_ids.append(int(latest["id"]))
+                revision = int(latest["revision"]) + 1
+                attempt_no = int(latest["attempt_no"])
+            else:
+                revision = 1
+                attempt_no = None
+
+            custom_id = cand.get("custom_id") or ""
+            req_id_str = custom_id or f"c{cid}"
+            valid = bool(cand.get("valid"))
+            invalid_reason = cand.get("invalid_reason") or ""
+
+            # T27: duplicate custom id across distinct comments in the same PR
+            if valid and custom_id:
+                dup = c.execute(
+                    """SELECT id FROM pr_relax_requests
+                       WHERE repo=? AND pr_number=? AND request_id=? AND source_comment_id != ?
+                         AND status != 'superseded'
+                       LIMIT 1""",
+                    (repo, pr, custom_id, cid),
+                ).fetchone()
+                if dup is not None:
+                    valid = False
+                    invalid_reason = "invalid_duplicate_id"
+
+            # M14: per-PR pending cap
+            if valid:
+                pending_n = c.execute(
+                    "SELECT COUNT(*) n FROM pr_relax_requests WHERE repo=? AND pr_number=? AND status='pending_manual'",
+                    (repo, pr),
+                ).fetchone()["n"]
+                if int(pending_n) >= MAX_PENDING_PER_PR:
+                    valid = False
+                    invalid_reason = "invalid_rate"
+
+            scope = cand.get("scope") or "pr"
+            target_file = cand.get("file") or ""
+            rule = cand.get("rule") or ""
+            finding_id = None
+            target_status = None
+            if valid and scope == "finding":
+                finding_id, target_status = _match_finding(c, repo, pr, rule=rule, target_file=target_file)
+
+            if attempt_no is None:
+                prior_cnt = c.execute(
+                    """SELECT COUNT(DISTINCT source_comment_id) n FROM pr_relax_requests
+                       WHERE repo=? AND pr_number=? AND scope=?
+                         AND COALESCE(target_file,'')=? AND COALESCE(rule,'')=?
+                         AND status NOT IN ('invalid', 'superseded')
+                         AND source_comment_id != ?""",
+                    (repo, pr, scope, target_file, rule, cid),
+                ).fetchone()["n"]
+                attempt_no = int(prior_cnt) + 1
+
+            status = "pending_manual" if valid else "invalid"
+            cur = c.execute(
+                """INSERT INTO pr_relax_requests(
+                     repo, pr_number, request_id, source_comment_id, revision,
+                     source_comment_url, body_sha256, comment_updated_at,
+                     requester_id, requester_login, requester_role, assignees_snapshot,
+                     target_login, scope, requested_action, target_file, rule,
+                     finding_id, target_status, reason_code, evidence_text,
+                     request_head_sha, attempt_no, status, invalid_reason,
+                     reply_status, created_at, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    repo, pr, req_id_str, cid, revision,
+                    cand.get("source_comment_url") or "",
+                    cand["body_sha256"],
+                    cand.get("comment_updated_at") or "",
+                    cand.get("requester_id") or "",
+                    cand.get("requester_login") or "",
+                    cand.get("requester_role") or "author",
+                    assignees_json,
+                    my_login or (cand.get("to") or "*"),
+                    scope,
+                    cand.get("action") or "converge_only",
+                    target_file or None,
+                    rule or None,
+                    finding_id,
+                    target_status,
+                    cand.get("reason") or "oscillation",
+                    cand.get("evidence_text") or "",
+                    cand.get("head") or None,
+                    attempt_no,
+                    status,
+                    invalid_reason or None,
+                    "none",
+                    ts, ts,
+                ),
+            )
+            if status == "pending_manual":
+                created_ids.append(int(cur.lastrowid))
+
+        _ensure_pr_state_row(c, repo, pr)
+        c.execute(
+            "UPDATE pr_review_state SET relax_last_scan_at=?, updated_at=? WHERE repo=? AND pr_number=?",
+            (ts, ts, repo, pr),
+        )
+
+    if created_ids and notify_enabled and _can_notify_pr(c, repo, pr):
+        db.log_event(c, "relax_notified", f"relax:{repo}#{pr}", {"created_ids": created_ids})
+        try:
+            port = int(CFG.get("dashboard_port", 8788))
+            notify.send(
+                "Lookout · 완화 요청 도착",
+                f"{repo} #{pr}에 완화 요청 {len(created_ids)}건이 도착했습니다.",
+                subtitle="대시보드에서 근거를 확인하고 수락/거절하세요",
+                group=f"lookout-relax-{repo}-{pr}",
+                open_url=f"http://127.0.0.1:{port}",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    return {
+        "ok": True,
+        "created_ids": created_ids,
+        "superseded_ids": superseded_ids,
+        "withdrawn_ids": withdrawn_ids,
+        "post_edited_ids": post_edited_ids,
+    }
+
+
+def _comment_cursor_from_info(info: dict | None) -> tuple[int | None, str, str]:
+    """Extract (totalCount, last_databaseId, last_updatedAt) from GraphQL `pr_states` info."""
+    if not isinstance(info, dict):
+        return None, "", ""
+    cm = info.get("comments")
+    if not isinstance(cm, dict):
+        return None, "", ""
+    total = cm.get("totalCount")
+    total_int = int(total) if isinstance(total, int) else None
+    nodes = cm.get("nodes") if isinstance(cm.get("nodes"), list) else []
+    last_id, last_upd = "", ""
+    if nodes and isinstance(nodes[-1], dict):
+        if nodes[-1].get("databaseId") is not None:
+            last_id = str(nodes[-1]["databaseId"])
+        last_upd = str(nodes[-1].get("updatedAt") or "")
+    return total_int, last_id, last_upd
+
+
+def maybe_sync_from_root(c, repo: str, pr: int, info: dict | None) -> bool:
+    """M12: Lightweight detection hook called from `monitor.process_root`.
+
+    Triggers `sync_pr_relax_requests` ONLY when:
+      1. GraphQL comment cursor (`totalCount`, last `databaseId`, last `updatedAt`) changed, OR
+      2. Periodic fallback (every 20m) for PRs with open blocking findings or pending relax requests.
+    """
+    st = db.get_pr_review_state(c, repo, pr) or {}
+    total, last_id, last_upd = _comment_cursor_from_info(info)
+    prev_total = st.get("relax_last_comment_total")
+    prev_id = str(st.get("relax_last_comment_id") or "")
+    prev_upd = str(st.get("relax_last_comment_updated_at") or "")
+    last_scan = float(st.get("relax_last_scan_at") or 0.0)
+
+    cursor_changed = (
+        total is not None and (
+            prev_total is None
+            or int(prev_total) != total
+            or (last_id and last_id != prev_id)
+            or (last_upd and last_upd != prev_upd)
+        )
+    )
+    need_periodic = False
+    if not cursor_changed and (db.now() - last_scan) >= PERIODIC_SCAN_SEC:
+        has_open_blk = db.open_blocking_findings_count(c, repo, pr) > 0
+        has_pending = int(c.execute(
+            "SELECT COUNT(*) n FROM pr_relax_requests WHERE repo=? AND pr_number=? AND status='pending_manual'",
+            (repo, pr),
+        ).fetchone()["n"]) > 0
+        need_periodic = has_open_blk or has_pending
+
+    if not cursor_changed and not need_periodic:
+        return False
+
+    # Do not scan when totalCount is explicitly 0 and no pending requests exist to withdraw
+    if total == 0:
+        has_pending = int(c.execute(
+            "SELECT COUNT(*) n FROM pr_relax_requests WHERE repo=? AND pr_number=? AND status='pending_manual'",
+            (repo, pr),
+        ).fetchone()["n"]) > 0
+        if not has_pending:
+            _ensure_pr_state_row(c, repo, pr)
+            c.execute(
+                """UPDATE pr_review_state
+                   SET relax_last_comment_total=?, relax_last_comment_id=?,
+                       relax_last_comment_updated_at=?, relax_last_scan_at=?, updated_at=?
+                   WHERE repo=? AND pr_number=?""",
+                (0, "", "", db.now(), db.now(), repo, pr),
+            )
+            return False
+
+    try:
+        res = sync_pr_relax_requests(c, repo, pr, pr_info=info)
+        if isinstance(res, dict) and res.get("ok") is False:
+            return False
+    except Exception as exc:  # noqa: BLE001 - best-effort root monitor hook
+        db.log_event(c, "relax_sync_error", f"relax:{repo}#{pr}", {"error": str(exc)[:200]})
+        return False
+
+    if total is not None:
+        _ensure_pr_state_row(c, repo, pr)
+        c.execute(
+            """UPDATE pr_review_state
+               SET relax_last_comment_total=?, relax_last_comment_id=?,
+                   relax_last_comment_updated_at=?, updated_at=?
+               WHERE repo=? AND pr_number=?""",
+            (total, last_id, last_upd, db.now(), repo, pr),
+        )
+    return True
+
+
+_ACTIVE_OR_NEWER_REVIEW = ("intake", "triage", "reviewing", "verifying", "commenting", "commented", "lgtm")
+
+
+def resolve_commented_card(c, repo: str, pr: int, card_id: int | None = None):
+    """Find the active `commented` review card for (repo, pr) unless a newer attempt exists (M10/N-1/T21)."""
+    if card_id is not None:
+        card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+    else:
+        card = c.execute(
+            """SELECT * FROM cards
+               WHERE repo=? AND pr_number=? AND kind='review' AND status != 'archived'
+               ORDER BY id DESC LIMIT 1""",
+            (repo, pr),
+        ).fetchone()
+    if not card or card["kind"] != "review" or card["repo"] != repo or int(card["pr_number"]) != int(pr):
+        return None, "card_not_found"
+    if card["status"] != "commented":
+        return None, "card_not_commented"
+    newer = c.execute(
+        f"""SELECT 1 FROM cards
+            WHERE repo=? AND pr_number=? AND kind='review'
+              AND id > ? AND status IN ({','.join('?' * len(_ACTIVE_OR_NEWER_REVIEW))}) LIMIT 1""",
+        (repo, pr, card["id"], *_ACTIVE_OR_NEWER_REVIEW),
+    ).fetchone()
+    if newer:
+        return None, "newer_attempt"
+    return card, ""
+
+
+def apply_finding_decision_in_tx(
+    c,
+    *,
+    finding,
+    card,
+    action: str,
+    evidence_label: str = "",
+    decision_kind: str = "",
+    decision_comment_id: str = "",
+    fallback_file_hash: str | None = None,
+    enforce_board_membership: bool = True,
+) -> dict:
+    """M10: Atomic finding decision + blocker recompute + commented->terminal CAS inside an active `immediate_tx`.
+
+    Shared by `dashboard.do_finding_action_detail` and `relax.apply_manual_decision`.
+    """
+    repo, pr = finding["repo"], int(finding["pr_number"])
+    finding_id = int(finding["id"])
+    cur_card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+    if not cur_card or cur_card["status"] != "commented" or cur_card["head_sha"] != card["head_sha"]:
+        raise FindingDecisionStale("card_changed")
+    cur_card2, why2 = resolve_commented_card(c, repo, pr, cur_card["id"])
+    if cur_card2 is None:
+        raise FindingDecisionStale(why2)
+    if enforce_board_membership and int(finding["card_id"]) != int(cur_card["id"]):
+        shown = {int(r["id"]) for r in db.open_foreign_blocking_findings(c, repo, pr)}
+        shown |= {int(r["id"]) for r in db.pending_blocking_decision_findings(c, repo, pr)}
+        if profiles.policy_from_card(cur_card).get("profile_type") == "doc":
+            shown |= {int(r["id"]) for r in db.open_my_blocking_findings(c, repo, pr)}
+            shown |= {int(r["id"]) for r in db.pending_decision_findings(c, repo, pr)}
+        if finding_id not in shown:
+            raise FindingDecisionStale("not_on_board")
+
+    observed_status = finding["status"]
+    observed_cid = finding["comment_id"] or ""
+    observed_updated = finding["updated_at"]
+    foreign = observed_cid == "exists"
+    accepted = (
+        "deferred"
+        if action == "accept_author_decision" and observed_status == "defer_pending"
+        else "dismissed"
+    )
+    ts = db.now()
+    if action in ("operator_dismiss", "relax_dismiss"):
+        dec_file_hash = None
+        att_row = c.execute(
+            "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
+            (cur_card["key"],),
+        ).fetchone()
+        if att_row and att_row["file_diff_hashes"]:
+            try:
+                dec_file_hash = json.loads(att_row["file_diff_hashes"]).get(finding["file"])
+            except ValueError:
+                dec_file_hash = None
+        if not dec_file_hash:
+            pr_st = db.get_pr_review_state(c, repo, pr) or {}
+            dec_file_hash = (pr_st.get("last_file_diff_hashes") or {}).get(finding["file"]) or fallback_file_hash
+        if evidence_label:
+            evidence = evidence_label
+        else:
+            evidence = approver.LOCAL_ACCEPT_EVIDENCE if foreign else "operator override"
+        dk = decision_kind or ("relax" if action == "relax_dismiss" else "")
+        upd = c.execute(
+            """UPDATE findings SET status=?,decision_head=?,decision_comment_id=?,
+                 decision_evidence=?,decision_follow_up=NULL,
+                 decision_file_hash=COALESCE(?, decision_file_hash),
+                 decision_kind=COALESCE(NULLIF(?, ''), decision_kind),
+                 updated_at=? WHERE id=? AND status=?
+                 AND COALESCE(comment_id,'')=? AND updated_at=?""",
+            (
+                accepted, cur_card["head_sha"], decision_comment_id,
+                evidence, dec_file_hash, dk, ts,
+                finding_id, observed_status, observed_cid, observed_updated,
+            ),
+        )
+    else:
+        upd = c.execute(
+            "UPDATE findings SET status=?, updated_at=? WHERE id=? AND status=? "
+            "AND COALESCE(comment_id,'')=? AND updated_at=?",
+            (accepted, ts, finding_id, observed_status, observed_cid, observed_updated),
+        )
+    if upd.rowcount != 1:
+        raise FindingDecisionStale("finding_changed")
+
+    db.log_event(c, "operator_author_decision", cur_card["key"], {
+        "finding_id": finding_id,
+        "status": accepted,
+        "comment_id": decision_comment_id or finding["decision_comment_id"],
+        "manual_override": action == "operator_dismiss",
+        "relax_dismiss": action == "relax_dismiss",
+        "foreign_local_accept": bool(foreign and action == "operator_dismiss"),
+        "source_card_id": finding["card_id"],
+    })
+    cur_pol = profiles.policy_from_card(cur_card)
+    is_doc_card = (
+        profiles.pipeline_of(cur_card, cur_pol) != "hybrid"
+        and cur_pol.get("profile_type") == "doc"
+    )
+    remaining_blockers = list(db.lgtm_blockers(c, cur_card))
+    if is_doc_card and db.pending_decision_findings(c, repo, pr):
+        if "pending_author_decision" not in remaining_blockers:
+            remaining_blockers.append("pending_author_decision")
+    kick = False
+    if not remaining_blockers:
+        terminal = cur_pol["no_finding_terminal"]
+        cas = c.execute(
+            "UPDATE cards SET status=?, updated_at=? WHERE id=? AND status='commented'",
+            (terminal, ts, cur_card["id"]),
+        )
+        kick = cas.rowcount == 1
+        if kick:
+            db.log_event(c, "operator_decision_lgtm", cur_card["key"], {
+                "finding_id": finding_id, "terminal": terminal,
+                "via": "relax" if action == "relax_dismiss" else "operator",
+            })
+    return {
+        "transitioned": kick,
+        "remaining_blockers": remaining_blockers,
+        "card_id": int(cur_card["id"]),
+        "head_sha": cur_card["head_sha"] or "",
+    }
+
+
+def _relax_post_marker(nonce: str) -> str:
+    return f"<!-- hermes:relax-post={nonce} -->"
+
+
+def _build_reply_body(
+    req: dict,
+    *,
+    status: str,
+    mode: str,
+    applied_action: str,
+    note: str,
+    head_sha: str,
+    nonce: str,
+) -> str:
+    mode_ko = {"manual": "수동", "self": "자기 완화", "auto": "자동"}.get(mode, mode)
+    if status == "accepted":
+        title = f"🤝 **리뷰 완화 수락 ({mode_ko})**"
+    else:
+        title = f"🤝 **리뷰 완화 거절 ({mode_ko})**"
+    ref = req["request_id"] or f"c{req['source_comment_id']}"
+    token_parts = [
+        f"v={PROTOCOL_VERSION}",
+        f"ref={ref}",
+        f"status={status}",
+        f"mode={mode}",
+        f"applied={applied_action or 'none'}",
+    ]
+    if req.get("rule"):
+        token_parts.append(f"rule={req['rule']}")
+    if head_sha:
+        token_parts.append(f"head={head_sha[:10]}")
+    mention = f" ← `@{req['requester_login']}`" if req.get("requester_login") and mode != "self" else ""
+    action_ko = ACTION_LABELS.get(applied_action or "none", applied_action or "none")
+    detail = (note or "").strip()
+    if status == "accepted":
+        summary = f"{action_ko} 적용" + (f" — {detail}" if detail else "")
+    else:
+        summary = f"기존 지적 유지 — {detail}"
+    lines = [
+        f"{title}{mention} · `[lookout:relax-reply {' '.join(token_parts)}]`",
+        f"- **처리**: {summary}",
+        _relax_post_marker(nonce),
+    ]
+    return "\n".join(lines)
+
+
+def _comment_url(repo: str, pr: int, raw: str | None, cid=None) -> str:
+    text = (raw or "").strip()
+    if text.startswith("https://github.com/"):
+        return text
+    if cid is not None and str(cid).isdigit():
+        return f"https://github.com/{repo}/pull/{pr}#issuecomment-{cid}"
+    return ""
+
+
+def _effective_comment_modes(c, repo: str, pr: int) -> set[str]:
+    modes = {profiles.policy_for_repo(repo).get("comment_policy", "global")}
+    card = c.execute(
+        "SELECT * FROM cards WHERE repo=? AND pr_number=? AND kind='review' ORDER BY id DESC LIMIT 1",
+        (repo, pr),
+    ).fetchone()
+    if card is not None:
+        modes.add(profiles.policy_from_card(card).get("comment_policy", "global"))
+    return modes
+
+
+def publish_relax_reply(c, req_id: int, *, force_publish_dryrun: bool = False) -> dict:
+    """Publish or hold a saved relax reply comment (Q4, T10, T28, T29).
+
+    Policy boundaries:
+      - `silent` ALWAYS blocks (even if force_publish_dryrun=True).
+      - `ui_post_pause` ALWAYS blocks (even if force_publish_dryrun=True — M5/Q4/T29).
+      - `dry_run_comments` / `comment_policy='dry_run'` holds as `dryrun` draft unless `force_publish_dryrun=True`.
+    """
+    row = c.execute("SELECT * FROM pr_relax_requests WHERE id=?", (int(req_id),)).fetchone()
+    if not row:
+        return {"ok": False, "reason": "not_found"}
+    if row["status"] not in ("accepted", "declined"):
+        return {"ok": False, "reason": "not_decided"}
+    if row["reply_status"] == "posted":
+        return {"ok": True, "reply_status": "posted", "reply_comment_url": row["reply_comment_url"] or ""}
+    if row["reply_status"] == "posting":
+        return {"ok": False, "reason": "already_posting"}
+    # SF-5: post_unknown MUST go through reconcile_relax_reply before any retry to prevent duplicate posts
+    if row["reply_status"] == "post_unknown":
+        return {"ok": False, "reason": "post_unknown_reconcile_required", "reply_status": "post_unknown"}
+    body = (row["reply_body"] or "").strip()
+    if not body:
+        return {"ok": False, "reason": "empty_reply"}
+
+    repo, pr = row["repo"], int(row["pr_number"])
+    modes = _effective_comment_modes(c, repo, pr)
+    ts = db.now()
+    if "silent" in modes:
+        c.execute(
+            "UPDATE pr_relax_requests SET reply_status='silent_skipped', updated_at=? WHERE id=? AND reply_status IN ('none', 'dryrun')",
+            (ts, row["id"]),
+        )
+        return {"ok": False, "reason": "silent", "reply_status": "silent_skipped"}
+
+    # M5/Q4/T29: emergency post pause strictly blocks even forced dryrun publish
+    if settings.is_post_paused(c):
+        c.execute(
+            "UPDATE pr_relax_requests SET reply_status='dryrun', updated_at=? WHERE id=? AND reply_status IN ('none', 'dryrun')",
+            (ts, row["id"]),
+        )
+        return {"ok": False, "reason": "post_paused", "reply_status": "dryrun"}
+
+    is_dry = bool(CFG.get("dry_run_comments")) or ("dry_run" in modes)
+    if is_dry and not force_publish_dryrun:
+        c.execute(
+            "UPDATE pr_relax_requests SET reply_status='dryrun', updated_at=? WHERE id=? AND reply_status IN ('none', 'dryrun')",
+            (ts, row["id"]),
+        )
+        return {"ok": False, "reason": "dry_run_active", "reply_status": "dryrun"}
+
+    with db.immediate_tx(c):
+        cas = c.execute(
+            """UPDATE pr_relax_requests SET reply_status='posting', updated_at=?
+               WHERE id=? AND reply_status IN ('none', 'dryrun')""",
+            (ts, row["id"]),
+        )
+        if cas.rowcount != 1:
+            return {"ok": False, "reason": "reply_state_changed"}
+
+    try:
+        posted = ghclient.pr_comment(repo, pr, body, timeout=30)
+        url = _comment_url(repo, pr, posted)
+        if not url:
+            raise ValueError("unconfirmed reply comment URL")
+    except Exception as exc:  # noqa: BLE001
+        c.execute(
+            "UPDATE pr_relax_requests SET reply_status='post_unknown', updated_at=? WHERE id=?",
+            (db.now(), row["id"]),
+        )
+        db.log_event(c, "relax_reply_post_unknown", f"relax:{repo}#{pr}", {
+            "req_id": int(row["id"]), "error": str(exc)[:200],
+        })
+        return {"ok": False, "reason": "post_unknown", "reply_status": "post_unknown"}
+
+    c.execute(
+        "UPDATE pr_relax_requests SET reply_status='posted', reply_comment_url=?, updated_at=? WHERE id=?",
+        (url, db.now(), row["id"]),
+    )
+    db.log_event(c, "relax_reply_posted", f"relax:{repo}#{pr}", {
+        "req_id": int(row["id"]), "url": url,
+    })
+    return {"ok": True, "reply_status": "posted", "reply_comment_url": url}
+
+
+def reconcile_relax_reply(c, req_id: int) -> dict:
+    """Reconcile a `post_unknown`/`posting` reply using exact trailing nonce line + `my_login` (Q4)."""
+    row = c.execute("SELECT * FROM pr_relax_requests WHERE id=?", (int(req_id),)).fetchone()
+    if not row:
+        return {"ok": False, "reason": "not_found"}
+    if row["reply_status"] not in ("posting", "post_unknown") or not row["reply_nonce"]:
+        return {"ok": False, "reason": "not_reconcilable", "reply_status": row["reply_status"]}
+    repo, pr = row["repo"], int(row["pr_number"])
+    try:
+        login = ghclient.my_login(timeout=15) or ""
+        comments = ghclient.list_review_comments_strict(repo, pr, timeout=15)
+    except (ghclient.GhError, OSError, ValueError, subprocess.TimeoutExpired):
+        return {"ok": False, "reason": "reconcile_unavailable"}
+    if not login:
+        return {"ok": False, "reason": "identity_unavailable"}
+    expected = _relax_post_marker(row["reply_nonce"])
+    for cm in comments:
+        body = (cm.get("body") or "").strip()
+        if not body or body.splitlines()[-1].strip() != expected:
+            continue
+        author = str(cm.get("login") or "")
+        if not author or author.casefold() != login.casefold():
+            continue
+        url = _comment_url(repo, pr, cm.get("html_url"), cm.get("id"))
+        c.execute(
+            "UPDATE pr_relax_requests SET reply_status='posted', reply_comment_url=?, updated_at=? WHERE id=?",
+            (url or "posted", db.now(), row["id"]),
+        )
+        return {"ok": True, "reply_status": "posted", "reply_comment_url": url}
+    c.execute(
+        "UPDATE pr_relax_requests SET reply_status='dryrun', updated_at=? WHERE id=?",
+        (db.now(), row["id"]),
+    )
+    return {"ok": True, "reply_status": "dryrun", "reconciled": False}
+
+
+def _fallback_pr_file_hashes(c, card) -> dict[str, str]:
+    """MF-1 fallback: compute per-file diff hashes outside immediate_tx for pre-upgrade legacy/doc PRs."""
+    if card is None:
+        return {}
+    try:
+        raw = prdiff.fetch(c, card)
+        return prdiff.file_diff_hashes(raw or "")
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _kill_active_pr_reviews(c, repo: str, pr: int):
+    """SF-4: Safely halt active review cards without racing dying workers or leaving orphan findings."""
+    rows = c.execute(
+        """SELECT * FROM cards
+           WHERE repo=? AND pr_number=? AND kind='review'
+             AND status IN ('intake', 'reviewing', 'verifying', 'commenting')""",
+        (repo, pr),
+    ).fetchall()
+    ts = db.now()
+    for r in rows:
+        cur = c.execute("SELECT * FROM cards WHERE id=?", (r["id"],)).fetchone()
+        if not cur or cur["status"] in ("archived", "done", "triage"):
+            continue
+        if cur["status"] == "intake":
+            cas = c.execute(
+                "UPDATE cards SET status='triage', updated_at=? WHERE id=? AND status='intake'",
+                (ts, cur["id"]),
+            )
+            if cas.rowcount == 1:
+                db.log_event(c, "review_paused_by_relax", cur["key"], {"prev_status": "intake"})
+                continue
+            cur = c.execute("SELECT * FROM cards WHERE id=?", (r["id"],)).fetchone()
+            if not cur or cur["status"] not in ("reviewing", "verifying", "commenting"):
+                continue
+        # Active reviewing/verifying/commenting: close out via canonical ownership cleanup (archives card so
+        # dying worker cannot overwrite it), kill LLM process, and replace with a clean triage card.
+        pr_info_stub = {"state": "OPEN", "headRefOid": cur["head_sha"] or ""}
+        closed = commenter.close_out_review_card(c, cur, pr_info_stub, decision="paused_by_relax")
+        if not closed:
+            db.log_event(c, "relax_pause_close_out_skipped", cur["key"], {"prev_status": cur["status"]})
+            continue
+        if cur["head_sha"]:
+            try:
+                worktree.kill_review_process(repo, pr, head_sha=cur["head_sha"])
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            payload_obj = json.loads(cur["payload"] or "{}") if cur["payload"] else {}
+            if not isinstance(payload_obj, dict):
+                payload_obj = {}
+        except ValueError:
+            payload_obj = {}
+        payload_obj["source"] = "relax-pause"
+        new_key = keys.rereview_key(repo, pr, cur["head_sha"] or "", int(cur["id"]))
+        new_id = db.upsert_card(
+            c, new_key, "review", repo, pr, status="triage",
+            head_sha=cur["head_sha"], base_sha=cur["base_sha"], payload=payload_obj,
+        )
+        if cur["engine"]:
+            db.set_engine(c, new_id, cur["engine"])
+        db.log_event(c, "review_paused_by_relax", new_key, {
+            "prev_card_id": int(cur["id"]), "prev_status": cur["status"],
+        })
+
+
+def apply_manual_decision(
+    c,
+    req_id: int,
+    *,
+    decision: str,
+    applied_action: str | None = None,
+    finding_id: int | None = None,
+    note: str = "",
+    auto_publish: bool = True,
+) -> dict:
+    """Apply an operator's manual accept/decline decision on a pending relax request (M10/M14/Q4).
+
+    `decision`: `'accept'` | `'decline'`
+    For `'decline'`, `note` must be non-empty (M14 public reason requirement).
+    """
+    if decision not in ("accept", "decline"):
+        return {"ok": False, "reason": "bad_decision"}
+    row = c.execute("SELECT * FROM pr_relax_requests WHERE id=?", (int(req_id),)).fetchone()
+    if not row:
+        return {"ok": False, "reason": "not_found"}
+    if row["status"] != "pending_manual":
+        return {"ok": False, "reason": "not_pending", "status": row["status"]}
+
+    clean_note = (note or "").strip()
+    if decision == "decline" and not clean_note:
+        return {"ok": False, "reason": "decline_reason_required"}
+
+    repo, pr = row["repo"], int(row["pr_number"])
+    eff_action = applied_action or row["requested_action"]
+    if decision == "decline":
+        eff_action = "none"
+    elif eff_action not in ("dismiss", "converge_only", "pause_pr"):
+        return {"ok": False, "reason": "bad_action"}
+
+    # Resolve target finding & remote PR state OUTSIDE immediate_tx (M10)
+    target_finding = None
+    target_card = None
+    head_sha = ""
+    fallback_hashes: dict[str, str] = {}
+    if decision == "accept" and eff_action == "dismiss":
+        eff_fid = finding_id if finding_id is not None else row["finding_id"]
+        if eff_fid is None:
+            return {"ok": False, "reason": "finding_required"}
+        target_finding = c.execute("SELECT * FROM findings WHERE id=?", (int(eff_fid),)).fetchone()
+        if (
+            not target_finding
+            or target_finding["repo"] != repo
+            or int(target_finding["pr_number"]) != pr
+            or target_finding["status"] not in VALID_FINDING_STATUSES
+            or (target_finding["comment_id"] or "") == "exists"
+        ):
+            return {"ok": False, "reason": "finding_state"}
+        target_card, why = resolve_commented_card(c, repo, pr)
+        if target_card is None:
+            return {"ok": False, "reason": why}
+        try:
+            info = ghclient.pr_view(repo, pr)
+        except ghclient.GhError:
+            return {"ok": False, "reason": "pr_view_failed"}
+        if not isinstance(info, dict) or info.get("state") != "OPEN" or info.get("isDraft"):
+            return {"ok": False, "reason": "pr_not_open"}
+        if info.get("headRefOid") != target_card["head_sha"]:
+            return {"ok": False, "reason": "head_moved", "stale_head": True}
+        head_sha = target_card["head_sha"] or ""
+        pr_st_pre = db.get_pr_review_state(c, repo, pr) or {}
+        if not (pr_st_pre.get("last_file_diff_hashes") or {}).get(target_finding["file"]):
+            fallback_hashes = _fallback_pr_file_hashes(c, target_card)
+    else:
+        latest_card = c.execute(
+            "SELECT * FROM cards WHERE repo=? AND pr_number=? AND kind='review' ORDER BY id DESC LIMIT 1",
+            (repo, pr),
+        ).fetchone()
+        head_sha = (latest_card["head_sha"] if latest_card else "") or (row["request_head_sha"] or "")
+        if decision == "accept" and eff_action == "converge_only":
+            pr_st_pre = db.get_pr_review_state(c, repo, pr) or {}
+            if not (pr_st_pre.get("reviewed_file_hashes") or pr_st_pre.get("last_file_diff_hashes")):
+                fallback_hashes = _fallback_pr_file_hashes(c, latest_card)
+
+    nonce = secrets.token_hex(8)
+    new_status = "accepted" if decision == "accept" else "declined"
+    reply_body = _build_reply_body(
+        dict(row),
+        status=new_status,
+        mode="manual",
+        applied_action=eff_action,
+        note=clean_note,
+        head_sha=head_sha,
+        nonce=nonce,
+    )
+
+    transitioned = False
+    remaining_blockers: list[str] = []
+    ts = db.now()
+    try:
+        with db.immediate_tx(c):
+            cas = c.execute(
+                """UPDATE pr_relax_requests
+                   SET status=?, decision_mode='manual', applied_action=?,
+                       finding_id=COALESCE(?, finding_id),
+                       decision_reason=?, reply_body=?, reply_nonce=?,
+                       reply_status='none', updated_at=?
+                   WHERE id=? AND status='pending_manual'""",
+                (
+                    new_status, eff_action,
+                    (int(target_finding["id"]) if target_finding is not None else None),
+                    clean_note, reply_body, nonce, ts, row["id"],
+                ),
+            )
+            if cas.rowcount != 1:
+                raise FindingDecisionStale("request_already_decided")
+
+            if decision == "accept":
+                if eff_action == "dismiss":
+                    ev_label = f"relax_request:{row['source_comment_url'] or row['request_id']}"
+                    fres = apply_finding_decision_in_tx(
+                        c,
+                        finding=target_finding,
+                        card=target_card,
+                        action="relax_dismiss",
+                        evidence_label=ev_label,
+                        decision_kind="relax",
+                        decision_comment_id=str(row["source_comment_id"]),
+                        fallback_file_hash=fallback_hashes.get(target_finding["file"]),
+                        enforce_board_membership=False,
+                    )
+                    transitioned = bool(fres["transitioned"])
+                    remaining_blockers = list(fres["remaining_blockers"])
+                elif eff_action == "converge_only":
+                    _ensure_pr_state_row(c, repo, pr)
+                    pr_st = db.get_pr_review_state(c, repo, pr) or {}
+                    snap = pr_st.get("reviewed_file_hashes") or pr_st.get("last_file_diff_hashes") or fallback_hashes or {}
+                    c.execute(
+                        """UPDATE pr_review_state
+                           SET relax_mode='converge_only', relax_mode_head=?,
+                               relax_mode_request_id=?, relax_converge_files=?,
+                               relax_converge_escaped_head=NULL, relax_converge_skipped_count=0,
+                               updated_at=?
+                           WHERE repo=? AND pr_number=?""",
+                        (head_sha, int(row["id"]), json.dumps(snap, sort_keys=True, ensure_ascii=False), ts, repo, pr),
+                    )
+                elif eff_action == "pause_pr":
+                    _ensure_pr_state_row(c, repo, pr)
+                    c.execute(
+                        """UPDATE pr_review_state
+                           SET relax_mode='paused', relax_mode_head=?,
+                               relax_mode_request_id=?, updated_at=?
+                           WHERE repo=? AND pr_number=?""",
+                        (head_sha, int(row["id"]), ts, repo, pr),
+                    )
+            db.log_event(c, f"relax_{new_status}", f"relax:{repo}#{pr}", {
+                "req_id": int(row["id"]),
+                "applied_action": eff_action,
+                "finding_id": int(target_finding["id"]) if target_finding is not None else None,
+                "mode": "manual",
+            })
+    except FindingDecisionStale as stale:
+        return {"ok": False, "reason": str(stale)}
+
+    if decision == "accept" and eff_action == "pause_pr":
+        _kill_active_pr_reviews(c, repo, pr)
+
+    if decision == "accept" and eff_action == "dismiss" and target_card is not None:
+        try:
+            meta = json.loads(target_card["payload"] or "{}") if target_card["payload"] else {}
+        except ValueError:
+            meta = {}
+        if isinstance(meta, dict) and meta.get("review_pipeline") == "hybrid":
+            review_store.project_state_md(c, repo, pr)
+
+    reply_res: dict[str, Any] = {"ok": False, "reply_status": "dryrun"}
+    if auto_publish:
+        reply_res = publish_relax_reply(c, int(row["id"]), force_publish_dryrun=False)
+    else:
+        c.execute("UPDATE pr_relax_requests SET reply_status='dryrun', updated_at=? WHERE id=?", (db.now(), row["id"]))
+
+    return {
+        "ok": True,
+        "id": int(row["id"]),
+        "status": new_status,
+        "applied_action": eff_action,
+        "transitioned": transitioned,
+        "remaining_blockers": remaining_blockers,
+        "reply_status": reply_res.get("reply_status") or "dryrun",
+        "reply_comment_url": reply_res.get("reply_comment_url") or "",
+    }
+
+
+def apply_self_relax(
+    c,
+    card_id: int,
+    *,
+    action: str,
+    note: str = "",
+    auto_publish: bool = True,
+) -> dict:
+    """M1: Reviewer's own Self-Relax action from the Diagnostic modal (local decision + public notice)."""
+    if action not in ("converge_only", "pause_pr"):
+        return {"ok": False, "reason": "bad_action"}
+    card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+    if not card:
+        return {"ok": False, "reason": "card_not_found"}
+    repo, pr = card["repo"], int(card["pr_number"])
+    head_sha = card["head_sha"] or ""
+    try:
+        login = ghclient.my_login() or "reviewer"
+    except Exception:  # noqa: BLE001
+        login = "reviewer"
+    ts = db.now()
+    src_cid = f"self:{int(ts * 1000)}"
+    req_id_str = f"self-{secrets.token_hex(4)}"
+    nonce = secrets.token_hex(8)
+    clean_note = (note or "").strip() or "리뷰 흐름 진단 결과에 따라 리뷰어가 직접 완화를 적용했습니다."
+    req_dict = {
+        "request_id": req_id_str,
+        "source_comment_id": src_cid,
+        "requester_login": login,
+        "rule": "",
+    }
+    reply_body = _build_reply_body(
+        req_dict,
+        status="accepted",
+        mode="self",
+        applied_action=action,
+        note=clean_note,
+        head_sha=head_sha,
+        nonce=nonce,
+    )
+    fallback_hashes: dict[str, str] = {}
+    if action == "converge_only":
+        pr_st_pre = db.get_pr_review_state(c, repo, pr) or {}
+        if not (pr_st_pre.get("reviewed_file_hashes") or pr_st_pre.get("last_file_diff_hashes")):
+            fallback_hashes = _fallback_pr_file_hashes(c, card)
+    with db.immediate_tx(c):
+        cur = c.execute(
+            """INSERT INTO pr_relax_requests(
+                 repo, pr_number, request_id, source_comment_id, revision,
+                 source_comment_url, body_sha256, comment_updated_at,
+                 requester_id, requester_login, requester_role, assignees_snapshot,
+                 target_login, scope, requested_action, reason_code, evidence_text,
+                 request_head_sha, attempt_no, status, decision_mode, applied_action,
+                 decision_reason, reply_body, reply_status, reply_nonce, created_at, updated_at
+               ) VALUES(?,?,?,?,1,'','',?,'',?,'self','[]',?,'pr',?,'oscillation',?,?,1,'accepted','self',?,?,?,'none',?,?,?)""",
+            (
+                repo, pr, req_id_str, src_cid, "", login, login,
+                action, clean_note, head_sha, action, clean_note, reply_body, nonce, ts, ts,
+            ),
+        )
+        new_id = int(cur.lastrowid)
+        _ensure_pr_state_row(c, repo, pr)
+        if action == "converge_only":
+            pr_st = db.get_pr_review_state(c, repo, pr) or {}
+            snap = pr_st.get("reviewed_file_hashes") or pr_st.get("last_file_diff_hashes") or fallback_hashes or {}
+            c.execute(
+                """UPDATE pr_review_state
+                   SET relax_mode='converge_only', relax_mode_head=?,
+                       relax_mode_request_id=?, relax_converge_files=?,
+                       relax_converge_escaped_head=NULL, relax_converge_skipped_count=0,
+                       updated_at=?
+                   WHERE repo=? AND pr_number=?""",
+                (head_sha, new_id, json.dumps(snap, sort_keys=True, ensure_ascii=False), ts, repo, pr),
+            )
+        else:
+            c.execute(
+                """UPDATE pr_review_state
+                   SET relax_mode='paused', relax_mode_head=?,
+                       relax_mode_request_id=?, updated_at=?
+                   WHERE repo=? AND pr_number=?""",
+                (head_sha, new_id, ts, repo, pr),
+            )
+        db.log_event(c, "relax_self_applied", f"relax:{repo}#{pr}", {
+            "req_id": new_id, "action": action, "head": head_sha,
+        })
+
+    if action == "pause_pr":
+        _kill_active_pr_reviews(c, repo, pr)
+
+    reply_res = (
+        publish_relax_reply(c, new_id, force_publish_dryrun=False)
+        if auto_publish else {"reply_status": "dryrun", "reply_comment_url": ""}
+    )
+    return {
+        "ok": True,
+        "id": new_id,
+        "applied_action": action,
+        "reply_status": reply_res.get("reply_status") or "dryrun",
+        "reply_comment_url": reply_res.get("reply_comment_url") or "",
+    }
+
+
+def clear_relax_mode(c, repo: str, pr: int, *, resume_triage: bool = False) -> dict:
+    """Clear active `converge_only`/`paused` mode while preserving permanent `pr_relax_requests` history."""
+    ts = db.now()
+    promoted_card_id = None
+    with db.immediate_tx(c):
+        _ensure_pr_state_row(c, repo, pr)
+        c.execute(
+            """UPDATE pr_review_state
+               SET relax_mode=NULL, relax_mode_head=NULL, relax_mode_request_id=NULL,
+                   relax_converge_files=NULL, relax_converge_escaped_head=NULL,
+                   relax_converge_skipped_count=0, updated_at=?
+               WHERE repo=? AND pr_number=?""",
+            (ts, repo, pr),
+        )
+        if resume_triage:
+            row = c.execute(
+                """SELECT id, key FROM cards
+                   WHERE repo=? AND pr_number=? AND kind='review' AND status='triage'
+                   ORDER BY id DESC LIMIT 1""",
+                (repo, pr),
+            ).fetchone()
+            if row:
+                c.execute("UPDATE cards SET status='intake', updated_at=? WHERE id=? AND status='triage'", (ts, row["id"]))
+                promoted_card_id = int(row["id"])
+                db.log_event(c, "relax_mode_resumed_triage", row["key"], {"card_id": promoted_card_id})
+        db.log_event(c, "relax_mode_cleared", f"relax:{repo}#{pr}", {"resume_triage": resume_triage})
+    return {"ok": True, "promoted_card_id": promoted_card_id}
+
+
+def build_author_request_template(
+    c,
+    card,
+    *,
+    scope: str = "pr",
+    action: str = "converge_only",
+    finding: dict | None = None,
+    diag_url: str = "",
+    my_login: str = "",
+) -> str:
+    """M1/Q1: Generate a clean copy-pasteable public request template for the PR author.
+
+    Never emits `<!-- hermes:fp=... -->` markers or hidden HTML comments.
+    """
+    if not my_login:
+        try:
+            my_login = ghclient.my_login() or "reviewer"
+        except Exception:  # noqa: BLE001
+            my_login = "reviewer"
+    head = (card["head_sha"] or "")[:10]
+    req_id = f"rlx-{secrets.token_hex(4)}"
+    parts = [
+        f"v={PROTOCOL_VERSION}",
+        f"id={req_id}",
+        f"to={my_login}",
+        f"scope={scope}",
+        f"action={action}",
+    ]
+    if scope == "finding" and finding:
+        f_file = _normalize_path(str(finding.get("file") or ""))
+        f_rule = _finding_rule(str(finding.get("fp") or ""))
+        if f_file:
+            parts.append(f"file={f_file}")
+        if f_rule:
+            parts.append(f"rule={f_rule}")
+    parts.append("reason=oscillation")
+    if head:
+        parts.append(f"head={head}")
+    ev_hint = f"리뷰 흐름 진단({diag_url}) 기준 회귀/반복 지적 완화 요청" if diag_url else "<근거 작성>"
+    return (
+        f"🤝 **리뷰 완화 요청** `@{my_login}` · `[lookout:relax {' '.join(parts)}]`\n"
+        f"- **근거**: {ev_hint}"
+    )
+
+
+def list_pr_relax_requests(c, repo: str, pr: int) -> list[dict]:
+    rows = c.execute(
+        """SELECT * FROM pr_relax_requests
+           WHERE repo=? AND pr_number=? AND status != 'superseded'
+           ORDER BY id DESC""",
+        (repo, pr),
+    ).fetchall()
+    out = []
+    now_ts = db.now()
+    for r in rows:
+        d = dict(r)
+        d["age_seconds"] = max(0, int(now_ts - float(d["created_at"])))
+        d["reason_label"] = REASON_LABELS.get(d["reason_code"], d["reason_code"])
+        d["action_label"] = ACTION_LABELS.get(d["requested_action"], d["requested_action"])
+        d["applied_label"] = ACTION_LABELS.get(d["applied_action"] or "none", d["applied_action"] or "none")
+        if d["scope"] == "finding" and d["target_status"] == "ambiguous_target" and d["status"] == "pending_manual":
+            cand_rows = c.execute(
+                """SELECT id, fp, file, line, title, status FROM findings
+                   WHERE repo=? AND pr_number=?
+                     AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending')
+                     AND COALESCE(comment_id, '') != 'exists'
+                   ORDER BY id DESC""",
+                (repo, pr),
+            ).fetchall()
+            d["candidate_findings"] = [
+                {"id": int(cr["id"]), "file": cr["file"] or "", "line": cr["line"] or "", "title": cr["title"] or ""}
+                for cr in cand_rows
+                if _finding_rule(cr["fp"]) == (d["rule"] or "")
+            ]
+        else:
+            d["candidate_findings"] = []
+        out.append(d)
+    return out
+
+
+def pr_relax_summary(c, repo: str, pr: int) -> dict:
+    """Derive permanent chip + active mode + pending/unpublished counts for a PR (Q5/M11/M14)."""
+    st = db.get_pr_review_state(c, repo, pr) or {}
+    rows = c.execute(
+        """SELECT id, status, decision_mode, applied_action, finding_id, reply_status,
+                  source_comment_url, request_id, created_at, edited_after_decision
+           FROM pr_relax_requests
+           WHERE repo=? AND pr_number=? AND status != 'superseded'
+           ORDER BY id DESC""",
+        (repo, pr),
+    ).fetchall()
+    now_ts = db.now()
+    pending_rows = [r for r in rows if r["status"] == "pending_manual"]
+    accepted_rows = [r for r in rows if r["status"] == "accepted"]
+    unpublished_rows = [
+        r for r in rows
+        if r["status"] in ("accepted", "declined") and r["reply_status"] in ("dryrun", "post_unknown")
+    ]
+    manual_only = sum(1 for r in accepted_rows if (r["decision_mode"] or "manual") == "manual")
+    self_accept = sum(1 for r in accepted_rows if r["decision_mode"] == "self")
+    manual_accept = manual_only + self_accept
+    auto_accept = sum(1 for r in accepted_rows if r["decision_mode"] == "auto")
+    oldest_pending_sec = (
+        max(0, int(now_ts - min(float(r["created_at"]) for r in pending_rows)))
+        if pending_rows else 0
+    )
+    # Count findings that were reopened after relax (M9)
+    reopened_after_relax = 0
+    f_rows = c.execute(
+        """SELECT body FROM findings
+           WHERE repo=? AND pr_number=?
+             AND status IN ('pending_verify', 'confirmed', 'posted', 'unresolved')""",
+        (repo, pr),
+    ).fetchall()
+    for fr in f_rows:
+        if db._has_reopened_after_relax(fr["body"]):
+            reopened_after_relax += 1
+
+    # Active relaxations for approval body (M11: exclude findings later reopened)
+    active_dismiss_count = 0
+    for r in accepted_rows:
+        if r["applied_action"] == "dismiss" and r["finding_id"] is not None:
+            fr = c.execute("SELECT status FROM findings WHERE id=?", (r["finding_id"],)).fetchone()
+            if fr and fr["status"] == "dismissed":
+                active_dismiss_count += 1
+
+    chip_mode = ""
+    if manual_accept and auto_accept:
+        chip_mode = "mixed"
+    elif auto_accept:
+        chip_mode = "auto"
+    elif self_accept and not manual_only:
+        chip_mode = "self"
+    elif manual_accept:
+        chip_mode = "manual"
+
+    return {
+        "pending_count": len(pending_rows),
+        "oldest_pending_sec": oldest_pending_sec,
+        "manual_accept_count": manual_accept,
+        "auto_accept_count": auto_accept,
+        "total_accept_count": manual_accept + auto_accept,
+        "active_dismiss_count": active_dismiss_count,
+        "chip_mode": chip_mode,
+        "unpublished_reply_count": len(unpublished_rows),
+        "mode": st.get("relax_mode") or "",
+        "mode_head": st.get("relax_mode_head") or "",
+        "converge_escaped_head": st.get("relax_converge_escaped_head") or "",
+        "converge_skipped_count": int(st.get("relax_converge_skipped_count") or 0),
+        "reopened_after_relax_count": reopened_after_relax,
+        "last_request_url": (accepted_rows[0]["source_comment_url"] or "") if accepted_rows else "",
+        "roundtrip_count": int(st.get("roundtrip_count") or 0),
+    }
+
+
+def bulk_pr_relax_summaries(c, pr_keys: set[tuple[str, int]]) -> dict[tuple[str, int], dict]:
+    return {pk: pr_relax_summary(c, pk[0], pk[1]) for pk in pr_keys}

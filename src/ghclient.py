@@ -27,6 +27,71 @@ def is_diagnostic_comment(body: str, login: str = "", my_login: str = "") -> boo
 
 FP_MARKER = "<!-- hermes:fp="
 _PRIOR_OPEN_MARKER = re.compile(r"<!-- hermes:prior-open [^<>\r\n]+ -->")
+RELAX_POST_MARKER_PREFIX = "<!-- hermes:relax-post="
+_RELAX_POST_MARKER_RE = re.compile(r"<!-- hermes:relax-post=[A-Za-z0-9_-]{8,64} -->")
+RELAX_TOKEN_RE = re.compile(r"\[lookout:relax[ \t]+([^\]\r\n]+)\](?!:)")
+RELAX_REPLY_TOKEN_RE = re.compile(r"\[lookout:relax-reply[ \t]+([^\]\r\n]+)\](?!:)")
+_RELAX_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_UNCLOSED_HTML_COMMENT_RE = re.compile(r"<!--.*$", re.S)
+_LINK_REF_DEF_RE = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]*\S")
+
+
+def strip_ignored_markdown(text: str) -> str:
+    """Strip HTML comments (closed or unclosed), link reference defs, fenced/indented code blocks, quotes, and invisible chars.
+
+    Inline backtick spans (e.g. `` `[lookout:relax ...]` ``) are intentionally preserved (M3/S6/SF-2).
+    """
+    raw = _HTML_COMMENT_RE.sub("", text or "")
+    raw = _UNCLOSED_HTML_COMMENT_RE.sub("", raw)
+    raw = _RELAX_INVISIBLE_RE.sub("", raw)
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in raw.splitlines():
+        if fence_char:
+            m_close = re.match(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$", line)
+            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                fence_char = ""
+                fence_len = 0
+            continue
+        m_open = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
+        if m_open:
+            fence_char = m_open.group(1)[0]
+            fence_len = len(m_open.group(1))
+            continue
+        # 4-space or tab indented code block
+        if line.startswith("    ") or line.startswith("\t"):
+            continue
+        # Any depth of markdown quote (> , >> , > > , etc.)
+        if re.match(r"^[ ]{0,3}>", line):
+            continue
+        # SF-2: CommonMark link reference definitions ([label]: url) are invisible on GitHub
+        if _LINK_REF_DEF_RE.match(line):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def is_relax_reply_comment(body: str) -> bool:
+    """True when a comment is a Lookout relax reply (token or trailing post nonce marker)."""
+    text = body or ""
+    lines = text.rstrip().splitlines()
+    if lines and _RELAX_POST_MARKER_RE.fullmatch(lines[-1].strip()):
+        return True
+    cleaned = strip_ignored_markdown(text)
+    return bool(RELAX_REPLY_TOKEN_RE.search(cleaned))
+
+
+def is_relax_request_comment(body: str) -> bool:
+    """True when a comment contains an active (non-quoted, non-fenced, non-HTML-comment) relax token."""
+    cleaned = strip_ignored_markdown(body or "")
+    return bool(RELAX_TOKEN_RE.search(cleaned))
+
+
+def is_relax_comment(body: str) -> bool:
+    """True for either a relax request or a relax reply comment (M5 isolation)."""
+    return is_relax_reply_comment(body) or is_relax_request_comment(body)
 
 
 def is_bot_body(body: str) -> bool:
@@ -300,7 +365,7 @@ def pr_states(refs: list[tuple[str, int]], batch_size: int = 75) -> dict:
                     "{ number state headRefOid isDraft baseRefName mergeable mergeStateStatus reviewDecision "
                     "author { login } changedFiles "
                     "commits(last: 1) { totalCount nodes { commit { statusCheckRollup { state } } } } "
-                    "comments(first: 1) { totalCount } reviews(first: 1) { totalCount } }"
+                    "comments(last: 1) { totalCount nodes { databaseId updatedAt } } reviews(first: 1) { totalCount } }"
                 )
             fields.append(
                 f"r{repo_idx}: repository(owner: {json.dumps(owner)}, "
@@ -721,7 +786,7 @@ def pr_conversation(repo: str, pr: int, limit_chars: int = 24000) -> str:
             for cm in (data.get("comments") or []):
                 a = (cm.get("author") or {}).get("login", "?")
                 text = (cm.get("body") or "").strip()
-                if not text or is_diagnostic_comment(text, a, _MY_LOGIN or ""):
+                if not text or is_diagnostic_comment(text, a, _MY_LOGIN or "") or is_relax_comment(text):
                     continue
                 if FP_MARKER in text:
                     text = compact_findings(a, text)
@@ -748,7 +813,7 @@ def pr_conversation(repo: str, pr: int, limit_chars: int = 24000) -> str:
             if not body:
                 continue
             login = d.get("login", "?")
-            if is_diagnostic_comment(body, login, _MY_LOGIN or ""):
+            if is_diagnostic_comment(body, login, _MY_LOGIN or "") or is_relax_comment(body):
                 continue
             if FP_MARKER in body:  # 인라인도 봇 지적이면 같은 규칙으로 줄인다
                 compact = compact_findings(login, body)
@@ -801,12 +866,13 @@ def list_review_comments_strict(repo: str, pr: int, *, timeout=None) -> list:
 
 
 def issue_comments(repo: str, pr: int) -> list:
-    """Issue comments for feedback snapshots."""
+    """Issue comments for feedback snapshots and relax protocol sync."""
     proc = _run([
         "api", f"repos/{repo}/issues/{pr}/comments",
         "--paginate",
         "-H", "Accept: application/vnd.github+json",
-        "-q", ".[] | {id, html_url, body, created_at, user: .user.login}",
+        "-q", ".[] | {id, html_url, body, created_at, updated_at, user: .user.login, "
+              "user_id: (.user.id|tostring), user_type: (.user.type // \"\")}",
     ])
     out = []
     for line in proc.stdout.splitlines():
@@ -884,7 +950,10 @@ def collect_author_replies(repo: str, pr: int, author: dict) -> list[dict]:
             cid = str(d.get("author_id") or "")
             if not text or is_bot_body(text) or not cid or cid not in allowed:
                 continue
-            if source == "issue" and is_diagnostic_comment(text, d.get("login") or allowed[cid], _MY_LOGIN or ""):
+            if source == "issue" and (
+                is_diagnostic_comment(text, d.get("login") or allowed[cid], _MY_LOGIN or "")
+                or is_relax_comment(text)
+            ):
                 continue
             out.append(_author_record(source, d.get("id"), allowed[cid],
                                       d.get("created_at", ""), d.get(url_key, ""), text))

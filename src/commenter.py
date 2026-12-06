@@ -170,6 +170,8 @@ def _block(idx: int, f, numbered: bool) -> str:
     exit_c = (detail.get("exit_criteria") or "").strip()
     if exit_c:
         parts += ["", "**종료 조건**", exit_c]
+    if detail.get("reopened_after_relax"):
+        parts += ["", "> 🔁 **완화 수락 후 재발**: 이전 완화 수용 이후 변경된 코드(hunk)에서 동일 문제가 다시 확인되었습니다."]
     # S-3: expose R6b demote provenance so authors distinguish verified defects from open questions
     if detail.get("demoted_from") == "blocking" and detail.get("demote_reason"):
         dcat = detail.get("demote_category") or "verified"
@@ -749,7 +751,7 @@ def _one_line(text: str, limit: int = 240) -> str:
 
 
 _INLINE_NOTE_MARKERS = re.compile(
-    r"<!--|-->|hermes:|lookout:fb|\[fb:|```+|</?(?:details|summary)(?:\b[^>]*>)?|[\x00-\x1f\x7f-\x9f]",
+    r"<!--|-->|hermes:|lookout:fb|lookout:relax|\[fb:|```+|</?(?:details|summary)(?:\b[^>]*>)?|[\x00-\x1f\x7f-\x9f]",
     re.IGNORECASE,
 )
 
@@ -847,6 +849,8 @@ def _hybrid_blocking_item(
     exit_c = _one_line(detail.get("exit_criteria", ""), limit=220)
     if fix and fix != exit_c and not (reminding and prev_cid.startswith("https://")):
         lines.append(f"   - **제안**: {fix}")
+    if detail.get("reopened_after_relax"):
+        lines.append("   - **🔁 완화 수락 후 재발**: 이전 완화 수용 이후 변경된 코드(hunk)에서 동일 문제가 다시 확인되었습니다.")
     if not reminding and not stale_exception:
         reg_risk = _sanitize_inline_note(detail.get("regression_risk"))
         if reg_risk:
@@ -879,8 +883,9 @@ def _hybrid_non_blocking_item(f, repo: str, head_sha: str) -> str:
         dev = detail.get("demote_evidence") or ""
         ev_s = f", `{dev}`" if dev else ""
         demote_note = f" *(강등 근거: `{dcat}`{ev_s} — {_one_line(str(detail['demote_reason']), limit=140)})*"
+    reopen_note = " *(🔁 완화 수락 후 재발 — 변경된 hunk 근거)*" if detail.get("reopened_after_relax") else ""
     body = f": {summary}" if summary else ""
-    return f"- **{label} {title}** ({loc_link}){body}{demote_note}\n{_marker(f['fp'])}"
+    return f"- **{label} {title}** ({loc_link}){body}{reopen_note}{demote_note}\n{_marker(f['fp'])}"
 
 
 def render_hybrid_bundle(
@@ -1730,7 +1735,11 @@ def process(c, card):
                 return
         else:
             existing = ghclient.list_review_comments(repo, pr)
-        existing = [com for com in existing if not ghclient.is_diagnostic_comment(com.get("body"))]
+        existing = [
+            com for com in existing
+            if not ghclient.is_diagnostic_comment(com.get("body"))
+            and not ghclient.is_relax_comment(com.get("body"))
+        ]
         posted_bodies = [com["body"] for com in existing if com.get("body")]
         already = any("hermes:fp" in b for b in posted_bodies)
 
@@ -2299,7 +2308,11 @@ def publish_dryrun(c, card) -> bool:
     except ghclient.GhError as e:
         db.log_event(c, "publish_dryrun_refused", card["key"], {"decision": "comments_fetch_failed", "error": str(e)})
         return False
-    existing = [com for com in existing if not ghclient.is_diagnostic_comment(com.get("body"))]
+    existing = [
+        com for com in existing
+        if not ghclient.is_diagnostic_comment(com.get("body"))
+        and not ghclient.is_relax_comment(com.get("body"))
+    ]
     posted_bodies = [com["body"] for com in existing if com.get("body")]
 
     if pending:

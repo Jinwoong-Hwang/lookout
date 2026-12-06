@@ -773,6 +773,8 @@ def _process_hybrid(c, card, repo_policy: dict):
         return picked
 
     repeat_patch_history = db.repeat_patch_history(c, repo, pr, exclude_head=head)
+    relax_converge_active = bool(prev_state and prev_state.get("relax_mode") == "converge_only")
+    relax_converge_files = (prev_state.get("relax_converge_files") or {}) if relax_converge_active else None
     plan, slot_prompts = handler.plan_review(
         gpolicy,
         repo=repo,
@@ -808,7 +810,26 @@ def _process_hybrid(c, card, repo_policy: dict):
         repo_policy=repo_policy,
         force_full_scan=force_full_scan,
         repeat_patch_history=repeat_patch_history,
+        relax_converge_active=relax_converge_active,
+        relax_converge_files=relax_converge_files,
     )
+    if relax_converge_active:
+        c.execute(
+            """UPDATE pr_review_state
+               SET relax_converge_skipped_count=?,
+                   relax_converge_escaped_head=CASE WHEN ? THEN ? ELSE relax_converge_escaped_head END,
+                   updated_at=?
+               WHERE repo=? AND pr_number=?""",
+            (
+                len(plan.get("relax_converge_skipped_files") or []),
+                1 if plan.get("relax_converge_escaped") else 0,
+                head, db.now(), repo, pr,
+            ),
+        )
+        if plan.get("relax_converge_escaped"):
+            db.log_event(c, "relax_converge_escaped", card["key"], {
+                "head": head, "escaped_files": plan.get("relax_converge_escaped_files") or [],
+            })
 
     c.execute(
         "UPDATE review_attempts SET tier=?, file_diff_hashes=?, included_file_hashes=?, updated_at=? WHERE attempt_id=?",
@@ -1107,6 +1128,7 @@ def _process_hybrid(c, card, repo_policy: dict):
                 title=f.get("title", ""), body=body,
                 file=f.get("file"), line=f.get("line"),
                 severity=f.get("severity"), confidence=f.get("confidence"),
+                current_file_hash=current_hashes.get(f.get("file")),
             )
             # M-2 + MF-1: preserve blocking_level strictly on sticky rows only.
             # On non-sticky rows, revalidate_finding already reset status='pending_verify' and cleared
@@ -1238,6 +1260,18 @@ def process(c, card):
     opts = engines.stamp(c, card)  # 지금 기본값의 모델 · effort — 이 카드의 검증까지 같은 값
     raw_diff = prdiff.fetch(c, card)
     diff, manifest = prdiff.pack_logged(c, card, raw_diff)
+    legacy_current_hashes = prdiff.file_diff_hashes(raw_diff or "")
+    legacy_pr_state = db.get_pr_review_state(c, repo, pr) or {}
+    legacy_relax_converge = legacy_pr_state.get("relax_mode") == "converge_only"
+    legacy_relax_r = (legacy_pr_state.get("relax_converge_files") or {}) if legacy_relax_converge else {}
+    legacy_reviewed = (legacy_pr_state.get("reviewed_file_hashes") or {}) if legacy_relax_converge else {}
+    # MF-1 + MF-2: skip files unchanged from R OR already reviewed at their current hash
+    legacy_known_hashes = {**legacy_relax_r, **legacy_reviewed}
+    legacy_relax_new_or_changed = [
+        p for p, h in legacy_current_hashes.items()
+        if legacy_known_hashes.get(p) != h
+    ] if legacy_relax_converge else []
+    legacy_relax_skip_all = legacy_relax_converge and bool(legacy_known_hashes) and not legacy_relax_new_or_changed
     meta = _payload(card)
     engine = card["engine"] or "claude"
     is_doc = policy.get("profile_type") == "doc"
@@ -1323,6 +1357,11 @@ def process(c, card):
                     worktree.changed_files_between(repo, last_pub_head, head)
                     if can_exc else None
                 )
+                if legacy_relax_skip_all:
+                    remaining = 0
+                    extra_blk = 0
+                    total_budget = 0
+                    should_fix_budget = 0
                 doc_slot_ctx = {
                     "u": u_open,
                     "cap": cap,
@@ -1336,9 +1375,23 @@ def process(c, card):
                     "hard_ceiling": hard_ceiling,
                     "hard_ceiling_hit": hard_hit,
                     "skipped_llm": total_budget == 0,
+                    "relax_converge_only": legacy_relax_skip_all,
                 }
                 meta["doc_slot"] = doc_slot_ctx
                 _save_payload(c, card["id"], meta)
+                if legacy_relax_converge:
+                    skipped_n = sum(1 for p, h in legacy_current_hashes.items() if legacy_relax_r.get(p) == h)
+                    escaped_n = any(
+                        p not in legacy_known_hashes for p in legacy_current_hashes
+                    ) if legacy_known_hashes else False
+                    c.execute(
+                        """UPDATE pr_review_state
+                           SET relax_converge_skipped_count=?,
+                               relax_converge_escaped_head=CASE WHEN ? THEN ? ELSE relax_converge_escaped_head END,
+                               updated_at=?
+                           WHERE repo=? AND pr_number=?""",
+                        (skipped_n, 1 if escaped_n else 0, head, db.now(), repo, pr),
+                    )
                 if total_budget == 0:
                     doc_skipped_llm = True
                     result = {"findings": []}
@@ -1365,13 +1418,32 @@ def process(c, card):
         else:
             judged = _run_closure(c, card, priors, raw_diff, engine, wt, policy,
                                   author_identity, author_replies, opts=opts)
-            prompt = prompt_tpl.render(
-                profiles.prompt_name(policy, "review", engine),
-                REPO=repo, PR=pr, TITLE=meta.get("title", ""),
-                AUTHOR=meta.get("author", ""), HEAD=head, DIFF=diff, FILES=manifest,
-                CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
-                AUTHOR_NOTES=author_notes, MAX_FINDINGS=policy["max_findings"],
-            )
+            if legacy_relax_converge:
+                skipped_n = sum(1 for p, h in legacy_current_hashes.items() if legacy_relax_r.get(p) == h)
+                escaped_n = any(
+                    p not in legacy_known_hashes for p in legacy_current_hashes
+                ) if legacy_known_hashes else False
+                c.execute(
+                    """UPDATE pr_review_state
+                       SET relax_converge_skipped_count=?,
+                           relax_converge_escaped_head=CASE WHEN ? THEN ? ELSE relax_converge_escaped_head END,
+                           updated_at=?
+                       WHERE repo=? AND pr_number=?""",
+                    (skipped_n, 1 if escaped_n else 0, head, db.now(), repo, pr),
+                )
+            if legacy_relax_skip_all:
+                doc_skipped_llm = True
+                result = {"findings": []}
+                audit_result = {"findings": []}
+                db.log_event(c, "legacy_review_relax_converge_skipped", card["key"], {"head": head})
+            else:
+                prompt = prompt_tpl.render(
+                    profiles.prompt_name(policy, "review", engine),
+                    REPO=repo, PR=pr, TITLE=meta.get("title", ""),
+                    AUTHOR=meta.get("author", ""), HEAD=head, DIFF=diff, FILES=manifest,
+                    CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
+                    AUTHOR_NOTES=author_notes, MAX_FINDINGS=policy["max_findings"],
+                )
         if not doc_skipped_llm:
             t_leg = time.time()
             progress.update_card_progress(c, card["id"], {
@@ -1550,6 +1622,7 @@ def process(c, card):
                 file=f.get("file"), line=f.get("line"),
                 severity=f.get("severity"), confidence=f.get("confidence"),
                 blocking_level=doc_bl,
+                current_file_hash=legacy_current_hashes.get(f.get("file")),
             )
             # foreign(exists) 지적의 재등장은 내 리마인드 근거가 아니다(Astra M1).
             repeat_finding = repeat_finding or (
@@ -1571,6 +1644,14 @@ def process(c, card):
         for pf in db.recoverable_pending_findings(c, card):
             db.reattach_finding(c, pf["id"], card["id"], "pending_verify")
     to_verify = len(db.findings_for_card(c, card["id"], status="pending_verify"))
+    # MF-1 + R2-SF-1: persist full diff hashes for M9 sticky, but only mark files actually included in packed `diff` as reviewed
+    packed_hashes = prdiff.file_diff_hashes(diff or "")
+    reviewed_subset = {p: legacy_current_hashes[p] for p in packed_hashes if p in legacy_current_hashes}
+    db.record_legacy_file_hashes(
+        c, repo, pr, head, legacy_current_hashes,
+        mark_reviewed=not doc_skipped_llm,
+        reviewed_subset=reviewed_subset,
+    )
 
     if is_doc:
         # F1 + M8 + M9 + S4: reviewer는 doc_reminder_plan만 기록한다(실제 DRYRUN 게시 대기

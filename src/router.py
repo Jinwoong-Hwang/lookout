@@ -78,7 +78,9 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
             auto_preview = None
     existing_rev = db.get_card(c, vkey)
     if existing_rev is None:
-        status = _initial_status(repo, db.get_auto_review(c, author))
+        pr_st = db.get_pr_review_state(c, repo, pr) or {}
+        relax_paused = pr_st.get("relax_mode") == "paused"
+        status = "triage" if relax_paused else _initial_status(repo, db.get_auto_review(c, author))
         engine = engines.default_engine(c)
         repo_pol = profiles.policy_for_repo(repo)
         pipeline = config.CFG.get("review_pipeline", "legacy")
@@ -117,6 +119,8 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
         db.log_event(c, "review_card_created", vkey,
                      {"head": head, "source": source, "status": status,
                       "engine": engine})
+        if relax_paused:
+            db.log_event(c, "review_paused_by_relax", vkey, {"head": head, "source": source})
     elif auto_preview is not None and existing_rev["status"] == "triage":
         try:
             emeta = json.loads(existing_rev["payload"] or "{}") if existing_rev["payload"] else {}

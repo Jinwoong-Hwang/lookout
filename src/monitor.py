@@ -6,7 +6,7 @@ closed/merged PRs are archived, stale commented cards are superseded.
 """
 import json
 
-from . import commenter, db, feedback, ghclient, health, profiles, router, worktree
+from . import commenter, db, feedback, ghclient, health, profiles, relax, router, worktree
 
 
 def _supersede_running_attempt(c, card_key: str):
@@ -49,6 +49,8 @@ def process_root(c, card, info=None):
     # keep root head fresh
     db.upsert_card(c, card["key"], "root", card["repo"], card["pr_number"],
                    status="monitoring", head_sha=info["headRefOid"])
+    # M12: detect relax protocol issue comments from root monitor cursor
+    relax.maybe_sync_from_root(c, card["repo"], card["pr_number"], info)
 
 
 def process_commented(c, card, info=None):

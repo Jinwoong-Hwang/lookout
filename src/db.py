@@ -188,9 +188,60 @@ CREATE TABLE IF NOT EXISTS pr_review_state (
   partial_review_overridden_head    TEXT,
   sync_human_check_overridden_head  TEXT,
   last_published_head               TEXT,
+  relax_mode                        TEXT,
+  relax_mode_head                   TEXT,
+  relax_mode_request_id             INTEGER,
+  relax_converge_files              TEXT,
+  relax_converge_escaped_head       TEXT,
+  relax_converge_skipped_count      INTEGER NOT NULL DEFAULT 0,
+  relax_last_comment_total          INTEGER,
+  relax_last_comment_id             TEXT,
+  relax_last_comment_updated_at     TEXT,
+  relax_last_scan_at                REAL,
   updated_at                        REAL NOT NULL,
   PRIMARY KEY (repo, pr_number)
 );
+
+CREATE TABLE IF NOT EXISTS pr_relax_requests (
+  id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo                   TEXT NOT NULL,
+  pr_number              INTEGER NOT NULL,
+  request_id             TEXT NOT NULL,
+  source_comment_id      TEXT NOT NULL,
+  revision               INTEGER NOT NULL DEFAULT 1,
+  source_comment_url     TEXT,
+  body_sha256            TEXT NOT NULL DEFAULT '',
+  comment_updated_at     TEXT,
+  requester_id           TEXT NOT NULL DEFAULT '',
+  requester_login        TEXT NOT NULL,
+  requester_role         TEXT NOT NULL DEFAULT 'author',
+  assignees_snapshot     TEXT,
+  target_login           TEXT NOT NULL,
+  scope                  TEXT NOT NULL,
+  requested_action       TEXT NOT NULL,
+  target_file            TEXT,
+  rule                   TEXT,
+  finding_id             INTEGER,
+  target_status          TEXT,
+  reason_code            TEXT NOT NULL,
+  evidence_text          TEXT NOT NULL,
+  request_head_sha       TEXT,
+  attempt_no             INTEGER NOT NULL DEFAULT 1,
+  status                 TEXT NOT NULL,
+  invalid_reason         TEXT,
+  edited_after_decision  INTEGER NOT NULL DEFAULT 0,
+  decision_mode          TEXT,
+  applied_action         TEXT,
+  decision_reason        TEXT,
+  reply_body             TEXT,
+  reply_status           TEXT NOT NULL DEFAULT 'none',
+  reply_comment_url      TEXT,
+  reply_nonce            TEXT,
+  created_at             REAL NOT NULL,
+  updated_at             REAL NOT NULL,
+  UNIQUE(repo, pr_number, source_comment_id, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_relax_pr_status ON pr_relax_requests(repo, pr_number, status);
 
 CREATE TABLE IF NOT EXISTS pr_roundtrip_events (
   repo            TEXT NOT NULL,
@@ -304,10 +355,25 @@ def init():
             if name not in finding_cols:
                 c.execute(f"ALTER TABLE findings ADD COLUMN {name} TEXT")
         pr_state_cols = {r["name"] for r in c.execute("PRAGMA table_info(pr_review_state)").fetchall()}
-        for name in ("partial_review_overridden_head", "sync_human_check_overridden_head",
-                     "reviewed_file_hashes", "waived_file_hashes", "last_published_head"):
+        for name, col_type in (
+            ("partial_review_overridden_head", "TEXT"),
+            ("sync_human_check_overridden_head", "TEXT"),
+            ("reviewed_file_hashes", "TEXT"),
+            ("waived_file_hashes", "TEXT"),
+            ("last_published_head", "TEXT"),
+            ("relax_mode", "TEXT"),
+            ("relax_mode_head", "TEXT"),
+            ("relax_mode_request_id", "INTEGER"),
+            ("relax_converge_files", "TEXT"),
+            ("relax_converge_escaped_head", "TEXT"),
+            ("relax_converge_skipped_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("relax_last_comment_total", "INTEGER"),
+            ("relax_last_comment_id", "TEXT"),
+            ("relax_last_comment_updated_at", "TEXT"),
+            ("relax_last_scan_at", "REAL"),
+        ):
             if name not in pr_state_cols:
-                c.execute(f"ALTER TABLE pr_review_state ADD COLUMN {name} TEXT")
+                c.execute(f"ALTER TABLE pr_review_state ADD COLUMN {name} {col_type}")
         attempt_cols = {r["name"] for r in c.execute("PRAGMA table_info(review_attempts)").fetchall()}
         if "included_file_hashes" not in attempt_cols:
             c.execute("ALTER TABLE review_attempts ADD COLUMN included_file_hashes TEXT")
@@ -1276,13 +1342,52 @@ def get_pr_review_state(c, repo: str, pr: int) -> dict | None:
     if not row:
         return None
     out = dict(row)
-    for col in ("last_file_diff_hashes", "reviewed_file_hashes", "waived_file_hashes"):
+    for col in ("last_file_diff_hashes", "reviewed_file_hashes", "waived_file_hashes", "relax_converge_files"):
         try:
             parsed = json.loads(out[col]) if out.get(col) else {}
             out[col] = parsed if isinstance(parsed, dict) else {}
         except ValueError:
             out[col] = {}
     return out
+
+
+def record_legacy_file_hashes(
+    c,
+    repo: str,
+    pr: int,
+    head: str,
+    file_diff_hashes: dict[str, str],
+    *,
+    mark_reviewed: bool = True,
+    reviewed_subset: dict[str, str] | None = None,
+):
+    """MF-1 + R2-SF-1: Persist per-file diff hashes for legacy/doc reviews without marking truncated files reviewed."""
+    if not file_diff_hashes:
+        return
+    clean = {str(k): str(v) for k, v in file_diff_hashes.items() if k and v}
+    if not clean:
+        return
+    ts = now()
+    existing = get_pr_review_state(c, repo, pr)
+    merged_reviewed = dict(existing.get("reviewed_file_hashes") or {}) if existing else {}
+    rev_src = clean if reviewed_subset is None else {str(k): str(v) for k, v in reviewed_subset.items() if k and v}
+    if mark_reviewed and rev_src:
+        merged_reviewed.update(rev_src)
+    last_json = json.dumps(clean, sort_keys=True, ensure_ascii=False)
+    rev_json = json.dumps(merged_reviewed, sort_keys=True, ensure_ascii=False)
+    c.execute(
+        """INSERT INTO pr_review_state(
+             repo, pr_number, last_completed_head, last_file_diff_hashes,
+             reviewed_file_hashes, updated_at
+           ) VALUES(?, ?, ?, ?, ?, ?)
+           ON CONFLICT(repo, pr_number) DO UPDATE SET
+             last_completed_head=COALESCE(NULLIF(excluded.last_completed_head, ''), pr_review_state.last_completed_head),
+             last_file_diff_hashes=excluded.last_file_diff_hashes,
+             reviewed_file_hashes=CASE WHEN ? THEN excluded.reviewed_file_hashes
+                                       ELSE COALESCE(pr_review_state.reviewed_file_hashes, excluded.reviewed_file_hashes) END,
+             updated_at=excluded.updated_at""",
+        (repo, pr, head or "", last_json, rev_json, ts, 1 if (mark_reviewed and rev_src) else 0),
+    )
 
 
 def normalize_review_file_hashes(c, repo, pr, current_hashes, legacy_aliases):
@@ -1617,9 +1722,26 @@ def repeat_patch_history(c, repo: str, pr: int, *, exclude_head: str | None = ""
     return [dict(row) for row in rows if is_my_post(row["comment_id"])]
 
 
+def _is_relax_decision_row(row) -> bool:
+    if not row:
+        return False
+    if (row["decision_kind"] or "") == "relax":
+        return True
+    ev = (row["decision_evidence"] or "").strip()
+    return ev.startswith(("relax_request:", "self_relax:"))
+
+
+def _has_reopened_after_relax(raw_body: str) -> bool:
+    try:
+        bd = json.loads(raw_body or "{}")
+    except (ValueError, TypeError):
+        return False
+    return isinstance(bd, dict) and bool(bd.get("reopened_after_relax"))
+
+
 def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
-                       severity, confidence, blocking_level=None):
-    """Move a duplicate fingerprint into fresh verification unless same-head sticky."""
+                       severity, confidence, blocking_level=None, current_file_hash=None):
+    """Move a duplicate fingerprint into fresh verification unless same-head or relax-hash sticky."""
     row = c.execute(
         "SELECT * FROM findings WHERE repo=? AND pr_number=? AND fp=?",
         (repo, pr, fp),
@@ -1642,7 +1764,7 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
                         "first_look", "demoted_from", "demote_category", "harm_class",
                         "demote_evidence", "demote_reason",
                         "regression_risk", "refuted_callers", "related",
-                        "reopened_from_resolved",
+                        "reopened_from_resolved", "reopened_after_relax",
                     )
                 }
             return value
@@ -1659,10 +1781,22 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
             "severity": severity, "confidence": confidence,
         }.items()
     )
-    sticky = (row["status"] in {"dismiss_pending", "defer_pending"} and same_payload) or (
-        row["status"] in {"dismissed", "deferred"}
-        and (not row["decision_head"] or row["decision_head"] == head)
-        and same_payload)
+    is_relax_dismissed = row["status"] == "dismissed" and _is_relax_decision_row(row)
+    relax_hash_sticky = bool(
+        is_relax_dismissed
+        and current_file_hash
+        and row["decision_file_hash"]
+        and str(current_file_hash) == str(row["decision_file_hash"])
+    )
+    sticky = (
+        relax_hash_sticky
+        or (row["status"] in {"dismiss_pending", "defer_pending"} and same_payload)
+        or (
+            row["status"] in {"dismissed", "deferred"}
+            and (not row["decision_head"] or row["decision_head"] == head)
+            and same_payload
+        )
+    )
     if sticky:
         if (row["line"] or "") != (str(line) if line is not None else ""):
             c.execute("UPDATE findings SET line=? WHERE id=?", (line, row["id"]))
@@ -1673,13 +1807,29 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
     preserve_reopen = (previous == "resolved") or (
         (not is_my_post(row["comment_id"])) and _has_reopened_from_resolved(row["body"])
     )
-    clear_cid = preserve_reopen
+    # M9: 완화 수락 후 파일 코드가 바뀌어 재발한 경우 표식을 붙여 게시 본문·칩에 노출한다.
+    reopen_after_relax = is_relax_dismissed or (
+        (not is_my_post(row["comment_id"])) and _has_reopened_after_relax(row["body"])
+    )
+    clear_cid = preserve_reopen or reopen_after_relax
     stored_body = body
-    if preserve_reopen:
+    if preserve_reopen or reopen_after_relax:
         try:
             bd = json.loads(body or "{}")
             if isinstance(bd, dict):
-                bd["reopened_from_resolved"] = head
+                if preserve_reopen:
+                    bd["reopened_from_resolved"] = head
+                if reopen_after_relax:
+                    prior_ref = ""
+                    if is_relax_dismissed:
+                        prior_ref = str(row["decision_comment_id"] or row["decision_evidence"] or "relax")
+                    else:
+                        try:
+                            old_bd = json.loads(row["body"] or "{}")
+                            prior_ref = str(old_bd.get("reopened_after_relax") or "relax") if isinstance(old_bd, dict) else "relax"
+                        except (ValueError, TypeError):
+                            prior_ref = "relax"
+                    bd["reopened_after_relax"] = prior_ref
                 stored_body = json.dumps(bd, ensure_ascii=False)
         except (ValueError, TypeError):
             stored_body = body

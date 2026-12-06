@@ -87,7 +87,7 @@ class SliceTwoTest(unittest.TestCase):
         query = run.call_args.args[0][-1]
         self.assertEqual(query.count("commits(last: 1) { totalCount nodes"), 2)
         self.assertNotIn("commits {", query)
-        self.assertIn("comments(first: 1) { totalCount } reviews(first: 1) { totalCount }", query)
+        self.assertIn("comments(last: 1) { totalCount nodes { databaseId updatedAt } } reviews(first: 1) { totalCount }", query)
         self.assertEqual(set(states), {(REPO, 7)})
         card = self.card()
         health.observe_scalar_state(self.c, REPO, PR, scalar())

@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (approver, commenter, config, db, diagnostic, engines, feedback, ghclient, health,
-               guidelines, handler, poller, pr_classifier, profiles, progress, recap, review_store, router, settings, tick, worktree)
+               guidelines, handler, poller, pr_classifier, profiles, progress, recap, relax, review_store, router, settings, tick, worktree)
 from .config import CFG
 
 
@@ -164,6 +164,7 @@ def build_board():
             pr_key = (row["repo"], row["pr_number"])
             if pr_key in active_prs:
                 latest_diagnostics[pr_key] = {key: row[key] for key in ("id", "status", "verdict", "head_sha")}
+        relax_by_pr = relax.bulk_pr_relax_summaries(c, active_prs) if active_prs else {}
         if active_prs:
             for r in c.execute(
                 """SELECT id, repo, pr_number, title, file, line, status,
@@ -178,7 +179,7 @@ def build_board():
                 if r["status"] == "dismissed":
                     sp = dismissed_split_by_pr.setdefault(k, [0, 0, 0])
                     ev_s = (r["decision_evidence"] or "").strip()
-                    if ev_s == "operator override":
+                    if ev_s == "operator override" or ev_s.startswith(("relax_request:", "self_relax:")):
                         sp[1] += 1
                     elif ev_s == approver.LOCAL_ACCEPT_EVIDENCE:
                         sp[2] += 1
@@ -420,6 +421,7 @@ def build_board():
                 "health_risks": signals["risks"],
                 "health_metrics": signals["metrics"],
                 "latest_diagnostic": latest_diagnostics.get(pr_key),
+                "relax": relax_by_pr.get(pr_key),
                 "prior_reviews": int(prior_reviews),
                 "open_blocking": int(open_blocking_n),
                 "foreign_blocking": int(foreign_blocking_counts.get(pr_key, 0)),
@@ -761,86 +763,17 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
         if info.get("headRefOid") != card["head_sha"]:
             return {"ok": False, "reason": "head_moved", "stale_head": True}
 
-        observed_status = finding["status"]
-        observed_cid = finding["comment_id"] or ""
-        observed_updated = finding["updated_at"]
-        foreign = observed_cid == "exists"
-        accepted = ("deferred" if action == "accept_author_decision"
-                    and observed_status == "defer_pending" else "dismissed")
         try:
             with db.immediate_tx(c):
-                cur_card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
-                if (not cur_card or cur_card["status"] != "commented"
-                        or cur_card["head_sha"] != card["head_sha"]):
-                    raise _FindingActionStale("card_changed")
-                cur_card2, why2 = _resolve_action_card(c, finding, card["id"])
-                if cur_card2 is None:
-                    raise _FindingActionStale(why2)
-                if int(finding["card_id"]) != int(cur_card["id"]):
-                    # Astra r2 M9 + F8: 원 카드 밖의 행은 보드가 현재 카드에 합쳐 보여 주는 집합
-                    # (타 리뷰어 미해결 차단 · 차단 결정 대기 · doc 최신 카드의 내 게시 열린 차단)일 때만 허용한다.
-                    shown = {int(r["id"]) for r in db.open_foreign_blocking_findings(c, repo, pr)}
-                    shown |= {int(r["id"]) for r in db.pending_blocking_decision_findings(c, repo, pr)}
-                    if profiles.policy_from_card(cur_card).get("profile_type") == "doc":
-                        shown |= {int(r["id"]) for r in db.open_my_blocking_findings(c, repo, pr)}
-                        shown |= {int(r["id"]) for r in db.pending_decision_findings(c, repo, pr)}
-                    if int(finding_id) not in shown:
-                        raise _FindingActionStale("not_on_board")
-                ts = db.now()
-                if action == "operator_dismiss":
-                    # 판단 SHA·파일 해시는 실제로 판정한 현재 review attempt 에서 읽는다.
-                    dec_file_hash = None
-                    att_row = c.execute(
-                        "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
-                        (cur_card["key"],),
-                    ).fetchone()
-                    if att_row and att_row["file_diff_hashes"]:
-                        try:
-                            dec_file_hash = json.loads(att_row["file_diff_hashes"]).get(finding["file"])
-                        except ValueError:
-                            dec_file_hash = None
-                    evidence = approver.LOCAL_ACCEPT_EVIDENCE if foreign else "operator override"
-                    upd = c.execute(
-                        """UPDATE findings SET status=?,decision_head=?,decision_comment_id='',
-                             decision_evidence=?,decision_follow_up=NULL,
-                             decision_file_hash=COALESCE(?, decision_file_hash),
-                             updated_at=? WHERE id=? AND status=?
-                             AND COALESCE(comment_id,'')=? AND updated_at=?""",
-                        (accepted, cur_card["head_sha"], evidence, dec_file_hash, ts,
-                         finding_id, observed_status, observed_cid, observed_updated),
-                    )
-                else:
-                    upd = c.execute(
-                        "UPDATE findings SET status=?, updated_at=? WHERE id=? AND status=? "
-                        "AND COALESCE(comment_id,'')=? AND updated_at=?",
-                        (accepted, ts, finding_id, observed_status, observed_cid, observed_updated),
-                    )
-                if upd.rowcount != 1:
-                    raise _FindingActionStale("finding_changed")
-                db.log_event(c, "operator_author_decision", cur_card["key"],
-                             {"finding_id": finding_id, "status": accepted,
-                              "comment_id": finding["decision_comment_id"],
-                              "manual_override": action == "operator_dismiss",
-                              "foreign_local_accept": bool(foreign and action == "operator_dismiss"),
-                              "source_card_id": finding["card_id"]})
-                cur_pol = profiles.policy_from_card(cur_card)
-                is_doc_card = (profiles.pipeline_of(cur_card, cur_pol) != "hybrid"
-                               and cur_pol.get("profile_type") == "doc")
-                remaining_blockers = list(db.lgtm_blockers(c, cur_card))
-                if is_doc_card and db.pending_decision_findings(c, repo, pr):
-                    if "pending_author_decision" not in remaining_blockers:
-                        remaining_blockers.append("pending_author_decision")
-                if not remaining_blockers:
-                    terminal = cur_pol["no_finding_terminal"]
-                    cas = c.execute(
-                        "UPDATE cards SET status=?, updated_at=? WHERE id=? AND status='commented'",
-                        (terminal, ts, cur_card["id"]),
-                    )
-                    kick = cas.rowcount == 1
-                    if kick:
-                        db.log_event(c, "operator_decision_lgtm", cur_card["key"],
-                                     {"finding_id": finding_id, "terminal": terminal})
-        except _FindingActionStale as stale:
+                tx_res = relax.apply_finding_decision_in_tx(
+                    c,
+                    finding=finding,
+                    card=card,
+                    action=action,
+                )
+                kick = bool(tx_res["transitioned"])
+                remaining_blockers = list(tx_res["remaining_blockers"])
+        except relax.FindingDecisionStale as stale:
             return {"ok": False, "reason": str(stale)}
         card_pol = profiles.policy_from_card(card)
         is_doc_counts = (profiles.pipeline_of(card, card_pol) != "hybrid"
@@ -872,10 +805,6 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
         "remaining_pending_blocking": counts["pending"],
         "stale_head": False,
     }
-
-
-class _FindingActionStale(Exception):
-    pass
 
 
 def do_finding_action(action, finding_id, card_id=None, head_sha=None, expected_status=None):
@@ -2146,6 +2075,39 @@ background:transparent;border:none;border-radius:6px;opacity:.45;margin:-1px -3p
 .msec:first-of-type{margin-top:0}
 .msec-box{background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:12px 14px}
 .msec-box.err{border-color:rgba(251,113,133,.4);background:rgba(251,113,133,.06)}
+/* detail modal clear section-card separation */
+.modal-detail .mbody{background:var(--bg);padding:16px 20px 22px;display:flex;flex-direction:column;gap:14px}
+.modal-detail .msec{margin-top:0;background:var(--panel2);border:1px solid var(--line);border-radius:12px;
+  padding:0 14px 14px;box-shadow:0 1px 2px var(--shadow)}
+:root[data-theme="light"] .modal-detail .msec{border-color:#dce2ec;box-shadow:0 1px 3px rgba(15,23,42,.045)}
+.modal-detail .msec.msec-plain{background:transparent;border:none;padding:0;box-shadow:none}
+.modal-detail .msec.msec-plain .tbanner{margin-bottom:0}
+.modal-detail .msec.msec-relax-active{border-color:rgba(251,191,36,.58)}
+:root[data-theme="light"] .modal-detail .msec.msec-relax-active{border-color:#f59e0b}
+.modal-detail .msec > .lbl{margin:0 -14px 12px;padding:10px 14px;border-bottom:1px solid var(--line);
+  border-radius:11px 11px 0 0;background:rgba(255,255,255,.025);font-size:12.5px;font-weight:750;
+  color:var(--ink);letter-spacing:-.01em;text-transform:none;display:flex;align-items:center;gap:7px}
+:root[data-theme="light"] .modal-detail .msec > .lbl{background:#f8fafc;border-bottom-color:#e6ecf4}
+.modal-detail .msec > .lbl::before{content:'';width:3px;height:13px;border-radius:2px;background:var(--accent);flex:0 0 auto}
+.modal-detail .msec.msec-relax-active > .lbl::before{background:var(--warn)}
+.modal-detail .msec .tforecast{background:var(--panel);border-radius:9px;padding:9px 12px}
+.modal-detail .msec .msec-box{background:var(--panel);border-radius:9px;padding:10px 12px}
+.modal-detail .msec .msec-box.err{border-color:rgba(251,113,133,.42);background:rgba(251,113,133,.07)}
+.modal-detail .msec .msec-box.msec-flat{background:transparent;border:none;padding:0;border-radius:0}
+.modal-detail .msec .cmtbox{background:var(--panel);border-radius:9px;padding:12px 14px;margin-top:8px}
+.modal-detail .msec .cmtbox:first-of-type{margin-top:0}
+.modal-detail .msec .cmt-clip::after{background:linear-gradient(transparent,var(--panel))}
+.modal-detail details.grp{border:1px solid var(--line);border-radius:9px;background:var(--panel);margin-top:8px;overflow:hidden}
+.modal-detail details.grp:first-of-type{margin-top:0}
+.modal-detail details.grp > summary{cursor:pointer;padding:9px 12px;font-size:12.5px;font-weight:700;color:var(--ink);
+  list-style:none;display:flex;align-items:center;gap:7px;user-select:none;transition:background .12s}
+.modal-detail details.grp > summary::-webkit-details-marker{display:none}
+.modal-detail details.grp > summary::before{content:'▸';font-size:11px;color:var(--muted);display:inline-block;transition:transform .14s}
+.modal-detail details.grp[open] > summary::before{transform:rotate(90deg);color:var(--accent)}
+.modal-detail details.grp > summary:hover{background:rgba(127,140,160,.08)}
+.modal-detail details.grp[open] > summary{border-bottom:1px solid var(--line)}
+.modal-detail details.grp > .finding{margin:10px;background:var(--panel2)}
+.modal-detail .tlinks{margin-top:2px}
 .mgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
 .mstat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:9px 11px;min-width:0}
 .mstat-k{font-size:11px;font-weight:650;color:var(--muted);margin-bottom:3px}
@@ -3914,6 +3876,28 @@ function tile(c){
     sigs.push(`<span class="stag" style="${pill('#fb7185')}">❌ 슬롯 실패</span>`);
   if((c.circuit_breaker_files||[]).length)
     sigs.push(`<span class="stag" style="${pill('#fb7185')}" title="반복 차단 파일 경고">⚠️ 반복수정 ${(c.circuit_breaker_files||[]).length}건</span>`);
+  const rx=c.relax||null;
+  if(rx){
+    if(rx.pending_count>0){
+      const staleP=rx.oldest_pending_sec>=86400;
+      const hrs=Math.floor((rx.oldest_pending_sec||0)/3600);
+      sigs.push(`<span class="stag" style="${pill(staleP?'#fb7185':'#fbbf24')}" title="${escA('작성자 완화 요청 '+rx.pending_count+'건 대기 중'+(hrs?' (최장 '+hrs+'시간 경과)':''))}">🤝 완화 요청 대기 ${rx.pending_count}건${staleP?' · '+hrs+'h':''}</span>`);
+    }
+    if(rx.unpublished_reply_count>0)
+      sigs.push(`<span class="stag" style="${pill('#fbbf24')}" title="완화 결정의 공개 응답 댓글이 아직 GitHub에 게시되지 않았습니다(dry-run/보류)">🤝 응답 미게시 ${rx.unpublished_reply_count}건</span>`);
+    if(rx.mode==='converge_only')
+      sigs.push(`<span class="stag" style="${pill('#38bdf8')}" title="완화 수렴 모드 — 기존 리뷰 파일 신규 탐색 중단, 열린 차단 해소 및 신규/고위험 파일만 확인">🎯 수렴 모드</span>`);
+    else if(rx.mode==='paused')
+      sigs.push(`<span class="stag" style="${pill('#fbbf24')}" title="완화 일시 중단 — 새 커밋이 올라와도 자동 리뷰를 시작하지 않고 triage에 보류합니다">⏸ 완화 일시중단</span>`);
+    if(rx.converge_escaped_head&&c.head_sha&&rx.converge_escaped_head===c.head_sha)
+      sigs.push(`<span class="stag" style="${pill('#fb7185')}" title="수렴 모드 중 신규 파일·고위험 경로 또는 대형 diff 변경이 감지되어 정상 리뷰를 수행했습니다">🤝 수렴 범위 이탈</span>`);
+    if(rx.reopened_after_relax_count>0)
+      sigs.push(`<span class="stag" style="${pill('#fb7185')}" title="완화 수락 이후 변경된 코드(hunk)에서 동일 문제가 재발했습니다">🔁 완화 후 재발 ${rx.reopened_after_relax_count}건</span>`);
+    if(rx.total_accept_count>0){
+      const modeLbl=rx.chip_mode==='auto'?'자동':rx.chip_mode==='mixed'?'수동+자동':rx.chip_mode==='self'?'자기완화':'수동';
+      sigs.push(`<span class="stag" style="${pill('#2dd4bf')}" title="${escA('이 PR은 완화 적용('+rx.total_accept_count+'건 · '+modeLbl+') 이력이 있어 머지까지 표시가 유지됩니다')}">🤝 완화 통과 · ${modeLbl}</span>`);
+    }
+  }
   if(c.status==='done'){
     const ms=c.merge_status;
     if(ms&&ms.readiness){
@@ -4478,19 +4462,27 @@ function openModal(c,focus){
     if(c.status==='intake')
       body+=`<div class="tbanner"><span class="tbanner-h" style="color:var(--accent)">⏳ 대기열 등록됨</span><span class="tbanner-sep">·</span><span class="tbanner-txt">실행 중인 리뷰가 끝나면 자동으로 분석을 시작합니다.</span></div>`;
     if(c.error)body+=`<div class="msec"><div class="lbl">참고 / 안내</div><div class="msec-box err"><div class="pre">${esc(c.error)}</div></div></div>`;
+    if(c.relax&&(c.relax.pending_count||c.relax.total_accept_count||c.relax.mode||c.relax.unpublished_reply_count)){
+      body+=`<div class="msec" id="relaxPanelHost"><div class="lbl">🤝 리뷰 완화 프로토콜</div><div id="relaxPanelBody"><div class="tloading"><span class="spin"></span>완화 상태를 불러오는 중…</div></div></div>`;
+    }
     const cached=TRIAGE_BRIEF_CACHE[c.id+':'+(c.head||'')]||null;
     body+=`<div id="triageBriefBody" data-card-id="${c.id}">${renderTriageBriefBody(c,cached)}</div>`;
     m.className='modal mflex';
     m.innerHTML=`${html}<div class="mbody">${body}</div>`;
     document.getElementById('ov').classList.add('show');
+    window._OPEN_RELAX_CARD=c;
+    if(document.getElementById('relaxPanelHost'))loadRelaxPanel(c,false);
     if(!cached)loadTriageBrief(c.id,false);
     return;
   }
 
   const isInProgress=['reviewing','verifying','commenting'].includes(c.status);
   let bodyHtml='';
-  if(c.progress)bodyHtml+=`<div class="msec">${renderModalProgress(c.progress)}</div>`;
+  if(c.progress)bodyHtml+=`<div class="msec msec-plain">${renderModalProgress(c.progress)}</div>`;
   if(c.error)bodyHtml+=`<div class="msec"><div class="lbl">실패 사유</div><div class="msec-box err"><div class="pre">${esc(c.error)}</div></div></div>`;
+  const hasRelaxInfo=Boolean(c.relax&&(c.relax.pending_count||c.relax.total_accept_count||c.relax.mode||c.relax.unpublished_reply_count));
+  const relaxSectionHtml=`<div class="msec${hasRelaxInfo?' msec-relax-active':''}" id="relaxPanelHost"><div class="lbl"><span>🤝 리뷰 완화 프로토콜</span><button type="button" class="tfocus-btn" onclick="refreshRelaxForOpenCard()">🔄 댓글 동기화</button></div><div id="relaxPanelBody">${hasRelaxInfo?'<div class="tloading"><span class="spin"></span>완화 상태를 불러오는 중…</div>':'<div style="font-size:12px;color:var(--muted)">대기 중인 완화 요청이 없습니다. 작성자가 GitHub PR 일반 댓글로 <code>[lookout:relax ...]</code>를 남기면 여기에 표시됩니다.</div>'}</div></div>`;
+  if(hasRelaxInfo)bodyHtml+=relaxSectionHtml;
 
   const mblk=Array.isArray(c.lgtm_blockers)?c.lgtm_blockers:[];
   const hasRealCov=Boolean(c.hybrid_tier||c.reviewed_files_count||(c.omitted_code_files||[]).length||(c.circuit_breaker_files||[]).length||turns);
@@ -4566,9 +4558,9 @@ function openModal(c,focus){
   // M4/M3: 운영자 경고는 승인 본문 '바깥' 배너로만 — 실제 GitHub 승인 본문에는 섞지 않는다.
   if(c.kind==='approve'){
     const dw=dryrunApproveWarn(c);
-    if(dw)bodyHtml+=`<div class="msec"><div class="tbanner dryrun-warn"><span class="tbanner-h" style="color:var(--warn)">🧪 ${esc(dw)}</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${c.gate_source_review_id?`리뷰 댓글은 GitHub에 게시되지 않았습니다. 필요하면 CLI <code>./hermes publish-dryrun ${Number(c.gate_source_review_id)}</code> 로 근거 리뷰 #${Number(c.gate_source_review_id)} 의 지적을 먼저 게시하세요.`:'승인 근거 리뷰를 확인할 수 없어 미게시 여부를 판단하지 못했습니다 — 재 리뷰로 근거를 다시 만드세요.'}</span></div></div>`;
+    if(dw)bodyHtml+=`<div class="msec msec-plain"><div class="tbanner dryrun-warn"><span class="tbanner-h" style="color:var(--warn)">🧪 ${esc(dw)}</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${c.gate_source_review_id?`리뷰 댓글은 GitHub에 게시되지 않았습니다. 필요하면 CLI <code>./hermes publish-dryrun ${Number(c.gate_source_review_id)}</code> 로 근거 리뷰 #${Number(c.gate_source_review_id)} 의 지적을 먼저 게시하세요.`:'승인 근거 리뷰를 확인할 수 없어 미게시 여부를 판단하지 못했습니다 — 재 리뷰로 근거를 다시 만드세요.'}</span></div></div>`;
     const ab=c.approve_blockers||[];
-    if(ab.length)bodyHtml+=`<div class="msec"><div class="tbanner approve-hold"><span class="tbanner-h" style="color:var(--bad,#fb7185)">⛔ 승인 보류</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${esc(ab.map(b=>b==='foreign_blocking_open'&&c.foreign_blocking?`미해결 타 리뷰어 차단 ${c.foreign_blocking}건`:(BLK_LABEL[b]||b)).join(', '))} — 승인을 눌러도 전송 전 재검사에서 보류되고 리뷰 카드로 돌아갑니다.</span></div></div>`;
+    if(ab.length)bodyHtml+=`<div class="msec msec-plain"><div class="tbanner approve-hold"><span class="tbanner-h" style="color:var(--bad,#fb7185)">⛔ 승인 보류</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${esc(ab.map(b=>b==='foreign_blocking_open'&&c.foreign_blocking?`미해결 타 리뷰어 차단 ${c.foreign_blocking}건`:(BLK_LABEL[b]||b)).join(', '))} — 승인을 눌러도 전송 전 재검사에서 보류되고 리뷰 카드로 돌아갑니다.</span></div></div>`;
   }
   // Approval comment preview (approve_blocked/approving) or posted approval comment (done) — above 이전 리뷰
   if(c.kind==='approve'&&c.approve_comment){
@@ -4620,7 +4612,7 @@ function openModal(c,focus){
         </div>`;
       }).join('');
       bodyHtml+=`<div class="msec"><div class="lbl">이전 리뷰${histBtn}</div>
-        <div class="msec-box mtrack-box">
+        <div class="msec-box msec-flat mtrack-box">
           ${clItems.length?`<div class="mtrack">${clItems.map(([n,ic,lb])=>`<span class="mtrack-it">${ic} ${lb} <b>${n}</b></span>`).join('<span class="tf-div">·</span>')}</div>`:''}
           ${clHist.length?`<div class="mtrack-hist">${histRows}</div>`:''}
         </div>
@@ -4638,7 +4630,7 @@ function openModal(c,focus){
     ].filter(([n])=>n>0);
     if(fbItems.length){
       bodyHtml+=`<div class="msec"><div class="lbl">리뷰 피드백</div>
-        <div class="msec-box"><div class="mtrack">${fbItems.map(([n,ic,lb])=>
+        <div class="msec-box msec-flat"><div class="mtrack">${fbItems.map(([n,ic,lb])=>
           `<span class="mtrack-it">${ic} ${lb} <b>${n}</b></span>`).join('<span class="tf-div">·</span>')}${c.feedback.needs_inspection?`<span class="stag" style="${pill('#fbbf24')}">확인 필요</span>`:''}</div></div>
       </div>`;
     }
@@ -4715,6 +4707,10 @@ function openModal(c,focus){
     bodyHtml+='</div>';
   }
 
+  if(!hasRelaxInfo&&['commented','approve_blocked'].includes(c.status)){
+    bodyHtml+=relaxSectionHtml;
+  }
+
   // Unified GitHub links bar at bottom (no bottom action buttons — actions live on the card)
   if(c.url){
     bodyHtml+=`<div class="tlinks">
@@ -4724,10 +4720,155 @@ function openModal(c,focus){
     </div>`;
   }
 
-  m.className='modal mflex';
+  m.className='modal mflex modal-detail';
   m.innerHTML=`${html}<div class="mbody">${bodyHtml}</div>`;
   document.getElementById('ov').classList.add('show');
+  window._OPEN_RELAX_CARD=c;
+  if(hasRelaxInfo)loadRelaxPanel(c,false);
   pendingCommentFetches.forEach(([elId,repo,url])=>loadCommentBody(elId,repo,url));
+}
+async function refreshRelaxForOpenCard(){
+  if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,true);
+}
+async function loadRelaxPanel(card,doSync){
+  const body=document.getElementById('relaxPanelBody')||document.getElementById('relaxPanelHost');
+  if(!body||!card)return;
+  if(doSync){
+    body.innerHTML='<div class="tloading"><span class="spin"></span>GitHub 완화 요청 댓글 동기화 중…</div>';
+    try{
+      const sr=await fetch('/api/relax/sync',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+        body:JSON.stringify({repo:card.repo,pr:card.pr})});
+      const sj=await sr.json();
+      if(!sj.ok){body.innerHTML=`<div class="msec-box err" style="font-size:12px">동기화 실패: ${esc(sj.reason||'unknown')}</div>`;return;}
+    }catch(e){body.innerHTML='<div class="msec-box err" style="font-size:12px">완화 댓글 동기화에 실패했습니다.</div>';return;}
+  }
+  try{
+    const qs=`repo=${encodeURIComponent(card.repo)}&pr=${encodeURIComponent(card.pr)}`;
+    const r=await fetch('/api/relax?'+qs,{cache:'no-store'});
+    const j=await r.json();
+    if(!window._OPEN_RELAX_CARD||window._OPEN_RELAX_CARD.id!==card.id)return;
+    if(!j.ok){body.innerHTML=`<div class="msec-box err" style="font-size:12px">불러오기 실패: ${esc(j.reason||'unknown')}</div>`;return;}
+    renderRelaxPanel(card,j);
+    if(doSync)load();
+  }catch(e){
+    if(window._OPEN_RELAX_CARD&&window._OPEN_RELAX_CARD.id===card.id)
+      body.innerHTML='<div class="msec-box err" style="font-size:12px">완화 상태를 불러오지 못했습니다.</div>';
+  }
+}
+function renderRelaxPanel(card,data){
+  const body=document.getElementById('relaxPanelBody')||document.getElementById('relaxPanelHost');
+  if(!body)return;
+  const s=data.summary||{};
+  const reqs=Array.isArray(data.requests)?data.requests:[];
+  const canDecideFinding=Boolean(data.can_decide_finding);
+  const parts=[];
+  if(s.mode){
+    const mLbl=s.mode==='converge_only'?'🎯 수렴 모드 활성 (기존 리뷰 파일 신규 탐색 중단)':'⏸ PR 자동 리뷰 일시 중단됨';
+    parts.push(`<div class="msec-box" style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <div style="font-size:12px"><b>${mLbl}</b>${s.mode_head?' · 기준 '+esc(s.mode_head.slice(0,10)):''}</div>
+      <div class="btns" style="margin:0">
+        <button type="button" onclick="relaxClearMode('${escA(card.repo)}',${card.pr},false)">모드 해제</button>
+        ${s.mode==='paused'?`<button type="button" class="go" onclick="relaxClearMode('${escA(card.repo)}',${card.pr},true)">해제 후 대기 카드 리뷰 시작</button>`:''}
+      </div>
+    </div>`);
+  }
+  const pending=reqs.filter(r=>r.status==='pending_manual');
+  const history=reqs.filter(r=>r.status!=='pending_manual');
+  if(pending.length){
+    pending.forEach(r=>{
+      const ageMin=Math.floor((r.age_seconds||0)/60);
+      const ageTxt=ageMin>=1440?`${Math.floor(ageMin/1440)}일 ${Math.floor((ageMin%1440)/60)}시간 경과`:ageMin>=60?`${Math.floor(ageMin/60)}시간 ${ageMin%60}분 경과`:`${ageMin}분 경과`;
+      const roleKo=r.requester_role==='assignee'?'담당자(assignee)':'PR 작성자';
+      const warn0=(r.requested_action==='converge_only'&&(s.roundtrip_count||0)===0)
+        ?'<div style="margin-top:6px;font-size:11.5px;color:var(--warn)">⚠️ 아직 리뷰 왕복(roundtrip)이 0회입니다. 첫 리뷰 직후 수렴 모드 적용 전 근거를 확인하세요.</div>':'';
+      let targetSel='';
+      if(r.scope==='finding'&&r.target_status==='ambiguous_target'&&Array.isArray(r.candidate_findings)&&r.candidate_findings.length){
+        const opts=r.candidate_findings.map(cf=>`<option value="${cf.id}">${esc(cf.file)}${cf.line?':'+esc(cf.line):''} — ${esc(cf.title)}</option>`).join('');
+        targetSel=`<div style="margin-top:6px;font-size:12px"><label>대상 지적 선택 (동일 rule 다중 매칭): <select id="rlxCand_${r.id}" style="margin-left:4px">${opts}</select></label></div>`;
+      }else if(r.scope==='finding'&&r.target_status==='unmatched_target'){
+        targetSel=`<div style="margin-top:6px;font-size:11.5px;color:var(--warn)">⚠️ 현재 열린 내 지적 중 일치하는 대상을 찾지 못했습니다 (${esc(r.target_file||'*')}:${esc(r.rule||'')}).</div>`;
+      }
+      const needCommented=r.scope==='finding'&&r.requested_action==='dismiss';
+      const acceptDis=(needCommented&&!canDecideFinding)||(r.scope==='finding'&&r.target_status==='unmatched_target');
+      const acceptTip=(needCommented&&!canDecideFinding)?'리뷰 진행 중이거나 피드백 완료 상태가 아니므로 완료 후 결정할 수 있습니다':'';
+      parts.push(`<div class="msec-box" style="margin-bottom:8px;border-left:3px solid #fbbf24">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="font-size:12.5px;font-weight:700">🤝 ${esc(r.action_label)} · <span style="font-weight:500;color:var(--muted)">${esc(r.reason_label)}</span></div>
+          <span class="stag" style="${pill(r.age_seconds>=86400?'#fb7185':'#fbbf24')}">${esc(ageTxt)}</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);margin-top:4px">요청자 @${esc(r.requester_login)} (${roleKo}) · ${r.scope==='finding'?`<code>${esc(r.target_file||'*')}:${esc(r.rule||'')}</code>`:'PR 전체'} · ${r.attempt_no}회차${r.source_comment_url?` · <a href="${escA(r.source_comment_url)}" target="_blank">원본 댓글 ↗</a>`:''}</div>
+        <div class="tbody" style="margin-top:6px;font-size:12px">${renderMiniMd(r.evidence_text||'')}</div>
+        ${warn0}${targetSel}
+        <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <input type="text" id="rlxNote_${r.id}" placeholder="처리 사유 입력 (거절 시 필수 · 공개 댓글 게시)" style="flex:1;min-width:220px;padding:5px 8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:12px">
+          <button type="button" class="go" ${acceptDis?'disabled':''} title="${escA(acceptTip)}" onclick="relaxDecide(${r.id},'accept','${escA(r.requested_action)}',${r.finding_id||'null'})">✅ 수락 (${esc(r.action_label)})</button>
+          <button type="button" class="btn-withdraw" onclick="relaxDecide(${r.id},'decline','none',null)">❌ 유지(거절)</button>
+        </div>
+      </div>`);
+    });
+  }
+  if(history.length){
+    const hRows=history.slice(0,8).map(r=>{
+      const stKo={accepted:'수락됨',declined:'거절됨',invalid:'형식 오류('+(r.invalid_reason||'')+')',withdrawn:'작성자 철회'}[r.status]||r.status;
+      const stCol={accepted:'#2dd4bf',declined:'#fb7185',invalid:'#9fabbe',withdrawn:'#9fabbe'}[r.status]||'#9fabbe';
+      const pubBtn=(r.status==='accepted'||r.status==='declined')&&(r.reply_status==='dryrun'||r.reply_status==='post_unknown')
+        ?(r.reply_status==='post_unknown'
+          ?`<button type="button" class="tfocus-btn" onclick="relaxReconcileReply(${r.id})">게시 상태 확인</button>`
+          :`<button type="button" class="tfocus-btn" onclick="relaxPublishReply(${r.id})">💬 응답 댓글 게시</button>`)
+        :(r.reply_comment_url?`<a href="${escA(r.reply_comment_url)}" target="_blank" style="font-size:11.5px">응답 댓글 ↗</a>`:'');
+      const editWarn=r.edited_after_decision?' <span class="stag" style="'+pill('#fbbf24')+'">결정 후 수정됨</span>':'';
+      return `<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div><span class="stag" style="${pill(stCol)}">${esc(stKo)}</span> <b>${esc(r.applied_label||r.action_label)}</b> · @${esc(r.requester_login)}${r.decision_reason?' — '+esc(r.decision_reason.slice(0,120)):''}${editWarn}</div>
+        <div>${pubBtn}</div>
+      </div>`;
+    }).join('');
+    parts.push(`<details class="tmore"${pending.length?'':' open'}><summary>완화 처리 이력 (${history.length}건)</summary><div style="margin-top:6px">${hRows}</div></details>`);
+  }
+  if(!parts.length){
+    parts.push('<div style="font-size:12px;color:var(--muted)">대기 중인 완화 요청이 없습니다.</div>');
+  }
+  body.innerHTML=parts.join('');
+}
+async function relaxDecide(reqId,decision,appliedAction,defaultFindingId){
+  const noteEl=document.getElementById('rlxNote_'+reqId);
+  const note=noteEl?noteEl.value.trim():'';
+  if(decision==='decline'&&!note){showToast('거절 시 공개 응답에 포함할 사유를 입력해야 합니다',false);if(noteEl)noteEl.focus();return;}
+  const candEl=document.getElementById('rlxCand_'+reqId);
+  const findingId=candEl?Number(candEl.value):(defaultFindingId||null);
+  const r=await fetch('/api/relax/decision',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+    body:JSON.stringify({request_id:reqId,decision,applied_action:appliedAction,finding_id:findingId,note})});
+  const j=await r.json();
+  if(!j.ok){showToast('처리 실패: '+esc(j.reason||'unknown'),false);return;}
+  showToast(decision==='accept'?'완화 요청을 수락했습니다':'완화 요청을 거절했습니다',false);
+  await load();
+  if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+}
+async function relaxPublishReply(reqId){
+  if(!confirm('저장된 완화 응답 댓글을 GitHub PR에 실제로 게시할까요?'))return;
+  const r=await fetch('/api/relax/publish-reply',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+    body:JSON.stringify({request_id:reqId,force_publish_dryrun:true})});
+  const j=await r.json();
+  if(!j.ok){showToast('게시 보류/실패: '+esc(j.reason||'unknown'),false);return;}
+  showToast('완화 응답 댓글을 게시했습니다',false);
+  await load();
+  if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+}
+async function relaxReconcileReply(reqId){
+  const r=await fetch('/api/relax/reconcile-reply',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+    body:JSON.stringify({request_id:reqId})});
+  const j=await r.json();
+  showToast(j.ok?('복구 결과: '+esc(j.reply_status||'')):('복구 실패: '+esc(j.reason||'')),false);
+  await load();
+  if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+}
+async function relaxClearMode(repo,pr,resumeTriage){
+  const r=await fetch('/api/relax/clear-mode',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+    body:JSON.stringify({repo,pr,resume_triage:Boolean(resumeTriage)})});
+  const j=await r.json();
+  if(!j.ok){showToast('해제 실패: '+esc(j.reason||''),false);return;}
+  showToast(resumeTriage?'완화 모드를 해제하고 대기 카드를 리뷰 대기열로 올렸습니다':'완화 모드를 해제했습니다',false);
+  await load();
+  if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
 }
 function openFeedbackModal(f){
   closeDiag();
@@ -5184,7 +5325,7 @@ async function diagnosticAction(d,action,data){
     }
   }
 }
-function closeM(){closeDiag();closeSplitMenu();document.getElementById('ov').classList.remove('show')}
+function closeM(){window._OPEN_RELAX_CARD=null;closeDiag();closeSplitMenu();document.getElementById('ov').classList.remove('show')}
 document.getElementById('ov').onclick=e=>{if(e.target.id==='ov')closeM()};
 const ACT_MSG={start:'대기열에 등록됨 — 곧 리뷰를 시작합니다 ⏳',rereview:'재 리뷰 대기열에 등록됨 — 곧 분석을 시작합니다 🔄',unblock:'승인 요청 확인 중 ✅',ignore:'목록에서 제외됨',stop:'리뷰 중단됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 대기열 등록 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
 async function act(e,action,id,engine){e.stopPropagation();
@@ -5364,6 +5505,60 @@ class Handler(BaseHTTPRequestHandler):
             with db.connect() as c:
                 item = diagnostic.lookup(c, **{("diag_id" if key == "id" else key): value})
             self._send(item.pop("http_status", 200), json.dumps(item, ensure_ascii=False))
+        elif path == "/api/relax":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            repo_q = (params.get("repo") or [""])[0]
+            try:
+                pr_q = int((params.get("pr") or ["0"])[0])
+            except ValueError:
+                self._send(400, '{"ok":false,"reason":"invalid_pr"}')
+                return
+            if not repo_q or pr_q <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                card_ok, _why = relax.resolve_commented_card(c, repo_q, pr_q)
+                payload = {
+                    "ok": True,
+                    "summary": relax.pr_relax_summary(c, repo_q, pr_q),
+                    "requests": relax.list_pr_relax_requests(c, repo_q, pr_q),
+                    "can_decide_finding": card_ok is not None,
+                }
+            self._send(200, json.dumps(payload, ensure_ascii=False))
+        elif path == "/api/relax/template":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            try:
+                cid = int((params.get("card_id") or ["0"])[0])
+            except ValueError:
+                self._send(400, '{"ok":false,"reason":"invalid_card_id"}')
+                return
+            scope = (params.get("scope") or ["pr"])[0]
+            action = (params.get("action") or ["converge_only"])[0]
+            if scope not in relax.VALID_SCOPES or action not in relax.VALID_ACTIONS_BY_SCOPE[scope]:
+                self._send(400, '{"ok":false,"reason":"invalid_scope_or_action"}')
+                return
+            diag_url = (params.get("diag_url") or [""])[0]
+            fid_raw = (params.get("finding_id") or [""])[0]
+            with db.connect() as c:
+                card = c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+                if not card:
+                    self._send(404, '{"ok":false,"reason":"card_not_found"}')
+                    return
+                f_dict = None
+                if fid_raw.isdigit():
+                    fr = c.execute("SELECT * FROM findings WHERE id=?", (int(fid_raw),)).fetchone()
+                    if fr:
+                        f_dict = dict(fr)
+                tpl = relax.build_author_request_template(
+                    c, card, scope=scope, action=action, finding=f_dict, diag_url=diag_url,
+                )
+            self._send(200, json.dumps({"ok": True, "template": tpl}, ensure_ascii=False))
         elif path == "/api/triage-brief":
             try:
                 cid = int((params.get("card_id") or ["0"])[0])
@@ -5451,6 +5646,101 @@ class Handler(BaseHTTPRequestHandler):
             ok = do_settings(data)
         elif self.path == "/api/recap":
             ok = do_recap(data)
+        elif self.path == "/api/relax/sync":
+            try:
+                repo_q = str(data.get("repo") or "")
+                pr_q = int(data.get("pr") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            if not repo_q or pr_q <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            try:
+                with db.connect() as c:
+                    res = relax.sync_pr_relax_requests(c, repo_q, pr_q)
+                self._send(200, json.dumps({"ok": True, **res}, ensure_ascii=False))
+            except Exception as exc:  # noqa: BLE001
+                self._send(200, json.dumps({"ok": False, "reason": str(exc)[:200]}, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/decision":
+            try:
+                req_id = int(data.get("request_id") or 0)
+                fid_raw = data.get("finding_id")
+                fid_val = int(fid_raw) if fid_raw not in (None, "") else None
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.apply_manual_decision(
+                    c,
+                    req_id,
+                    decision=str(data.get("decision") or ""),
+                    applied_action=(str(data["applied_action"]) if data.get("applied_action") else None),
+                    finding_id=fid_val,
+                    note=str(data.get("note") or ""),
+                )
+            if res.get("transitioned"):
+                _kick_fast_stages()
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/self":
+            try:
+                card_id = int(data.get("card_id") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.apply_self_relax(
+                    c,
+                    card_id,
+                    action=str(data.get("action") or "converge_only"),
+                    note=str(data.get("note") or ""),
+                )
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/publish-reply":
+            try:
+                req_id = int(data.get("request_id") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.publish_relax_reply(
+                    c,
+                    req_id,
+                    force_publish_dryrun=bool(data.get("force_publish_dryrun", False)),
+                )
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/reconcile-reply":
+            try:
+                req_id = int(data.get("request_id") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.reconcile_relax_reply(c, req_id)
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/clear-mode":
+            try:
+                repo_q = str(data.get("repo") or "")
+                pr_q = int(data.get("pr") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.clear_relax_mode(
+                    c,
+                    repo_q,
+                    pr_q,
+                    resume_triage=bool(data.get("resume_triage", False)),
+                )
+            if res.get("promoted_card_id"):
+                _kick_fast_stages()
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
         else:
             self._send(404, "{}")
             return
