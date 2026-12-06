@@ -4,9 +4,12 @@ Ethan 봇 스타일 — 이모지/severity 데코 없이, 시니어 동료의 �
 번호 매긴 지적을 묶어서 한 댓글에. finding별 마커를 댓글 안에 심어 멱등성/closure
 추적은 유지. dry_run_comments면 렌더+기록만(미게시).
 """
+import fcntl
+import hashlib
 import json
 import os
 import re
+import threading
 import uuid
 from urllib.parse import quote
 
@@ -221,6 +224,14 @@ _DOC_MODE_LABELS = {
     "summary_only": "대형 PR 요약",
 }
 
+_DOC_MODE_GUIDES = {
+    "prd_quality": "PRD 요구사항의 모호함·해석 충돌을 구현 착수 전에 점검",
+    "artifact_consistency": "문서 간 충돌·계약 누락 등 구현·테스트 결과가 달라질 수 있는 지점만 점검",
+    "implementation_readiness": "Spec·아키텍처의 API·상태·예외 등 구현 계약 누락을 점검",
+    "testability": "AC·Feature·TC가 명시된 요구사항을 실제로 검증할 수 있는지 점검",
+    "summary_only": "대형 문서 PR의 사람 검토 필요 범위 요약",
+}
+
 _DOC_REPLY_GUIDE = (
     "반영하지 않을 항목은 번호와 제목을 적고 '의도한 설계' 또는 '후속 처리'와 이유를 답글로 남겨 주세요. "
     "다음 리뷰에 반영됩니다."
@@ -249,6 +260,9 @@ def _doc_table_cell(text: str, limit: int = 80) -> str:
 
 def _doc_related_links(detail: dict, *, repo: str, head_sha: str, primary_file: str,
                        allowed_paths: set[str] | None) -> list[str]:
+    """F7: `related` entries were already validated against the repo worktree before storage,
+    so unchanged same-epic doc files remain linkable (still blocking traversal/external/primary).
+    """
     rel = detail.get("related")
     if not isinstance(rel, list):
         return []
@@ -261,14 +275,66 @@ def _doc_related_links(detail: dict, *, repo: str, head_sha: str, primary_file: 
         rf = str(item.get("file") or "").strip().lstrip("/")
         if not rf or rf == p_norm or rf.startswith("<") or rf.startswith("http") or ".." in rf.split("/") or rf in seen:
             continue
-        if allowed_paths is not None and rf not in allowed_paths:
-            continue
         seen.add(rf)
         rl = str(item.get("line") or "").strip()
         out.append(_github_loc_link(repo, head_sha, rf, rl))
         if len(out) >= 2:
             break
     return out
+
+
+_DEDUP_NORM_RE = re.compile(r"[^\w가-힣]+")
+_DEDUP_CONTRACT_NT_RE = re.compile(r"n['’]t\b")
+_DEDUP_CANNOT_RE = re.compile(r"\bcannot\b")
+_DEDUP_KO_POLARITY_TOKENS = (
+    "미확인", "불가", "없", "않", "미정", "모호", "제외", "차단", "실패", "여부", "누락", "충돌",
+)
+_DEDUP_EN_POLARITY_TOKENS = frozenset({
+    "not", "no", "never", "unable", "unknown", "unclear", "missing",
+    "unverified", "without", "fail", "fails", "failed", "forbidden",
+    "blocked", "invalid", "error", "denied", "disallowed", "prohibited",
+})
+
+
+def _norm_dedup(text: str) -> str:
+    return _DEDUP_NORM_RE.sub(" ", (text or "").lower()).strip()
+
+
+def _polarity_signature(raw_text: str) -> frozenset[str]:
+    low = (raw_text or "").lower()
+    low = _DEDUP_CONTRACT_NT_RE.sub(" not", low)
+    low = _DEDUP_CANNOT_RE.sub("can not", low)
+    norm = _DEDUP_NORM_RE.sub(" ", low).strip()
+    words = set(norm.split())
+    sigs = {f"ko:{tok}" for tok in _DEDUP_KO_POLARITY_TOKENS if tok in norm}
+    sigs |= {f"en:{tok}" for tok in (words & _DEDUP_EN_POLARITY_TOKENS)}
+    return frozenset(sigs)
+
+
+def _is_near_duplicate(a: str, b: str) -> bool:
+    """Return True when two Korean/English sentences say substantially the same thing.
+
+    Avoids dropping longer sentences that carry extra conditions/locations/numbers or
+    different polarity/uncertainty qualifiers (e.g. '가능' vs '가능 여부 미확인', 'can' vs 'can not').
+    """
+    na, nb = _norm_dedup(a), _norm_dedup(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if _polarity_signature(a) != _polarity_signature(b):
+        return False
+    if na in nb or nb in na:
+        shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
+        if len(shorter) / max(1, len(longer)) >= 0.70:
+            return True
+    ta, tb = set(na.split()), set(nb.split())
+    if not ta or not tb:
+        return False
+    overlap = len(ta & tb)
+    smaller = min(len(ta), len(tb))
+    larger = max(len(ta), len(tb))
+    return smaller >= 3 and (overlap / smaller) >= 0.85 and (smaller / larger) >= 0.65
 
 
 def _doc_compact_item(
@@ -278,6 +344,7 @@ def _doc_compact_item(
     repo: str,
     head_sha: str,
     allowed_paths: set[str] | None = None,
+    shown_problem_in_table: str = "",
 ) -> str:
     try:
         detail = json.loads(f["body"]) if f["body"] else {}
@@ -286,9 +353,6 @@ def _doc_compact_item(
     except (ValueError, TypeError):
         detail = {}
     emoji, grade = _doc_severity_badge(f)
-    cat_key = str(detail.get("category") or "").strip().lower()
-    cat_lbl = _DOC_CATEGORY_LABELS.get(cat_key, "")
-    tag = f"[{grade} · {cat_lbl}]" if cat_lbl else f"[{grade}]"
     title = _sanitize_inline_note(str(_row_field(f, "title", "") or ""), limit=140) or "문서 확인 항목"
     primary_file = str(_row_field(f, "file", "") or "")
     primary_line = str(_row_field(f, "line", "") or "")
@@ -298,53 +362,58 @@ def _doc_compact_item(
     )
     loc_all = " ↔ ".join([loc_link, *rel_links]) if rel_links else loc_link
 
-    # M2: full-line bold header so ghclient._HEADING / parse_findings recovers clean title
-    lines = [f"**{idx}. {emoji} {tag} {title}**", f"📍 {loc_all}"]
+    # Single-level collapsible item: keep summary compact (grade/category already shown in table).
+    summary_line = f"{idx}. {emoji} {title} — 상세 보기"
+    body_lines: list[str] = [f"📍 {loc_all}"]
+    seen_texts: list[str] = [title]
+    if shown_problem_in_table:
+        seen_texts.append(shown_problem_in_table)
 
+    def _add_unique(label: str, text: str) -> bool:
+        if not text:
+            return False
+        if any(_is_near_duplicate(text, prev) for prev in seen_texts):
+            return False
+        seen_texts.append(text)
+        body_lines.append(f"- **{label}**: {text}")
+        return True
+
+    # Only include - **문제** inside <details> when not already shown in full in the summary table.
     problem = _sanitize_inline_note(_first_paragraph_summary(detail.get("problem", ""), limit=320), limit=320)
-    if problem:
-        lines.append(f"- **문제**: {problem}")
+    if problem and (not shown_problem_in_table or shown_problem_in_table.endswith("…")):
+        if not _is_near_duplicate(problem, title) and (not shown_problem_in_table or problem != shown_problem_in_table):
+            seen_texts.append(problem)
+            body_lines.append(f"- **문제**: {problem}")
 
     decision = _sanitize_inline_note(detail.get("required_decision", ""), limit=320)
     fix = _sanitize_inline_note(detail.get("fix", ""), limit=300)
     is_blocking = grade == "필수 결정"
-    # M7: show one primary action by severity, move secondary action into <details>
     secondary_label = ""
     secondary_text = ""
     if is_blocking:
         if decision:
-            lines.append(f"- **결정**: {decision}")
-            if fix and fix != decision:
+            _add_unique("결정", decision)
+            if fix:
                 secondary_label, secondary_text = "수정 방향", fix
         elif fix:
-            lines.append(f"- **수정**: {fix}")
+            _add_unique("수정", fix)
     else:
         if fix:
-            lines.append(f"- **수정**: {fix}")
-            if decision and decision != fix:
+            _add_unique("수정", fix)
+            if decision:
                 secondary_label, secondary_text = "결정", decision
         elif decision:
-            lines.append(f"- **결정**: {decision}")
+            _add_unique("결정", decision)
 
     evidence = _sanitize_inline_note(detail.get("evidence", ""), limit=360)
     impact = _sanitize_inline_note(detail.get("impact", ""), limit=280)
-    detail_items: list[str] = []
-    if evidence:
-        detail_items.append(f"- **근거**: {evidence}")
-    if impact:
-        detail_items.append(f"- **영향**: {impact}")
+    _add_unique("근거", evidence)
+    _add_unique("영향", impact)
     if secondary_text:
-        detail_items.append(f"- **{secondary_label}**: {secondary_text}")
+        _add_unique(secondary_label, secondary_text)
 
-    if detail_items:
-        summary_parts = [p for p, present in (("근거", bool(evidence)), ("영향", bool(impact)), (secondary_label, bool(secondary_text))) if present]
-        summary_txt = "·".join(summary_parts) + " 보기"
-        lines.append("")
-        lines.append(_details_section(summary_txt, detail_items))
-
-    # M9: single marker immediately after </details> (or visible bullets), indent 0
-    lines.append(_marker(f["fp"]))
-    return "\n".join(lines)
+    # M1 + M9: standalone <details>/<summary> with blank lines, marker immediately after </details>
+    return f"{_details_section(summary_line, body_lines)}\n{_marker(f['fp'])}"
 
 
 def _doc_scope_footer(meta: dict | None) -> str:
@@ -360,6 +429,77 @@ def _doc_scope_footer(meta: dict | None) -> str:
     return f"{scope_part} · Figma·외부 링크 내용은 보지 않았습니다."
 
 
+def _doc_mode_guide(meta: dict | None) -> str:
+    plan = (meta or {}).get("doc_review_plan") if isinstance(meta, dict) else None
+    mode = str(plan.get("review_mode") or "").strip() if isinstance(plan, dict) else ""
+    return _DOC_MODE_GUIDES.get(mode, _DOC_MODE_GUIDES["artifact_consistency"])
+
+
+def _prior_open_sentinel(count: int) -> str:
+    """M10: Bot comment sentinel without fp markers so reminder comments are never collected as author replies."""
+    return f"<!-- hermes:prior-open n={max(0, int(count))} -->"
+
+
+def _render_doc_prior_open_block(
+    prior_open: list,
+    *,
+    pending_decisions: int = 0,
+    hard_ceiling_hit: bool = False,
+) -> str:
+    """M10 + S10 + S11: Top unresolved summary block using blockquote + plain list.
+
+    Never uses full-line `**...**`, `<summary>`, or `<!-- hermes:fp=... -->` markers so
+    `ghclient._finding_title`, `parse_findings`, and `feedback` snapshots stay clean.
+    """
+    if not prior_open and not pending_decisions and not hard_ceiling_hit:
+        return ""
+    lines: list[str] = []
+    if prior_open:
+        lines.append(f"> 이전 미해결 🔴 {len(prior_open)}건")
+        for row in prior_open:
+            raw_title = _sanitize_inline_note(str(_row_field(row, "title", "") or "문서 확인 항목"), limit=90)
+            cid = str(_row_field(row, "comment_id", "") or "").strip()
+            if cid.startswith("http://") or cid.startswith("https://"):
+                lines.append(f"> - {raw_title} — [원 댓글]({cid})")
+            else:
+                lines.append(f"> - {raw_title}")
+    if pending_decisions:
+        lines.append(f"> - 결정 확인 대기 {int(pending_decisions)}건")
+    if hard_ceiling_hit:
+        lines.append("> - 미해결 🔴이 상한에 도달해 신규 탐색을 중단했습니다. 기존 항목을 먼저 정리해 주세요.")
+    return "\n".join(lines)
+
+
+def render_doc_reminder(
+    target,
+    prior_open,
+    *,
+    repo: str = "",
+    head_sha: str = "",
+    mention: bool = True,
+    meta: dict | None = None,
+    pending_decisions: int = 0,
+    hard_ceiling_hit: bool = False,
+) -> str:
+    """M10 + S12: Short reminder comment when a new commit has 0 new findings but unresolved 🔴 remain."""
+    who = _mention_prefix(target) if mention else ""
+    sha_s = f"`{head_sha[:10]}` " if head_sha else ""
+    line1 = f"{BOT_PREFIX}{who}{sha_s}기준 **문서 리뷰 미해결 리마인드**입니다.".strip()
+    line2 = f"신규 지적은 없고, 이전 라운드의 필수 결정 **{len(prior_open)}건**이 아직 미해결 상태입니다."
+    blocks = [f"{line1}\n{line2}", ""]
+    top_blk = _render_doc_prior_open_block(
+        prior_open,
+        pending_decisions=pending_decisions,
+        hard_ceiling_hit=hard_ceiling_hit,
+    )
+    if top_blk:
+        blocks += [top_blk, ""]
+    blocks.append(_doc_scope_footer(meta))
+    blocks.append(_DOC_REPLY_GUIDE)
+    blocks.append(_prior_open_sentinel(len(prior_open)))
+    return "\n".join(blocks).rstrip()
+
+
 def render_doc_bundle(
     target,
     findings,
@@ -373,31 +513,56 @@ def render_doc_bundle(
     feedback_subject: str = "",
     large_pr_notice: str = "",
     circuit_breaker_banner: str = "",
+    prior_open: list | None = None,
+    pending_decisions: int = 0,
+    hard_ceiling_hit: bool = False,
 ) -> str:
-    """Scannable Option-A format for `doc` profile reviews (M1-M9, S1-S4, S7 + hidden feedback schema)."""
+    """Collapsible scannable format for `doc` profile reviews (purpose guide + optional top unresolved block + summary table + deduped per-item <details>)."""
+    prior_list = list(prior_open or [])
+    if not findings and prior_list:
+        return render_doc_reminder(
+            target, prior_list,
+            repo=repo, head_sha=head_sha, mention=mention, meta=meta,
+            pending_decisions=pending_decisions, hard_ceiling_hit=hard_ceiling_hit,
+        )
     who = _mention_prefix(target) if mention else ""
     sha_s = f"`{head_sha[:10]}` " if head_sha else ""
     blocking_n = sum(1 for f in findings if _doc_severity_badge(f)[1] == "필수 결정")
     should_n = len(findings) - blocking_n
     counts = []
     if blocking_n:
-        counts.append(f"🔴 필수 결정 {blocking_n}")
+        counts.append(f"🔴 **필수 결정 {blocking_n}**")
     if should_n:
-        counts.append(f"🟡 권장 보완 {should_n}")
+        counts.append(f"🟡 **권장 보완 {should_n}**")
     count_tail = f" — {' · '.join(counts)}" if counts else ""
-    head_line = f"{BOT_PREFIX}{who}{sha_s}기준 문서 리뷰 결과 {len(findings)}건{count_tail}".strip()
-    clean_intro = _sanitize_inline_note(intro, limit=240)
-    if clean_intro:
-        head_line = f"{head_line}\n{clean_intro}"
 
-    blocks = [head_line, ""]
+    guide = _doc_mode_guide(meta)
+    line1 = f"{BOT_PREFIX}{who}{sha_s}기준 **자동 문서 리뷰**입니다. *({guide})*".strip()
+    clean_intro = _sanitize_inline_note(intro, limit=240)
+    if prior_list:
+        line2 = f"검토 결과 **신규 {len(findings)}건**{count_tail} *(이전 미해결 🔴 {len(prior_list)}건)*"
+    else:
+        line2 = f"검토 결과 **{len(findings)}건**{count_tail}"
+    if clean_intro and not _is_near_duplicate(clean_intro, guide):
+        line2 = f"{line2} · {clean_intro}"
+
+    blocks = [f"{line1}\n{line2}", ""]
+    top_blk = _render_doc_prior_open_block(
+        prior_list,
+        pending_decisions=pending_decisions,
+        hard_ceiling_hit=hard_ceiling_hit,
+    )
+    if top_blk:
+        blocks += [top_blk, ""]
     if circuit_breaker_banner:
         blocks += [circuit_breaker_banner, ""]
     if large_pr_notice:
         blocks += [large_pr_notice, ""]
 
-    # S7: render compact 4-column summary table (without location col, M5) when >= 3 findings
-    if len(findings) >= 3:
+    # Always show the scannable 4-column summary table (bold title + 1-line problem summary)
+    # and track the exact problem text shown per item so <details> never repeats it verbatim.
+    shown_problems: list[str] = []
+    if findings:
         tbl = [
             "| # | 구분 | 유형 | 핵심 이슈 |",
             "|---:|---|---|---|",
@@ -408,9 +573,19 @@ def render_doc_bundle(
                 det = json.loads(f["body"]) if f["body"] else {}
             except (ValueError, TypeError):
                 det = {}
-            cat_lbl = _DOC_CATEGORY_LABELS.get(str((det if isinstance(det, dict) else {}).get("category") or "").strip().lower(), "확인")
-            t_cell = _doc_table_cell(str(_row_field(f, "title", "") or "문서 확인 항목"), limit=80)
-            tbl.append(f"| {i} | {emoji} {grade} | {cat_lbl} | {t_cell} |")
+            det = det if isinstance(det, dict) else {}
+            cat_lbl = _DOC_CATEGORY_LABELS.get(str(det.get("category") or "").strip().lower(), "확인")
+            raw_title = str(_row_field(f, "title", "") or "문서 확인 항목")
+            t_cell = _doc_table_cell(raw_title, limit=72)
+            p_raw = _sanitize_inline_note(_first_paragraph_summary(det.get("problem", ""), limit=140), limit=140)
+            p_cell = _doc_table_cell(p_raw, limit=140)
+            if p_cell and not _is_near_duplicate(p_raw, raw_title):
+                issue_cell = f"**{t_cell}** — {p_cell}"
+                shown_problems.append(p_raw)
+            else:
+                issue_cell = f"**{t_cell}**"
+                shown_problems.append("")
+            tbl.append(f"| {i} | {emoji} {grade} | {cat_lbl} | {issue_cell} |")
         blocks += ["\n".join(tbl), ""]
 
     plan = (meta or {}).get("doc_review_plan") if isinstance(meta, dict) else None
@@ -419,12 +594,18 @@ def render_doc_bundle(
         allowed_paths = set(str(p).strip().lstrip("/") for p in plan["changed_files"] if p)
 
     for i, f in enumerate(findings, 1):
-        blocks += [_doc_compact_item(i, f, repo=repo, head_sha=head_sha, allowed_paths=allowed_paths), ""]
+        shown_p = shown_problems[i - 1] if i - 1 < len(shown_problems) else ""
+        blocks += [_doc_compact_item(
+            i, f, repo=repo, head_sha=head_sha,
+            allowed_paths=allowed_paths, shown_problem_in_table=shown_p,
+        ), ""]
 
     blocks.append(_doc_scope_footer(meta))
     blocks.append(_DOC_REPLY_GUIDE)
     if findings:
         blocks.append(_feedback_schema_marker(reviewer_login))
+    if prior_list:
+        blocks.append(_prior_open_sentinel(len(prior_list)))
     return "\n".join(blocks).rstrip()
 
 
@@ -868,7 +1049,38 @@ def _hybrid_terminal(c, card, repo_policy: dict, *, blocking_posted: bool, pr_in
 # 괄호(산문 "(src/a.ts:3)" 의 앞 괄호)는 경로에 넣지 않는다.
 _PATH_SEG = r"(?:[\w.@+-]|\[\[[\w.@+-]*\]\]|\[[\w.@+-]*\]|\([\w.@+-]*\))+"
 _EVIDENCE_PATH_RE = re.compile(rf"(?<![\w/.\-\])])((?:{_PATH_SEG}/)*{_PATH_SEG}):L?\d+")
+_DOC_PLAIN_PATH_RE = re.compile(
+    r"(?:^|[\s`\"'(\[「])(\.?/?[A-Za-z0-9가-힣_./-]+\.(?:tsx|jsx|yaml|yml|md|feature|json|txt|csv|sql|py|ts|js|kt|swift|java))(?![A-Za-z0-9_])(?::L?\d+(?:[-–]\d+)?)?"
+)
 STALE_EXCEPTION_MAX_FILES = 20
+
+
+_TRAILING_LINE_RE = re.compile(r":L?\d+(?:[-–]\d+)?$")
+
+
+def normalize_doc_path(raw: str) -> str:
+    """F7: Shared path normalization for closure `_nothing_changed` and new-commit touch checks."""
+    p = str(raw or "").strip().strip("`")
+    p = _TRAILING_LINE_RE.sub("", p)
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def extract_doc_paths_from_text(text: str) -> set[str]:
+    """F7: Shared extraction of both `file:line` and plain `file.ext` paths from evidence text."""
+    out: set[str] = set()
+    if not isinstance(text, str) or not text:
+        return out
+    for m in _EVIDENCE_PATH_RE.finditer(text):
+        p = normalize_doc_path(m.group(1))
+        if p and re.search(r"[A-Za-z가-힣_]", p.rsplit("/", 1)[-1]):
+            out.add(p)
+    for m in _DOC_PLAIN_PATH_RE.finditer(text):
+        p = normalize_doc_path(m.group(1))
+        if p and not p.startswith("http") and ".." not in p.split("/"):
+            out.add(p)
+    return out
 
 
 class _StaleCard(Exception):
@@ -876,40 +1088,45 @@ class _StaleCard(Exception):
 
 
 def _blocking_target_paths(f) -> set[str] | None:
-    """지적이 기대는 경로: 지적 file + body 근거에 적힌 `파일:행` 경로(S2).
+    """지적이 기대는 경로: 지적 file + 검증된 related + body 근거에 적힌 경로(S2 + F7).
 
     파일을 식별할 수 없으면 None — 그 지적에는 '무관 변경' 예외를 적용하지 않는다.
     """
-    file = str(f["file"] or "").strip()
-    if not file:
-        return None
-    if file.startswith("./"):
-        file = file[2:]
-    paths = {file.lstrip("/")}
+    file = normalize_doc_path(f["file"] or "")
+    paths: set[str] = set()
+    if file and not file.startswith("<"):
+        paths.add(file)
     try:
         detail = json.loads(f["body"]) if f["body"] else {}
     except ValueError:
         detail = {}
     if isinstance(detail, dict):
+        # F7: validated `related` paths also belong to a finding's target paths so closure
+        # re-runs when only the opposing doc in a cross-doc-drift finding is edited.
+        rel_items = detail.get("related")
+        if isinstance(rel_items, list):
+            for item in rel_items:
+                if not isinstance(item, dict):
+                    continue
+                rf = normalize_doc_path(item.get("file") or "")
+                if rf and not rf.startswith("<") and not rf.startswith("http") and ".." not in rf.split("/"):
+                    paths.add(rf)
         for key in ("evidence", "problem", "fix", "exit_criteria"):
             val = detail.get(key)
             if not isinstance(val, str):
                 continue
-            for m in _EVIDENCE_PATH_RE.finditer(val):
-                p = m.group(1)
-                if not re.search(r"[A-Za-z_]", p.rsplit("/", 1)[-1]):
-                    continue  # 시각(12:30) 같은 숫자 토큰
-                if p.startswith("./"):
-                    p = p[2:]
-                paths.add(p.lstrip("/"))
-    return paths
+            paths |= extract_doc_paths_from_text(val)
+    return paths or None
 
 
 def _path_hits(target: str, changed: set[str]) -> bool:
-    if target in changed:
+    norm = normalize_doc_path(target)
+    if not norm:
+        return False
+    if norm in changed:
         return True
-    if "/" not in target:  # 근거에 basename 만 있으면 같은 이름의 변경 파일과 보수적으로 겹친다고 본다
-        return any(p == target or p.endswith("/" + target) for p in changed)
+    if "/" not in norm:  # 근거에 basename 만 있으면 같은 이름의 변경 파일과 보수적으로 겹친다고 본다
+        return any(p == norm or p.endswith("/" + norm) for p in changed)
     return False
 
 
@@ -1218,22 +1435,236 @@ def _pop_payload_keys(c, card_id: int, *keys) -> None:
         c.execute("UPDATE cards SET payload=? WHERE id=?", (json.dumps(cur, ensure_ascii=False), card_id))
 
 
-def _mark_rows(c, card, rows, *, comment_id: str) -> list[int]:
-    """관측한 행 버전이 그대로일 때만 posted/<comment_id> 로 기록한다(카드·상태·comment_id CAS)."""
+def _comment_url_for(repo: str, pr: int, com: dict) -> str:
+    url = str(com.get("html_url") or "").strip()
+    if url:
+        return url
+    cid = com.get("id")
+    if cid:
+        return f"https://github.com/{repo}/pull/{pr}#issuecomment-{cid}"
+    return "posted"
+
+
+def _find_marker_owner_comment(fp: str, existing_comments: list, my_login: str) -> tuple[dict | None, str]:
+    """M1-3 + F3: Return `(matching_comment, ownership)` where ownership is:
+    - `'mine'`: matched comment belongs to `my_login`
+    - `'foreign'`: matched comment belongs to another login (and `my_login` is known)
+    - `'unknown'`: matched comment exists, but `my_login` is unavailable (never downgrade to `'exists'`)
+    - `''`: no matching marker comment found
+    """
+    my_cf = (my_login or "").strip().casefold()
+    first_other = None
+    for com in existing_comments or []:
+        body = com.get("body") or ""
+        if not feedback.marker_matches(fp, body):
+            continue
+        login = str(com.get("login") or "").strip().casefold()
+        if my_cf and login and login == my_cf:
+            return com, "mine"
+        if first_other is None:
+            first_other = com
+    if first_other is not None:
+        if not my_cf:
+            return first_other, "unknown"
+        return first_other, "foreign"
+    return None, ""
+
+
+def _is_reopened_for_head(f, head: str) -> bool:
+    """F10: True when this finding was reopened from `resolved` on `head` and must post fresh."""
+    if not head:
+        return False
+    try:
+        det = json.loads(f["body"]) if f["body"] else {}
+    except (ValueError, TypeError):
+        return False
+    return isinstance(det, dict) and str(det.get("reopened_from_resolved") or "") == head
+
+
+def _strip_reopened_flag(raw_body: str) -> str:
+    try:
+        det = json.loads(raw_body or "{}")
+    except (ValueError, TypeError):
+        return raw_body or ""
+    if isinstance(det, dict) and "reopened_from_resolved" in det:
+        det.pop("reopened_from_resolved", None)
+        return json.dumps(det, ensure_ascii=False)
+    return raw_body or ""
+
+
+def _mark_rows(
+    c,
+    card,
+    rows,
+    *,
+    comment_id: str,
+    preserve_my_post: bool = True,
+    init_judged_head: str = "",
+    init_seen_reply: str | None = None,
+) -> list[int]:
+    """관측한 행 버전이 그대로일 때만 posted/<comment_id> 로 기록한다(카드·상태·comment_id CAS).
+
+    M1 + F4 + F10 + S9: 이미 실제 GitHub 게시 이력(`is_my_post`)이 있는 행은 DRYRUN·SILENT·실제 재게시·
+    응답 유실 복구 어느 경로에서도 원 댓글 URL을 덮어쓰지 않고 보존한다. 새 리마인드 댓글 URL은
+    게시 이벤트에만 기록하며, 신규 게시 행만 `last_judged_head`/`last_seen_reply`를 초기화하고(M4)
+    `reopened_from_resolved` 1회성 플래그를 정리한다(F10).
+    """
     done = []
     ts = db.now()
+    is_non_post_target = comment_id in db.NON_POST_COMMENT_IDS
+    is_real_post_target = db.is_my_post(comment_id)
     for f in rows:
-        cur = c.execute(
-            "UPDATE findings SET status='posted', comment_id=?, updated_at=? "
-            "WHERE id=? AND card_id=? AND status=? AND COALESCE(comment_id,'')=?",
-            (comment_id, ts, f["id"], card["id"], f["status"], f["comment_id"] or ""),
-        )
+        orig_cid = f["comment_id"] or ""
+        has_upd = ("updated_at" in f.keys()) and (f["updated_at"] is not None)
+        upd_clause = " AND updated_at=?" if has_upd else ""
+        upd_arg = (f["updated_at"],) if has_upd else ()
+        if preserve_my_post and db.is_my_post(orig_cid):
+            target_status = "unresolved" if is_non_post_target else "posted"
+            cur = c.execute(
+                "UPDATE findings SET status=?, updated_at=? "
+                f"WHERE id=? AND card_id=? AND status=? AND COALESCE(comment_id,'')=?{upd_clause}",
+                (target_status, ts, f["id"], card["id"], f["status"], orig_cid, *upd_arg),
+            )
+            if cur.rowcount:
+                done.append(int(f["id"]))
+            continue
+        new_body = _strip_reopened_flag(f["body"]) if is_real_post_target else f["body"]
+        if is_real_post_target and init_judged_head:
+            cur = c.execute(
+                "UPDATE findings SET status='posted', comment_id=?, body=?, "
+                "last_judged_head=COALESCE(NULLIF(last_judged_head,''), ?), "
+                "last_seen_reply=COALESCE(last_seen_reply, ?), updated_at=? "
+                f"WHERE id=? AND card_id=? AND status=? AND COALESCE(comment_id,'')=?{upd_clause}",
+                (comment_id, new_body, init_judged_head, init_seen_reply or "", ts,
+                 f["id"], card["id"], f["status"], orig_cid, *upd_arg),
+            )
+        else:
+            cur = c.execute(
+                "UPDATE findings SET status='posted', comment_id=?, body=?, updated_at=? "
+                f"WHERE id=? AND card_id=? AND status=? AND COALESCE(comment_id,'')=?{upd_clause}",
+                (comment_id, new_body, ts, f["id"], card["id"], f["status"], orig_cid, *upd_arg),
+            )
         if cur.rowcount:
             done.append(int(f["id"]))
     return done
 
 
 _POST_NONCE_RE = "<!-- hermes:post={} -->"
+_IN_FLIGHT_LEASE_SEC = 300
+_ACTIVE_PUBLISH_LOCK = threading.Lock()
+_ACTIVE_PUBLISH_KEYS: set[tuple[str, int]] = set()
+_ACTIVE_PUBLISH_FDS: dict[tuple[str, int], int] = {}
+
+
+def _publish_key(c, card_id: int) -> tuple[str, int]:
+    try:
+        row = c.execute("PRAGMA database_list").fetchone()
+        db_file = (row["file"] if row and "file" in row.keys() else (row[2] if row else "")) or ""
+    except Exception:  # noqa: BLE001
+        db_file = ""
+    return (os.path.realpath(db_file) if db_file else f"mem:{id(c)}", int(card_id))
+
+
+def _publish_lock_path(pub_key: tuple[str, int]) -> str | None:
+    db_id, card_id = pub_key
+    if not db_id or db_id.startswith("mem:"):
+        return None
+    lock_dir = os.path.join(os.path.dirname(db_id), ".publish-locks")
+    os.makedirs(lock_dir, exist_ok=True)
+    digest = hashlib.sha256(f"{db_id}:{card_id}".encode("utf-8")).hexdigest()[:32]
+    return os.path.join(lock_dir, f"{digest}.lock")
+
+
+def _acquire_publish_slot(pub_key: tuple[str, int]) -> bool:
+    """R4-1: Acquire both in-process slot and cross-process OS advisory flock."""
+    with _ACTIVE_PUBLISH_LOCK:
+        if pub_key in _ACTIVE_PUBLISH_KEYS:
+            return False
+        lpath = _publish_lock_path(pub_key)
+        fd = None
+        if lpath:
+            fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                return False
+            _ACTIVE_PUBLISH_FDS[pub_key] = fd
+        _ACTIVE_PUBLISH_KEYS.add(pub_key)
+        return True
+
+
+def _release_publish_slot(pub_key: tuple[str, int]) -> None:
+    with _ACTIVE_PUBLISH_LOCK:
+        _ACTIVE_PUBLISH_KEYS.discard(pub_key)
+        fd = _ACTIVE_PUBLISH_FDS.pop(pub_key, None)
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _is_publish_slot_active(pub_key: tuple[str, int]) -> bool:
+    """R4-1: True if the card's publish slot is currently held in this process OR another live OS process."""
+    with _ACTIVE_PUBLISH_LOCK:
+        if pub_key in _ACTIVE_PUBLISH_KEYS:
+            return True
+        lpath = _publish_lock_path(pub_key)
+        if not lpath or not os.path.exists(lpath):
+            return False
+        fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+        return False
+
+
+def _row_snapshots(rows) -> dict[str, dict]:
+    """R4-3: Capture pre-POST finding version snapshots for lost-response recovery CAS."""
+    out: dict[str, dict] = {}
+    for f in rows:
+        out[str(int(f["id"]))] = {
+            "card_id": int(f["card_id"]),
+            "status": f["status"],
+            "comment_id": f["comment_id"] or "",
+            "updated_at": f["updated_at"],
+        }
+    return out
+
+
+def _apply_pending_snapshots(rows, snapshots) -> list:
+    """R4-3: Overlay pre-POST snapshot fields onto rows so `_mark_rows` rejects rows mutated mid-POST."""
+    if not isinstance(snapshots, dict) or not snapshots:
+        return list(rows)
+    out = []
+    for f in rows:
+        snap = snapshots.get(str(int(f["id"])))
+        if isinstance(snap, dict):
+            d = dict(f)
+            if "card_id" in snap:
+                d["card_id"] = snap["card_id"]
+            if "status" in snap:
+                d["status"] = snap["status"]
+            if "comment_id" in snap:
+                d["comment_id"] = snap["comment_id"]
+            if "updated_at" in snap:
+                d["updated_at"] = snap["updated_at"]
+            out.append(d)
+        else:
+            out.append(f)
+    return out
 
 
 def _roundtrip_blocking(card, fresh_blocking_rows) -> bool:
@@ -1285,15 +1716,30 @@ def process(c, card):
     existing = []
     already = False
     if not silent:
-        # F4: 직전 전송의 성공 여부를 확인해야 하는 경우엔 조회 실패를 '댓글 없음'으로 보지 않는다.
-        existing = (ghclient.list_review_comments_strict(repo, pr) if pending
-                    else ghclient.list_review_comments(repo, pr))
+        # F4 + R4-5: 직전 전송(pending_post) 또는 소유권 확인 재시도(owner_check_pending)에서는
+        # 조회 실패를 '댓글 없음'으로 오인하지 않고 strict 조회 실패 시 commenting에 머물러 재시도한다.
+        if pending:
+            existing = ghclient.list_review_comments_strict(repo, pr)
+        elif meta.get("owner_check_pending"):
+            try:
+                existing = ghclient.list_review_comments_strict(repo, pr)
+            except ghclient.GhError as e:
+                db.log_event(c, "comment_comments_fetch_deferred", card["key"],
+                             {"pending_post": False, "owner_check_pending": True,
+                              "error": str(e)[:200]})
+                return
+        else:
+            existing = ghclient.list_review_comments(repo, pr)
         existing = [com for com in existing if not ghclient.is_diagnostic_comment(com.get("body"))]
         posted_bodies = [com["body"] for com in existing if com.get("body")]
         already = any("hermes:fp" in b for b in posted_bodies)
 
     if pending:
-        marker = _POST_NONCE_RE.format(pending.get("nonce") or "")
+        p_nonce = str(pending.get("nonce") or "")
+        pub_key = _publish_key(c, card["id"])
+        if _is_publish_slot_active(pub_key):
+            return
+        marker = _POST_NONCE_RE.format(p_nonce)
         landed = next((com for com in existing if marker in (com.get("body") or "")), None)
         if landed is not None:
             # 성공 응답 유실: 이미 올라간 댓글을 재게시하지 않고 그 URL 로 기록만 마친다.
@@ -1301,28 +1747,73 @@ def process(c, card):
                    if landed.get("id") else "posted")
             ids = {int(x) for x in (pending.get("ids") or [])}
             landed_findings = [f for f in postable if int(f["id"]) in ids]
-            _mark_rows(c, card, landed_findings, comment_id=url)
-            _pop_payload_keys(c, card["id"], "force_post", "pending_post")
-            db.log_event(c, "comment_post_recovered", card["key"],
-                         {"url": url, "ids": sorted(ids), "fps": [f["fp"] for f in landed_findings]})
-            if hybrid:
+            snap_rows = _apply_pending_snapshots(landed_findings, pending.get("snapshots"))
+            is_doc_rec = (not hybrid) and policy.get("profile_type") == "doc"
+            init_reply = meta.get("verify_replies_digest")
+            rec_status = ""
+            with db.immediate_tx(c):
+                cur_rec = c.execute("SELECT status, payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+                m_rec = json.loads(cur_rec["payload"]) if (cur_rec and cur_rec["payload"]) else {}
+                if (not cur_rec or not isinstance(m_rec.get("pending_post"), dict)
+                        or str(m_rec["pending_post"].get("nonce") or "") != p_nonce):
+                    return
+                rec_status = cur_rec["status"]
+                marked = _mark_rows(
+                    c, card, snap_rows, comment_id=url,
+                    init_judged_head=(card["head_sha"] or "") if is_doc_rec else "",
+                    init_seen_reply=(init_reply if isinstance(init_reply, str) else None) if is_doc_rec else None,
+                )
+                changed_rec = [f["fp"] for f in landed_findings if int(f["id"]) not in marked]
+                if changed_rec:
+                    db.log_event(c, "comment_post_recovered_row_changed", card["key"],
+                                 {"fps": changed_rec, "url": url})
+                if is_doc_rec:
+                    db.set_last_published_head(
+                        c, repo, pr, str(pending.get("head") or card["head_sha"] or ""), card_id=card["id"]
+                    )
+                if hybrid and pending.get("blocking_posted"):
+                    c.execute(
+                        "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
+                        (db.now(), card["key"]),
+                    )
+                for k in ("force_post", "pending_post", "owner_check_pending",
+                          "doc_reminder", "doc_reminder_plan", "doc_reminder_ready"):
+                    m_rec.pop(k, None)
+                c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                          (json.dumps(m_rec, ensure_ascii=False), db.now(), card["id"]))
+                if not hybrid and rec_status not in ("lgtm", "archived", "done"):
+                    db.set_status(c, card["id"], "commented")
+                db.log_event(c, "comment_post_recovered", card["key"],
+                             {"url": url, "ids": sorted(ids), "fps": [f["fp"] for f in landed_findings]})
+            if hybrid and rec_status not in ("archived", "done"):
                 _hybrid_terminal(c, card, policy, blocking_posted=bool(pending.get("blocking_posted")))
-            else:
-                db.set_status(c, card["id"], "commented")
             return
-        _pop_payload_keys(c, card["id"], "pending_post")
-        db.log_event(c, "comment_post_retry", card["key"], {"nonce": pending.get("nonce")})
+        pending_at = float(pending.get("at") or 0)
+        if pending.get("in_flight") and pending_at and (db.now() - pending_at) < _IN_FLIGHT_LEASE_SEC:
+            return
+        with db.immediate_tx(c):
+            cur_clr = c.execute("SELECT payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+            if cur_clr and cur_clr["payload"]:
+                m_clr = json.loads(cur_clr["payload"])
+                if isinstance(m_clr.get("pending_post"), dict) and str(m_clr["pending_post"].get("nonce") or "") == p_nonce:
+                    m_clr.pop("pending_post", None)
+                    c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                              (json.dumps(m_clr, ensure_ascii=False), db.now(), card["id"]))
+        db.log_event(c, "comment_post_retry", card["key"], {"nonce": p_nonce})
 
-    # M5-1: DB 에 아무것도 쓰기 전에 메모리에서 소유권을 분류한다.
-    #
-    # - existing_foreign: 이미 comment_id='exists'(남이 올려 받아만 둔 지적). GitHub 마커 조회
-    #   결과(빈 목록·조회 실패 포함)와 무관하게 내 게시 묶음에 절대 넣지 않는다(Astra M1).
-    # - 내 게시 이력(URL·posted·APPROVED, Astra F4): 영속 소유권이 마커 매칭보다 우선한다. 자기 마커가
-    #   보여도 절대 exists 로 바꾸지 않는다. force 면 리마인드로 다시 내고, force 가 아니면 이미 올린
-    #   지적이므로 그대로 둔다.
-    # - new_dups: 이번 턴 처음 나온 지적(또는 미게시 기록)인데 남의 마커가 이미 있으면 받아만 둔다.
+    is_doc = (not hybrid) and policy.get("profile_type") == "doc"
+    my_login = ""
+    if not silent:
+        try:
+            my_login = ghclient.my_login() or ""
+        except Exception:  # noqa: BLE001
+            my_login = ""
+
+    # M5-1 + M1-3 + F3: DB 에 아무것도 쓰기 전에 메모리에서 소유권을 분류한다.
     existing_foreign = [f for f in postable if f["comment_id"] == "exists"]
     mine_kept = []
+    mine_restored: list[tuple] = []  # (row, restored_url)
+    unknown_owner = []
     new_dups = []
     fresh = []
     for f in postable:
@@ -1331,25 +1822,68 @@ def process(c, card):
         if db.is_my_post(f["comment_id"]):
             (fresh if force else mine_kept).append(f)
             continue
-        if any(feedback.marker_matches(f["fp"], b) for b in posted_bodies):
-            new_dups.append(f)
+        # F10: 해결(resolved) 후 현 head에서 재발한 행은 과거 댓글 마커로 되돌리지 않고 신규로 게시한다.
+        if _is_reopened_for_head(f, card["head_sha"] or ""):
+            fresh.append(f)
+            continue
+        matched_com, ownership = _find_marker_owner_comment(f["fp"], existing, my_login)
+        if matched_com is not None:
+            if ownership == "mine":
+                mine_restored.append((f, _comment_url_for(repo, pr, matched_com)))
+            elif ownership == "foreign":
+                new_dups.append(f)
+            else:
+                # F3: my_login 실패로 소유자를 확정할 수 없으면 foreign('exists')로 덮어쓰지 않고 보류한다.
+                unknown_owner.append(f)
         else:
             fresh.append(f)
 
+    # M1-3: 내 계정 댓글에서 마커가 확인된 오염 행은 exists가 아니라 원 URL로 자가 치유한다.
+    for row_f, orig_url in mine_restored:
+        _mark_rows(c, card, [row_f], comment_id=orig_url, preserve_my_post=False)
+        mine_kept.append(row_f)
+
+    # R3-2 + R4-5: my_login 실패로 마커 소유자를 확정할 수 없으면 owner_check_pending을 남기고
+    # commenting에 머물러 다음 재시도에서 반드시 strict 목록 조회로 소유권을 확정한 뒤 재개한다.
+    if unknown_owner:
+        db.merge_payload(c, card["id"], {"owner_check_pending": True})
+        db.log_event(c, "comment_owner_retry_deferred", card["key"], {
+            "unknown_fps": [f["fp"] for f in unknown_owner],
+            "fresh_deferred": len(fresh),
+            "mine_restored": len(mine_restored),
+        })
+        return
+    if meta.get("owner_check_pending"):
+        _pop_payload_keys(c, card["id"], "owner_check_pending")
+        meta.pop("owner_check_pending", None)
+
     # F5 + S5: large PR split notice emitted once per PR via dedicated marker
     large_notice = _hybrid_large_notice(meta, posted_bodies) if hybrid else ""
+    doc_prior_open = db.open_my_blocking_findings(c, repo, pr) if is_doc else []
+    doc_reminder_plan = (
+        meta.get("doc_reminder_plan")
+        if (is_doc and isinstance(meta.get("doc_reminder_plan"), dict))
+        else (meta.get("doc_reminder") if (is_doc and isinstance(meta.get("doc_reminder"), dict)) else None)
+    )
+    doc_reminder_only = bool(is_doc and (not fresh) and doc_reminder_plan and doc_prior_open)
 
-    if not fresh and not new_dups and not large_notice:
-        # M5-2 / S9: 실제 후보·마커 채택·규모 안내가 전혀 없는 순수 no-op.
-        # 조용히 끝내면 "댓글 없이 댓글완료"로 남아 원인을 못 찾는다.
+    if not fresh and not new_dups and not large_notice and not doc_reminder_only:
+        if is_doc and (doc_reminder_plan or meta.get("doc_reminder_ready")):
+            _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
+        # M5-2 / S9 / F3: 실제 후보·마커 채택·규모 안내가 전혀 없는 순수 no-op.
+        # 단 unknown_owner가 남아 있으면 소유권 미확정 재시도 대상이므로 절대 done으로 내리지 않는다.
         db.log_event(c, "comment_nothing_to_post", card["key"],
                      {"force": force, "postable": len(postable),
                       "held_author_decision": len(held),
                       "foreign_kept": len(existing_foreign),
                       "mine_kept": len(mine_kept),
+                      "owner_unknown": len(unknown_owner),
                       "card_findings": len(db.findings_for_card(c, card["id"]))})
         if hybrid:
             _hybrid_terminal(c, card, policy, blocking_posted=False)
+        elif (is_doc and not doc_prior_open and not held and not unknown_owner
+              and not db.open_foreign_blocking_findings_count(c, repo, pr)):
+            db.set_status(c, card["id"], policy["no_confirmed_terminal"])
         else:
             db.set_status(c, card["id"], "commented")
         return
@@ -1386,7 +1920,9 @@ def process(c, card):
     # M5-4: 허용된 경로에서만 중복(exists) 반영(관측 행 버전 CAS) → 게시 → 성공 뒤 force 소진.
     _mark_rows(c, card, new_dups, comment_id="exists")
 
-    if not fresh and not large_notice:
+    if not fresh and not large_notice and not doc_reminder_only:
+        if is_doc and (doc_reminder_plan or meta.get("doc_reminder_ready")):
+            _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
         # 신규 중복만 받아 둔 경우 — 게시 0회. foreign 차단이면 foreign_blocking_open 으로 LGTM 이 막힌다.
         db.log_event(c, "comment_nothing_to_post", card["key"],
                      {"force": force, "postable": len(postable),
@@ -1413,7 +1949,7 @@ def process(c, card):
         if (hybrid and has_blocking) else ""
     )
     subject = _review_subject(policy)
-    mention = (bool(fresh) if hybrid else False) or force or (not already)
+    mention = (bool(fresh) if hybrid else (bool(fresh) or doc_reminder_only if is_doc else False)) or force or (not already)
     if hybrid:
         targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent, pr_info=pr_info)
     else:
@@ -1422,12 +1958,7 @@ def process(c, card):
     if hybrid:
         canon = db.lgtm_blockers(c, card)
         lgtm_ready = (not has_blocking) and (not stale_exception) and (not canon)
-        rev_login = ""
-        if has_blocking and not silent:
-            try:
-                rev_login = ghclient.my_login() or ""
-            except Exception:  # noqa: BLE001
-                rev_login = ""
+        rev_login = my_login if (has_blocking and not silent) else ""
         body = render_hybrid_bundle(
             targets, fresh,
             repo=repo, head_sha=card["head_sha"] or "", meta=meta,
@@ -1439,21 +1970,31 @@ def process(c, card):
             blockers=canon + (["stale_head"] if stale_exception else []),
             stale_exception=stale_exception,
         )
-    elif policy.get("profile_type") == "doc":
-        rev_login = ""
-        if not silent:
-            try:
-                rev_login = ghclient.my_login() or ""
-            except Exception:  # noqa: BLE001
-                rev_login = ""
-        body = render_doc_bundle(
-            targets, fresh,
-            repo=repo, head_sha=card["head_sha"] or "",
-            mention=mention, intro=intro,
-            meta=meta, reviewer_login=rev_login,
-            large_pr_notice=large_notice,
-            circuit_breaker_banner=cb_banner,
-        )
+    elif is_doc:
+        rev_login = my_login if not silent else ""
+        fresh_fps = {f["fp"] for f in fresh}
+        prior_for_render = [r for r in doc_prior_open if r["fp"] not in fresh_fps]
+        doc_slot = meta.get("doc_slot") if isinstance(meta.get("doc_slot"), dict) else {}
+        hard_hit = bool(doc_slot.get("hard_ceiling_hit"))
+        if doc_reminder_only:
+            body = render_doc_reminder(
+                targets, doc_prior_open,
+                repo=repo, head_sha=card["head_sha"] or "",
+                mention=mention, meta=meta,
+                pending_decisions=len(held), hard_ceiling_hit=hard_hit,
+            )
+        else:
+            body = render_doc_bundle(
+                targets, fresh,
+                repo=repo, head_sha=card["head_sha"] or "",
+                mention=mention, intro=intro,
+                meta=meta, reviewer_login=rev_login,
+                large_pr_notice=large_notice,
+                circuit_breaker_banner=cb_banner,
+                prior_open=prior_for_render,
+                pending_decisions=len(held),
+                hard_ceiling_hit=hard_hit,
+            )
     else:
         body = render_bundle(targets, fresh, mention=mention, intro=intro,
                              subject=subject,
@@ -1469,7 +2010,7 @@ def process(c, card):
     is_own_pr = False
     if hybrid and lgtm_ready and policy.get("approval_allowed"):
         try:
-            is_own_pr = bool(meta.get("author")) and meta.get("author") == ghclient.my_login()
+            is_own_pr = bool(meta.get("author")) and meta.get("author") == (my_login or ghclient.my_login())
         except Exception:  # noqa: BLE001 - best-effort check
             is_own_pr = False
     # H1: dry_run_comments / silent 정책이면 defer하지 않고 정상 경로 사용.
@@ -1491,22 +2032,146 @@ def process(c, card):
                      {"fps": fps, "count": len(fresh), "has_large_notice": bool(large_notice)})
     elif silent:
         _mark_rows(c, card, fresh, comment_id="SILENT")
+        if is_doc:
+            _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
         db.log_event(c, "comment_silent", card["key"], {"fps": fps, "body": body})
     elif effective_dry_run:
         _mark_rows(c, card, fresh, comment_id="DRYRUN")
-        db.log_event(c, "comment_dryrun", card["key"], {"fps": fps, "body": body})
+        if is_doc:
+            _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan")
+            if doc_reminder_only:
+                # F1: commenter가 DRYRUN을 완료한 리마인드만 doc_reminder_ready로 게시 대기를 발급한다.
+                db.merge_payload(c, card["id"], {"doc_reminder_ready": {
+                    "head": card["head_sha"] or "",
+                    "fps": [r["fp"] for r in doc_prior_open],
+                    "count": len(doc_prior_open),
+                }})
+            else:
+                _pop_payload_keys(c, card["id"], "doc_reminder_ready")
+        db.log_event(c, "comment_dryrun", card["key"],
+                     {"fps": fps, "body": body, "reminder_only": doc_reminder_only})
     else:
-        # F4: 전송 전에 nonce 를 남겨 '응답 유실(이미 게시됨)' 과 '확정 실패' 를 다음 시도에서 구분한다.
-        # 전송이 예외로 끝나면 force·행 상태(기존 URL 포함)를 그대로 두고 재시도에 맡긴다.
-        nonce = uuid.uuid4().hex[:16]
-        db.merge_payload(c, card["id"], {"pending_post": {
-            "nonce": nonce, "ids": [int(f["id"]) for f in fresh],
-            "blocking_posted": bool(roundtrip_blocking), "at": db.now()}})
-        out = ghclient.pr_comment(repo, pr, body + "\n" + _POST_NONCE_RE.format(nonce))
-        _mark_rows(c, card, fresh, comment_id=out or "posted")
-        _pop_payload_keys(c, card["id"], "pending_post")
-        db.log_event(c, "comment_posted", card["key"], {"fps": fps, "url": out, "body": body})
-        actually_posted = True
+        # F4 + R3-1 + R3-4: PR 단위 하드 상한(in-flight 포함) 검사·nonce 선점·전송·단일 트랜잭션 정산.
+        pub_key = _publish_key(c, card["id"])
+        if not _acquire_publish_slot(pub_key):
+            return
+        try:
+            nonce = uuid.uuid4().hex[:16]
+            shrank = False
+            with db.immediate_tx(c):
+                cur_row = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if not cur_row or cur_row["status"] != "commenting":
+                    return
+                cur_meta = json.loads(cur_row["payload"]) if cur_row["payload"] else {}
+                if isinstance(cur_meta.get("pending_post"), dict):
+                    return
+                if is_doc and not doc_reminder_only:
+                    kept_fresh, ceiling_deferred = _cap_doc_fresh_by_hard_ceiling(
+                        c, repo, pr, policy, fresh, exclude_card_id=card["id"]
+                    )
+                    if ceiling_deferred:
+                        shrank = True
+                        ts_def = db.now()
+                        for df in ceiling_deferred:
+                            c.execute(
+                                "UPDATE findings SET status='superseded', updated_at=? "
+                                "WHERE id=? AND card_id=? AND status=? AND COALESCE(comment_id,'')=?",
+                                (ts_def, df["id"], card["id"], df["status"], df["comment_id"] or ""),
+                            )
+                        db.log_event(c, "comment_ceiling_deferred", card["key"],
+                                     {"fps": [df["fp"] for df in ceiling_deferred]})
+                        fresh = kept_fresh
+                        fps = [f["fp"] for f in fresh]
+                        if not fresh and not large_notice:
+                            if doc_reminder_plan and doc_prior_open:
+                                doc_reminder_only = True
+                            else:
+                                _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
+                                db.set_status(c, card["id"], "commented")
+                                return
+                cur_meta["pending_post"] = {
+                    "nonce": nonce,
+                    "ids": [int(f["id"]) for f in fresh],
+                    "blocking_ids": [int(f["id"]) for f in fresh if _is_blocking_row(f)],
+                    "snapshots": _row_snapshots(fresh),
+                    "head": card["head_sha"] or "",
+                    "reminder_only": bool(doc_reminder_only),
+                    "blocking_posted": bool(roundtrip_blocking),
+                    "in_flight": True,
+                    "at": db.now(),
+                }
+                c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                          (json.dumps(cur_meta, ensure_ascii=False), db.now(), card["id"]))
+                meta = cur_meta
+            if is_doc and shrank:
+                fresh_fps = {f["fp"] for f in fresh}
+                prior_for_render = [r for r in doc_prior_open if r["fp"] not in fresh_fps]
+                hard_hit_now = True
+                if doc_reminder_only:
+                    body = render_doc_reminder(
+                        targets, doc_prior_open,
+                        repo=repo, head_sha=card["head_sha"] or "",
+                        mention=mention, meta=meta,
+                        pending_decisions=len(held), hard_ceiling_hit=hard_hit_now,
+                    )
+                else:
+                    body = render_doc_bundle(
+                        targets, fresh,
+                        repo=repo, head_sha=card["head_sha"] or "",
+                        mention=mention, intro=intro,
+                        meta=meta, reviewer_login=my_login,
+                        large_pr_notice=large_notice,
+                        circuit_breaker_banner=cb_banner,
+                        prior_open=prior_for_render,
+                        pending_decisions=len(held),
+                        hard_ceiling_hit=hard_hit_now,
+                    )
+            try:
+                out = ghclient.pr_comment(repo, pr, body + "\n" + _POST_NONCE_RE.format(nonce))
+            except Exception:
+                with db.immediate_tx(c):
+                    cur_err = c.execute("SELECT payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+                    if cur_err and cur_err["payload"]:
+                        try:
+                            m_err = json.loads(cur_err["payload"])
+                            if isinstance(m_err.get("pending_post"), dict) and str(m_err["pending_post"].get("nonce") or "") == nonce:
+                                m_err["pending_post"]["in_flight"] = False
+                                c.execute("UPDATE cards SET payload=? WHERE id=?",
+                                          (json.dumps(m_err, ensure_ascii=False), card["id"]))
+                        except ValueError:
+                            pass
+                raise
+            init_reply = meta.get("verify_replies_digest")
+            settled_archived = False
+            with db.immediate_tx(c):
+                cur_after = c.execute("SELECT status, payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+                m_after = json.loads(cur_after["payload"]) if (cur_after and cur_after["payload"]) else {}
+                if (not cur_after or not isinstance(m_after.get("pending_post"), dict)
+                        or str(m_after["pending_post"].get("nonce") or "") != nonce):
+                    db.log_event(c, "comment_post_nonce_mismatch", card["key"], {"nonce": nonce, "url": out})
+                    return
+                settled_archived = cur_after["status"] in ("archived", "done")
+                _mark_rows(
+                    c, card, fresh, comment_id=out or "posted",
+                    init_judged_head=(card["head_sha"] or "") if is_doc else "",
+                    init_seen_reply=(init_reply if isinstance(init_reply, str) else None) if is_doc else None,
+                )
+                if is_doc:
+                    db.set_last_published_head(c, repo, pr, card["head_sha"] or "", card_id=card["id"])
+                for k in ("pending_post", "owner_check_pending", "doc_reminder", "doc_reminder_plan", "doc_reminder_ready"):
+                    m_after.pop(k, None)
+                if force:
+                    m_after.pop("force_post", None)
+                c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                          (json.dumps(m_after, ensure_ascii=False), db.now(), card["id"]))
+                # R4-6: POST 도중 운영자가 보관(archived)·종료한 카드는 자동 게시 정산 시에도 되살리지 않는다.
+                if not hybrid and cur_after["status"] not in ("lgtm", "archived", "done"):
+                    db.set_status(c, card["id"], "commented")
+                db.log_event(c, "comment_posted", card["key"],
+                             {"fps": fps, "url": out, "body": body, "reminder_only": doc_reminder_only})
+            actually_posted = True
+        finally:
+            _release_publish_slot(pub_key)
     if force:  # 1회성 플래그 — 게시(또는 정책상 기록)가 확정된 뒤에만 소진
         _pop_payload_keys(c, card["id"], "force_post")
 
@@ -1517,43 +2182,239 @@ def process(c, card):
         count_for_roundtrip = roundtrip_blocking and (
             actually_posted or bool(CFG.get("count_dryrun_roundtrip", False))
         )
-        _hybrid_terminal(c, card, policy, blocking_posted=count_for_roundtrip, pr_info=pr_info)
-    else:
-        db.set_status(c, card["id"], "commented")
+        if actually_posted and settled_archived:
+            if count_for_roundtrip:
+                c.execute(
+                    "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
+                    (db.now(), card["key"]),
+                )
+        else:
+            _hybrid_terminal(c, card, policy, blocking_posted=count_for_roundtrip, pr_info=pr_info)
+    elif not actually_posted:
+        cur_end = c.execute("SELECT status FROM cards WHERE id=?", (card["id"],)).fetchone()
+        if cur_end and cur_end["status"] not in ("lgtm", "archived", "done"):
+            db.set_status(c, card["id"], "commented")
+
+
+def _valid_doc_reminder_ready(c, card, meta: dict, doc_prior_open: list) -> dict | None:
+    """F1: Return `doc_reminder_ready` only when it belongs to this head, at least one of its
+    recorded fps is still open, this head has not already been published, and no newer active
+    review card supersedes this card.
+    """
+    ready = meta.get("doc_reminder_ready")
+    if not isinstance(ready, dict):
+        return None
+    head = card["head_sha"] or ""
+    if (ready.get("head") or "") != head:
+        return None
+    if db.get_last_published_head(c, card["repo"], card["pr_number"]) == head:
+        return None
+    newer = c.execute(
+        """SELECT 1 FROM cards
+           WHERE repo=? AND pr_number=? AND kind='review' AND id>? AND status!='archived'
+           LIMIT 1""",
+        (card["repo"], card["pr_number"], card["id"]),
+    ).fetchone()
+    if newer is not None:
+        return None
+    ready_fps = {str(x) for x in (ready.get("fps") or []) if x}
+    open_fps = {str(r["fp"]) for r in doc_prior_open if r["fp"]}
+    if not (ready_fps & open_fps):
+        return None
+    return ready
+
+
+def _cap_doc_fresh_by_hard_ceiling(
+    c, repo: str, pr: int, policy: dict, fresh: list, *, exclude_card_id: int | None = None
+) -> tuple[list, list]:
+    """F5 + R3-4: Enforce `hard_open_blocking_ceiling` across PR-wide open AND in-flight blocking findings."""
+    hard_ceiling = 10 if policy.get("hard_open_blocking_ceiling") is None else max(0, int(policy["hard_open_blocking_ceiling"]))
+    u_now = db.open_my_blocking_count(c, repo, pr) + db.in_flight_blocking_count(
+        c, repo, pr, exclude_card_id=exclude_card_id
+    )
+    room = max(0, hard_ceiling - u_now)
+    kept, deferred = [], []
+    blk_used = 0
+    for f in fresh:
+        if _is_blocking_row(f):
+            if blk_used < room:
+                kept.append(f)
+                blk_used += 1
+            else:
+                deferred.append(f)
+        else:
+            kept.append(f)
+    return kept, deferred
+
+
+def _recoverable_pending_rows(c, card_id: int, ids: set[int]) -> list:
+    """Return finding rows for a card that belong to `pending_post.ids` and are still awaiting URL settlement."""
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    return c.execute(
+        f"""SELECT * FROM findings
+            WHERE card_id=? AND id IN ({ph})
+              AND status IN ('posted','confirmed','unresolved')
+              AND (comment_id IS NULL OR comment_id='' OR comment_id IN ('DRYRUN','SILENT'))
+            ORDER BY id""",
+        (card_id, *sorted(ids)),
+    ).fetchall()
 
 
 def publish_dryrun(c, card) -> bool:
-    """Operator override: publish a previously rendered dry-run bundle (hybrid-aware, S3).
+    """Operator override: publish a previously rendered dry-run bundle (hybrid-aware, S3, F1–F5, R3-1–R3-4).
 
-    Astra F5: 게시 대상은 아직 열린(posted·confirmed·unresolved) DRYRUN 행뿐이다 — 철회·수용·해결·결정
-    대기 행은 다시 열지 않는다. 경고 건수·버튼(db.publishable_dryrun_count)과 같은 조건이다.
-    중복 채택도 가드 뒤에서 카드·상태·comment_id CAS 로만 기록한다.
+    F1 + R3-1: 최신 카드 상태(진행 중·archived·silent 차단, 단 archived 카드의 미정산 `pending_post`
+        원격 착지 복구는 상태를 되살리지 않고 정산), 최신 시도·토큰 유효성, doc PR 상태(OPEN·명시적
+        `isDraft is False`·head 일치) 검증.
+    F2 + R3-1: 동일 카드 프로세스 내 슬롯 락 + DB `in_flight` 리스 + 단일 `immediate_tx` nonce CAS 정산으로
+        장기 전송 중복·응답 유실·보관 경합을 차단한다.
+    F3: 최초 댓글 목록 조회도 strict 경로를 사용하고, `my_login`/조회 실패 시 소유권 미확정 보호.
+    F5 + R3-4: 선점 시점의 `U + in_flight_blocking_count`를 재확인해 PR 단위 상한 초과를 원천 차단한다.
     """
+    latest = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+    if not latest or latest["kind"] != "review":
+        return False
+    card = latest
     repo, pr = card["repo"], card["pr_number"]
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}
     hybrid = profiles.pipeline_of(card, policy) == "hybrid"
+    is_doc = (not hybrid) and policy.get("profile_type") == "doc"
     intro = meta.get("intro", "")
-    dry = db.publishable_dryrun_findings(c, card["id"])
-    existing = ghclient.list_review_comments(repo, pr)
+    pub_key = _publish_key(c, card["id"])
+    pending = meta.get("pending_post") if isinstance(meta.get("pending_post"), dict) else None
+
+    if not pending:
+        if card["status"] not in ("commented", "lgtm", "done") or policy.get("comment_policy") == "silent":
+            return False
+    elif _is_publish_slot_active(pub_key):
+        # R3-1: 같은 카드의 전송이 현재 프로세스에서 아직 진행 중이면 경과 시간과 무관하게 중복 금지.
+        return False
+
+    # F2 + F3: 최초 조회 포함 항상 strict 경로로 원격 댓글을 조회해 조회 실패를 '댓글 없음'으로 오인하지 않는다.
+    try:
+        existing = ghclient.list_review_comments_strict(repo, pr)
+    except ghclient.GhError as e:
+        db.log_event(c, "publish_dryrun_refused", card["key"], {"decision": "comments_fetch_failed", "error": str(e)})
+        return False
     existing = [com for com in existing if not ghclient.is_diagnostic_comment(com.get("body"))]
     posted_bodies = [com["body"] for com in existing if com.get("body")]
-    # 수동 게시 재시도 시 게시할 지적이 없고 이미 큰 PR 안내가 나간 뒤면 중복 안내를 다시 게시하지 않는다.
+
+    if pending:
+        p_nonce = str(pending.get("nonce") or "")
+        marker = _POST_NONCE_RE.format(p_nonce)
+        landed = next((com for com in existing if marker in (com.get("body") or "")), None)
+        if landed is not None:
+            url = _comment_url_for(repo, pr, landed)
+            ids = {int(x) for x in (pending.get("ids") or [])}
+            init_reply = meta.get("verify_replies_digest")
+            settled = False
+            landed_fps: list[str] = []
+            with db.immediate_tx(c):
+                cur_rec = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if cur_rec:
+                    m_rec = json.loads(cur_rec["payload"]) if cur_rec["payload"] else {}
+                    if isinstance(m_rec.get("pending_post"), dict) and str(m_rec["pending_post"].get("nonce") or "") == p_nonce:
+                        landed_findings = _recoverable_pending_rows(c, card["id"], ids)
+                        snap_rows = _apply_pending_snapshots(landed_findings, m_rec["pending_post"].get("snapshots"))
+                        landed_fps = [f["fp"] for f in landed_findings]
+                        marked = _mark_rows(
+                            c, cur_rec, snap_rows, comment_id=url,
+                            init_judged_head=(cur_rec["head_sha"] or "") if is_doc else "",
+                            init_seen_reply=(init_reply if isinstance(init_reply, str) else None) if is_doc else None,
+                        )
+                        changed_rec = [f["fp"] for f in landed_findings if int(f["id"]) not in marked]
+                        if changed_rec:
+                            db.log_event(c, "comment_post_recovered_row_changed", cur_rec["key"],
+                                         {"fps": changed_rec, "url": url})
+                        if is_doc:
+                            db.set_last_published_head(
+                                c, repo, pr, str(pending.get("head") or cur_rec["head_sha"] or ""),
+                                card_id=cur_rec["id"],
+                            )
+                        if hybrid and pending.get("blocking_posted"):
+                            c.execute(
+                                "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
+                                (db.now(), cur_rec["key"]),
+                            )
+                        for k in ("pending_post", "doc_reminder", "doc_reminder_plan", "doc_reminder_ready"):
+                            m_rec.pop(k, None)
+                        c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                                  (json.dumps(m_rec, ensure_ascii=False), db.now(), cur_rec["id"]))
+                        # F1: 보관(archived)·종료 카드는 복구 정산 시에도 상태를 절대 되살리지 않는다.
+                        if cur_rec["status"] not in ("lgtm", "archived", "done"):
+                            db.set_status(c, cur_rec["id"], "commented")
+                        db.log_event(c, "comment_post_recovered", cur_rec["key"],
+                                     {"url": url, "ids": sorted(ids), "fps": landed_fps,
+                                      "reminder_only": bool(pending.get("reminder_only"))})
+                        settled = True
+            return settled
+        pending_at = float(pending.get("at") or 0)
+        if _is_publish_slot_active(pub_key) or (
+            pending.get("in_flight") and pending_at and (db.now() - pending_at) < _IN_FLIGHT_LEASE_SEC
+        ):
+            return False
+        # R3-1: 동일 nonce CAS로만 미착지 pending_post를 정리한다.
+        cleared_pending = False
+        with db.immediate_tx(c):
+            cur_clr = c.execute("SELECT payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+            if cur_clr and cur_clr["payload"]:
+                m_clr = json.loads(cur_clr["payload"])
+                if isinstance(m_clr.get("pending_post"), dict) and str(m_clr["pending_post"].get("nonce") or "") == p_nonce:
+                    if m_clr["pending_post"].get("in_flight") and (db.now() - float(m_clr["pending_post"].get("at") or 0)) < _IN_FLIGHT_LEASE_SEC:
+                        return False
+                    m_clr.pop("pending_post", None)
+                    c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                              (json.dumps(m_clr, ensure_ascii=False), db.now(), card["id"]))
+                    cleared_pending = True
+        if cleared_pending:
+            db.log_event(c, "comment_post_retry", card["key"], {"nonce": p_nonce, "source": "publish_dryrun"})
+        if card["status"] not in ("commented", "lgtm", "done") or policy.get("comment_policy") == "silent":
+            return False
+
+    dry = db.publishable_dryrun_findings(c, card["id"])
+    try:
+        my_login = ghclient.my_login() or ""
+    except Exception:  # noqa: BLE001
+        my_login = ""
     already_large = any(LARGE_PR_NOTICE_MARKER in b for b in posted_bodies)
     large_notice = "" if (not dry and already_large) else (_hybrid_large_notice(meta, posted_bodies) if hybrid else "")
-    if not dry and not large_notice:
+    doc_prior_open = db.open_my_blocking_findings(c, repo, pr) if is_doc else []
+    doc_reminder_ready = _valid_doc_reminder_ready(c, card, meta, doc_prior_open) if is_doc else None
+    has_doc_reminder = bool(doc_reminder_ready and doc_prior_open)
+    if not dry and not large_notice and not has_doc_reminder:
+        if is_doc and (meta.get("doc_reminder_ready") or meta.get("doc_reminder")):
+            _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
         return False
 
     already = any("hermes:fp" in b for b in posted_bodies)
     fresh = []
     new_dups = []
+    mine_restored: list[tuple] = []
+    unknown_owner = []
     for f in dry:
-        if any(feedback.marker_matches(f["fp"], b) for b in posted_bodies):
-            new_dups.append(f)
+        if _is_reopened_for_head(f, card["head_sha"] or ""):
+            fresh.append(f)
+            continue
+        matched_com, ownership = _find_marker_owner_comment(f["fp"], existing, my_login)
+        if matched_com is not None:
+            if ownership == "mine":
+                mine_restored.append((f, _comment_url_for(repo, pr, matched_com)))
+            elif ownership == "foreign":
+                new_dups.append(f)
+            else:
+                unknown_owner.append(f)
         else:
             fresh.append(f)
-    # M5: 수동 게시도 자동 게시와 같은 PR 상태 가드를 쓴다(중복만 있는 경우 포함). 이미 끝난 attempt 의
-    # coverage 를 다시 마감하지 않도록, 가드를 통과하지 못하면 아무것도 쓰지 않고 거부만 한다.
+
+    if unknown_owner and not fresh and not large_notice and not has_doc_reminder:
+        db.log_event(c, "publish_dryrun_refused", card["key"],
+                     {"decision": "my_login_unavailable", "unknown_fps": [f["fp"] for f in unknown_owner]})
+        return False
+
+    # M5 + F1 + R3-1: PR 상태 가드 (doc은 OPEN · 명시적 isDraft is False · headRefOid == card.head_sha 모두 필수).
     pr_info = None
     stale_exception = False
     if hybrid:
@@ -1573,80 +2434,208 @@ def publish_dryrun(c, card) -> bool:
             db.log_event(c, "publish_dryrun_stale_exception", card["key"],
                          {"head": card["head_sha"], "new_head": (pr_info or {}).get("headRefOid") or "",
                           "excluded": [f["fp"] for f in dropped]})
+    elif is_doc:
+        try:
+            pr_info = ghclient.pr_view(repo, pr)
+        except ghclient.GhError as e:
+            db.log_event(c, "publish_dryrun_refused", card["key"], {"decision": "pr_view_failed", "error": str(e)})
+            return False
+        if (not isinstance(pr_info, dict)
+                or pr_info.get("state") != "OPEN"
+                or pr_info.get("isDraft") is not False
+                or not pr_info.get("headRefOid")
+                or pr_info.get("headRefOid") != (card["head_sha"] or "")):
+            db.log_event(c, "publish_dryrun_refused", card["key"], {
+                "decision": "pr_not_open_or_head_moved",
+                "state": (pr_info or {}).get("state") if isinstance(pr_info, dict) else "",
+                "is_draft": (pr_info or {}).get("isDraft") if isinstance(pr_info, dict) else None,
+                "new_head": (pr_info or {}).get("headRefOid") if isinstance(pr_info, dict) else "",
+            })
+            return False
+
+    for row_f, orig_url in mine_restored:
+        _mark_rows(c, card, [row_f], comment_id=orig_url, preserve_my_post=False)
     _mark_rows(c, card, new_dups, comment_id="exists")
-    if not fresh and not large_notice:
-        if not hybrid or card["status"] not in ("lgtm", "archived", "done"):
+    if is_doc:
+        doc_prior_open = db.open_my_blocking_findings(c, repo, pr)
+        doc_reminder_ready = _valid_doc_reminder_ready(c, card, meta, doc_prior_open)
+        has_doc_reminder = bool(doc_reminder_ready and doc_prior_open)
+    if not fresh and not large_notice and not has_doc_reminder:
+        # R3-2: 과거 마커 복원(mine_restored)만으로 POST 0회 상태에서 last_published_head를 이동하지 않는다.
+        if is_doc and (meta.get("doc_reminder_ready") or meta.get("doc_reminder")):
+            _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
+        cur_chk = c.execute("SELECT status FROM cards WHERE id=?", (card["id"],)).fetchone()
+        if cur_chk and cur_chk["status"] not in ("lgtm", "archived", "done"):
             db.set_status(c, card["id"], "commented")
         return True
 
-    fresh_blocking_rows = [f for f in fresh if _is_blocking_row(f)]
-    has_blocking = bool(fresh_blocking_rows)
-    fresh_blocking_files = {f["file"] for f in fresh_blocking_rows if f["file"]}
+    # F1 + F2 + F5 + R3-1 + R3-4: 슬롯 락 + BEGIN IMMEDIATE 트랜잭션 안에서 최신 카드·정책·대기·
+    # 대상 행·PR 단위 U(in-flight 포함)를 원자적으로 재검사한 뒤 nonce를 선점한다.
+    if not _acquire_publish_slot(pub_key):
+        return False
+    try:
+        nonce = uuid.uuid4().hex[:16]
+        claimed_fresh = fresh
+        claimed_reminder_only = False
+        claimed_blocking_posted = False
+        with db.immediate_tx(c):
+            cur_row = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            if not cur_row or cur_row["status"] not in ("commented", "lgtm", "done"):
+                return False
+            cur_pol = profiles.policy_from_card(cur_row)
+            if cur_pol.get("comment_policy") == "silent":
+                return False
+            cur_meta = json.loads(cur_row["payload"]) if cur_row["payload"] else {}
+            if isinstance(cur_meta.get("pending_post"), dict):
+                return False
+            live_dry_by_id = {int(r["id"]): r for r in db.publishable_dryrun_findings(c, card["id"])}
+            claimed_fresh = [live_dry_by_id[int(f["id"])] for f in fresh if int(f["id"]) in live_dry_by_id]
+            if is_doc:
+                claimed_fresh, ceiling_deferred = _cap_doc_fresh_by_hard_ceiling(
+                    c, repo, pr, cur_pol, claimed_fresh, exclude_card_id=card["id"]
+                )
+                if ceiling_deferred:
+                    db.log_event(c, "publish_dryrun_ceiling_deferred", card["key"],
+                                 {"fps": [f["fp"] for f in ceiling_deferred]})
+                doc_prior_open = db.open_my_blocking_findings(c, repo, pr)
+                live_ready = _valid_doc_reminder_ready(c, cur_row, cur_meta, doc_prior_open)
+                has_doc_reminder = bool(live_ready and doc_prior_open)
+            else:
+                has_doc_reminder = False
+            if not claimed_fresh and not large_notice and not has_doc_reminder:
+                return False
+            claimed_reminder_only = bool(is_doc and not claimed_fresh and has_doc_reminder)
+            claimed_blocking_rows = [f for f in claimed_fresh if _is_blocking_row(f)]
+            claimed_blocking_posted = bool(
+                hybrid and claimed_blocking_rows and _roundtrip_blocking(cur_row, claimed_blocking_rows)
+            )
+            cur_meta["pending_post"] = {
+                "nonce": nonce,
+                "ids": [int(f["id"]) for f in claimed_fresh],
+                "blocking_ids": [int(f["id"]) for f in claimed_blocking_rows],
+                "snapshots": _row_snapshots(claimed_fresh),
+                "head": cur_row["head_sha"] or "",
+                "reminder_only": claimed_reminder_only,
+                "blocking_posted": claimed_blocking_posted,
+                "in_flight": True,
+                "at": db.now(),
+            }
+            c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                      (json.dumps(cur_meta, ensure_ascii=False), db.now(), card["id"]))
+            card = cur_row
+            meta = cur_meta
 
-    # nit-4: match process() semantics — intersect CB files with actually posted blocking files
-    cb_banner = (
-        _hybrid_circuit_breaker_banner(meta, fresh_blocking_files=fresh_blocking_files)
-        if (hybrid and has_blocking) else ""
-    )
-    subject = _review_subject(policy)
-    mention = (bool(fresh) if hybrid else False) or (not already)
-    if hybrid:
-        targets = _resolve_mention_targets(repo, pr, meta, fetch=mention, pr_info=pr_info)
-        canon = db.lgtm_blockers(c, card)
-        lgtm_ready = (not has_blocking) and (not canon)
-        rev_login = ""
-        if has_blocking:
-            try:
-                rev_login = ghclient.my_login() or ""
-            except Exception:  # noqa: BLE001
-                rev_login = ""
-        body = render_hybrid_bundle(
-            targets, fresh,
-            repo=repo, head_sha=card["head_sha"] or "", meta=meta,
-            mention=mention, force=False, lgtm_ready=lgtm_ready,
-            feedback_subject=_feedback_subject(policy, posted_bodies),
-            large_pr_notice=large_notice,
-            circuit_breaker_banner=cb_banner,
-            reviewer_login=rev_login,
-            blockers=canon,
-            stale_exception=stale_exception,
+        fresh = claimed_fresh
+        fresh_blocking_rows = [f for f in fresh if _is_blocking_row(f)]
+        has_blocking = bool(fresh_blocking_rows)
+        fresh_blocking_files = {f["file"] for f in fresh_blocking_rows if f["file"]}
+
+        cb_banner = (
+            _hybrid_circuit_breaker_banner(meta, fresh_blocking_files=fresh_blocking_files)
+            if (hybrid and has_blocking) else ""
         )
-    elif policy.get("profile_type") == "doc":
-        targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
-        rev_login = ""
+        subject = _review_subject(policy)
+        mention = (bool(fresh) if hybrid else (bool(fresh) or claimed_reminder_only if is_doc else False)) or (not already)
+        if hybrid:
+            targets = _resolve_mention_targets(repo, pr, meta, fetch=mention, pr_info=pr_info)
+            canon = db.lgtm_blockers(c, card)
+            lgtm_ready = (not has_blocking) and (not canon)
+            rev_login = my_login if has_blocking else ""
+            body = render_hybrid_bundle(
+                targets, fresh,
+                repo=repo, head_sha=card["head_sha"] or "", meta=meta,
+                mention=mention, force=False, lgtm_ready=lgtm_ready,
+                feedback_subject=_feedback_subject(policy, posted_bodies),
+                large_pr_notice=large_notice,
+                circuit_breaker_banner=cb_banner,
+                reviewer_login=rev_login,
+                blockers=canon,
+                stale_exception=stale_exception,
+            )
+        elif is_doc:
+            targets = _resolve_mention_targets(repo, pr, meta, fetch=mention, pr_info=pr_info)
+            fresh_fps = {f["fp"] for f in fresh}
+            prior_for_render = [r for r in doc_prior_open if r["fp"] not in fresh_fps]
+            held_n = len(db.pending_decision_findings(c, repo, pr))
+            hard_ceiling = 10 if policy.get("hard_open_blocking_ceiling") is None else max(0, int(policy["hard_open_blocking_ceiling"]))
+            hard_hit = len(doc_prior_open) >= hard_ceiling
+            if claimed_reminder_only:
+                body = render_doc_reminder(
+                    targets, doc_prior_open,
+                    repo=repo, head_sha=card["head_sha"] or "",
+                    mention=mention, meta=meta,
+                    pending_decisions=held_n, hard_ceiling_hit=hard_hit,
+                )
+            else:
+                body = render_doc_bundle(
+                    targets, fresh,
+                    repo=repo, head_sha=card["head_sha"] or "",
+                    mention=mention, intro=intro,
+                    meta=meta, reviewer_login=my_login,
+                    large_pr_notice=large_notice,
+                    circuit_breaker_banner=cb_banner,
+                    prior_open=prior_for_render,
+                    pending_decisions=held_n,
+                    hard_ceiling_hit=hard_hit,
+                )
+        else:
+            targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
+            body = render_bundle(targets, fresh, mention=mention, intro=intro,
+                                 subject=subject,
+                                 feedback_subject=_feedback_subject(policy, posted_bodies),
+                                 large_pr_notice=large_notice,
+                                 circuit_breaker_banner=cb_banner)
+
         try:
-            rev_login = ghclient.my_login() or ""
-        except Exception:  # noqa: BLE001
-            rev_login = ""
-        body = render_doc_bundle(
-            targets, fresh,
-            repo=repo, head_sha=card["head_sha"] or "",
-            mention=mention, intro=intro,
-            meta=meta, reviewer_login=rev_login,
-            large_pr_notice=large_notice,
-            circuit_breaker_banner=cb_banner,
-        )
-    else:
-        targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
-        body = render_bundle(targets, fresh, mention=mention, intro=intro,
-                             subject=subject,
-                             feedback_subject=_feedback_subject(policy, posted_bodies),
-                             large_pr_notice=large_notice,
-                             circuit_breaker_banner=cb_banner)
-    out = ghclient.pr_comment(repo, pr, body)
-    marked = _mark_rows(c, card, fresh, comment_id=out or "posted")
-    changed_during_send = [f["fp"] for f in fresh if int(f["id"]) not in marked]
-    if changed_during_send:
-        # 전송 도중 철회·수용된 행: 결정을 덮지 않는다(댓글에는 이미 포함됐음을 기록).
-        db.log_event(c, "publish_dryrun_row_changed", card["key"], {"fps": changed_during_send, "url": out})
-    if hybrid and has_blocking and _roundtrip_blocking(card, fresh_blocking_rows):
-        c.execute(
-            "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
-            (db.now(), card["key"]),
-        )
-    db.log_event(c, "comment_dryrun_published", card["key"],
-                 {"fps": [f["fp"] for f in fresh], "url": out, "body": body})
-    # S3: never downgrade an already-terminal hybrid card (e.g. LGTM with comments or archived)
-    if not hybrid or card["status"] not in ("lgtm", "archived", "done"):
-        db.set_status(c, card["id"], "commented")
-    return True
+            out = ghclient.pr_comment(repo, pr, body + "\n" + _POST_NONCE_RE.format(nonce))
+        except Exception:
+            with db.immediate_tx(c):
+                cur_row2 = c.execute("SELECT payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if cur_row2 and cur_row2["payload"]:
+                    try:
+                        m2 = json.loads(cur_row2["payload"])
+                        if isinstance(m2.get("pending_post"), dict) and str(m2["pending_post"].get("nonce") or "") == nonce:
+                            m2["pending_post"]["in_flight"] = False
+                            c.execute("UPDATE cards SET payload=? WHERE id=?",
+                                      (json.dumps(m2, ensure_ascii=False), card["id"]))
+                    except ValueError:
+                        pass
+            raise
+
+        init_reply = meta.get("verify_replies_digest")
+        # F1 + F2 + R3-1: 소유한 nonce와 행 버전을 단일 BEGIN IMMEDIATE 트랜잭션에서 대조해 정산하고,
+        # POST 도중 archived/lgtm/done으로 바뀐 카드 상태는 절대 되살리지 않는다.
+        with db.immediate_tx(c):
+            cur_after = c.execute("SELECT status, payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+            m_after = json.loads(cur_after["payload"]) if (cur_after and cur_after["payload"]) else {}
+            if (not cur_after or not isinstance(m_after.get("pending_post"), dict)
+                    or str(m_after["pending_post"].get("nonce") or "") != nonce):
+                db.log_event(c, "publish_dryrun_nonce_mismatch", card["key"], {"nonce": nonce, "url": out})
+                return False
+            marked = _mark_rows(
+                c, card, fresh, comment_id=out or "posted",
+                init_judged_head=(card["head_sha"] or "") if is_doc else "",
+                init_seen_reply=(init_reply if isinstance(init_reply, str) else None) if is_doc else None,
+            )
+            changed_during_send = [f["fp"] for f in fresh if int(f["id"]) not in marked]
+            if changed_during_send:
+                db.log_event(c, "publish_dryrun_row_changed", card["key"], {"fps": changed_during_send, "url": out})
+            if is_doc:
+                db.set_last_published_head(c, repo, pr, card["head_sha"] or "", card_id=card["id"])
+            if claimed_blocking_posted:
+                c.execute(
+                    "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
+                    (db.now(), card["key"]),
+                )
+            for k in ("pending_post", "doc_reminder", "doc_reminder_plan", "doc_reminder_ready"):
+                m_after.pop(k, None)
+            c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                      (json.dumps(m_after, ensure_ascii=False), db.now(), card["id"]))
+            if cur_after["status"] not in ("lgtm", "archived", "done"):
+                db.set_status(c, card["id"], "commented")
+            db.log_event(c, "comment_dryrun_published", card["key"],
+                         {"fps": [f["fp"] for f in fresh], "url": out, "body": body,
+                          "reminder_only": claimed_reminder_only})
+        return True
+    finally:
+        _release_publish_slot(pub_key)

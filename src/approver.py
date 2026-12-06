@@ -65,6 +65,26 @@ def _deferred_non_blocking_findings(c, repo: str, pr: int, head: str, meta: dict
     ).fetchall()
 
 
+def _mark_deferred_row(c, f, comment_id: str) -> bool:
+    """F4 + R3-3: Preserve any existing real published comment URL AND mid-POST operator decisions
+    via pre-POST snapshot CAS (card_id, status, comment_id, updated_at)."""
+    orig_cid = f["comment_id"] or ""
+    ts = db.now()
+    if db.is_my_post(orig_cid):
+        cur = c.execute(
+            "UPDATE findings SET status='posted', updated_at=? "
+            "WHERE id=? AND card_id=? AND status=? AND COALESCE(comment_id,'')=? AND updated_at=?",
+            (ts, f["id"], f["card_id"], f["status"], orig_cid, f["updated_at"]),
+        )
+    else:
+        cur = c.execute(
+            "UPDATE findings SET status='posted', comment_id=?, updated_at=? "
+            "WHERE id=? AND card_id=? AND status=? AND COALESCE(comment_id,'')=? AND updated_at=?",
+            (comment_id, ts, f["id"], f["card_id"], f["status"], orig_cid, f["updated_at"]),
+        )
+    return cur.rowcount == 1
+
+
 def _flush_deferred_as_comment(c, card, policy: dict, deferred_nb: list, reason: str,
                                deferred_large_notice: str = ""):
     """M1: when an Approve review is skipped (e.g. already approved externally on GitHub),
@@ -85,17 +105,23 @@ def _flush_deferred_as_comment(c, card, policy: dict, deferred_nb: list, reason:
     )
     fps = [f["fp"] for f in deferred_nb]
     if silent:
-        for f in deferred_nb:
-            db.set_finding_status(c, f["id"], "posted", comment_id="SILENT")
+        skipped = [f["fp"] for f in deferred_nb if not _mark_deferred_row(c, f, "SILENT")]
+        if skipped:
+            db.log_event(c, "deferred_row_changed_during_send", card["key"],
+                         {"reason": reason, "fps": skipped, "comment_id": "SILENT"})
         db.log_event(c, "deferred_flushed_silent", card["key"], {"reason": reason, "fps": fps})
     elif effective_dry_run:
-        for f in deferred_nb:
-            db.set_finding_status(c, f["id"], "posted", comment_id="DRYRUN")
+        skipped = [f["fp"] for f in deferred_nb if not _mark_deferred_row(c, f, "DRYRUN")]
+        if skipped:
+            db.log_event(c, "deferred_row_changed_during_send", card["key"],
+                         {"reason": reason, "fps": skipped, "comment_id": "DRYRUN"})
         db.log_event(c, "deferred_flushed_dryrun", card["key"], {"reason": reason, "fps": fps})
     else:
         out = ghclient.pr_comment(repo, pr, body)
-        for f in deferred_nb:
-            db.set_finding_status(c, f["id"], "posted", comment_id=out or "posted")
+        skipped = [f["fp"] for f in deferred_nb if not _mark_deferred_row(c, f, out or "posted")]
+        if skipped:
+            db.log_event(c, "deferred_row_changed_during_send", card["key"],
+                         {"reason": reason, "fps": skipped, "url": out})
         db.log_event(c, "deferred_flushed_comment", card["key"], {"reason": reason, "fps": fps, "url": out})
 
 
@@ -700,22 +726,35 @@ def _process_gate_locked(c, card):
                      {"note": "CI 실패하지만 사람이 승인 결정 → 진행"})
 
     if CFG["dry_run_approve"] or settings.is_post_paused(c):
-        for f in deferred_nb:
-            db.set_finding_status(c, f["id"], "posted", comment_id="DRYRUN")
+        skipped = [f["fp"] for f in deferred_nb if not _mark_deferred_row(c, f, "DRYRUN")]
+        if skipped:
+            db.log_event(c, "deferred_row_changed_during_send", card["key"],
+                         {"reason": "approve_dryrun", "fps": skipped, "comment_id": "DRYRUN"})
         db.log_event(c, "approve_dryrun", card["key"], {"would_approve": True, "body": body})
     else:
         # Astra r2 M2: 승인을 검토한 SHA 에 서버 측으로 묶는다(REST reviews · commit_id).
         resp = ghclient.pr_approve(repo, pr, body, commit_id=head)
         approved_commit = ""
+        approved_review_id = None
+        approved_review_url = ""
         try:
             parsed = json.loads(resp) if isinstance(resp, str) and resp.strip().startswith("{") else {}
-            approved_commit = (parsed.get("commit_id") or "") if isinstance(parsed, dict) else ""
+            if isinstance(parsed, dict):
+                approved_commit = parsed.get("commit_id") or ""
+                approved_review_id = parsed.get("id")
+                approved_review_url = parsed.get("html_url") or ""
         except ValueError:
-            approved_commit = ""
-        for f in deferred_nb:
-            db.set_finding_status(c, f["id"], "posted", comment_id="APPROVED")
-        db.log_event(c, "approve_done", card["key"],
-                     {"body": body, "commit_id": head, "approved_commit_id": approved_commit})
+            pass
+        skipped = [f["fp"] for f in deferred_nb if not _mark_deferred_row(c, f, "APPROVED")]
+        if skipped:
+            db.log_event(c, "deferred_row_changed_during_send", card["key"], {
+                "reason": "approve_done", "fps": skipped, "comment_id": "APPROVED",
+                "review_id": approved_review_id, "review_url": approved_review_url,
+            })
+        db.log_event(c, "approve_done", card["key"], {
+            "body": body, "commit_id": head, "approved_commit_id": approved_commit,
+            "review_id": approved_review_id, "review_url": approved_review_url,
+        })
     _attach_merge_status(c, card["id"], info)
     db.set_status(c, card["id"], "done")
     _archive_older_done_cards(c, repo, pr, card["id"])

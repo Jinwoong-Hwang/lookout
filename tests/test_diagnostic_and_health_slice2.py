@@ -402,6 +402,7 @@ class SliceTwoTest(unittest.TestCase):
         self.c.execute("UPDATE findings SET comment_id='DRYRUN'")
         record = {"body": f"<!-- hermes:fp={REPO}#{PR}:file.py:test -->\n{MARKER}", "login": "operator"}
         with (patch.object(ghclient, "list_review_comments", return_value=[record]),
+              patch.object(ghclient, "list_review_comments_strict", return_value=[record]),
               patch.object(commenter, "_resolve_mention_targets", return_value=["writer"]),
               patch.object(ghclient, "pr_comment", return_value=URL) as post):
             commenter.publish_dryrun(self.c, card)

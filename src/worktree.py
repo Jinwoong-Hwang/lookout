@@ -165,23 +165,51 @@ def make_worktree(
     return wt
 
 
+def _parse_name_status_z(raw: str) -> set[str]:
+    """Parse `git diff --name-status -z -M` output into a set of UTF-8 paths (both old/new on renames)."""
+    tokens = [t for t in (raw or "").split("\0") if t != ""]
+    paths: set[str] = set()
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        i += 1
+        if status and status[0] in ("R", "C"):
+            if i < len(tokens):
+                paths.add(tokens[i])
+                i += 1
+            if i < len(tokens):
+                paths.add(tokens[i])
+                i += 1
+        else:
+            if i < len(tokens):
+                paths.add(tokens[i])
+                i += 1
+    return paths
+
+
 def changed_files_between(repo: str, a: str, b: str):
     """a..b 사이에 바뀐 파일 집합. 모르면 None — 호출부는 None 을 '건너뛰지 말라'로 읽는다.
 
     force-push 나 gc 로 옛 sha 가 로컬에 없을 수 있어서, 실패를 '변경 없음'으로
     오해하면 판정을 영영 건너뛰게 된다.
+    `-c core.quotepath=false --name-status -z -M`으로 한글/비ASCII 경로 octal-quoting을 방지하고
+    rename 이전·이후 경로를 모두 포함한다.
     """
     if not a or not b or a == b:
         return None
     try:
         repo_dir = ensure_clone(repo)
         with _repo_lock(repo):
-            proc = _git(repo_dir, "diff", "--name-only", f"{a}..{b}", check=False)
+            proc = _git(
+                repo_dir, "-c", "core.quotepath=false",
+                "diff", "--name-status", "-z", "-M", f"{a}..{b}",
+                check=False,
+            )
     except Exception:  # noqa: BLE001 - 알 수 없으면 건너뛰지 않는다
         return None
     if proc.returncode != 0:
         return None
-    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    return _parse_name_status_z(proc.stdout or "")
 
 
 def changed_hunks_between(repo: str, a: str, b: str) -> dict[str, list[tuple[int, int]]] | None:

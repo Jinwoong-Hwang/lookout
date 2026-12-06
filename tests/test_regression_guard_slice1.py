@@ -376,6 +376,7 @@ class RegressionGuardPipelineTest(unittest.TestCase):
             "exit_criteria": "Verify the anchored guard.",
         })
         with mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+             mock.patch.object(ghclient, "list_review_comments_strict", return_value=[]), \
              mock.patch.object(commenter, "_pre_post_guard", return_value=(
                  "proceed_stale", {"state": "OPEN", "headRefOid": PREV_HEAD}, {"_changed": {"src/moved-caller.ts"}},
              )), mock.patch.object(ghclient, "pr_comment", return_value="posted") as post:

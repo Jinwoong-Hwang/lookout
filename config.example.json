@@ -49,7 +49,8 @@
       "auto_review": false,
       "approval_allowed": false,
       "comment_policy": "dry_run",
-      "max_findings": 3,
+      "max_findings": 6,
+      "max_should_fix": 2,
       "min_confidence": "medium",
       "prompt_set": {
         "review": "doc_review.md",

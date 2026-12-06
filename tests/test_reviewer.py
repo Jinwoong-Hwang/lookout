@@ -429,8 +429,10 @@ class ReviewerClosureTest(unittest.TestCase):
         finding = self.c.execute("SELECT * FROM findings WHERE fp=?", (self.fp,)).fetchone()
         self.assertEqual(finding["decision_follow_up"], "LOOK-123")
 
-        self.c.execute("UPDATE findings SET status='posted',card_id=?,decision_head=NULL WHERE fp=?",
-                       (self.old_id, self.fp))
+        self.c.execute(
+            "UPDATE findings SET status='posted',card_id=?,decision_head=NULL,last_judged_head=NULL WHERE fp=?",
+            (self.old_id, self.fp),
+        )
         self._run("deferred", [], reply_evidence=reply, follow_up="LOOK-999")
         finding = self.c.execute("SELECT * FROM findings WHERE fp=?", (self.fp,)).fetchone()
         self.assertIsNone(finding["decision_follow_up"])
@@ -446,8 +448,10 @@ class ReviewerClosureTest(unittest.TestCase):
         self.assertEqual(rendered[0][0], "doc_closure.md")
         self.assertEqual(finding["decision_follow_up"], "DOC-123")
 
-        self.c.execute("UPDATE findings SET status='posted',card_id=?,decision_head=NULL WHERE fp=?",
-                       (self.old_id, self.fp))
+        self.c.execute(
+            "UPDATE findings SET status='posted',card_id=?,decision_head=NULL,last_judged_head=NULL WHERE fp=?",
+            (self.old_id, self.fp),
+        )
         self._run("deferred", [], reply_evidence=reply, follow_up="LOOK")
         finding = self.c.execute("SELECT * FROM findings WHERE fp=?", (self.fp,)).fetchone()
         self.assertIsNone(finding["decision_follow_up"])

@@ -52,7 +52,10 @@ DOC_POLICY = {
     "mode": "comment_only",
     "approval_allowed": False,
     "comment_policy": "dry_run",
-    "max_findings": 3,
+    "max_findings": 6,
+    "max_should_fix": 2,
+    "new_commit_min_blocking": 2,
+    "hard_open_blocking_ceiling": 10,
     "min_confidence": "medium",
     "prompt_set": {
         "review": "doc_review.md",
@@ -86,6 +89,12 @@ def _normalize(policy: dict) -> dict:
     merged["profile_type"] = ptype
     if merged.get("max_findings") is None:
         merged["max_findings"] = config.CFG.get("max_findings_per_review", 8)
+    for int_key in ("max_findings", "max_should_fix", "new_commit_min_blocking", "hard_open_blocking_ceiling"):
+        if merged.get(int_key) is not None:
+            try:
+                merged[int_key] = max(0, int(merged[int_key]))
+            except (TypeError, ValueError):
+                merged[int_key] = base.get(int_key, 0)
     if merged.get("min_confidence") is None:
         merged["min_confidence"] = config.CFG.get("min_confidence", "medium")
     if merged.get("comment_policy") not in {"global", "dry_run", "post", "silent"}:

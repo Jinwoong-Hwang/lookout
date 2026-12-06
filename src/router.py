@@ -195,10 +195,12 @@ def create_rereview(c, source_card_id: int, engine: str):
         # L7: review_mode is always derived consistently from the chosen engine
         review_mode = "auto" if engine == engines.AUTO_ENGINE else "single"
         review_policy = profiles.policy_for_repo(source["repo"])
-        # Re-reviewing an already-commented review card defaults to dry_run so the
-        # operator can inspect refreshed findings before posting another GitHub comment
-        # (preserve explicit "silent" repo policies; other card states keep repo/global).
-        if source["kind"] == "review" and source["status"] == "commented":
+        # Re-reviewing an already-commented review card (or any doc review card, S1)
+        # defaults to dry_run so the operator can inspect refreshed/supplement findings
+        # before posting another GitHub comment (preserve explicit "silent" policies).
+        if source["kind"] == "review" and (
+            source["status"] == "commented" or review_policy.get("profile_type") == "doc"
+        ):
             if review_policy.get("comment_policy") != "silent":
                 review_policy["comment_policy"] = "dry_run"
         payload = {
@@ -218,14 +220,28 @@ def create_rereview(c, source_card_id: int, engine: str):
         )
         db.set_engine(c, target_id, engine)
         db.set_status(c, source_card_id, "archived")
+        # F1: archived/교체되는 기존 카드의 doc 리마인드 대기를 무효화한다.
+        db.clear_doc_reminders(c, source["repo"], source["pr_number"], exclude_card_id=target_id)
+        # F3 + R3-1: 오염된 실제 게시 행(comment_id='DRYRUN')을 먼저 원 URL로 복구(모호 성공 흔적·전송 중 행 보류)한 뒤 미게시 DRYRUN만 supersede한다.
+        hold_fps = db.heal_polluted_dryrun_findings(c, source["repo"], source["pr_number"])
+        pending_ids = db.in_flight_pending_finding_ids(c, source["repo"], source["pr_number"])
         # Same-head re-review replaces unpublished DRYRUN drafts so repeated re-reviews
         # do not accumulate duplicate findings under slightly different slugs.
+        sup_clauses = [
+            "repo=?", "pr_number=?", "(card_id=? OR head_sha=?)", db.PUBLISHABLE_DRYRUN_SQL,
+        ]
+        sup_params: list = [db.now(), source["repo"], source["pr_number"], source_card_id, source["head_sha"]]
+        if hold_fps:
+            ph = ",".join("?" * len(hold_fps))
+            sup_clauses.append(f"fp NOT IN ({ph})")
+            sup_params.extend(sorted(hold_fps))
+        if pending_ids:
+            ph = ",".join("?" * len(pending_ids))
+            sup_clauses.append(f"id NOT IN ({ph})")
+            sup_params.extend(sorted(pending_ids))
         sup = c.execute(
-            f"""UPDATE findings SET status='superseded', updated_at=?
-                WHERE repo=? AND pr_number=?
-                  AND (card_id=? OR head_sha=?)
-                  AND {db.PUBLISHABLE_DRYRUN_SQL}""",
-            (db.now(), source["repo"], source["pr_number"], source_card_id, source["head_sha"]),
+            f"UPDATE findings SET status='superseded', updated_at=? WHERE {' AND '.join(sup_clauses)}",
+            tuple(sup_params),
         ).rowcount
         c.execute(
             """UPDATE cards SET status='archived', updated_at=?

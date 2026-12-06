@@ -637,7 +637,7 @@ class HybridRegressionsTest(unittest.TestCase):
                 self.assertIn(commenter.LARGE_PR_NOTICE_MARKER, body)
 
             # S3: publish_dryrun on already-LGTM hybrid card preserves lgtm & uses hybrid intro/notice!
-            with mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+            with mock.patch.object(ghclient, "list_review_comments_strict", return_value=[]), \
                  mock.patch.object(ghclient, "pr_view", return_value={"author": {"login": "dev"}, "assignees": []}), \
                  mock.patch.object(ghclient, "pr_comment", return_value="https://gh/c1") as m_post:
                 self.assertTrue(commenter.publish_dryrun(c, card))
@@ -1778,7 +1778,7 @@ class HybridRegressionsTest(unittest.TestCase):
         # nit-4: publish_dryrun intersects CB files and skips blocking_posted for creation-turn first_look
         posted_bodies = []
         with db.connect() as c, \
-             mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+             mock.patch.object(ghclient, "list_review_comments_strict", return_value=[]), \
              mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "headRefOid": h1, "isDraft": False}), \
              mock.patch.object(ghclient, "pr_comment", side_effect=lambda _r, _p, b: (posted_bodies.append(b), "url1")[1]):
             card = c.execute("SELECT * FROM cards WHERE id=?", (c1["id"],)).fetchone()
@@ -1915,7 +1915,7 @@ class HybridRegressionsTest(unittest.TestCase):
         # nit-4 positive branch: CB marker emitted & blocking_posted == 1
         posted_bodies = []
         with db.connect() as c, \
-             mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+             mock.patch.object(ghclient, "list_review_comments_strict", return_value=[]), \
              mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "headRefOid": h1, "isDraft": False}), \
              mock.patch.object(ghclient, "pr_comment", side_effect=lambda _r, _p, b: (posted_bodies.append(b), "url2")[1]):
             card = c.execute("SELECT * FROM cards WHERE id=?", (c1["id"],)).fetchone()
@@ -3371,7 +3371,7 @@ class HybridRegressionsTest(unittest.TestCase):
             self.assertNotIn("<details>", ap_body)
             self.assertIn(commenter.LARGE_PR_NOTICE_MARKER, ap_body)
             self.assertIn("[비차단]", ap_body)
-            with mock.patch.object(ghclient, "list_review_comments",
+            with mock.patch.object(ghclient, "list_review_comments_strict",
                                    return_value=[{"body": f"posted\n{commenter.LARGE_PR_NOTICE_MARKER}"}]):
                 self.assertFalse(commenter.publish_dryrun(c, card_dr))
 
@@ -3973,7 +3973,7 @@ class HybridRegressionsTest(unittest.TestCase):
             for info in ({"state": "CLOSED", "headRefOid": h, "isDraft": False},
                          {"state": "OPEN", "headRefOid": "9" * 40, "isDraft": False}):
                 with mock.patch.object(ghclient, "pr_view", return_value=info), \
-                     mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                     mock.patch.object(ghclient, "list_review_comments_strict", return_value=[]), \
                      mock.patch.object(ghclient, "compare_changed_paths",
                                        return_value={"status": "ahead", "complete": True, "file_count": 1,
                                                      "paths": {"src/a.ts"}}), \
@@ -4493,7 +4493,10 @@ class HybridRegressionsTest(unittest.TestCase):
             m_post2.assert_not_called()
             row = c.execute("SELECT status, comment_id FROM findings WHERE id=?", (rem["id"],)).fetchone()
             self.assertEqual(row["status"], "posted")
-            self.assertTrue(row["comment_id"].endswith("#issuecomment-777"))
+            # F4 + S9: 원 댓글 URL 보존, 새 리마인드 URL은 복구 이벤트에 기록한다.
+            self.assertEqual(row["comment_id"], "https://x#old")
+            rec_evs = self._events(c, "comment_post_recovered")
+            self.assertTrue(any(str(e.get("url") or "").endswith("#issuecomment-777") for e in rec_evs))
             meta = json.loads(self._card(c, card2["id"])["payload"])
             self.assertNotIn("force_post", meta)
             self.assertNotIn("pending_post", meta)
@@ -4525,7 +4528,7 @@ class HybridRegressionsTest(unittest.TestCase):
             dup_body = [{"body": f"<!-- hermes:fp={dup['fp']} -->"}]
             closed = {"state": "CLOSED", "isDraft": False, "headRefOid": h}
             with mock.patch.object(ghclient, "pr_view", return_value=closed), \
-                 mock.patch.object(ghclient, "list_review_comments", return_value=dup_body), \
+                 mock.patch.object(ghclient, "list_review_comments_strict", return_value=dup_body), \
                  mock.patch.object(ghclient, "pr_comment") as m_post:
                 self.assertFalse(commenter.publish_dryrun(c, card))
             m_post.assert_not_called()
@@ -4534,7 +4537,7 @@ class HybridRegressionsTest(unittest.TestCase):
             ok = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}, "assignees": []}
             bodies = []
             with mock.patch.object(ghclient, "pr_view", return_value=ok), \
-                 mock.patch.object(ghclient, "list_review_comments", return_value=dup_body), \
+                 mock.patch.object(ghclient, "list_review_comments_strict", return_value=dup_body), \
                  mock.patch.object(ghclient, "pr_comment", side_effect=lambda r, p, b: bodies.append(b) or "https://x#p"):
                 self.assertTrue(commenter.publish_dryrun(c, card))
             self.assertEqual(len(bodies), 1)

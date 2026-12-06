@@ -216,6 +216,10 @@ def build_board():
                 seen_ids = {int(f["id"]) for f in f_rows}
                 extra_rows = list(db.open_foreign_blocking_findings(c, card["repo"], card["pr_number"]))
                 extra_rows += list(db.pending_blocking_decision_findings(c, card["repo"], card["pr_number"]))
+                # F8: 최신 doc 카드에는 보관된 이전 카드가 소유한 내 게시 열린 차단과 기존 결정 대기(비차단 포함)를 표시한다.
+                if profiles.policy_from_card(card).get("profile_type") == "doc":
+                    extra_rows += list(db.open_my_blocking_findings(c, card["repo"], card["pr_number"]))
+                    extra_rows += list(db.pending_decision_findings(c, card["repo"], card["pr_number"]))
                 f_rows = list(f_rows)
                 for xr in extra_rows:
                     if int(xr["id"]) not in seen_ids:
@@ -278,8 +282,23 @@ def build_board():
                         approve_comment = approver.preview_approve_body(c, card)
                     except Exception:  # noqa: BLE001 - tolerate minimal test schemas
                         approve_comment = ""
-            # review 전용 publish_dryrun 버튼 근거. approve 카드에는 절대 켜지 않는다(M4).
-            dryrun_pending = card["kind"] == "review" and db.dryrun_findings_for_card(c, card["id"]) > 0
+            # review 전용 publish_dryrun 버튼 근거. approve·진행중·archived·silent 카드에는 절대 켜지 않는다(M4 + F1).
+            card_pol = profiles.policy_from_card(card)
+            has_doc_reminder_pending = (
+                card["kind"] == "review"
+                and card["status"] in ("commented", "lgtm", "done")
+                and card_pol.get("comment_policy") != "silent"
+                and card_pol.get("profile_type") == "doc"
+                and commenter._valid_doc_reminder_ready(
+                    c, card, meta, db.open_my_blocking_findings(c, card["repo"], card["pr_number"])
+                ) is not None
+            )
+            dryrun_pending = (
+                card["kind"] == "review"
+                and card["status"] in ("commented", "lgtm", "done")
+                and card_pol.get("comment_policy") != "silent"
+                and (db.dryrun_findings_for_card(c, card["id"]) > 0 or has_doc_reminder_pending)
+            )
             # M4: 승인 게이트의 근거 review 에 남은 미게시 DRYRUN 지적 수(None = 근거 미해석·미확인).
             dryrun_findings_count = None
             gate_source_id = None
@@ -758,11 +777,13 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
                 if cur_card2 is None:
                     raise _FindingActionStale(why2)
                 if int(finding["card_id"]) != int(cur_card["id"]):
-                    # Astra r2 M9: 원 카드 밖의 행은 보드가 현재 카드에 합쳐 보여 주는 집합(타 리뷰어
-                    # 미해결 차단 · 차단 결정 대기)일 때만 결정할 수 있다. 다른 head 구 카드의 자기
-                    # nit·비차단 행 등은 화면에 없으므로 거부한다.
+                    # Astra r2 M9 + F8: 원 카드 밖의 행은 보드가 현재 카드에 합쳐 보여 주는 집합
+                    # (타 리뷰어 미해결 차단 · 차단 결정 대기 · doc 최신 카드의 내 게시 열린 차단)일 때만 허용한다.
                     shown = {int(r["id"]) for r in db.open_foreign_blocking_findings(c, repo, pr)}
                     shown |= {int(r["id"]) for r in db.pending_blocking_decision_findings(c, repo, pr)}
+                    if profiles.policy_from_card(cur_card).get("profile_type") == "doc":
+                        shown |= {int(r["id"]) for r in db.open_my_blocking_findings(c, repo, pr)}
+                        shown |= {int(r["id"]) for r in db.pending_decision_findings(c, repo, pr)}
                     if int(finding_id) not in shown:
                         raise _FindingActionStale("not_on_board")
                 ts = db.now()
@@ -802,9 +823,15 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
                               "manual_override": action == "operator_dismiss",
                               "foreign_local_accept": bool(foreign and action == "operator_dismiss"),
                               "source_card_id": finding["card_id"]})
-                remaining_blockers = db.lgtm_blockers(c, cur_card)
+                cur_pol = profiles.policy_from_card(cur_card)
+                is_doc_card = (profiles.pipeline_of(cur_card, cur_pol) != "hybrid"
+                               and cur_pol.get("profile_type") == "doc")
+                remaining_blockers = list(db.lgtm_blockers(c, cur_card))
+                if is_doc_card and db.pending_decision_findings(c, repo, pr):
+                    if "pending_author_decision" not in remaining_blockers:
+                        remaining_blockers.append("pending_author_decision")
                 if not remaining_blockers:
-                    terminal = profiles.policy_from_card(cur_card)["no_finding_terminal"]
+                    terminal = cur_pol["no_finding_terminal"]
                     cas = c.execute(
                         "UPDATE cards SET status=?, updated_at=? WHERE id=? AND status='commented'",
                         (terminal, ts, cur_card["id"]),
@@ -815,10 +842,17 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
                                      {"finding_id": finding_id, "terminal": terminal})
         except _FindingActionStale as stale:
             return {"ok": False, "reason": str(stale)}
+        card_pol = profiles.policy_from_card(card)
+        is_doc_counts = (profiles.pipeline_of(card, card_pol) != "hybrid"
+                         and card_pol.get("profile_type") == "doc")
         counts = {
             "open": db.open_blocking_findings_count(c, repo, pr),
             "foreign": db.open_foreign_blocking_findings_count(c, repo, pr),
-            "pending": len(db.pending_blocking_decision_findings(c, repo, pr)),
+            "pending": len(
+                db.pending_decision_findings(c, repo, pr)
+                if is_doc_counts
+                else db.pending_blocking_decision_findings(c, repo, pr)
+            ),
         }
         try:
             meta = json.loads(card["payload"] or "{}") if card["payload"] else {}

@@ -26,6 +26,13 @@ def is_diagnostic_comment(body: str, login: str = "", my_login: str = "") -> boo
 
 
 FP_MARKER = "<!-- hermes:fp="
+_PRIOR_OPEN_MARKER = re.compile(r"<!-- hermes:prior-open [^<>\r\n]+ -->")
+
+
+def is_bot_body(body: str) -> bool:
+    """True when a comment body carries any Lookout review/reminder marker."""
+    text = body or ""
+    return FP_MARKER in text or bool(_PRIOR_OPEN_MARKER.search(text))
 # PR 본문이 길면(설계 문서째 붙는 PR이 있다) 대화 예산을 혼자 다 먹는다.
 PR_BODY_CHARS = 8000
 # closure 프롬프트에 실어 보낼 작성자 회신 수 상한(본문은 별도로 항상 포함)
@@ -39,7 +46,9 @@ MAX_DROPPABLE_PART = 6000
 # 봇 코멘트 안에서 지적 제목 줄을 고를 때 건너뛸 소제목(commenter._block 의 라벨)
 _BLOCK_LABELS = {"문제", "제안", "영향", "결정 필요", "결정", "수정", "근거"}
 _HEADING = re.compile(r"^(?:\d+\.\s+)?\*\*(.+?)\*\*\s*$", re.M)
-_TITLE_PREFIX_RE = re.compile(r"^(?:\d+\.\s*)?(?:[🔴🟡🔵]\s*)?(?:\[[^\]]*\]\s*)+")
+_SUMMARY_HEADING = re.compile(r"^<summary>(.+?)</summary>\s*$", re.M)
+_TITLE_PREFIX_RE = re.compile(r"^(?:\d+\.\s*)?(?:[🔴🟡🔵]\s*)?(?:\[[^\]]*\]\s*)*")
+_TITLE_SUFFIX_RE = re.compile(r"\s+[—–-]\s*상세 보기\s*$")
 
 
 class GhError(RuntimeError):
@@ -510,7 +519,7 @@ def pr_changed_files(repo: str, pr: int) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def pr_comment(repo: str, pr: int, body: str, *, timeout=None) -> str:
+def pr_comment(repo: str, pr: int, body: str, *, timeout=60) -> str:
     proc = _run(["pr", "comment", str(pr), "--repo", repo, "--body", body],
                 **({"timeout": timeout} if timeout is not None else {}))
     return proc.stdout.strip()
@@ -581,10 +590,12 @@ def pr_approve(repo: str, pr: int, body: str, commit_id: str | None = None) -> s
 
 
 def _finding_title(segment: str, fallback: str) -> str:
-    for candidate in _HEADING.findall(segment):
-        title = _TITLE_PREFIX_RE.sub("", candidate.strip()).strip()
-        if title and title not in _BLOCK_LABELS:
-            return title
+    for pattern in (_HEADING, _SUMMARY_HEADING):
+        for candidate in pattern.findall(segment):
+            title = _TITLE_PREFIX_RE.sub("", candidate.strip())
+            title = _TITLE_SUFFIX_RE.sub("", title).strip()
+            if title and title not in _BLOCK_LABELS:
+                return title
     return fallback
 
 
@@ -653,7 +664,7 @@ def _clip_body(body: str, limit: int = PR_BODY_CHARS) -> str:
 
 def _droppable(login: str, author: str, body: str) -> bool:
     """예산이 모자랄 때 먼저 버려도 되는 글 — 작성자가 손으로 쓴 글만 지킨다."""
-    return not (login and login == author and FP_MARKER not in body)
+    return not (login and login == author and not is_bot_body(body))
 
 
 def _fit_conversation(parts: list, limit_chars: int) -> str:
@@ -717,6 +728,8 @@ def pr_conversation(repo: str, pr: int, limit_chars: int = 24000) -> str:
                     if text:
                         parts.append((True, text))
                     continue
+                if _PRIOR_OPEN_MARKER.search(text):
+                    continue
                 parts.append((_droppable(a, author, text), f"[{a}] {text}"))
         except json.JSONDecodeError:
             pass
@@ -741,6 +754,8 @@ def pr_conversation(repo: str, pr: int, limit_chars: int = 24000) -> str:
                 compact = compact_findings(login, body)
                 if compact:
                     parts.append((True, compact))
+                continue
+            if _PRIOR_OPEN_MARKER.search(body):
                 continue
             parts.append((
                 _droppable(login, author, body),
@@ -867,7 +882,7 @@ def collect_author_replies(repo: str, pr: int, author: dict) -> list[dict]:
                 continue
             text = (d.get("body") or "").strip()
             cid = str(d.get("author_id") or "")
-            if not text or FP_MARKER in text or not cid or cid not in allowed:
+            if not text or is_bot_body(text) or not cid or cid not in allowed:
                 continue
             if source == "issue" and is_diagnostic_comment(text, d.get("login") or allowed[cid], _MY_LOGIN or ""):
                 continue

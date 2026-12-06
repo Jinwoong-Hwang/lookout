@@ -5,6 +5,7 @@ fresh review card for the new head).
 """
 import hashlib
 import json as _json
+import os
 import re
 import time
 
@@ -150,6 +151,165 @@ def _is_hybrid_card(card, repo_policy: dict) -> bool:
     return guidelines.supports_hybrid(gpolicy, repo_policy)
 
 
+def _doc_blocking_level(severity: str | None) -> str:
+    return "blocking" if str(severity or "").strip().lower() == "blocking" else "non_blocking"
+
+
+def _validate_doc_related(finding: dict, plan: dict | None, wt: str | None) -> list[dict]:
+    """M9-5 + F7: Validate doc `related` paths while `wt` still exists (before remove_worktree).
+
+    A related path is accepted only if it is in `plan['changed_files']` OR exists in `wt`
+    AND (when `plan['epic_roots']` is non-empty) resides under one of this PR's `epic_roots`.
+    """
+    raw = finding.get("related")
+    if not isinstance(raw, list):
+        return []
+    from . import commenter as _commenter
+    allowed_rel = {_commenter.normalize_doc_path(p) for p in ((plan or {}).get("changed_files") or []) if p}
+    epic_roots = [
+        _commenter.normalize_doc_path(r).rstrip("/")
+        for r in ((plan or {}).get("epic_roots") or []) if r
+    ]
+    primary_file = _commenter.normalize_doc_path(finding.get("file") or "")
+    rel_out: list[dict] = []
+    seen_rel: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        rf = _commenter.normalize_doc_path(item.get("file") or "")
+        if (not rf or rf == primary_file or rf.startswith("<") or rf.startswith("http")
+                or ".." in rf.split("/") or rf in seen_rel):
+            continue
+        if rf in allowed_rel:
+            in_scope = True
+        elif bool(wt) and epic_roots and os.path.isfile(os.path.join(wt, rf)):
+            in_scope = any(rf == er or rf.startswith(er + "/") for er in epic_roots)
+        else:
+            in_scope = False
+        if not in_scope:
+            continue
+        seen_rel.add(rf)
+        rel_out.append({"file": rf, "line": str(item.get("line") or "").strip()})
+        if len(rel_out) >= 2:
+            break
+    return rel_out
+
+
+def _doc_finding_touches_changed(finding: dict, changed_files: set[str] | None) -> bool:
+    """M9-3 + F7: True when a doc finding touches `prev_head..head` via file, related, or evidence paths.
+
+    Uses the exact same path normalization/extraction helpers as closure `_nothing_changed`.
+    """
+    if changed_files is None:
+        return True  # fail-safe fallback when prev_head diff is unavailable (force-push/gc)
+    if not changed_files:
+        return False
+    from . import commenter as _commenter
+    norm_changed = {_commenter.normalize_doc_path(p) for p in changed_files if p}
+
+    candidates: set[str] = set()
+    primary = _commenter.normalize_doc_path(finding.get("file") or "")
+    if primary and not primary.startswith("<"):
+        candidates.add(primary)
+
+    rel_list = finding.get("_validated_related")
+    if rel_list is None:
+        rel_list = finding.get("related") if isinstance(finding.get("related"), list) else []
+    for item in rel_list or []:
+        if not isinstance(item, dict):
+            continue
+        rf = _commenter.normalize_doc_path(item.get("file") or "")
+        if rf and not rf.startswith("<"):
+            candidates.add(rf)
+
+    candidates |= _commenter.extract_doc_paths_from_text(str(finding.get("evidence") or ""))
+    return any(_commenter._path_hits(cand, norm_changed) for cand in candidates)
+
+
+def _select_doc_findings(
+    raw_findings: list[dict],
+    *,
+    repo: str,
+    pr: int,
+    open_my_fps: set[str],
+    remaining: int,
+    should_fix_budget: int,
+    extra_blocking_slots: int,
+    changed_since_pub: set[str] | None,
+) -> list[dict]:
+    """M5 + M9 + F5 + S1: Filter already-open fps, dedupe keeping higher severity,
+    prioritize blocking, optimize non-touch/touch placement across remaining + exception slots.
+    """
+    def _fp_of(f: dict) -> str:
+        if f.get("_fp"):
+            return str(f["_fp"])
+        return keys.finding_fp(repo, pr, f.get("file", "?"), f.get("line", "?"), _stable_rule(f))
+
+    def _is_blk(f: dict) -> bool:
+        return str(f.get("severity") or "").strip().lower() == "blocking"
+
+    # Dedupe by fp while keeping blocking if the same fp appears with both severities.
+    eligible_by_fp: dict[str, dict] = {}
+    order: list[str] = []
+    for f in raw_findings:
+        fp = _fp_of(f)
+        if fp in open_my_fps:
+            continue
+        prev = eligible_by_fp.get(fp)
+        if prev is None:
+            eligible_by_fp[fp] = f
+            order.append(fp)
+        elif _is_blk(f) and not _is_blk(prev):
+            eligible_by_fp[fp] = f
+
+    eligible = [eligible_by_fp[fp] for fp in order]
+    blockings = [f for f in eligible if _is_blk(f)]
+    non_blockings = [f for f in eligible if not _is_blk(f)]
+
+    # When extra_blocking_slots > 0, place non-touch blocking items into general `remaining` slots
+    # first so touch blocking items can still use `extra_blocking_slots` (maximal coverage).
+    if extra_blocking_slots > 0 and remaining > 0:
+        non_touch_blk = [f for f in blockings if not _doc_finding_touches_changed(f, changed_since_pub)]
+        touch_blk = [f for f in blockings if _doc_finding_touches_changed(f, changed_since_pub)]
+        ordered_blk = non_touch_blk + touch_blk
+    else:
+        ordered_blk = blockings
+
+    selected: list[dict] = []
+    used_fps: set[str] = set()
+    should_fix_used = 0
+
+    # Pass 1: fill pure residual slots (blocking first, then should-fix <= should_fix_budget)
+    for f in ordered_blk:
+        if len(selected) >= remaining:
+            break
+        selected.append(f)
+        used_fps.add(_fp_of(f))
+    for f in non_blockings:
+        if len(selected) >= remaining or should_fix_used >= should_fix_budget:
+            break
+        selected.append(f)
+        used_fps.add(_fp_of(f))
+        should_fix_used += 1
+
+    # Pass 2: new-commit exception slots (touching changed_since_pub blocking findings only)
+    if extra_blocking_slots > 0:
+        added_extra = 0
+        for f in blockings:
+            if added_extra >= extra_blocking_slots:
+                break
+            fp = _fp_of(f)
+            if fp in used_fps:
+                continue
+            if not _doc_finding_touches_changed(f, changed_since_pub):
+                continue
+            selected.append(f)
+            used_fps.add(fp)
+            added_extra += 1
+
+    return selected
+
+
 def _finding_blocking_level(row) -> str:
     try:
         val = row["blocking_level"]
@@ -195,13 +355,23 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
         gp = gpolicy or guidelines.load_policy()
     changed_cache = {}
     judged = set()
+    is_doc = (policy or {}).get("profile_type") == "doc"
     for pf in priors:
-        if hybrid and _finding_blocking_level(pf) != "blocking":
-            # F2② + S7: 비차단·nit는 새 작성자 회신이 도착했을 때만 closure LLM을 부른다.
+        if is_doc and not (db.is_my_post(pf["comment_id"]) or pf["comment_id"] == "exists"):
+            # M12: unpublished DRYRUN/SILENT rows are never closure targets in doc profile.
+            continue
+        if (hybrid or is_doc) and _finding_blocking_level(pf) != "blocking":
+            # F2② + S7 + doc F2 parity (M4-3): 비차단·nit는 새 작성자 회신이 도착했을 때만 closure 실행.
             if not all_replies or (pf["last_seen_reply"] or "") == newest_reply:
                 continue
         decision_head = pf["decision_head"]
         if pf["status"] in DECIDED and decision_head == head:
+            continue
+        if is_doc and (pf["last_judged_head"] or "") == head and (pf["last_seen_reply"] or "") == newest_reply:
+            # M4-2: 같은 head + 같은 회신 지문이면 doc closure를 생략한다(reviewer·commenter 양쪽 공통).
+            db.log_event(c, "finding_closure_skipped", card["key"],
+                         {"fp": pf["fp"], "status": pf["status"],
+                          "since": pf["last_judged_head"], "reason": "doc_same_head"})
             continue
         if _nothing_changed(card, pf, head, newest_reply, changed_cache):
             db.log_event(c, "finding_closure_skipped", card["key"],
@@ -287,8 +457,8 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
         raw_dk = str(verdict.get("decision_kind") or "").strip().lower()
         decision_kind = raw_dk if raw_dk in VALID_DECISION_KINDS else None
         dec_hash = (file_hashes or {}).get(pf["file"])
-        if hybrid and _finding_blocking_level(pf) != "blocking":
-            # F2: 비차단·nit는 검증된 작성자 회신 시 운영자 대기 없이 즉시 dismissed/deferred.
+        if (hybrid or is_doc) and _finding_blocking_level(pf) != "blocking":
+            # F2 + F8: hybrid·doc 비차단·권장 보완은 검증된 작성자 회신 시 운영자 대기 없이 즉시 dismissed/deferred.
             if status in {"dismissed", "deferred"} and verified_reply:
                 db.set_finding_decision(
                     c, pf["id"], status, card["head_sha"], verified_reply["id"],
@@ -1071,23 +1241,37 @@ def process(c, card):
     meta = _payload(card)
     engine = card["engine"] or "claude"
     is_doc = policy.get("profile_type") == "doc"
+    if is_doc:
+        # F1 + F3 + M12: 새 head 리뷰 진입 시 기존 카드 리마인드 대기를 무효화하고,
+        # 오염 행을 선행 복구한 뒤 이전 head의 미게시 DRYRUN 행을 superseded로 정리한다.
+        db.clear_doc_reminders(c, repo, pr, exclude_card_id=card["id"])
+        sup_stale = db.supersede_stale_dryrun_findings(c, repo, pr, head)
+        if sup_stale:
+            db.log_event(c, "stale_dryrun_superseded", card["key"],
+                         {"count": sup_stale, "head": head})
     priors = db.prior_open_findings(c, repo, pr, card["id"])
     try:
         author_identity = ghclient.pr_author_identity(repo, pr)
         author_replies = ghclient.collect_author_replies(repo, pr, author_identity)
         if author_replies:
             try:
-                feedback.ingest_from_replies(c, repo, pr, author_replies, pr_info=pr_info)
+                feedback.ingest_from_replies(c, repo, pr, author_replies, pr_info=None)
             except Exception:  # noqa: BLE001 - feedback ingest must never block review
                 pass
     except ghclient.GhError as e:
         author_identity, author_replies = {}, []
         db.log_event(c, "closure_context_error", card["key"], {"error": str(e)})
-    prior_findings, author_notes = ledger.build(c, repo, pr, author_replies)
+    # doc은 closure 이후 LLM을 실제로 부를 때 1회만 원장을 만든다(중복 원격 조회 제거).
+    prior_findings, author_notes = ("", "") if is_doc else ledger.build(c, repo, pr, author_replies)
     # 전사는 doc 프로필 프롬프트만 쓴다 — 코드 리뷰는 원장으로 대체됐다
     conversation = ghclient.pr_conversation(repo, pr) if is_doc else ""
     plan = None
     judged: set[str] = set()
+    doc_slot_ctx: dict | None = None
+    doc_open_blocking_rows: list = []
+    doc_changed_since_pub: set[str] | None = None
+    doc_skipped_llm = False
+    doc_recoverable_rows: list = []
 
     wt = None
     try:
@@ -1112,16 +1296,72 @@ def process(c, card):
                 db.log_event(c, "doc_summary_planned", card["key"], meta["doc_summary"])
             judged = _run_closure(c, card, priors, raw_diff, engine, wt, policy,
                                   author_identity, author_replies, plan, opts=opts)
-            context = doc_planner.build_context(wt, diff, changed_files, plan)
-            prompt = prompt_tpl.render(
-                profiles.prompt_name(policy, "review", engine),
-                REPO=repo, PR=pr, TITLE=meta.get("title", ""),
-                AUTHOR=meta.get("author", ""), HEAD=head, DIFF=diff, FILES=manifest,
-                CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
-                AUTHOR_NOTES=author_notes, MAX_FINDINGS=policy["max_findings"],
-                REVIEW_MODE=plan["review_mode"], PLAN_JSON=doc_planner.dumps(plan),
-                DOC_CONTEXT=context,
-            )
+            # M3 + M9 + F5 + S1 + S2: closure 직후 PR 전체 U와 통합 예산을 계산한다.
+            if not plan.get("summary_only"):
+                doc_open_blocking_rows = db.open_my_blocking_findings(c, repo, pr)
+                in_flight_blk = db.in_flight_blocking_count(c, repo, pr, exclude_card_id=card["id"])
+                u_open = len(doc_open_blocking_rows) + in_flight_blk
+                in_flight_ids = db.in_flight_pending_finding_ids(c, repo, pr, exclude_card_id=card["id"])
+                doc_recoverable_rows = [
+                    r for r in db.recoverable_pending_findings(c, card)
+                    if int(r["id"]) not in in_flight_ids
+                ]
+                cap = 6 if policy.get("max_findings") is None else max(0, int(policy["max_findings"]))
+                max_should_fix = 2 if policy.get("max_should_fix") is None else max(0, int(policy["max_should_fix"]))
+                min_new_blocking = 2 if policy.get("new_commit_min_blocking") is None else max(0, int(policy["new_commit_min_blocking"]))
+                hard_ceiling = 10 if policy.get("hard_open_blocking_ceiling") is None else max(0, int(policy["hard_open_blocking_ceiling"]))
+                last_pub_head = db.get_last_published_head(c, repo, pr)
+                is_new_commit = bool(last_pub_head and last_pub_head != head)
+                hard_room = max(0, hard_ceiling - u_open)
+                hard_hit = hard_room == 0
+                remaining = min(hard_room, max(0, cap - u_open))
+                can_exc = is_new_commit and (not hard_hit) and remaining < min_new_blocking
+                extra_blk = min(hard_room - remaining, max(0, min_new_blocking - remaining)) if can_exc else 0
+                total_budget = remaining + extra_blk
+                should_fix_budget = min(max_should_fix, remaining)
+                doc_changed_since_pub = (
+                    worktree.changed_files_between(repo, last_pub_head, head)
+                    if can_exc else None
+                )
+                doc_slot_ctx = {
+                    "u": u_open,
+                    "cap": cap,
+                    "recoverable": len(doc_recoverable_rows),
+                    "remaining": remaining,
+                    "extra_blocking": extra_blk,
+                    "total_budget": total_budget,
+                    "should_fix_budget": should_fix_budget,
+                    "is_new_commit": is_new_commit,
+                    "last_published_head": last_pub_head,
+                    "hard_ceiling": hard_ceiling,
+                    "hard_ceiling_hit": hard_hit,
+                    "skipped_llm": total_budget == 0,
+                }
+                meta["doc_slot"] = doc_slot_ctx
+                _save_payload(c, card["id"], meta)
+                if total_budget == 0:
+                    doc_skipped_llm = True
+                    result = {"findings": []}
+                    audit_result = {"findings": []}
+                    db.log_event(c, "doc_review_slot_exhausted", card["key"], doc_slot_ctx)
+            if not doc_skipped_llm:
+                # F10: 활성 반복 금지 원장(열린 게시 지적 + 적용 중 결정)만 전달, 1회만 조회.
+                prior_findings, author_notes = ledger.build_for_doc(c, repo, pr, author_replies)
+                context = doc_planner.build_context(wt, diff, changed_files, plan)
+                prompt_max = (doc_slot_ctx["total_budget"] if doc_slot_ctx
+                              else (6 if policy.get("max_findings") is None else max(0, int(policy["max_findings"]))))
+                prompt_sf = (doc_slot_ctx["should_fix_budget"] if doc_slot_ctx
+                             else (2 if policy.get("max_should_fix") is None else max(0, int(policy["max_should_fix"]))))
+                prompt = prompt_tpl.render(
+                    profiles.prompt_name(policy, "review", engine),
+                    REPO=repo, PR=pr, TITLE=meta.get("title", ""),
+                    AUTHOR=meta.get("author", ""), HEAD=head, DIFF=diff, FILES=manifest,
+                    CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
+                    AUTHOR_NOTES=author_notes, MAX_FINDINGS=prompt_max,
+                    MAX_SHOULD_FIX=prompt_sf,
+                    REVIEW_MODE=plan["review_mode"], PLAN_JSON=doc_planner.dumps(plan),
+                    DOC_CONTEXT=context,
+                )
         else:
             judged = _run_closure(c, card, priors, raw_diff, engine, wt, policy,
                                   author_identity, author_replies, opts=opts)
@@ -1132,53 +1372,59 @@ def process(c, card):
                 CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
                 AUTHOR_NOTES=author_notes, MAX_FINDINGS=policy["max_findings"],
             )
-        t_leg = time.time()
-        progress.update_card_progress(c, card["id"], {
-            "phase": "slots", "phase_started_at": t_leg,
-            "slots": {"primary": {
-                "engine": engine, "model": (opts or {}).get("model") or "",
-                "prompt_chars": len(prompt), "status": "running", "started_at": t_leg,
-            }},
-        })
-        result = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
-        progress.record_stage_timing(
-            c, card["key"], "review_slot", time.time() - t_leg,
-            engine=engine, model=(opts or {}).get("model") or "",
-            prompt_chars=len(prompt), slot="primary",
-        )
-        progress.update_card_progress(c, card["id"], {
-            "phase": "merge", "phase_started_at": time.time(),
-            "slots": {"primary": {"status": "done", "elapsed_sec": round(time.time() - t_leg, 2)}},
-        })
-        audit_result = {"findings": []}
-        meta.pop("pathway_audit_invalid", None)
-        if (not is_doc and CFG.get("pathway_audit_enabled", True)
-                and pathway_auditor.should_run(raw_diff)):
-            audit_prompt = prompt_tpl.render(
-                "pathway_review.md",
-                REPO=repo, PR=pr, TITLE=meta.get("title", ""),
-                AUTHOR=meta.get("author", ""), HEAD=head, DIFF=diff, FILES=manifest,
-                PRIOR_FINDINGS=prior_findings, AUTHOR_NOTES=author_notes,
-                CURRENT_FINDINGS=_json.dumps(result.get("findings") or [], ensure_ascii=False),
-                MAX_FINDINGS=min(3, int(policy["max_findings"])),
+        if not doc_skipped_llm:
+            t_leg = time.time()
+            progress.update_card_progress(c, card["id"], {
+                "phase": "slots", "phase_started_at": t_leg,
+                "slots": {"primary": {
+                    "engine": engine, "model": (opts or {}).get("model") or "",
+                    "prompt_chars": len(prompt), "status": "running", "started_at": t_leg,
+                }},
+            })
+            result = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+            progress.record_stage_timing(
+                c, card["key"], "review_slot", time.time() - t_leg,
+                engine=engine, model=(opts or {}).get("model") or "",
+                prompt_chars=len(prompt), slot="primary",
             )
-            db.log_event(c, "pathway_audit_started", card["key"], {"engine": engine})
-            try:
-                audit_result = pathway_auditor.validate_result(
-                    engines.run_json(audit_prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+            progress.update_card_progress(c, card["id"], {
+                "phase": "merge", "phase_started_at": time.time(),
+                "slots": {"primary": {"status": "done", "elapsed_sec": round(time.time() - t_leg, 2)}},
+            })
+            if is_doc:
+                # M9-5: wt가 제거되기 전에 related 파일 존재를 검증해 둔다.
+                for item in (result.get("findings") or []):
+                    if isinstance(item, dict):
+                        item["_validated_related"] = _validate_doc_related(item, plan, wt)
+            audit_result = {"findings": []}
+            meta.pop("pathway_audit_invalid", None)
+            if (not is_doc and CFG.get("pathway_audit_enabled", True)
+                    and pathway_auditor.should_run(raw_diff)):
+                audit_prompt = prompt_tpl.render(
+                    "pathway_review.md",
+                    REPO=repo, PR=pr, TITLE=meta.get("title", ""),
+                    AUTHOR=meta.get("author", ""), HEAD=head, DIFF=diff, FILES=manifest,
+                    PRIOR_FINDINGS=prior_findings, AUTHOR_NOTES=author_notes,
+                    CURRENT_FINDINGS=_json.dumps(result.get("findings") or [], ensure_ascii=False),
+                    MAX_FINDINGS=min(3, int(policy["max_findings"])),
                 )
-            except Exception as e:  # Audit failure must preserve the primary review and block LGTM.
-                if engines.is_quota_error(str(e)):
-                    raise
-                meta["pathway_audit_invalid"] = True
-                db.log_event(c, "pathway_audit_invalid", card["key"], {"error": str(e)})
-            else:
-                db.log_event(c, "pathway_audit_completed", card["key"], {
-                    "engine": engine,
-                    "coverage": len(audit_result.get("coverage") or []),
-                    "findings": len(audit_result.get("findings") or []),
-                })
-        _save_payload(c, card["id"], meta)
+                db.log_event(c, "pathway_audit_started", card["key"], {"engine": engine})
+                try:
+                    audit_result = pathway_auditor.validate_result(
+                        engines.run_json(audit_prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+                    )
+                except Exception as e:  # Audit failure must preserve the primary review and block LGTM.
+                    if engines.is_quota_error(str(e)):
+                        raise
+                    meta["pathway_audit_invalid"] = True
+                    db.log_event(c, "pathway_audit_invalid", card["key"], {"error": str(e)})
+                else:
+                    db.log_event(c, "pathway_audit_completed", card["key"], {
+                        "engine": engine,
+                        "coverage": len(audit_result.get("coverage") or []),
+                        "findings": len(audit_result.get("findings") or []),
+                    })
+            _save_payload(c, card["id"], meta)
     finally:
         if wt:
             worktree.remove_worktree(repo, wt)
@@ -1190,9 +1436,44 @@ def process(c, card):
                           if (f.get("confidence") in _actionable_conf(policy))]
         findings = pathway_auditor.merge_findings(
             findings, audit_findings, int(policy["max_findings"]))
-    if is_doc:
+        findings = findings[: int(policy["max_findings"])]
+    else:
         findings = [f for f in findings if f.get("severity") in ACTIONABLE_SEVERITY_DOC]
-    findings = findings[: int(policy["max_findings"])]
+        if doc_slot_ctx is not None:
+            open_my_fps = db.open_my_posted_fps(c, repo, pr) | db.in_flight_pending_fps(
+                c, repo, pr, exclude_card_id=card["id"]
+            )
+            # F5: 복구 후보(recoverable_pending_findings)와 신규 후보를 하나의 통합 예산으로 선별한다.
+            combined_pool: list[dict] = []
+            for rpf in doc_recoverable_rows:
+                try:
+                    rdet = _json.loads(rpf["body"]) if rpf["body"] else {}
+                except ValueError:
+                    rdet = {}
+                rdet = rdet if isinstance(rdet, dict) else {}
+                combined_pool.append({
+                    "_recoverable_row": rpf,
+                    "_fp": rpf["fp"],
+                    "file": rpf["file"] or "",
+                    "line": rpf["line"] or "",
+                    "severity": rpf["severity"] or "blocking",
+                    "evidence": rdet.get("evidence", ""),
+                    "_validated_related": rdet.get("related") if isinstance(rdet.get("related"), list) else [],
+                })
+            combined_pool.extend(findings)
+            findings = _select_doc_findings(
+                combined_pool,
+                repo=repo,
+                pr=pr,
+                open_my_fps=open_my_fps,
+                remaining=doc_slot_ctx["remaining"],
+                should_fix_budget=doc_slot_ctx["should_fix_budget"],
+                extra_blocking_slots=doc_slot_ctx["extra_blocking"],
+                changed_since_pub=doc_changed_since_pub,
+            )
+        else:
+            cap_fb = 6 if policy.get("max_findings") is None else max(0, int(policy["max_findings"]))
+            findings = findings[:cap_fb]
 
     # LLM이 쓴 인트로를 카드 payload에 저장 → commenter가 사용 (매번 다른 인트로)
     intro = (result.get("intro") or "").strip()
@@ -1208,24 +1489,33 @@ def process(c, card):
         }
         _save_payload(c, card["id"], meta)
         db.log_event(c, "doc_summary", card["key"], meta["doc_summary"])
-        blockers = db.unresolved_findings(c, repo, pr)
+        # S4 + Should-Fix 6: summary_only 종료 기준도 doc 차단(U + foreign 차단 + 결정 대기)과 일치시킨다.
+        open_my_blk = db.open_my_blocking_findings(c, repo, pr)
+        foreign_blk_n = db.open_foreign_blocking_findings_count(c, repo, pr)
         decisions = db.pending_decision_findings(c, repo, pr)
-        if blockers or decisions:
-            for pf in blockers:
-                db.reattach_finding(c, pf["id"], card["id"], "unresolved")
-            for pf in decisions:
-                db.reattach_finding(c, pf["id"], card["id"], pf["status"])
+        if open_my_blk or foreign_blk_n or decisions:
             db.set_status_if_active(c, card["id"], "commented")
             db.log_event(c, "doc_summary_blocked", card["key"],
-                         {"unresolved": len(blockers), "pending_decisions": len(decisions)})
+                         {"open_blocking": len(open_my_blk), "foreign_blocking": foreign_blk_n,
+                          "pending_decisions": len(decisions)})
             return
         db.set_status_if_active(c, card["id"], policy["no_finding_terminal"])
         return
 
     repeat_finding = False
+    selected_rec_ids: set[int] = set()
+    selected_fps: set[str] = set()
     for f in findings:
+        if is_doc and f.get("_recoverable_row") is not None:
+            # F5: 통합 예산에 통과한 복구 후보만 현재 head_sha로 갱신하며 재부착한다.
+            rpf = f["_recoverable_row"]
+            selected_rec_ids.add(int(rpf["id"]))
+            selected_fps.add(str(rpf["fp"]))
+            db.reattach_finding(c, rpf["id"], card["id"], "pending_verify", head_sha=head)
+            continue
         rule = _stable_rule(f)
         fp = keys.finding_fp(repo, pr, f.get("file", "?"), f.get("line", "?"), rule)
+        selected_fps.add(fp)
         # body stores problem + fix-direction together as JSON
         body_dict = {
             "problem": f.get("problem", ""), "fix": f.get("fix", ""),
@@ -1234,34 +1524,21 @@ def process(c, card):
             "impact": f.get("impact", ""),
             "required_decision": f.get("required_decision", ""),
         }
-        if is_doc and isinstance(f.get("related"), list):
-            allowed_rel = set((plan or {}).get("changed_files") or [])
-            primary_file = str(f.get("file") or "").strip().lstrip("/")
-            rel_out = []
-            seen_rel = set()
-            for item in f.get("related") or []:
-                if not isinstance(item, dict):
-                    continue
-                rf = str(item.get("file") or "").strip().lstrip("/")
-                if (not rf or rf == primary_file or rf.startswith("<") or rf.startswith("http")
-                        or ".." in rf.split("/") or rf in seen_rel):
-                    continue
-                in_repo = rf in allowed_rel or (bool(wt) and os.path.isfile(os.path.join(wt, rf)))
-                if not in_repo:
-                    continue
-                seen_rel.add(rf)
-                rel_out.append({"file": rf, "line": str(item.get("line") or "").strip()})
-                if len(rel_out) >= 2:
-                    break
+        if is_doc:
+            rel_out = f.get("_validated_related")
+            if rel_out is None:
+                rel_out = _validate_doc_related(f, plan, None)
             if rel_out:
                 body_dict["related"] = rel_out
         body = _json.dumps(body_dict, ensure_ascii=False)
+        doc_bl = _doc_blocking_level(f.get("severity")) if is_doc else None
         if not db.upsert_finding(
             c, card["id"], repo, pr, head, fp,
             title=f.get("title", ""), body=body,
             file=f.get("file"), line=f.get("line"),
             severity=f.get("severity"), confidence=f.get("confidence"),
             status="pending_verify",
+            blocking_level=doc_bl,
         ):
             prior_cid = c.execute(
                 "SELECT comment_id FROM findings WHERE repo=? AND pr_number=? AND fp=?",
@@ -1272,6 +1549,7 @@ def process(c, card):
                 title=f.get("title", ""), body=body,
                 file=f.get("file"), line=f.get("line"),
                 severity=f.get("severity"), confidence=f.get("confidence"),
+                blocking_level=doc_bl,
             )
             # foreign(exists) 지적의 재등장은 내 리마인드 근거가 아니다(Astra M1).
             repeat_finding = repeat_finding or (
@@ -1281,9 +1559,54 @@ def process(c, card):
 
     # Interrupted attempts can leave unverified findings on an obsolete card.
     # Always verify them against this head rather than silently blocking LGTM.
-    for pf in db.recoverable_pending_findings(c, card):
-        db.reattach_finding(c, pf["id"], card["id"], "pending_verify")
+    # (doc 프로필은 위 통합 예산에서 선별된 복구 후보만 재부착하고, 같은 카드 재개에서 탈락한
+    # 기존 pending_verify 행은 superseded로 정리해 verify 집합이 예산을 넘지 않게 한다 — F5)
+    if is_doc:
+        for rpf in doc_recoverable_rows:
+            if (int(rpf["card_id"]) == int(card["id"])
+                    and int(rpf["id"]) not in selected_rec_ids
+                    and str(rpf["fp"]) not in selected_fps):
+                db.set_finding_status(c, rpf["id"], "superseded")
+    else:
+        for pf in db.recoverable_pending_findings(c, card):
+            db.reattach_finding(c, pf["id"], card["id"], "pending_verify")
     to_verify = len(db.findings_for_card(c, card["id"], status="pending_verify"))
+
+    if is_doc:
+        # F1 + M8 + M9 + S4: reviewer는 doc_reminder_plan만 기록한다(실제 DRYRUN 게시 대기
+        # doc_reminder_ready는 commenter가 DRYRUN 완료 후에만 발급).
+        open_blk_now = db.open_my_blocking_findings(c, repo, pr)
+        is_new_commit_doc = bool(doc_slot_ctx and doc_slot_ctx.get("is_new_commit"))
+        pending = db.pending_decision_findings(c, repo, pr)
+        if is_new_commit_doc and open_blk_now:
+            meta["doc_reminder_plan"] = {
+                "head": head,
+                "fps": [r["fp"] for r in open_blk_now],
+                "count": len(open_blk_now),
+            }
+        else:
+            meta.pop("doc_reminder_plan", None)
+        meta.pop("doc_reminder", None)
+        meta.pop("doc_reminder_ready", None)
+        meta.pop("force_post", None)
+        _save_payload(c, card["id"], meta)
+        if to_verify:
+            db.set_status_if_active(c, card["id"], "verifying")
+            db.log_event(c, "review_findings", card["key"],
+                         {"count": to_verify, "unresolved": len(open_blk_now),
+                          "pending_decisions": len(pending), "engine": engine})
+        elif meta.get("doc_reminder_plan"):
+            db.set_status_if_active(c, card["id"], "commenting")
+        elif (open_blk_now or db.open_foreign_blocking_findings_count(c, repo, pr)
+              or pending or db.in_flight_blocking_count(c, repo, pr, exclude_card_id=card["id"])):
+            db.set_status_if_active(c, card["id"], "commented")
+            db.log_event(c, "review_open_findings_block_lgtm", card["key"],
+                         {"count": len(open_blk_now) + db.open_foreign_blocking_findings_count(c, repo, pr)
+                          + db.in_flight_blocking_count(c, repo, pr, exclude_card_id=card["id"])})
+        else:
+            db.set_status_if_active(c, card["id"], policy["no_finding_terminal"])
+            db.log_event(c, "review_lgtm", card["key"], {"engine": engine})
+        return
 
     # UNIQUE(repo, pr, fp) keeps a repeated finding on its original row. Closure
     # marks it unresolved; attach that row to this attempt so it is not lost.

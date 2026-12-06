@@ -37,7 +37,9 @@ Reject if:
 - the finding speculates on unseen code, backend/DB internals, or unstated runtime behavior,
 - it flags an explicitly declared non-goal / out-of-scope / follow-up item as a missing contract (without direct contradiction in another PR doc),
 - it relies on hypothetical assumptions without direct textual proof, or
-- it is checklist advice, image-only claims, inaccessible link claims, duplicates of previous bot comments, or subjective preference.
+- it is checklist advice, image-only claims, inaccessible link claims, duplicates of still-open previous bot comments (a previously resolved finding that genuinely recurs in the current docs is NOT a duplicate), or subjective preference.
+
+Verification policy (M6): confirm or reject only (no severity demotion; rejected findings are not backfilled in the same turn).
 
 ## Output — JSON ONLY
 {

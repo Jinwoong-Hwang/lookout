@@ -54,6 +54,37 @@ def _evaluate_r6b_demote_veto(verdict: dict) -> tuple[bool, str]:
     return False, ""
 
 
+def _finish_legacy_card(c, card, policy: dict, meta: dict, audit_invalid) -> None:
+    """F9: verifier 재개(pending=0)와 정상 종료가 동일한 전이 규칙을 사용한다.
+
+    마지막 finding을 confirmed로 저장한 직후 프로세스가 중단되어도 미게시 confirmed 행을 먼저
+    확인해 commenting으로 넘긴다.
+    """
+    repo, pr = card["repo"], card["pr_number"]
+    is_doc = policy.get("profile_type") == "doc"
+    confirmed = db.findings_for_card(c, card["id"], status="confirmed")
+    if confirmed:
+        db.set_status_if_active(c, card["id"], "commenting")
+        return
+    decision_pending = db.pending_decision_findings(c, repo, pr)
+    if is_doc and (meta.get("doc_reminder_plan") or meta.get("doc_reminder")):
+        terminal = "commenting"
+    elif is_doc:
+        has_open_doc = bool(
+            audit_invalid or decision_pending
+            or db.open_my_blocking_count(c, repo, pr)
+            or db.open_foreign_blocking_findings_count(c, repo, pr)
+        )
+        terminal = "commented" if has_open_doc else policy["no_confirmed_terminal"]
+    elif audit_invalid or decision_pending or db.open_findings_count(c, repo, pr):
+        # 신규 지적이 전부 기각돼도, 재판정을 건너뛴 기존 지적이 남아 있으면
+        # LGTM 이 아니다 — reviewer 쪽만 막아 두고 이 경로를 비워 뒀다(셀프 3회차)
+        terminal = "commented"
+    else:
+        terminal = policy["no_confirmed_terminal"]
+    db.set_status_if_active(c, card["id"], terminal)
+
+
 def process(c, card):
     repo, pr, head = card["repo"], card["pr_number"], card["head_sha"]
     policy = profiles.policy_from_card(card)
@@ -67,13 +98,7 @@ def process(c, card):
             # complete_attempt, manifest finalization, posting of confirmed rows, and lgtm_blockers.
             db.set_status_if_active(c, card["id"], "commenting")
             return
-        decision_pending = db.pending_decision_findings(c, repo, pr)
-        if audit_invalid or decision_pending or db.open_findings_count(c, repo, pr):
-            terminal = "commented"
-        else:
-            terminal = (policy["no_confirmed_terminal"]
-                        if policy.get("profile_type") == "doc" else "commenting")
-        db.set_status_if_active(c, card["id"], terminal)
+        _finish_legacy_card(c, card, policy, meta, audit_invalid)
         return
 
     raw_diff = prdiff.fetch(c, card)
@@ -83,6 +108,9 @@ def process(c, card):
         replies = ghclient.collect_author_replies(repo, pr, author)
     except ghclient.GhError:
         replies = []
+    # M4 + F9: 최초 verify 시점의 보수적 회신 지문만 기록(부분 재시도 시 기존 지문을 덮어쓰지 않음).
+    if "verify_replies_digest" not in meta:
+        db.merge_payload(c, card["id"], {"verify_replies_digest": ghclient.replies_digest(replies)})
     prior_findings, author_notes = ledger.build(c, repo, pr, replies)
     conversation = ghclient.pr_conversation(repo, pr) if is_doc else ""
     if hybrid:
@@ -336,19 +364,9 @@ def process(c, card):
         if wt:
             worktree.remove_worktree(repo, wt)
 
-    confirmed = db.findings_for_card(c, card["id"], status="confirmed")
     if hybrid:
         # M1: hybrid verifier never decides terminal directly; commenter._hybrid_terminal
         # owns complete_attempt, manifest finalization, large_pr_notice, and lgtm_blockers.
         db.set_status_if_active(c, card["id"], "commenting")
         return
-    decision_pending = db.pending_decision_findings(c, repo, pr)
-    if confirmed:
-        terminal = "commenting"
-    elif audit_invalid or decision_pending or db.open_findings_count(c, repo, pr):
-        # 신규 지적이 전부 기각돼도, 재판정을 건너뛴 기존 지적이 남아 있으면
-        # LGTM 이 아니다 — reviewer 쪽만 막아 두고 이 경로를 비워 뒀다(셀프 3회차)
-        terminal = "commented"
-    else:
-        terminal = policy["no_confirmed_terminal"]
-    db.set_status_if_active(c, card["id"], terminal)
+    _finish_legacy_card(c, card, policy, meta, audit_invalid)

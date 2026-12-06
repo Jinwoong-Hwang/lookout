@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS pr_review_state (
   partial_review_overridden         INTEGER NOT NULL DEFAULT 0,
   partial_review_overridden_head    TEXT,
   sync_human_check_overridden_head  TEXT,
+  last_published_head               TEXT,
   updated_at                        REAL NOT NULL,
   PRIMARY KEY (repo, pr_number)
 );
@@ -304,19 +305,60 @@ def init():
                 c.execute(f"ALTER TABLE findings ADD COLUMN {name} TEXT")
         pr_state_cols = {r["name"] for r in c.execute("PRAGMA table_info(pr_review_state)").fetchall()}
         for name in ("partial_review_overridden_head", "sync_human_check_overridden_head",
-                     "reviewed_file_hashes", "waived_file_hashes"):
+                     "reviewed_file_hashes", "waived_file_hashes", "last_published_head"):
             if name not in pr_state_cols:
                 c.execute(f"ALTER TABLE pr_review_state ADD COLUMN {name} TEXT")
         attempt_cols = {r["name"] for r in c.execute("PRAGMA table_info(review_attempts)").fetchall()}
         if "included_file_hashes" not in attempt_cols:
             c.execute("ALTER TABLE review_attempts ADD COLUMN included_file_hashes TEXT")
         _drop_line_from_fps(c)
+        _backfill_doc_blocking_levels(c)
         _migrate_auto_review_from_config(c)
         _migrate_review_defaults_from_config(c)
         _migrate_recap_settings_from_config(c)
 
 
 AUTO_REVIEW_MIGRATED = "auto_review_authors_migrated"
+
+
+def _backfill_doc_blocking_levels(c):
+    """M2 + F11: Backfill NULL/empty blocking_level on legacy doc findings from severity.
+
+    Respects each owning card's snapshotted `review_policy.profile_type` first so historical
+    `code` cards in a repo later switched to `doc` never lose their blocking gate.
+    """
+    doc_repos = {
+        repo for repo, prof in (config.CFG.get("repo_profiles") or {}).items()
+        if isinstance(prof, dict) and (prof.get("profile_type") or prof.get("type")) == "doc"
+    }
+    rows = c.execute(
+        """SELECT f.id, f.repo, f.severity, c.payload AS card_payload
+           FROM findings f
+           LEFT JOIN cards c ON c.id = f.card_id
+           WHERE COALESCE(NULLIF(f.blocking_level, ''), '') = ''"""
+    ).fetchall()
+    for row in rows:
+        snap_type = None
+        raw_payload = row["card_payload"]
+        if raw_payload:
+            try:
+                meta = json.loads(raw_payload)
+                if isinstance(meta, str):
+                    meta = json.loads(meta)
+                if isinstance(meta, dict):
+                    rp = meta.get("review_policy")
+                    if isinstance(rp, dict):
+                        snap_type = rp.get("profile_type") or rp.get("type")
+            except (ValueError, TypeError):
+                snap_type = None
+        if snap_type is not None:
+            is_doc_row = (snap_type == "doc")
+        else:
+            is_doc_row = (row["repo"] in doc_repos)
+        if not is_doc_row:
+            continue
+        bl = "blocking" if str(row["severity"] or "").strip().lower() == "blocking" else "non_blocking"
+        c.execute("UPDATE findings SET blocking_level=? WHERE id=?", (bl, row["id"]))
 
 
 def _card_author(payload: str) -> str:
@@ -767,12 +809,346 @@ OPEN_POSTED_STATUSES = ("posted", "confirmed", "unresolved")
 #  - DRYRUN / SILENT: 정책상 게시하지 않은 기록
 #  - SUPERSEDED: head 이동·PR 종료로 게시 전에 폐기된 후보
 NON_POST_COMMENT_IDS = ("exists", "DRYRUN", "SILENT", "SUPERSEDED")
+MY_POST_SQL = (
+    "TRIM(COALESCE(comment_id, ''), ' ' || char(9) || char(10) || char(13)) "
+    "NOT IN ('', 'exists', 'DRYRUN', 'SILENT', 'SUPERSEDED')"
+)
 
 
 def is_my_post(comment_id) -> bool:
     """comment_id 가 내 인스턴스의 실제 게시(URL · 'posted' 폴백 · 'APPROVED' 승인 본문)인가."""
     cid = str(comment_id or "").strip()
     return bool(cid) and cid not in NON_POST_COMMENT_IDS
+
+
+def open_my_blocking_findings(c, repo, pr):
+    """M3: 내가 GitHub에 실제 게시한 열린 차단 지적(DRYRUN·SILENT·exists·*_pending 제외)."""
+    return c.execute(
+        f"""SELECT * FROM findings WHERE repo=? AND pr_number=?
+            AND status IN ('posted','confirmed','unresolved')
+            AND {BLOCKING_SQL}
+            AND {MY_POST_SQL}
+            ORDER BY id""",
+        (repo, pr),
+    ).fetchall()
+
+
+def open_my_blocking_count(c, repo, pr) -> int:
+    row = c.execute(
+        f"""SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=?
+            AND status IN ('posted','confirmed','unresolved')
+            AND {BLOCKING_SQL}
+            AND {MY_POST_SQL}""",
+        (repo, pr),
+    ).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def open_my_posted_fps(c, repo, pr) -> set[str]:
+    """M5: 내가 실제 게시한 열린/결정대기 지적 fp 집합(LLM 재출력 시 revalidate·슬롯 잠식 방지)."""
+    rows = c.execute(
+        f"""SELECT fp FROM findings WHERE repo=? AND pr_number=?
+            AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending')
+            AND {MY_POST_SQL}""",
+        (repo, pr),
+    ).fetchall()
+    return {str(r["fp"]) for r in rows if r["fp"]}
+
+
+def _has_reopened_from_resolved(body: str | None) -> bool:
+    if not body:
+        return False
+    try:
+        d = json.loads(body)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(d, dict) and bool(d.get("reopened_from_resolved"))
+
+
+def in_flight_pending_finding_ids(c, repo: str, pr: int, *, exclude_card_id: int | None = None) -> set[int]:
+    """R3-1: Return all finding IDs referenced by any unsettled `pending_post` on this PR's review cards."""
+    rows = c.execute(
+        """SELECT id, payload FROM cards
+           WHERE repo=? AND pr_number=? AND kind='review'
+             AND payload LIKE '%pending_post%'""",
+        (repo, pr),
+    ).fetchall()
+    out: set[int] = set()
+    for row in rows:
+        if exclude_card_id is not None and int(row["id"]) == int(exclude_card_id):
+            continue
+        try:
+            meta = json.loads(row["payload"]) if row["payload"] else {}
+        except (ValueError, TypeError):
+            continue
+        pending = meta.get("pending_post") if isinstance(meta, dict) else None
+        if not isinstance(pending, dict):
+            continue
+        for raw_id in (pending.get("ids") or []):
+            try:
+                out.add(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def in_flight_pending_fps(c, repo: str, pr: int, *, exclude_card_id: int | None = None) -> set[str]:
+    """R4-2: Return fps of findings referenced by unsettled `pending_post` on this PR's review cards."""
+    ids = in_flight_pending_finding_ids(c, repo, pr, exclude_card_id=exclude_card_id)
+    if not ids:
+        return set()
+    ph = ",".join("?" * len(ids))
+    rows = c.execute(
+        f"SELECT fp FROM findings WHERE id IN ({ph}) AND repo=? AND pr_number=?",
+        (*sorted(ids), repo, pr),
+    ).fetchall()
+    return {str(r["fp"]) for r in rows if r["fp"]}
+
+
+def in_flight_blocking_count(c, repo: str, pr: int, *, exclude_card_id: int | None = None) -> int:
+    """R3-4 + R4-2: Count distinct blocking finding IDs reserved in unsettled `pending_post` across cards on this PR
+    that are not yet counted in `open_my_blocking_findings` (prevents cross-card U ceiling races)."""
+    rows = c.execute(
+        """SELECT id, payload FROM cards
+           WHERE repo=? AND pr_number=? AND kind='review'
+             AND payload LIKE '%pending_post%'""",
+        (repo, pr),
+    ).fetchall()
+    candidate_ids: set[int] = set()
+    for row in rows:
+        if exclude_card_id is not None and int(row["id"]) == int(exclude_card_id):
+            continue
+        try:
+            meta = json.loads(row["payload"]) if row["payload"] else {}
+        except (ValueError, TypeError):
+            continue
+        pending = meta.get("pending_post") if isinstance(meta, dict) else None
+        if not isinstance(pending, dict):
+            continue
+        raw_list = pending.get("blocking_ids")
+        if raw_list is None:
+            raw_list = pending.get("ids") or []
+        for raw_id in raw_list:
+            try:
+                candidate_ids.add(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+    if not candidate_ids:
+        return 0
+    ph = ",".join("?" * len(candidate_ids))
+    r = c.execute(
+        f"""SELECT COUNT(*) FROM findings
+            WHERE id IN ({ph}) AND repo=? AND pr_number=?
+              AND {BLOCKING_SQL}
+              AND status NOT IN ('resolved','dismissed','deferred','superseded')
+              AND NOT {MY_POST_SQL}""",
+        (*sorted(candidate_ids), repo, pr),
+    ).fetchone()
+    return int(r[0]) if r else 0
+
+
+def heal_polluted_dryrun_findings(c, repo: str, pr: int) -> set[str]:
+    """F3 + R3-7: 과거 실제 게시 성공/복구 이벤트에 기록된 fp가 DRYRUN/SILENT로 오염돼 있으면
+    supersede 전에 원 댓글 URL로 멱등 복구하고, URL이 비어 모호한 성공 이력의 정규화 fp 집합을 반환한다.
+
+    - events는 `JOIN cards`로 repo/pr_number/kind를 정확히 동등 비교한다(LIKE 밑줄 와일드카드 금지).
+    - 구형 줄 번호 포함 fp도 `_fp_without_line`으로 정규화해 매칭한다.
+    - URL이 없는 성공 이벤트의 fp는 폐기를 보류할 수 있도록 반환 집합에 담는다.
+    - R3-7: `reopened_from_resolved` 표시가 있는 재발 미게시 행에는 이전 카드의 과거 게시 URL을
+      적용하지 않고, 동일 `card_id`의 게시 성공/복구 이벤트만 매칭한다.
+    """
+    polluted = c.execute(
+        """SELECT id, card_id, fp, status, comment_id, body FROM findings
+           WHERE repo=? AND pr_number=?
+             AND status IN ('posted','confirmed','unresolved')
+             AND comment_id IN ('DRYRUN','SILENT')""",
+        (repo, pr),
+    ).fetchall()
+    if not polluted:
+        return set()
+    evs = c.execute(
+        """SELECT c.id AS card_id, e.detail FROM events e
+           JOIN cards c ON c.key = e.key
+           WHERE c.repo=? AND c.pr_number=? AND c.kind='review'
+             AND e.type IN ('comment_posted','comment_dryrun_published','comment_post_recovered')
+           ORDER BY e.id ASC""",
+        (repo, pr),
+    ).fetchall()
+    fp_to_url: dict[str, str] = {}
+    ambiguous_fps: set[str] = set()
+    card_fp_to_url: dict[tuple[int, str], str] = {}
+    card_ambiguous_fps: set[tuple[int, str]] = set()
+    for ev in evs:
+        if not ev["detail"]:
+            continue
+        try:
+            det = json.loads(ev["detail"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(det, dict):
+            continue
+        ev_cid = int(ev["card_id"])
+        url = str(det.get("url") or "").strip()
+        valid_url = url.startswith("http://") or url.startswith("https://")
+        for raw_fp in (det.get("fps") or []):
+            if not raw_fp:
+                continue
+            s_fp = str(raw_fp)
+            norm_fp = _fp_without_line(s_fp) or s_fp
+            if valid_url:
+                fp_to_url.setdefault(norm_fp, url)
+                fp_to_url.setdefault(s_fp, url)
+                card_fp_to_url.setdefault((ev_cid, norm_fp), url)
+                card_fp_to_url.setdefault((ev_cid, s_fp), url)
+            else:
+                ambiguous_fps.add(norm_fp)
+                ambiguous_fps.add(s_fp)
+                card_ambiguous_fps.add((ev_cid, norm_fp))
+                card_ambiguous_fps.add((ev_cid, s_fp))
+    ts = now()
+    hold_fps: set[str] = set()
+    for row in polluted:
+        rfp = str(row["fp"])
+        norm_rfp = _fp_without_line(rfp) or rfp
+        rcid = int(row["card_id"])
+        if _has_reopened_from_resolved(row["body"]):
+            orig_url = card_fp_to_url.get((rcid, rfp)) or card_fp_to_url.get((rcid, norm_rfp))
+            is_ambig = (rcid, rfp) in card_ambiguous_fps or (rcid, norm_rfp) in card_ambiguous_fps
+        else:
+            orig_url = fp_to_url.get(rfp) or fp_to_url.get(norm_rfp)
+            is_ambig = rfp in ambiguous_fps or norm_rfp in ambiguous_fps
+        if orig_url:
+            c.execute(
+                """UPDATE findings SET comment_id=?, updated_at=?
+                   WHERE id=? AND status=? AND comment_id=?""",
+                (orig_url, ts, row["id"], row["status"], row["comment_id"]),
+            )
+        elif is_ambig:
+            hold_fps.add(rfp)
+    return hold_fps
+
+
+def clear_doc_reminders(c, repo: str, pr: int, *, exclude_card_id: int | None = None) -> int:
+    """F1: 지정 PR의 리뷰 카드들에서 게시 대기/계획 중인 doc 리마인드 토큰을 무효화한다."""
+    rows = c.execute(
+        """SELECT id, payload FROM cards
+           WHERE repo=? AND pr_number=? AND kind='review'
+             AND (payload LIKE '%doc_reminder%')""",
+        (repo, pr),
+    ).fetchall()
+    cleared = 0
+    ts = now()
+    for row in rows:
+        if exclude_card_id is not None and int(row["id"]) == int(exclude_card_id):
+            continue
+        try:
+            cur = json.loads(row["payload"]) if row["payload"] else {}
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(cur, dict):
+            continue
+        changed = False
+        for k in ("doc_reminder", "doc_reminder_plan", "doc_reminder_ready"):
+            if k in cur:
+                cur.pop(k, None)
+                changed = True
+        if changed:
+            c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                      (json.dumps(cur, ensure_ascii=False), ts, row["id"]))
+            cleared += 1
+    return cleared
+
+
+def supersede_stale_dryrun_findings(c, repo, pr, current_head: str) -> int:
+    """M12 + F3 + R3-1: 새 head 리뷰 진입 시 오염 행을 먼저 복구한 뒤(모호 성공 흔적·전송 중 행 보류)
+    이전 head의 미게시 DRYRUN 행만 superseded로 정리한다.
+    """
+    if not current_head:
+        return 0
+    hold_fps = heal_polluted_dryrun_findings(c, repo, pr)
+    pending_ids = in_flight_pending_finding_ids(c, repo, pr)
+    clauses = [
+        "repo=?", "pr_number=?", "COALESCE(head_sha, '') != ?", PUBLISHABLE_DRYRUN_SQL,
+    ]
+    params: list = [now(), repo, pr, current_head]
+    if hold_fps:
+        ph = ",".join("?" * len(hold_fps))
+        clauses.append(f"fp NOT IN ({ph})")
+        params.extend(sorted(hold_fps))
+    if pending_ids:
+        ph = ",".join("?" * len(pending_ids))
+        clauses.append(f"id NOT IN ({ph})")
+        params.extend(sorted(pending_ids))
+    return c.execute(
+        f"UPDATE findings SET status='superseded', updated_at=? WHERE {' AND '.join(clauses)}",
+        tuple(params),
+    ).rowcount
+
+
+def get_last_published_head(c, repo: str, pr: int) -> str:
+    """M9 + F6: 이 PR에서 마지막으로 실제 댓글 게시가 완료된 head_sha.
+
+    `pr_review_state.last_published_head`가 비어 있는 구형 PR은 `cards` 동등 비교 조인
+    (`c.repo=? AND c.pr_number=? AND c.kind='review'`)으로 실제 게시 성공/복구 이벤트의
+    카드 head_sha만 1회 이관한다(SQL LIKE 와일드카드 금지, 가변 findings.head_sha 금지).
+    """
+    row = c.execute(
+        "SELECT last_published_head FROM pr_review_state WHERE repo=? AND pr_number=?",
+        (repo, pr),
+    ).fetchone()
+    if row and row["last_published_head"]:
+        return str(row["last_published_head"])
+    ev = c.execute(
+        """SELECT c.head_sha FROM events e
+           JOIN cards c ON c.key = e.key
+           WHERE c.repo=? AND c.pr_number=? AND c.kind='review'
+             AND e.type IN ('comment_posted','comment_dryrun_published','comment_post_recovered')
+             AND COALESCE(c.head_sha, '') != ''
+           ORDER BY e.id DESC LIMIT 1""",
+        (repo, pr),
+    ).fetchone()
+    if ev and ev["head_sha"]:
+        migrated = str(ev["head_sha"])
+        set_last_published_head(c, repo, pr, migrated)
+        return migrated
+    return ""
+
+
+def set_last_published_head(c, repo: str, pr: int, head_sha: str, *, card_id: int | None = None):
+    """M9 + R4-4: 실제 댓글 게시 완료 시 PR 단위의 last_published_head를 기록한다.
+
+    `card_id`가 주어지면 더 최신 카드(id > card_id)의 게시가 이미 확정된 경우 과거 카드의 지연
+    복구로 `last_published_head`를 되감지 않는다.
+    """
+    if not head_sha:
+        return
+    if card_id is not None:
+        cur_row = c.execute(
+            "SELECT last_published_head FROM pr_review_state WHERE repo=? AND pr_number=?",
+            (repo, pr),
+        ).fetchone()
+        cur_head = str(cur_row["last_published_head"] or "") if cur_row else ""
+        if cur_head and cur_head != head_sha:
+            newer_pub = c.execute(
+                """SELECT 1 FROM cards c
+                   LEFT JOIN events e ON e.key = c.key
+                     AND e.type IN ('comment_posted','comment_dryrun_published','comment_post_recovered')
+                   WHERE c.repo=? AND c.pr_number=? AND c.kind='review' AND c.id>?
+                     AND (c.head_sha=? OR e.id IS NOT NULL)
+                   LIMIT 1""",
+                (repo, pr, int(card_id), cur_head),
+            ).fetchone()
+            if newer_pub is not None:
+                return
+    ts = now()
+    c.execute(
+        """INSERT INTO pr_review_state(repo, pr_number, last_published_head, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(repo, pr_number) DO UPDATE SET
+             last_published_head = excluded.last_published_head,
+             updated_at = excluded.updated_at""",
+        (repo, pr, head_sha, ts),
+    )
 
 
 _SAVEPOINT_SEQ = [0]
@@ -1217,11 +1593,12 @@ def pending_decision_findings(c, repo, pr):
 
 
 def posted_findings_for_closure(c, repo, pr):
-    """Findings with a bot marker that can have an author reply to re-check."""
+    """Findings with an actual GitHub comment marker (mine or foreign) that can have an author reply."""
     return c.execute(
-        """SELECT * FROM findings WHERE repo=? AND pr_number=? AND comment_id IS NOT NULL
-           AND status IN ('posted','confirmed','unresolved','dismissed','deferred',
-                          'dismiss_pending','defer_pending')""",
+        f"""SELECT * FROM findings WHERE repo=? AND pr_number=?
+            AND ({MY_POST_SQL} OR comment_id='exists')
+            AND status IN ('posted','confirmed','unresolved','dismissed','deferred',
+                           'dismiss_pending','defer_pending')""",
         (repo, pr),
     ).fetchall()
 
@@ -1241,7 +1618,7 @@ def repeat_patch_history(c, repo: str, pr: int, *, exclude_head: str | None = ""
 
 
 def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
-                       severity, confidence):
+                       severity, confidence, blocking_level=None):
     """Move a duplicate fingerprint into fresh verification unless same-head sticky."""
     row = c.execute(
         "SELECT * FROM findings WHERE repo=? AND pr_number=? AND fp=?",
@@ -1249,6 +1626,9 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
     ).fetchone()
     if not row:
         return "missing"
+    # R4-2: 다른 카드의 미정산 pending_post에 묶여 전송 중인 행은 새 재리뷰가 빼앗지 않는다.
+    if int(row["id"]) in in_flight_pending_finding_ids(c, repo, pr, exclude_card_id=card_id):
+        return "in_flight"
     def meaningful_body(raw):
         try:
             value = json.loads(raw or "{}")
@@ -1262,6 +1642,7 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
                         "first_look", "demoted_from", "demote_category", "harm_class",
                         "demote_evidence", "demote_reason",
                         "regression_risk", "refuted_callers", "related",
+                        "reopened_from_resolved",
                     )
                 }
             return value
@@ -1287,21 +1668,59 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
             c.execute("UPDATE findings SET line=? WHERE id=?", (line, row["id"]))
         return "sticky"
     previous = row["status"]
+    # F10 + R4-7: 해결 후 재발한 미게시 행은 superseded·재리뷰를 여러 번 거쳐도
+    # 실제 게시가 확정될 때까지 reopened_from_resolved 표식을 유지한다.
+    preserve_reopen = (previous == "resolved") or (
+        (not is_my_post(row["comment_id"])) and _has_reopened_from_resolved(row["body"])
+    )
+    clear_cid = preserve_reopen
+    stored_body = body
+    if preserve_reopen:
+        try:
+            bd = json.loads(body or "{}")
+            if isinstance(bd, dict):
+                bd["reopened_from_resolved"] = head
+                stored_body = json.dumps(bd, ensure_ascii=False)
+        except (ValueError, TypeError):
+            stored_body = body
     c.execute(
-        """UPDATE findings SET card_id=?,head_sha=?,title=?,body=?,file=?,line=?,
-             severity=?,confidence=?,status='pending_verify',decision_head=NULL,
+        f"""UPDATE findings SET card_id=?,head_sha=?,title=?,body=?,file=?,line=?,
+             severity=?,confidence=?,blocking_level=COALESCE(?,blocking_level),
+             {"comment_id=NULL," if clear_cid else ""}
+             status='pending_verify',decision_head=NULL,
              decision_comment_id=NULL,decision_evidence=NULL,decision_follow_up=NULL,
              decision_file_hash=NULL,decision_kind=NULL,updated_at=?
            WHERE id=?""",
-        (card_id, head, title, body, file, str(line), severity, confidence,
-         now(), row["id"]),
+        (card_id, head, title, stored_body, file, str(line), severity, confidence,
+         blocking_level, now(), row["id"]),
     )
     return previous
 
 
-def reattach_finding(c, finding_id, card_id, status):
-    c.execute("UPDATE findings SET card_id=?, status=?, updated_at=? WHERE id=?",
-              (card_id, status, now(), finding_id))
+def reattach_finding(c, finding_id, card_id, status, head_sha=None):
+    row = c.execute("SELECT repo, pr_number, body FROM findings WHERE id=?", (finding_id,)).fetchone()
+    if row and int(finding_id) in in_flight_pending_finding_ids(
+        c, row["repo"], row["pr_number"], exclude_card_id=card_id
+    ):
+        return False
+    if head_sha:
+        new_body = row["body"] if row else None
+        if row and _has_reopened_from_resolved(row["body"]):
+            try:
+                bd = json.loads(row["body"] or "{}")
+                if isinstance(bd, dict):
+                    bd["reopened_from_resolved"] = head_sha
+                    new_body = json.dumps(bd, ensure_ascii=False)
+            except (ValueError, TypeError):
+                pass
+        c.execute(
+            "UPDATE findings SET card_id=?, status=?, head_sha=?, body=COALESCE(?, body), updated_at=? WHERE id=?",
+            (card_id, status, head_sha, new_body, now(), finding_id),
+        )
+    else:
+        c.execute("UPDATE findings SET card_id=?, status=?, updated_at=? WHERE id=?",
+                  (card_id, status, now(), finding_id))
+    return True
 
 
 def set_finding_status(c, finding_id, status, comment_id=None):
