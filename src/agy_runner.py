@@ -22,7 +22,7 @@ CFG = config.CFG
 AGY = config.resolve_bin(CFG.get("agy_bin") or "agy")
 MODEL = CFG.get("agy_model")    # None -> agy default
 EFFORT = CFG.get("agy_effort")  # low|medium|high|xhigh|max, None -> agy default
-RUN_TIMEOUT = int(CFG.get("agy_timeout") or 1800)
+RUN_TIMEOUT = int(CFG.get("agy_timeout") or 600)
 
 # agy는 모델에 별도 Grep/Glob 도구 대신 read_file + run_command를 노출하고,
 # command(...) 규칙은 토큰 프리픽스 매칭을 사용한다(파이프된 각 명령도 개별 검사,
@@ -341,11 +341,13 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
     # worktree.kill_review_process()는 argv의 worktree 경로(`<slug>__pr<pr>__`)로
     # 프로세스를 찾으므로 --add-dir에 작업 디렉토리를 항상 실어준다.
     target_dir = add_dir or cwd
+    eff_timeout = max(1, int(timeout or RUN_TIMEOUT))
     args = [
         AGY,
         "--sandbox",
         "--input-format", "stream-json",
         "--output-format", "stream-json",
+        "--print-timeout", f"{eff_timeout}s",
         "--disable-slash-commands",
         "--settings", _readonly_settings(target_dir, input_only=input_only),
     ]
@@ -376,7 +378,7 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
         input=ndjson_in,
         capture_output=True,
         text=True,
-        timeout=timeout or RUN_TIMEOUT,
+        timeout=eff_timeout + 15,
         env=_subprocess_env(),
     )
     if proc.returncode != 0:

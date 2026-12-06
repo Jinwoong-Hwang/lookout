@@ -63,11 +63,20 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertEqual(args[args.index("--input-format") + 1], "stream-json")
         self.assertIn("--output-format", args)
         self.assertEqual(args[args.index("--output-format") + 1], "stream-json")
+        self.assertIn("--print-timeout", args)
+        self.assertEqual(args[args.index("--print-timeout") + 1], f"{agy_runner.RUN_TIMEOUT}s")
+        self.assertEqual(kw["timeout"], agy_runner.RUN_TIMEOUT + 15)
         self.assertIn("--disable-slash-commands", args)
         self.assertIn("--add-dir", args)
         self.assertEqual(args[args.index("--add-dir") + 1], "/tmp/org__repo__pr1__abcdef1234")
         sent = json.loads(kw["input"])
         self.assertEqual(sent, {"event": "user", "message": {"content": BIG}})
+
+        # Explicit timeout syncs --print-timeout and gives subprocess.run +15s grace
+        agy_runner.run("short", cwd="/tmp/wt", timeout=180)
+        args2, kw2 = self.calls[-1]
+        self.assertEqual(args2[args2.index("--print-timeout") + 1], "180s")
+        self.assertEqual(kw2["timeout"], 195)
 
     def test_readonly_settings_lock_presets_scope_read_and_deny_unsafe(self):
         agy_runner.run("review this", cwd="/tmp/wt")
