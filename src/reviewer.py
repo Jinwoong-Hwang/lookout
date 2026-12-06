@@ -1227,12 +1227,35 @@ def process(c, card):
         rule = _stable_rule(f)
         fp = keys.finding_fp(repo, pr, f.get("file", "?"), f.get("line", "?"), rule)
         # body stores problem + fix-direction together as JSON
-        body = _json.dumps({"problem": f.get("problem", ""), "fix": f.get("fix", ""),
-                            "evidence": f.get("evidence", ""),
-                            "category": f.get("category", ""),
-                            "impact": f.get("impact", ""),
-                            "required_decision": f.get("required_decision", "")},
-                           ensure_ascii=False)
+        body_dict = {
+            "problem": f.get("problem", ""), "fix": f.get("fix", ""),
+            "evidence": f.get("evidence", ""),
+            "category": f.get("category", ""),
+            "impact": f.get("impact", ""),
+            "required_decision": f.get("required_decision", ""),
+        }
+        if is_doc and isinstance(f.get("related"), list):
+            allowed_rel = set((plan or {}).get("changed_files") or [])
+            primary_file = str(f.get("file") or "").strip().lstrip("/")
+            rel_out = []
+            seen_rel = set()
+            for item in f.get("related") or []:
+                if not isinstance(item, dict):
+                    continue
+                rf = str(item.get("file") or "").strip().lstrip("/")
+                if (not rf or rf == primary_file or rf.startswith("<") or rf.startswith("http")
+                        or ".." in rf.split("/") or rf in seen_rel):
+                    continue
+                in_repo = rf in allowed_rel or (bool(wt) and os.path.isfile(os.path.join(wt, rf)))
+                if not in_repo:
+                    continue
+                seen_rel.add(rf)
+                rel_out.append({"file": rf, "line": str(item.get("line") or "").strip()})
+                if len(rel_out) >= 2:
+                    break
+            if rel_out:
+                body_dict["related"] = rel_out
+        body = _json.dumps(body_dict, ensure_ascii=False)
         if not db.upsert_finding(
             c, card["id"], repo, pr, head, fp,
             title=f.get("title", ""), body=body,

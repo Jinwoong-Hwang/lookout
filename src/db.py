@@ -1261,7 +1261,7 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
                         "evidence_level", "unverified_assumptions", "exit_criteria",
                         "first_look", "demoted_from", "demote_category", "harm_class",
                         "demote_evidence", "demote_reason",
-                        "regression_risk", "refuted_callers",
+                        "regression_risk", "refuted_callers", "related",
                     )
                 }
             return value

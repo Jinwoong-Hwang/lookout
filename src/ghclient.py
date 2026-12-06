@@ -37,8 +37,9 @@ AUTHOR_REPLY_CHARS = 40000
 # 대화의 71%를 먹었는데, 순서대로 버리면 값싼 지적 목록이 먼저 밀려난다.
 MAX_DROPPABLE_PART = 6000
 # 봇 코멘트 안에서 지적 제목 줄을 고를 때 건너뛸 소제목(commenter._block 의 라벨)
-_BLOCK_LABELS = {"문제", "제안", "영향", "결정 필요"}
+_BLOCK_LABELS = {"문제", "제안", "영향", "결정 필요", "결정", "수정", "근거"}
 _HEADING = re.compile(r"^(?:\d+\.\s+)?\*\*(.+?)\*\*\s*$", re.M)
+_TITLE_PREFIX_RE = re.compile(r"^(?:\d+\.\s*)?(?:[🔴🟡🔵]\s*)?(?:\[[^\]]*\]\s*)+")
 
 
 class GhError(RuntimeError):
@@ -581,7 +582,7 @@ def pr_approve(repo: str, pr: int, body: str, commit_id: str | None = None) -> s
 
 def _finding_title(segment: str, fallback: str) -> str:
     for candidate in _HEADING.findall(segment):
-        title = candidate.strip()
+        title = _TITLE_PREFIX_RE.sub("", candidate.strip()).strip()
         if title and title not in _BLOCK_LABELS:
             return title
     return fallback

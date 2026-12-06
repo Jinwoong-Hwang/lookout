@@ -3959,7 +3959,7 @@ function tile(c){
     btns=reviewButtons(c.id,c.auto_preview);
   }else{
     const actBtns=[];
-    if(diagnosable)actBtns.push(`<button class="csec" onclick="openDiagnostic(event,${c.id})">원인 분석</button>`);
+    if(diagnosable)actBtns.push(`<button class="csec" onclick="openDiagnostic(event,${c.id})">🔎 원인 분석</button>`);
     if(c.status==='failed')
       actBtns.push(`<button class="go" onclick="act(event,'retry',${c.id})">↻ 재시도</button>`);
     if(c.status==='approve_blocked'){

@@ -6,7 +6,7 @@ import json
 import re
 import time
 
-from . import db, engines, ghclient, guidelines, handler, ledger, prdiff, profiles, progress, prompt_tpl, worktree
+from . import db, doc_planner, engines, ghclient, guidelines, handler, ledger, prdiff, profiles, progress, prompt_tpl, worktree
 
 # finding 하나만 재검증하므로 리뷰보다 적은 예산으로 충분
 VERIFY_DIFF_CHARS = 40000
@@ -215,13 +215,25 @@ def process(c, card):
                 )
                 prompt = v_prompt["prompt"]
             else:
-                # Keep legacy's preferred file even when it exceeds the full-diff budget.
+                # Keep legacy's preferred file (and doc related files) even when exceeding the full-diff budget.
+                prefer_files = [f["file"]]
+                if policy.get("profile_type") == "doc" and isinstance(detail.get("related"), list):
+                    for ritem in detail.get("related")[:2]:
+                        if isinstance(ritem, dict) and ritem.get("file"):
+                            prefer_files.append(str(ritem["file"]))
                 diff, manifest, omitted = prdiff.pack(
-                    raw_diff, VERIFY_DIFF_CHARS, prefer=[f["file"]])
+                    raw_diff, VERIFY_DIFF_CHARS, prefer=prefer_files)
                 if omitted:
                     db.log_event(c, "diff_truncated", card["key"],
                                  {"fp": f["fp"], "omitted_files": omitted,
                                   "total_chars": len(raw_diff), "budget": VERIFY_DIFF_CHARS})
+                doc_ctx = (
+                    doc_planner.build_verify_context(
+                        wt, meta.get("doc_review_plan") if isinstance(meta, dict) else None,
+                        f["file"], detail.get("related"),
+                    )
+                    if policy.get("profile_type") == "doc" else ""
+                )
                 prompt = prompt_tpl.render(
                     profiles.prompt_name(policy, "verify"), REPO=repo, PR=pr, HEAD=head,
                     FILE=f["file"], LINE=f["line"], TITLE=f["title"],
@@ -229,8 +241,10 @@ def process(c, card):
                     DIFF=diff, FILES=manifest, CONVERSATION=conversation,
                     PRIOR_FINDINGS=prior_findings, AUTHOR_NOTES=author_notes,
                     CATEGORY=detail.get("category", ""),
+                    EVIDENCE=detail.get("evidence", ""),
                     IMPACT=detail.get("impact", ""),
                     REQUIRED_DECISION=detail.get("required_decision", ""),
+                    DOC_CONTEXT=doc_ctx,
                 )
             if hybrid:
                 # F3 + S6 + S10 + v2.2 R6b: hybrid propagates verifier exceptions/timeouts/non-bool confirmed

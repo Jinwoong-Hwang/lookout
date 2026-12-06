@@ -203,29 +203,161 @@ def render_bundle(target, findings, mention: bool = True, intro: str = "",
     return "\n".join(blocks).rstrip()
 
 
-def _doc_compact_item(idx: int, f, *, repo: str, head_sha: str, numbered: bool) -> str:
-    detail = json.loads(f["body"]) if f["body"] else {}
-    title = (f["title"] or "").strip() or "문서 확인 항목"
-    loc_link = _github_loc_link(repo, head_sha, f["file"], f["line"])
-    prefix = f"{idx}. " if numbered else "- "
-    lines = [f"{prefix}**[확인] {title}** ({loc_link})"]
-    problem = _first_paragraph_summary(detail.get("problem", ""), limit=320)
+_DOC_CATEGORY_LABELS = {
+    "ambiguity": "모호한 정의",
+    "missing-contract": "계약 누락",
+    "cross-doc-drift": "문서 간 불일치",
+    "untestable-requirement": "검증 불가",
+    "codegen-blocker": "구현 차단",
+    "privacy-risk": "개인정보 위험",
+    "rollout-risk": "배포 위험",
+}
+
+_DOC_MODE_LABELS = {
+    "prd_quality": "PRD 품질",
+    "artifact_consistency": "문서 간 정합성",
+    "implementation_readiness": "구현 계약 완결성",
+    "testability": "검증 가능성",
+    "summary_only": "대형 PR 요약",
+}
+
+_DOC_REPLY_GUIDE = (
+    "반영하지 않을 항목은 번호와 제목을 적고 '의도한 설계' 또는 '후속 처리'와 이유를 답글로 남겨 주세요. "
+    "다음 리뷰에 반영됩니다."
+)
+
+
+def _row_field(f, key: str, default=""):
+    try:
+        val = f[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if val is None else val
+
+
+def _doc_severity_badge(f) -> tuple[str, str]:
+    sev = str(_row_field(f, "severity", "") or "").strip().lower()
+    if sev == "blocking":
+        return "🔴", "필수 결정"
+    return "🟡", "권장 보완"
+
+
+def _doc_table_cell(text: str, limit: int = 80) -> str:
+    s = _sanitize_inline_note(text, limit=limit)
+    return s.replace("|", "｜").replace("<", "＜").replace(">", "＞")
+
+
+def _doc_related_links(detail: dict, *, repo: str, head_sha: str, primary_file: str,
+                       allowed_paths: set[str] | None) -> list[str]:
+    rel = detail.get("related")
+    if not isinstance(rel, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    p_norm = (primary_file or "").strip().lstrip("/")
+    for item in rel:
+        if not isinstance(item, dict):
+            continue
+        rf = str(item.get("file") or "").strip().lstrip("/")
+        if not rf or rf == p_norm or rf.startswith("<") or rf.startswith("http") or ".." in rf.split("/") or rf in seen:
+            continue
+        if allowed_paths is not None and rf not in allowed_paths:
+            continue
+        seen.add(rf)
+        rl = str(item.get("line") or "").strip()
+        out.append(_github_loc_link(repo, head_sha, rf, rl))
+        if len(out) >= 2:
+            break
+    return out
+
+
+def _doc_compact_item(
+    idx: int,
+    f,
+    *,
+    repo: str,
+    head_sha: str,
+    allowed_paths: set[str] | None = None,
+) -> str:
+    try:
+        detail = json.loads(f["body"]) if f["body"] else {}
+        if not isinstance(detail, dict):
+            detail = {}
+    except (ValueError, TypeError):
+        detail = {}
+    emoji, grade = _doc_severity_badge(f)
+    cat_key = str(detail.get("category") or "").strip().lower()
+    cat_lbl = _DOC_CATEGORY_LABELS.get(cat_key, "")
+    tag = f"[{grade} · {cat_lbl}]" if cat_lbl else f"[{grade}]"
+    title = _sanitize_inline_note(str(_row_field(f, "title", "") or ""), limit=140) or "문서 확인 항목"
+    primary_file = str(_row_field(f, "file", "") or "")
+    primary_line = str(_row_field(f, "line", "") or "")
+    loc_link = _github_loc_link(repo, head_sha, primary_file, primary_line)
+    rel_links = _doc_related_links(
+        detail, repo=repo, head_sha=head_sha, primary_file=primary_file, allowed_paths=allowed_paths,
+    )
+    loc_all = " ↔ ".join([loc_link, *rel_links]) if rel_links else loc_link
+
+    # M2: full-line bold header so ghclient._HEADING / parse_findings recovers clean title
+    lines = [f"**{idx}. {emoji} {tag} {title}**", f"📍 {loc_all}"]
+
+    problem = _sanitize_inline_note(_first_paragraph_summary(detail.get("problem", ""), limit=320), limit=320)
     if problem:
-        lines.append(f"   - **문제**: {problem}")
-    evidence = _one_line(detail.get("evidence", ""), limit=320)
+        lines.append(f"- **문제**: {problem}")
+
+    decision = _sanitize_inline_note(detail.get("required_decision", ""), limit=320)
+    fix = _sanitize_inline_note(detail.get("fix", ""), limit=300)
+    is_blocking = grade == "필수 결정"
+    # M7: show one primary action by severity, move secondary action into <details>
+    secondary_label = ""
+    secondary_text = ""
+    if is_blocking:
+        if decision:
+            lines.append(f"- **결정**: {decision}")
+            if fix and fix != decision:
+                secondary_label, secondary_text = "수정 방향", fix
+        elif fix:
+            lines.append(f"- **수정**: {fix}")
+    else:
+        if fix:
+            lines.append(f"- **수정**: {fix}")
+            if decision and decision != fix:
+                secondary_label, secondary_text = "결정", decision
+        elif decision:
+            lines.append(f"- **결정**: {decision}")
+
+    evidence = _sanitize_inline_note(detail.get("evidence", ""), limit=360)
+    impact = _sanitize_inline_note(detail.get("impact", ""), limit=280)
+    detail_items: list[str] = []
     if evidence:
-        lines.append(f"   - **근거**: {evidence}")
-    fix = _one_line(detail.get("fix", ""), limit=280)
-    if fix:
-        lines.append(f"   - **제안**: {fix}")
-    impact = _one_line(detail.get("impact", ""), limit=260)
+        detail_items.append(f"- **근거**: {evidence}")
     if impact:
-        lines.append(f"   - **영향**: {impact}")
-    decision = _one_line(detail.get("required_decision", ""), limit=280)
-    if decision:
-        lines.append(f"   - **결정 필요**: {decision}")
+        detail_items.append(f"- **영향**: {impact}")
+    if secondary_text:
+        detail_items.append(f"- **{secondary_label}**: {secondary_text}")
+
+    if detail_items:
+        summary_parts = [p for p, present in (("근거", bool(evidence)), ("영향", bool(impact)), (secondary_label, bool(secondary_text))) if present]
+        summary_txt = "·".join(summary_parts) + " 보기"
+        lines.append("")
+        lines.append(_details_section(summary_txt, detail_items))
+
+    # M9: single marker immediately after </details> (or visible bullets), indent 0
     lines.append(_marker(f["fp"]))
     return "\n".join(lines)
+
+
+def _doc_scope_footer(meta: dict | None) -> str:
+    plan = (meta or {}).get("doc_review_plan") if isinstance(meta, dict) else None
+    mode_lbl = ""
+    has_media = True
+    if isinstance(plan, dict):
+        mode_lbl = _DOC_MODE_LABELS.get(str(plan.get("review_mode") or "").strip(), "")
+        has_media = bool(plan.get("image_present") or plan.get("binary_present"))
+    scope_part = f"검토 범위: {mode_lbl}" if mode_lbl else "검토 범위: 문서 정합성"
+    if has_media:
+        return f"{scope_part} · 이미지·Figma·외부 링크 내용은 보지 않았습니다."
+    return f"{scope_part} · Figma·외부 링크 내용은 보지 않았습니다."
 
 
 def render_doc_bundle(
@@ -236,29 +368,63 @@ def render_doc_bundle(
     head_sha: str = "",
     mention: bool = True,
     intro: str = "",
+    meta: dict | None = None,
+    reviewer_login: str = "",
     feedback_subject: str = "",
     large_pr_notice: str = "",
     circuit_breaker_banner: str = "",
 ) -> str:
-    """Compact bullet format for `doc` profile reviews (preserves 문제·근거·제안·영향·결정 필요)."""
+    """Scannable Option-A format for `doc` profile reviews (M1-M9, S1-S4, S7 + hidden feedback schema)."""
     who = _mention_prefix(target) if mention else ""
     sha_s = f"`{head_sha[:10]}` " if head_sha else ""
-    if intro:
-        head_line = f"{BOT_PREFIX}{who}{sha_s}{intro}".strip()
-    elif len(findings) == 1:
-        head_line = f"{BOT_PREFIX}{who}{sha_s}기준으로 문서 정합성 확인이 필요한 항목 1건을 정리했습니다."
-    else:
-        head_line = f"{BOT_PREFIX}{who}{sha_s}기준으로 문서 정합성 확인이 필요한 항목 {len(findings)}건을 정리했습니다."
-    numbered = len(findings) > 1
+    blocking_n = sum(1 for f in findings if _doc_severity_badge(f)[1] == "필수 결정")
+    should_n = len(findings) - blocking_n
+    counts = []
+    if blocking_n:
+        counts.append(f"🔴 필수 결정 {blocking_n}")
+    if should_n:
+        counts.append(f"🟡 권장 보완 {should_n}")
+    count_tail = f" — {' · '.join(counts)}" if counts else ""
+    head_line = f"{BOT_PREFIX}{who}{sha_s}기준 문서 리뷰 결과 {len(findings)}건{count_tail}".strip()
+    clean_intro = _sanitize_inline_note(intro, limit=240)
+    if clean_intro:
+        head_line = f"{head_line}\n{clean_intro}"
+
     blocks = [head_line, ""]
     if circuit_breaker_banner:
         blocks += [circuit_breaker_banner, ""]
     if large_pr_notice:
         blocks += [large_pr_notice, ""]
+
+    # S7: render compact 4-column summary table (without location col, M5) when >= 3 findings
+    if len(findings) >= 3:
+        tbl = [
+            "| # | 구분 | 유형 | 핵심 이슈 |",
+            "|---:|---|---|---|",
+        ]
+        for i, f in enumerate(findings, 1):
+            emoji, grade = _doc_severity_badge(f)
+            try:
+                det = json.loads(f["body"]) if f["body"] else {}
+            except (ValueError, TypeError):
+                det = {}
+            cat_lbl = _DOC_CATEGORY_LABELS.get(str((det if isinstance(det, dict) else {}).get("category") or "").strip().lower(), "확인")
+            t_cell = _doc_table_cell(str(_row_field(f, "title", "") or "문서 확인 항목"), limit=80)
+            tbl.append(f"| {i} | {emoji} {grade} | {cat_lbl} | {t_cell} |")
+        blocks += ["\n".join(tbl), ""]
+
+    plan = (meta or {}).get("doc_review_plan") if isinstance(meta, dict) else None
+    allowed_paths = None
+    if isinstance(plan, dict) and isinstance(plan.get("changed_files"), list) and plan["changed_files"]:
+        allowed_paths = set(str(p).strip().lstrip("/") for p in plan["changed_files"] if p)
+
     for i, f in enumerate(findings, 1):
-        blocks += [_doc_compact_item(i, f, repo=repo, head_sha=head_sha, numbered=numbered), ""]
-    if feedback_subject:
-        blocks.append(_feedback_footer(feedback_subject))
+        blocks += [_doc_compact_item(i, f, repo=repo, head_sha=head_sha, allowed_paths=allowed_paths), ""]
+
+    blocks.append(_doc_scope_footer(meta))
+    blocks.append(_DOC_REPLY_GUIDE)
+    if findings:
+        blocks.append(_feedback_schema_marker(reviewer_login))
     return "\n".join(blocks).rstrip()
 
 
@@ -358,7 +524,7 @@ def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
     )
 
 
-_LINE_RANGE_RE = re.compile(r"L?(\d+)(?:\s*[-–~]\s*L?(\d+))?")
+_LINE_RANGE_RE = re.compile(r"^\s*L?(\d+)(?:\s*[-–~]\s*L?(\d+))?")
 _AMBIGUOUS_NAMES = {"index.ts", "index.tsx", "index.js", "index.jsx", "index.py", "route.ts", "page.tsx", "layout.tsx", "__init__.py"}
 
 
@@ -376,13 +542,17 @@ def _short_display_path(path: str) -> str:
 def _github_loc_link(repo: str, head_sha: str, file_path: str, line: str) -> str:
     p = (file_path or "").strip().lstrip("/")
     ln = str(line or "").strip()
+    # M4: synthetic cross-document placeholders (e.g. <cross-artifact>) must never become 404 blob URLs
+    if p.startswith("<"):
+        clean_ln = _sanitize_inline_note(ln, limit=80)
+        return f"교차 문서 ({clean_ln})" if clean_ln else "교차 문서"
     disp_file = _short_display_path(p) or p
     disp = f"{disp_file}:{ln}" if ln else disp_file
     if not (repo and head_sha and p):
         return f"`{p}`" + (f":{ln}" if ln else "")
     anchor = ""
     if ln:
-        m = _LINE_RANGE_RE.search(ln)
+        m = _LINE_RANGE_RE.match(ln)
         if m:
             start, end = m.group(1), m.group(2)
             anchor = f"#L{start}-L{end}" if end else f"#L{start}"
@@ -398,7 +568,7 @@ def _one_line(text: str, limit: int = 240) -> str:
 
 
 _INLINE_NOTE_MARKERS = re.compile(
-    r"<!--|-->|hermes:|lookout:fb|\[fb:|```+|</?details(?:\b[^>]*>)?|[\x00-\x1f\x7f-\x9f]",
+    r"<!--|-->|hermes:|lookout:fb|\[fb:|```+|</?(?:details|summary)(?:\b[^>]*>)?|[\x00-\x1f\x7f-\x9f]",
     re.IGNORECASE,
 )
 
@@ -1270,11 +1440,17 @@ def process(c, card):
             stale_exception=stale_exception,
         )
     elif policy.get("profile_type") == "doc":
+        rev_login = ""
+        if not silent:
+            try:
+                rev_login = ghclient.my_login() or ""
+            except Exception:  # noqa: BLE001
+                rev_login = ""
         body = render_doc_bundle(
             targets, fresh,
             repo=repo, head_sha=card["head_sha"] or "",
             mention=mention, intro=intro,
-            feedback_subject=_feedback_subject(policy, posted_bodies),
+            meta=meta, reviewer_login=rev_login,
             large_pr_notice=large_notice,
             circuit_breaker_banner=cb_banner,
         )
@@ -1437,11 +1613,16 @@ def publish_dryrun(c, card) -> bool:
         )
     elif policy.get("profile_type") == "doc":
         targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
+        rev_login = ""
+        try:
+            rev_login = ghclient.my_login() or ""
+        except Exception:  # noqa: BLE001
+            rev_login = ""
         body = render_doc_bundle(
             targets, fresh,
             repo=repo, head_sha=card["head_sha"] or "",
             mention=mention, intro=intro,
-            feedback_subject=_feedback_subject(policy, posted_bodies),
+            meta=meta, reviewer_login=rev_login,
             large_pr_notice=large_notice,
             circuit_breaker_banner=cb_banner,
         )
