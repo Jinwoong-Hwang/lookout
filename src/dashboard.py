@@ -2716,7 +2716,7 @@ function renderSettingsModal(){
   const lastTxt=SETTINGS.last_poll?new Date(SETTINGS.last_poll*1000).toLocaleTimeString('ko-KR',{hour12:false}):'기록 없음';
   const rdSummary=(RD&&RD.resolved)?rdLabel(RD.engine,RD.resolved[RD.engine]):'불러오는 중…';
   m.innerHTML=`<div class="mhead-simple"><h3>⚙️ 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
-    <div class="rdlead">저장하면 프로세스 재시작 없이 대시보드·데몬·원인 분석에 즉시 반영됩니다.</div>
+    <div class="rdlead">저장하면 프로세스 재시작 없이 대시보드·데몬·리뷰 흐름 진단에 즉시 반영됩니다.</div>
     <div class="rdeng on">
       <div class="rdhead" style="cursor:default"><span class="rdname">🛡️ 안전 · 외부 게시 상태</span>${srcBadge('ui_post_pause')}</div>
       <div class="set-badges">
@@ -2731,7 +2731,7 @@ function renderSettingsModal(){
       <div class="rdnow">일시중지를 켜면 모든 자동 댓글·승인이 즉시 DRYRUN으로 전환됩니다. 해제 시 config.json 설정으로 복귀하며, 실전송 전환은 config.json에서만 변경합니다.</div>
     </div>
     <div class="rdeng on">
-      <div class="rdhead" style="cursor:default"><span class="rdname">🔎 원인 분석 · 동시 실행 및 기본값</span><span class="rdtag">최대 ${ov.max_concurrent_diagnostics}개 동시</span></div>
+      <div class="rdhead" style="cursor:default"><span class="rdname">🔎 리뷰 흐름 진단 · 동시 실행 및 기본값</span><span class="rdtag">최대 ${ov.max_concurrent_diagnostics}개 동시</span></div>
       <div class="set-row">
         <div class="set-pills">${diagConcBtns}</div>
         ${isOv('max_concurrent_diagnostics')?`<button type="button" class="set-reset" onclick="resetDraftOv(['max_concurrent_diagnostics'])">기본값으로</button>`:''}
@@ -2740,7 +2740,7 @@ function renderSettingsModal(){
         <select onchange="setDraftOv('diagnostic_default_engine',this.value)">${diagEngOpts}</select>
         <button type="button" class="rcsw${ov.diagnostic_use_advanced_default?' on':''}" onclick="setDraftOv('diagnostic_use_advanced_default',${!ov.diagnostic_use_advanced_default})"><span class="track"><span class="knob"></span></span><span>고급 모델 우선 기본값</span></button>
       </div>
-      <div class="rdnow">원인 분석 모달을 열 때 초기 선택값으로 적용됩니다. 동시 실행을 낮춰도 이미 실행 중인 진단은 끝까지 진행됩니다.</div>
+      <div class="rdnow">리뷰 흐름 진단 모달을 열 때 초기 선택값으로 적용됩니다. 동시 실행을 낮춰도 이미 실행 중인 진단은 끝까지 진행됩니다.</div>
     </div>
     <div class="rdeng on">
       <div class="rdhead" style="cursor:default"><span class="rdname">⚠️ 위험 신호 필터 임계값</span>${riskChanged?'<span class="set-src ov">덮어씀</span>':'<span class="set-src">config</span>'}</div>
@@ -3993,7 +3993,7 @@ function tile(c){
     btns=reviewButtons(c.id,c.auto_preview);
   }else{
     const actBtns=[];
-    if(diagnosable)actBtns.push(`<button class="csec" onclick="openDiagnostic(event,${c.id})">🔎 원인 분석</button>`);
+    if(diagnosable)actBtns.push(`<button class="csec" title="커밋·리뷰 이력으로 회귀·피드백 충돌·범위 확장 등 리뷰 흐름을 진단합니다" onclick="openDiagnostic(event,${c.id})">🔎 리뷰 흐름 진단</button>`);
     if(c.status==='failed')
       actBtns.push(`<button class="go" onclick="act(event,'retry',${c.id})">↻ 재시도</button>`);
     if(c.status==='approve_blocked'){
@@ -4895,8 +4895,8 @@ function resetDiagCancel(d){
     const btn=diagNode('diagCancel');
     if(btn){
       btn.classList.remove('armed');
-      btn.innerHTML=DIAG_ICON_STOP+'<span>분석 중단</span>';
-      btn.title='진행 중인 원인 분석을 중단합니다';
+      btn.innerHTML=DIAG_ICON_STOP+'<span>진단 중단</span>';
+      btn.title='진행 중인 리뷰 흐름 진단을 중단합니다';
     }
   }
 }
@@ -4943,7 +4943,7 @@ function showDiagnostic(d,payload){
     if(isRunning){
       const p=item&&item.progress;
       const pct=Math.max(0,Math.min(100,Number(p&&p.pct!=null?p.pct:10)));
-      const lbl=(p&&p.label)||'원인 분석 진행 중…';
+      const lbl=(p&&p.label)||'리뷰 흐름 진단 진행 중…';
       const elSec=Number(p&&p.elapsed_sec!=null?p.elapsed_sec:0);
       const mins=Math.floor(elSec/60), secs=String(elSec%60).padStart(2,'0');
       const modelTxt=[item&&item.head_sha?item.head_sha.slice(0,10):'',item&&(item.model||item.engine),item&&item.effort].filter(Boolean).join(' · ');
@@ -4982,7 +4982,7 @@ function showDiagnostic(d,payload){
   const startBtn=diagNode('diagStart');
   startBtn.hidden=isRunning;
   startBtn.disabled=d.busy||isBusyState;
-  startBtn.innerHTML=DIAG_ICON_PLAY+'<span>분석 실행</span>';
+  startBtn.innerHTML=DIAG_ICON_PLAY+'<span>진단 실행</span>';
   const engSel=diagNode('diagEngine');if(engSel)engSel.disabled=d.busy||isBusyState;
   const advChk=diagNode('diagAdvanced');if(advChk)advChk.disabled=d.busy||isBusyState;
   const cancelBtn=diagNode('diagCancel');
@@ -4991,8 +4991,8 @@ function showDiagnostic(d,payload){
   cancelBtn.disabled=d.busy;
   if(isRunning&&!d.busy&&!d.cancelArmed){
     cancelBtn.classList.remove('armed');
-    cancelBtn.innerHTML=DIAG_ICON_STOP+'<span>분석 중단</span>';
-    cancelBtn.title='진행 중인 원인 분석을 중단합니다';
+    cancelBtn.innerHTML=DIAG_ICON_STOP+'<span>진단 중단</span>';
+    cancelBtn.title='진행 중인 리뷰 흐름 진단을 중단합니다';
   }
   diagNode('diagPost').hidden=!canPost;
   diagNode('diagReconcile').hidden=!['posting','post_unknown'].includes(d.status);
@@ -5046,7 +5046,7 @@ function openDiagnostic(ev,cardId){
   const diagEngSelOpts=[['','기본값'],['claude','Claude'],['codex','Codex'],['agy','Antigravity']]
     .map(([v,l])=>`<option value="${v}"${defDiagEng===v?' selected':''}>${l}</option>`).join('');
   modal.innerHTML=`<div class="mhead">
-      <div class="mhead-simple"><h3>🔎 원인 분석</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()" aria-label="닫기">✕</button></div>
+      <div class="mhead-simple"><h3>🔎 PR 리뷰 흐름 · 회귀 진단</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()" aria-label="닫기">✕</button></div>
       ${ctxHtml?`<div class="diag-ctx">${ctxHtml}</div>`:''}
       ${titleTag?`<div class="diag-ctx">${titleTag}</div>`:''}
     </div>
@@ -5058,20 +5058,20 @@ function openDiagnostic(ev,cardId){
           <label class="diag-sw"><input type="checkbox" id="diagAdvanced"${defDiagAdv?' checked':''}><span class="diag-track"><span class="diag-knob"></span></span><span class="diag-sw-lbl">고급 모델 우선</span></label>
         </div>
         <div class="diag-actions">
-          <button class="diag-run" id="diagStart">${DIAG_ICON_PLAY}<span>분석 실행</span></button>
-          <button class="diag-cancel" id="diagCancel" title="진행 중인 원인 분석을 중단합니다" hidden>${DIAG_ICON_STOP}<span>분석 중단</span></button>
+          <button class="diag-run" id="diagStart">${DIAG_ICON_PLAY}<span>진단 실행</span></button>
+          <button class="diag-cancel" id="diagCancel" title="진행 중인 리뷰 흐름 진단을 중단합니다" hidden>${DIAG_ICON_STOP}<span>진단 중단</span></button>
         </div>
       </div>
       <div class="progbox" id="diagProg" hidden>
-        <div class="proghead"><span class="diag-prog-title"><span class="spin" aria-hidden="true"></span><span id="diagProgLabel">원인 분석 진행 중…</span></span><span class="diag-pct" id="diagProgPct">0%</span></div>
+        <div class="proghead"><span class="diag-prog-title"><span class="spin" aria-hidden="true"></span><span id="diagProgLabel">리뷰 흐름 진단 진행 중…</span></span><span class="diag-pct" id="diagProgPct">0%</span></div>
         <div class="progbar"><div class="progfill" id="diagProgFill" style="width:0%"></div></div>
         <div class="progtime"><span id="diagProgMeta">경과 0:00</span><span id="diagProgModel"></span></div>
       </div>
-      <div id="diagEmpty">아직 실행된 원인 분석이 없습니다. 위에서 엔진을 선택한 뒤 수동으로 분석을 실행하세요.<br>분석 결과와 댓글 초안을 먼저 확인·편집한 뒤 원할 때만 GitHub에 게시할 수 있습니다.</div>
+      <div id="diagEmpty">아직 실행된 리뷰 흐름 진단이 없습니다. 위에서 엔진을 선택한 뒤 수동으로 진단을 실행하세요.<br>진단 결과와 댓글 초안을 먼저 확인·편집한 뒤 원할 때만 GitHub에 게시할 수 있습니다.</div>
       <div class="diag-sec" id="diagReportSec" hidden>
         <div class="diag-sec-head">
           <div class="diag-sec-left">
-            <div class="diag-sec-title">분석 리포트</div>
+            <div class="diag-sec-title">진단 리포트</div>
             <div class="diag-runs" id="diagHistory" role="group" aria-label="이전 진단" hidden></div>
           </div>
           <span id="diagState" hidden></span>
@@ -5104,7 +5104,7 @@ function openDiagnostic(ev,cardId){
       d.cancelArmed=true;
       btn.classList.add('armed');
       btn.innerHTML=DIAG_ICON_STOP+'<span>중단 확인</span>';
-      btn.title='한 번 더 누르면 진행 중인 원인 분석을 즉시 중단합니다';
+      btn.title='한 번 더 누르면 진행 중인 리뷰 흐름 진단을 즉시 중단합니다';
       d.cancelTimer=setTimeout(()=>resetDiagCancel(d),4000);
       return;
     }
@@ -5160,7 +5160,7 @@ async function diagnosticAction(d,action,data){
     if(j.ok||j.error==='post_unknown'){
       if(action==='cancel'&&j.ok){
         d.id=null;
-        showToast('원인 분석을 중단했습니다',false);
+        showToast('리뷰 흐름 진단을 중단했습니다',false);
       }else{
         d.id=j.id||d.id;
       }
@@ -5178,7 +5178,7 @@ async function diagnosticAction(d,action,data){
       const advChk=diagNode('diagAdvanced');if(advChk)advChk.disabled=busyState;
       if(reload)await loadDiagnostic(d,d.id,true);
       else{
-        const sb=diagNode('diagStart');if(sb)sb.innerHTML=DIAG_ICON_PLAY+'<span>분석 실행</span>';
+        const sb=diagNode('diagStart');if(sb)sb.innerHTML=DIAG_ICON_PLAY+'<span>진단 실행</span>';
         resetDiagCancel(d);
       }
     }
