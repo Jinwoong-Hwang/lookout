@@ -147,7 +147,7 @@ def process(c, card):
             rev_engs = set(v_meta.get("hybrid_reviewer_engines") or []) if isinstance(v_meta, dict) else set()
             auto_v = engines.auto_stage_slot(
                 c, "verify", prefer_exclude=rev_engs, commit_state=True, repo_policy=policy,
-                has_blocking=has_blocking,
+                has_blocking=has_blocking, policy=gpolicy,
             )
             if not auto_v:
                 raise guidelines.ModelUnavailableError(

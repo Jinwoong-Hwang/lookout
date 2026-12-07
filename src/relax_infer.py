@@ -1532,14 +1532,16 @@ def _resolve_engine(c, repo: str) -> tuple[str, str, str] | None:
     """Stage SWRR is consumed exactly once here (dispatch time), `relax_infer` routes as light."""
     repo_policy = profiles.policy_for_repo(repo)
     avail = engines.availability()
-    slot = engines.auto_stage_slot(c, "relax_infer", repo_policy=repo_policy, availability_fn=lambda: avail)
+    slot = engines.auto_stage_slot(
+        c, "relax_infer", repo_policy=repo_policy, availability_fn=lambda: avail, model_axis="light",
+    )
     candidates = []
     if slot:
         candidates.append(slot)
     else:
         eng = engines.default_engine(c)
         if eng in engines.ENGINES and avail.get(eng, {}).get("ready"):
-            spec = engines.resolve_auto_slot(c, eng, stage="relax_infer")
+            spec = engines.resolve_auto_slot(c, eng, model_axis="light")
             if spec:
                 candidates.append({"slot": "relax_infer", **spec})
     for spec in candidates:

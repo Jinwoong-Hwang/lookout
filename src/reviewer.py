@@ -698,7 +698,7 @@ def refresh_author_decisions(c, card):
                 stage_cfg, explicit_engine=single_eng, repo_policy=repo_policy,
             )
         elif engines.is_auto_pool_configured(c) or (card["engine"] or "") == engines.AUTO_ENGINE:
-            auto_cl = engines.auto_stage_slot(c, "closure", commit_state=True, repo_policy=repo_policy)
+            auto_cl = engines.auto_stage_slot(c, "closure", commit_state=True, repo_policy=repo_policy, policy=gpolicy)
             if not auto_cl:
                 raise guidelines.ModelUnavailableError(
                     "no registered and ready engine available for closure stage",
@@ -844,7 +844,9 @@ def _process_hybrid(c, card, repo_policy: dict):
                 )
                 # L1: lazy callable so cached/skipped review_lens never advances AUTO_RR_STATE
                 lens_override = (
-                    (lambda: engines.auto_stage_slot(c, "review_lens", commit_state=True, repo_policy=repo_policy))
+                    (lambda: engines.auto_stage_slot(
+                        c, "review_lens", commit_state=True, repo_policy=repo_policy, policy=gpolicy,
+                    ))
                     if use_auto_pool else None
                 )
                 t_lens = time.time()
@@ -1040,6 +1042,7 @@ def _process_hybrid(c, card, repo_policy: dict):
                 prefer_exclude=set(meta.get("hybrid_reviewer_engines") or []),
                 commit_state=True,
                 repo_policy=repo_policy,
+                policy=gpolicy,
             )
             if not auto_cl:
                 raise guidelines.ModelUnavailableError(
@@ -1189,7 +1192,9 @@ def _process_hybrid(c, card, repo_policy: dict):
              "model": (single_engine_opts or {}).get("model") or "",
              "effort": (single_engine_opts or {}).get("effort") or ""}
             if single_engine
-            else (lambda: engines.auto_stage_slot(c, "merge", commit_state=True, repo_policy=repo_policy))
+            else (lambda: engines.auto_stage_slot(
+                c, "merge", commit_state=True, repo_policy=repo_policy, policy=gpolicy,
+            ))
             if use_auto_pool else None
         ),
     )

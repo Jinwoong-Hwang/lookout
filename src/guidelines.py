@@ -16,13 +16,13 @@ import re
 from typing import Callable
 
 from . import config, engines
+from .model_catalog import _MODEL_RE
 
 SUPPORTED_POLICY_VERSION = 1
 REQUIRED_TIERS = ("sync", "large_security", "large", "multi_agent", "deep_single", "light", "standard")
 REQUIRED_STAGES = ("verify", "closure", "merge")
 REQUIRED_COMMENT_INTROS = ("blocking", "non_blocking_only", "reminder", "large_pr_notice", "circuit_breaker")
 _PLACEHOLDER_RE = re.compile(r"\{([A-Z][A-Z0-9_]{1,40})\}")
-_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}$")
 _OUTPUT_SCHEMA_FILE = "00-core/output-schema.md"
 
 
@@ -91,24 +91,36 @@ def _compile_regex_list(items, label: str):
             raise GuidelineError(f"invalid regex in {label}[{idx}] ({pat!r}): {exc}") from exc
 
 
-def _validate_model_spec(spec: dict, label: str, *, allow_fallback: bool = True):
+def _validate_model_spec(spec: dict, label: str, *, allow_fallback: bool = True, engine_guidelines=None):
     if not isinstance(spec, dict):
         raise GuidelineError(f"{label} must be an object")
+    axis = spec.get("model_axis")
+    if "model_axis" in spec and axis not in ("light", "base", "deep", "advanced"):
+        raise GuidelineError(f"{label}.model_axis is invalid: {axis!r}")
+    if "role" in spec and spec["role"] not in ("primary", "audit"):
+        raise GuidelineError(f"{label}.role is invalid: {spec['role']!r}")
     eng = spec.get("engine")
-    if eng not in engines.ENGINES:
+    if ("engine" in spec or not axis or not allow_fallback) and eng not in engines.ENGINES:
         raise GuidelineError(f"{label}.engine must be one of {engines.ENGINES}: got {eng!r}")
+    if eng and engine_guidelines is not None and eng not in engine_guidelines:
+        raise GuidelineError(f"{label}.engine {eng!r} has no engine_guidelines entry")
     model = spec.get("model")
     if model is not None:
-        if not isinstance(model, str) or not model.strip() or not _MODEL_RE.match(model.strip()):
+        if not eng:
+            raise GuidelineError(f"{label}.model requires an engine")
+        if not isinstance(model, str) or not _MODEL_RE.fullmatch(model.strip()):
             raise GuidelineError(f"{label}.model is invalid: {model!r}")
     effort = spec.get("effort")
     if effort is not None and effort != "":
+        if not eng:
+            raise GuidelineError(f"{label}.effort requires an engine")
         if effort not in engines.EFFORTS[eng]:
             raise GuidelineError(
                 f"{label}.effort {effort!r} is not supported by {eng} ({engines.EFFORTS[eng]})"
             )
     if allow_fallback and "fallback" in spec and spec["fallback"] is not None:
-        _validate_model_spec(spec["fallback"], f"{label}.fallback", allow_fallback=False)
+        _validate_model_spec(spec["fallback"], f"{label}.fallback", allow_fallback=False,
+                             engine_guidelines=engine_guidelines)
 
 
 def _validate_policy(data: dict, base_dir: str) -> dict:
@@ -229,7 +241,8 @@ def _validate_policy(data: dict, base_dir: str) -> dict:
     for st in REQUIRED_STAGES:
         if st not in stages:
             raise GuidelineError(f"missing required stages.{st}")
-        _validate_model_spec(stages[st], f"stages.{st}")
+    for st, stage_spec in stages.items():
+        _validate_model_spec(stage_spec, f"stages.{st}", engine_guidelines=eng_map)
 
     tiers = data.get("tiers")
     if not isinstance(tiers, dict):
@@ -248,11 +261,7 @@ def _validate_policy(data: dict, base_dir: str) -> dict:
             if not isinstance(slot, str) or not slot or slot in seen_slots:
                 raise GuidelineError(f"tiers.{tname}.reviewers[{idx}].slot must be unique non-empty string")
             seen_slots.add(slot)
-            _validate_model_spec(rev, f"tiers.{tname}.reviewers[{idx}]")
-            if rev["engine"] not in eng_map:
-                raise GuidelineError(
-                    f"tiers.{tname}.reviewers[{idx}].engine {rev['engine']!r} has no engine_guidelines entry"
-                )
+            _validate_model_spec(rev, f"tiers.{tname}.reviewers[{idx}]", engine_guidelines=eng_map)
 
     intros = data.get("comment_intros")
     if not isinstance(intros, dict):
@@ -360,7 +369,7 @@ def _check_spec_available(
     codex_models_fn: Callable[[], list],
     agy_models_fn: Callable[[], list] | None = None,
 ) -> tuple[bool, str, dict]:
-    eng = spec["engine"]
+    eng = spec.get("engine")
     model = (spec.get("model") or "").strip()
     effort = (spec.get("effort") or "").strip()
 
@@ -497,6 +506,8 @@ def resolve_slot_model(
             }
     else:
         requested = dict(slot_cfg)
+        if requested.get("model_axis") and "engine" not in requested:
+            raise GuidelineError("a model-axis-only slot requires Auto routing or an explicit engine")
 
     def _check_all(spec: dict):
         pol_ok, pol_reason = _repo_policy_allows(spec, repo_policy)

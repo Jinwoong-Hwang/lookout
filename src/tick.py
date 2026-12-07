@@ -19,7 +19,7 @@ import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 
 from . import (approver, commenter, config, db, engines, feedback, ghclient, guidelines, health,
-               handler, monitor, notify, poller, reviewer, router, verifier, worktree)
+               handler, model_catalog, monitor, notify, poller, reviewer, router, verifier, worktree)
 
 CFG = config.CFG
 LOG = logging.getLogger(__name__)
@@ -532,6 +532,12 @@ def main(argv=None):
     fast_stages_only = "--fast-stages" in args
     fast_only = "--fast" in args
     slow_only = "--slow" in args
+
+    catalog_warning = model_catalog.catalog_warning()
+    if catalog_warning:
+        db.init()
+        with db.connect() as c:
+            db.log_event(c, "catalog_warning", "", {"source": model_catalog.catalog_source(), "warning": catalog_warning})
 
     if fast_stages_only:
         db.init()

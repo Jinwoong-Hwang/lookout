@@ -223,21 +223,29 @@
   },
   "stages": {
     "review_lens": {
+      "model_axis": "light",
+      "role": "primary",
       "engine": "claude",
       "model": "claude-sonnet-5-5",
       "effort": "low"
     },
     "verify": {
+      "model_axis": "advanced",
+      "role": "primary",
       "engine": "claude",
       "model": "claude-opus-5-5",
       "effort": "medium"
     },
     "closure": {
+      "model_axis": "advanced",
+      "role": "primary",
       "engine": "claude",
       "model": "claude-opus-5-5",
       "effort": "medium"
     },
     "merge": {
+      "model_axis": "base",
+      "role": "primary",
       "engine": "claude",
       "model": "claude-opus-5-5",
       "effort": "medium"
@@ -253,30 +261,30 @@
       "priority": 2,
       "mode": "partial_review",
       "reviewers": [
-        {"slot": "primary-logic", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
-        {"slot": "adversarial-security", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
+        {"slot": "primary-logic", "model_axis": "deep", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"slot": "adversarial-security", "model_axis": "advanced", "role": "audit", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
       ]
     },
     "large": {
       "priority": 3,
       "mode": "partial_review",
       "reviewers": [
-        {"slot": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+        {"slot": "primary", "model_axis": "deep", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"}
       ]
     },
     "multi_agent": {
       "priority": 4,
       "mode": "multi_slot",
       "reviewers": [
-        {"slot": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
-        {"slot": "adversarial", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
+        {"slot": "primary", "model_axis": "deep", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"slot": "adversarial", "model_axis": "advanced", "role": "audit", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
       ]
     },
     "deep_single": {
       "priority": 5,
       "mode": "single_slot",
       "reviewers": [
-        {"slot": "primary", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
+        {"slot": "primary", "model_axis": "deep", "role": "primary", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
       ]
     },
     "light": {
@@ -286,7 +294,7 @@
       "max_changed_files": 20,
       "allowed_types": ["text_only", "test_only"],
       "reviewers": [
-        {"slot": "primary", "engine": "claude", "model": "claude-sonnet-5-5", "effort": "low"}
+        {"slot": "primary", "model_axis": "light", "role": "primary", "engine": "claude", "model": "claude-sonnet-5-5", "effort": "low"}
       ]
     },
     "standard": {
@@ -294,7 +302,7 @@
       "mode": "single_slot",
       "default": true,
       "reviewers": [
-        {"slot": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+        {"slot": "primary", "model_axis": "base", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"}
       ]
     }
   },

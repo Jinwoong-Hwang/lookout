@@ -8,6 +8,8 @@ logs/
 .replay/
 .sim/
 reviews/
+/custom/
+/.lookout-state/
 
 # 빌드 산출물
 macapp/Lookout.app/

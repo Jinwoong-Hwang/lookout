@@ -7,10 +7,12 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 
-from . import agy_runner, claude_runner, codex_runner, config, db
+from . import agy_runner, claude_runner, codex_runner, config, db, model_catalog
+from .model_catalog import _MODEL_RE
 
 ENGINES = ("claude", "codex", "agy")
 AUTO_ENGINE = "auto"
@@ -356,40 +358,28 @@ def is_ready(engine: str) -> bool:
 # 엔진은 카드가 만들어질 때, 모델 · effort 는 리뷰가 **시작될 때** 정해져 카드에 찍힌다(stamp)
 # — 그 카드의 검증 · 경로 감사는 찍힌 값을 그대로 쓴다.
 LATEST = "latest"   # codex: 모델 목록 1순위를 그때그때 따른다
-CLAUDE_MODELS = ("claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5")
-AGY_FALLBACK_MODELS = (
-    "gemini-4-neon-high",
-    "gemini-4-neon-medium",
-    "gemini-4-neon-xhigh",
-    "gemini-4-carbon-high",
-    "gemini-4-carbon-medium",
-    "gemini-4-carbon-low",
-)
-CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
-AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_BUILTIN_CATALOG = model_catalog.builtin_catalog()
+_ENGINE_MODELS = _BUILTIN_CATALOG["engines"]
+BUILTIN_CLAUDE_MODELS = tuple(_ENGINE_MODELS["claude"]["models"])
+BUILTIN_AGY_FALLBACK_MODELS = tuple(_ENGINE_MODELS["agy"]["fallback_models"])
+BUILTIN_MODEL_EFFORT_CONTRACT = {m: tuple(e) for m, e in _BUILTIN_CATALOG["effort_contracts"].items()}
+BUILTIN_AGY_FAMILY_CONTRACT = {p: tuple(e) for p, e in _BUILTIN_CATALOG["agy_family_contracts"].items()}
+CLAUDE_EFFORTS = tuple(_ENGINE_MODELS["claude"]["efforts"])
+CODEX_EFFORTS = tuple(_ENGINE_MODELS["codex"]["efforts"])
+AGY_EFFORTS = tuple(_ENGINE_MODELS["agy"]["efforts"])
 EFFORTS = {"claude": CLAUDE_EFFORTS, "codex": CODEX_EFFORTS, "agy": AGY_EFFORTS}
 # 고급 모델(엄격 감사 · 독립 검증)은 low/medium/high/xhigh 를 허용한다 (모델별 계약으로 최종 제한).
 ADVANCED_EFFORTS = ("low", "medium", "high", "xhigh")
+_EFFORT_ORDER = CODEX_EFFORTS
 # codex 기본 모델 gpt-6.2-sol 은 high 이상만 쓴다 (사용자 확정 계약).
-CODEX_SOL_MODEL = "gpt-6.2-sol"
-CODEX_SOL_FORBIDDEN_EFFORTS = frozenset({"low", "medium"})
-CODEX_SOL_MIN_EFFORT = "high"
-_AGY_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
-# 알려진 모델의 effort 계약 (사용자 확정). 어느 설정란(기본 · 고급 · replay)에서 골랐든 모델 자체에 적용한다.
-# 목록 밖의 사용자 지정 모델은 제약하지 않는다.
-MODEL_EFFORT_CONTRACT = {
-    "gpt-6.2-sol": ("high", "xhigh"),
-    "gpt-6.2-astra": ("low", "medium", "high"),
-    "claude-opus-5-5": ("medium", "high", "xhigh"),
-    "claude-fable-5-2": ("low", "medium", "high", "xhigh"),
-}
-# agy 는 모델 접미사가 effort 다 — 계열별로 허용 접미사를 정한다.
-AGY_FAMILY_CONTRACT = {
-    "gemini-4-neon-": ("medium", "high", "xhigh"),
-    "gemini-4-carbon-": ("low", "medium", "high"),
-}
-AGY_ADVANCED_PREFIX = "gemini-4-carbon-"
+CODEX_SOL_MODEL = _ENGINE_MODELS["codex"]["sol_model"]
+CODEX_SOL_MIN_EFFORT = min(BUILTIN_MODEL_EFFORT_CONTRACT[CODEX_SOL_MODEL], key=_EFFORT_ORDER.index)
+CODEX_SOL_FORBIDDEN_EFFORTS = frozenset(_EFFORT_ORDER[:_EFFORT_ORDER.index(CODEX_SOL_MIN_EFFORT)])
+_CLAUDE_LIGHT_FALLBACK = _ENGINE_MODELS["claude"]["light_fallback"]
+_AGY_EFFORT_SUFFIXES = tuple(_ENGINE_MODELS["agy"]["effort_suffixes"])
+AGY_ADVANCED_PREFIX = _ENGINE_MODELS["agy"]["advanced_prefix"]
+_AGY_LEVEL_MODELS = _ENGINE_MODELS["agy"]["level_models"]
+_AGY_NEON_PREFIX = _AGY_LEVEL_MODELS["neon_high"].removesuffix("high")
 _DEFAULT_CODEX_MODELS_CACHE = os.path.expanduser("~/.codex/models_cache.json")
 _DEFAULT_CODEX_CONFIG = os.path.expanduser("~/.codex/config.toml")
 CODEX_MODELS_CACHE = _DEFAULT_CODEX_MODELS_CACHE
@@ -397,8 +387,23 @@ CODEX_CONFIG = _DEFAULT_CODEX_CONFIG
 _AGY_MODELS_CACHE = {"at": 0.0, "data": None}
 _AGY_MODELS_LOCK = threading.Lock()
 _AGY_MODELS_TTL = 300.0
-# 모델 이름은 CLI 인자로 그대로 넘어간다 — '-' 로 시작하면 플래그로 읽히므로 막는다
-_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}$")
+
+
+def __getattr__(name: str):
+    if name == "CLAUDE_MODELS":
+        return tuple(model_catalog._runtime_catalog()["engines"]["claude"]["models"])
+    if name == "AGY_FALLBACK_MODELS":
+        return tuple(model_catalog._runtime_catalog()["engines"]["agy"]["fallback_models"])
+    if name == "MODEL_EFFORT_CONTRACT":
+        return model_catalog._runtime_catalog()["effort_contracts"]
+    if name == "AGY_FAMILY_CONTRACT":
+        return model_catalog._runtime_catalog()["agy_family_contracts"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _catalog_attr(name: str):
+    # Module attribute lookup honors both __getattr__ and legacy monkeypatches.
+    return getattr(sys.modules[__name__], name)
 
 # 사용자 에이전트 등록(활성화) + Auto 모드 가중치 비율 기본값:
 # Claude는 기본 등록, Codex·Agy는 사용자 옵션(opt-in).
@@ -410,23 +415,23 @@ DEFAULT_AUTO_POOL = {
 
 # 엔진별 경량 모델(보조·요약·렌즈·완화 해석) 기본값 — 모두 opt-in. 켜면 보조 단계에 지정 모델을 쓴다.
 DEFAULT_LIGHT_MODELS = {
-    "claude": {"enabled": False, "model": "claude-sonnet-5-5", "effort": "medium"},
-    "codex": {"enabled": False, "model": "gpt-6.2-sol", "effort": "high"},
-    "agy": {"enabled": False, "model": "gemini-4-neon-medium", "effort": ""},
+    "claude": {"enabled": False, "model": _CLAUDE_LIGHT_FALLBACK["model"], "effort": "medium"},
+    "codex": {"enabled": False, "model": CODEX_SOL_MODEL, "effort": CODEX_SOL_MIN_EFFORT},
+    "agy": {"enabled": False, "model": _AGY_LEVEL_MODELS["neon_medium"], "effort": ""},
 }
 
 # 엔진별 심층 모델(3-Axis 중간 축) 기본값 — 모두 opt-in. 켜면 고위험·대형 1차 리뷰 및 단일 심층 선택에 쓴다.
 DEFAULT_DEEP_MODELS = {
     "claude": {"enabled": False, "model": "claude-opus-5-5", "effort": "high"},
-    "codex": {"enabled": False, "model": "gpt-6.2-sol", "effort": "xhigh"},
-    "agy": {"enabled": False, "model": "gemini-4-neon-high", "effort": ""},
+    "codex": {"enabled": False, "model": CODEX_SOL_MODEL, "effort": "xhigh"},
+    "agy": {"enabled": False, "model": _AGY_LEVEL_MODELS["neon_high"], "effort": ""},
 }
 
 # 엔진별 고급 모델(2-Tier) 기본값 — 모두 opt-in. 켜면 엄격 감사(2nd slot) · 독립 검증 · closure 에 쓴다.
 DEFAULT_ADVANCED_MODELS = {
     "claude": {"enabled": False, "model": "claude-fable-5-2", "effort": "high"},
     "codex": {"enabled": False, "model": "gpt-6.2-astra", "effort": "high"},
-    "agy": {"enabled": False, "model": "gemini-4-carbon-high", "effort": ""},
+    "agy": {"enabled": False, "model": _AGY_LEVEL_MODELS["carbon_high"], "effort": ""},
 }
 
 
@@ -435,7 +440,7 @@ def _is_codex_sol(model: str) -> bool:
 
 
 def _agy_family(model: str):
-    for prefix, allowed in AGY_FAMILY_CONTRACT.items():
+    for prefix, allowed in _catalog_attr("AGY_FAMILY_CONTRACT").items():
         if (model or "").startswith(prefix):
             return prefix, allowed
     return None
@@ -451,7 +456,7 @@ def model_efforts(engine: str, model: str):
     if engine == "agy":
         fam = _agy_family(model)
         return fam[1] if fam else None
-    return MODEL_EFFORT_CONTRACT.get(model or "")
+    return _catalog_attr("MODEL_EFFORT_CONTRACT").get(model or "")
 
 
 def effort_contract_ok(engine: str, model: str, effort: str, *, require_explicit: bool = False) -> bool:
@@ -463,7 +468,7 @@ def effort_contract_ok(engine: str, model: str, effort: str, *, require_explicit
         if not fam:
             return True
         return model[len(fam[0]):] in fam[1] and not effort
-    allowed = MODEL_EFFORT_CONTRACT.get(model)
+    allowed = model_efforts(engine, model)
     if not allowed:
         return True
     if not effort:
@@ -477,15 +482,12 @@ def enforce_effort(engine: str, model: str, effort: str, default_effort: str = "
     model, effort = model or "", effort or ""
     if engine == "agy" and is_agy_suffix_model(model):
         return ""
-    allowed = MODEL_EFFORT_CONTRACT.get(model)
+    allowed = _catalog_attr("MODEL_EFFORT_CONTRACT").get(model)
     if not allowed or effort in allowed:
         return effort
     if not effort and (default_effort or "") in allowed:
         return default_effort   # CLI 기본이 계약 안이면 그 값을 명시적으로 넘긴다
     return "high" if "high" in allowed else allowed[-1]
-
-
-_EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 
 
 def enforce_agy_model(model: str) -> str:
@@ -583,7 +585,7 @@ def agy_models(force: bool = False) -> list[str]:
     """대시보드 선택지용 agy 모델 목록 — 확인된 목록, 조회 실패 시에만 프리셋(AGY_FALLBACK_MODELS).
     프리셋은 '쓸 수 있다'는 확인이 아니다: 실행 게이트는 agy_models_verified 를 쓴다."""
     found = agy_models_verified(force)
-    return list(found) if found else list(AGY_FALLBACK_MODELS)
+    return list(found) if found else list(_catalog_attr("AGY_FALLBACK_MODELS"))
 
 
 def _codex_home_path(explicit: str | None, module_default: str, orig_default: str, filename: str) -> str:
@@ -688,7 +690,7 @@ def normalize_defaults(data, strict: bool = False):
         if eng != "codex" and model == LATEST:   # '최신' 은 목록이 있는 codex 만
             bad, model = True, ""
         if eng == "claude" and not model:
-            model = _clean(config.CFG.get("claude_model")) or CLAUDE_MODELS[0]
+            model = _clean(config.CFG.get("claude_model")) or _catalog_attr("CLAUDE_MODELS")[0]
         if effort and effort not in efforts:
             bad, effort = True, ""
         # 모델 자체의 effort · 접미사 계약 (Sol high/xhigh, Opus medium~xhigh, Fable · Astra medium/high …)
@@ -803,40 +805,41 @@ def _normalize_tier_models(data, defaults: dict, strict: bool = False):
             enabled = raw_en
         else:
             bad, enabled = True, bool(dflt["enabled"])
-        raw_model = part.get("model", dflt["model"])
+        default_model = enforce_agy_model(dflt["model"]) if eng == "agy" else dflt["model"]
+        raw_model = part.get("model", default_model)
         if raw_model is not None and not isinstance(raw_model, str):
-            bad, raw_model = True, dflt["model"]
+            bad, raw_model = True, default_model
         model = _clean(raw_model)
         if model and (model == LATEST or not _MODEL_RE.match(model)):
             bad, model = True, ""
         if not model:
             if enabled:
                 bad = True
-            model = dflt["model"]
-        raw_eff = part.get("effort", dflt["effort"])
+            model = default_model
+        default_effort = dflt["effort"]
+        if eng != "agy":
+            default_effort = enforce_effort(eng, model, default_effort or "high")
+        raw_eff = part.get("effort", default_effort)
         if raw_eff is not None and not isinstance(raw_eff, str):
-            bad, raw_eff = True, dflt["effort"]
+            bad, raw_eff = True, default_effort
         effort = _clean(raw_eff)
         if eng == "agy":
             fam = _agy_family(model)
-            suffix = model.rsplit("-", 1)[-1] if (fam or model.endswith(_AGY_EFFORT_SUFFIXES)) else ""
             if fam or model.endswith(_AGY_EFFORT_SUFFIXES):
-                if model.startswith(AGY_ADVANCED_PREFIX):
-                    allowed_adv_suffixes = ("low", "medium", "high")
-                else:
-                    allowed_adv_suffixes = ("medium", "high", "xhigh")
-                if suffix not in allowed_adv_suffixes or not effort_contract_ok("agy", model, ""):
+                suffix_ok = (model[len(fam[0]):] in fam[1] if fam else
+                             model.rsplit("-", 1)[-1] in BUILTIN_AGY_FAMILY_CONTRACT[_AGY_NEON_PREFIX])
+                if not suffix_ok:
                     bad = True
-                    model, effort = dflt["model"], dflt["effort"]
+                    model, effort = default_model, default_effort
                 elif effort:
                     bad, effort = True, ""
             elif effort and effort not in ADVANCED_EFFORTS:
                 bad, effort = True, ""
         else:
             if not effort:
-                effort = dflt["effort"] or "high"
+                effort = default_effort
             elif effort not in ADVANCED_EFFORTS or not effort_contract_ok(eng, model, effort):
-                bad, effort = True, (dflt["effort"] or "high")
+                bad, effort = True, default_effort
         out[eng] = {"enabled": enabled, "model": model, "effort": effort}
     return None if strict and bad else out
 
@@ -1085,26 +1088,55 @@ def resolve_auto_slot(
     tier: str = "",
     stage: str = "",
     role: str = "",
+    model_axis: str = "",
     use_advanced: bool = False,
     use_deep: bool = False,
     has_blocking: bool = True,
     codex_models_fn=None,
     agy_models_fn=None,
 ) -> dict:
-    """Build {engine, model, effort} for an Auto-selected engine honoring user defaults, model support,
-    tier/stage and role (3-Axis: Standard / Deep / Advanced).
+    """Resolve a policy model axis or infer the axis for a legacy caller."""
+    blocking_verify = stage == "verify" and has_blocking
+    mid_stage = stage == "closure" or (stage == "verify" and not has_blocking)
+    audit = role == "audit"
+    if model_axis:
+        if model_axis == "standard":
+            model_axis = "base"
+        if model_axis not in ("light", "base", "deep", "advanced"):
+            raise ValueError(f"unknown model axis: {model_axis!r}")
+        want_adv = model_axis == "advanced"
+        want_deep = model_axis == "deep" or (want_adv and audit)
+        is_light = model_axis == "light"
+        if model_axis == "base":
+            level = "mid"
+        elif is_light:
+            level = "light"
+        elif want_adv and blocking_verify and not audit:
+            level = "blocking"
+        elif want_adv and mid_stage and not audit:
+            level = "mid"
+        else:
+            level = "deep"
+    else:
+        want_adv = use_advanced
+        want_deep = (use_deep or audit or
+                     (not stage and tier in ("deep_single", "multi_agent", "large", "large_security")))
+        is_light = tier == "light" or stage in ("review_lens", "relax_infer", "comment_digest")
+        if audit:
+            level = "deep"
+        elif is_light:
+            level = "light"
+        elif blocking_verify:
+            level = "blocking"
+        elif tier == "standard" or stage == "merge" or mid_stage:
+            level = "mid"
+        else:
+            level = "deep"
 
-    Advanced(고급 모델 켜짐 + use_advanced): 설정 모델 그대로 — Fail-Closed.
-    Deep(심층 모델 켜짐 + 심층 티어/use_deep): 심층 축 모델 그대로 — Fail-Closed.
-    Standard(Base): 사용자 표준 모델 + 역할별 effort. gpt-6.2-sol 은 high 미만을 쓰지 않는다."""
-    adv = advanced_models(c).get(engine) or {}
-    adv_on = bool(use_advanced and adv.get("enabled"))
-    strong = role == "audit" or (stage == "verify" and has_blocking)
-    mid_stage = (stage == "verify" and not has_blocking) or stage == "closure"
-
-    if adv_on:
+    adv = (advanced_models(c).get(engine) or {}) if want_adv else {}
+    if adv.get("enabled"):
         model = adv.get("model") or DEFAULT_ADVANCED_MODELS[engine]["model"]
-        if mid_stage and not strong:
+        if mid_stage and not audit:
             adv_effort = "low" if adv.get("effort") == "low" else "medium"
         else:
             adv_effort = _clamp_advanced_effort(adv.get("effort") or "high")
@@ -1115,19 +1147,16 @@ def resolve_auto_slot(
                     "require_verified_model": True}
         # agy: 모델 접미사가 effort 를 정한다. 가벼운 단계면 같은 Carbon 의 -medium 으로만 내린다
         # (확인된 목록에 있을 때만 — 프리셋은 근거가 아니다).
-        if mid_stage and not strong and model == "gemini-4-carbon-high":
-            if "gemini-4-carbon-medium" in ((agy_models_fn or agy_models_verified)() or []):
-                model = "gemini-4-carbon-medium"
+        carbon_medium = _AGY_LEVEL_MODELS["carbon_medium"]
+        if mid_stage and not audit and model == _AGY_LEVEL_MODELS["carbon_high"]:
+            if (effort_contract_ok("agy", carbon_medium, "") and
+                    carbon_medium in ((agy_models_fn or agy_models_verified)() or [])):
+                model = carbon_medium
         effort = "" if is_agy_suffix_model(model) else adv_effort
         return {"engine": engine, "model": model, "effort": effort, "require_verified_model": True}
 
-    deep = deep_models(c).get(engine) or {}
-    want_deep = bool(
-        use_deep
-        or (not stage and tier in ("deep_single", "multi_agent", "large", "large_security"))
-        or (role == "audit")
-    )
-    if want_deep and deep.get("enabled"):
+    deep = (deep_models(c).get(engine) or {}) if want_deep else {}
+    if deep.get("enabled"):
         model = deep.get("model") or DEFAULT_DEEP_MODELS[engine]["model"]
         deep_effort = _clamp_advanced_effort(deep.get("effort") or DEFAULT_DEEP_MODELS[engine]["effort"] or "high")
         if engine in ("claude", "codex"):
@@ -1140,7 +1169,6 @@ def resolve_auto_slot(
     opts = resolve(defaults, engine)
     model = opts.get("model") or ""
     effort = opts.get("effort") or ""
-    is_light = tier == "light" or stage in ("review_lens", "relax_infer", "comment_digest")
     if is_light:
         light = light_models(c).get(engine) or {}
         if light.get("enabled"):
@@ -1151,24 +1179,9 @@ def resolve_auto_slot(
                         "require_verified_model": True}
             effort_out = "" if is_agy_suffix_model(l_model) else l_effort
             return {"engine": engine, "model": l_model, "effort": effort_out, "require_verified_model": True}
-    is_standard = tier == "standard"
-    is_mid_stage = stage in ("closure", "merge") or (stage == "verify" and not has_blocking)
-    is_blocking_verify = stage == "verify" and has_blocking
-    # 역할 우선순위: audit(엄격 감사) > light > blocking verify > standard/mid > deep(심층 티어)
-    if role == "audit":
-        level = "deep"
-    elif is_light:
-        level = "light"
-    elif is_blocking_verify:
-        level = "blocking"
-    elif is_standard or is_mid_stage:
-        level = "mid"
-    else:
-        level = "deep"
-
     if engine == "claude":
         if level == "light":
-            model, effort = "claude-sonnet-5-5", "low"
+            model, effort = _CLAUDE_LIGHT_FALLBACK["model"], _CLAUDE_LIGHT_FALLBACK["effort"]
         elif level == "mid":
             effort = "medium"
         elif level == "blocking":
@@ -1179,7 +1192,11 @@ def resolve_auto_slot(
     elif engine == "codex":
         if not model or _is_codex_sol(model):
             # gpt-6.2-sol(또는 모델 미지정 = codex 기본) 은 high 미만 금지. 미지원이면 Fail-Closed 로 둔다.
-            effort = "xhigh" if (level == "deep" and effort == "xhigh") else CODEX_SOL_MIN_EFFORT
+            sol = model or CODEX_SOL_MODEL
+            allowed = model_efforts("codex", sol)
+            minimum = min(allowed, key=_EFFORT_ORDER.index) if allowed else CODEX_SOL_MIN_EFFORT
+            effort = effort if level == "deep" and effort == "xhigh" else minimum
+            effort = enforce_effort("codex", sol, effort)
         else:
             if level == "light":
                 effort = "low"
@@ -1199,24 +1216,28 @@ def resolve_auto_slot(
         require_verified = False
         avail_agy = set((agy_models_fn or agy_models)() or [])
         eff_agy = effective_model("agy", model)
-        neon = eff_agy.startswith("gemini-4-neon-")
+        neon = eff_agy.startswith(_AGY_NEON_PREFIX)
+        neon_medium = _AGY_LEVEL_MODELS["neon_medium"]
+        neon_high = _AGY_LEVEL_MODELS["neon_high"]
+        neon_xhigh = _AGY_LEVEL_MODELS["neon_xhigh"]
         if level in ("light", "mid"):
-            if (not model or model in ("gemini-4-neon-high", "gemini-4-neon-xhigh")) \
-                    and "gemini-4-neon-medium" in avail_agy:
-                model = "gemini-4-neon-medium"
+            if ((not model or model in (neon_high, neon_xhigh)) and neon_medium in avail_agy
+                    and effort_contract_ok("agy", neon_medium, "")):
+                model = neon_medium
                 eff_agy = model
         elif level == "blocking":
             # 차단 verify 는 기본 모델이 비었거나(runner 기본 포함) Neon 인 경우에만 Neon-high 를 요구한다.
             # config.agy_model 등에 사용자 지정 비-Neon 모델이나 Neon-xhigh 가 설정돼 있으면 유지한다(S1·M2).
-            if not eff_agy or (neon and eff_agy != "gemini-4-neon-xhigh"):
-                model = "gemini-4-neon-high"
+            if not eff_agy or (neon and eff_agy != neon_xhigh):
+                model = enforce_agy_model(neon_high)
                 eff_agy = model
-            require_verified = eff_agy.startswith("gemini-4-neon-")
+            require_verified = eff_agy.startswith(_AGY_NEON_PREFIX)
         else:
-            if model != "gemini-4-neon-xhigh" and (not model or neon) and "gemini-4-neon-high" in avail_agy:
-                model = "gemini-4-neon-high"
+            if (model != neon_xhigh and (not model or neon) and neon_high in avail_agy
+                    and effort_contract_ok("agy", neon_high, "")):
+                model = neon_high
                 eff_agy = model
-        if eff_agy.endswith(_AGY_EFFORT_SUFFIXES):
+        if is_agy_suffix_model(eff_agy):
             effort = ""
         elif level == "light":
             effort = "low"
@@ -1242,7 +1263,7 @@ def auto_reviewers_for_tier(
 ) -> list[dict]:
     """Build tier reviewer slot configs strictly from registered + ready (+ repo-allowed) engines.
 
-    Slot 0(primary): 1차 리뷰 SWRR(db.AUTO_RR_STATE) — 3:6:1 비율을 그대로 지킨다. Base 모델.
+    Slot 0(primary): 1차 리뷰 SWRR(db.AUTO_RR_STATE) — 3:6:1 비율을 그대로 지킨다.
     Slot 1+(adversarial, 2-slot 티어): 남은 엔진 중 고급 모델이 켜진 엔진을 먼저, 단계 SWRR
     (db.AUTO_STAGE_RR_STATE) 로 고른다 — 1차 비율을 건드리지 않는다. role=audit, 고급 모델 사용.
     남은 엔진이 없으면(단일 엔진) 그 엔진의 고급 모델이 켜졌을 때만 같은 엔진으로 감사 슬롯을 더한다."""
@@ -1255,7 +1276,7 @@ def auto_reviewers_for_tier(
         return []
     adv_set = _advanced_enabled_set(c)
     use_tx = bool(commit_state and not c.in_transaction)
-    picked_specs: list[tuple[str, str, str]] = []   # (slot, engine, role)
+    picked_specs: list[tuple[dict, str, str]] = []   # (policy slot, engine, default role)
     try:
         if use_tx:
             c.execute("BEGIN IMMEDIATE")
@@ -1266,21 +1287,23 @@ def auto_reviewers_for_tier(
         primary_eng, review_state = swrr_pick(weights, review_state)
         if primary_eng:
             picked = {primary_eng}
-            picked_specs.append((base_slots[0]["slot"], primary_eng, "primary"))
+            picked_specs.append((base_slots[0], primary_eng, "primary"))
             for rev in base_slots[1:]:
+                axis = rev.get("model_axis") or ""
+                wants_advanced = axis == "advanced" if axis else rev.get("role", "audit") == "audit"
                 remaining = {e: w for e, w in weights.items() if e not in picked}
                 if remaining:
                     # Case A: 다른 엔진이 남아 있다 — 고급 모델 켜진 엔진 우선, 단계 SWRR
-                    cand = _prefer_subset(remaining, None, adv_set)
+                    cand = _prefer_subset(remaining, None, adv_set if wants_advanced else None)
                     eng, stage_state = swrr_pick(cand, stage_state)
                     stage_touched = True
                     if not eng:
                         break
                     picked.add(eng)
-                    picked_specs.append((rev["slot"], eng, "audit"))
-                elif primary_eng in adv_set and len(picked_specs) == 1:
+                    picked_specs.append((rev, eng, "audit"))
+                elif wants_advanced and primary_eng in adv_set and len(picked_specs) == 1:
                     # Case B: 단일 엔진 — 고급 모델이 켜졌을 때만 같은 엔진으로 엄격 감사(Base + Advanced)
-                    picked_specs.append((rev["slot"], primary_eng, "audit"))
+                    picked_specs.append((rev, primary_eng, "audit"))
                 else:
                     break
         if commit_state and picked_specs:
@@ -1296,13 +1319,15 @@ def auto_reviewers_for_tier(
 
     # N3: resolve model/effort (which may read files / run agy models) AFTER releasing write tx
     out: list[dict] = []
-    for slot_name, eng, role in picked_specs:
+    for spec, eng, default_role in picked_specs:
+        role = spec.get("role", default_role)
         slot_opts = resolve_auto_slot(
             c, eng, tier=tier, role=role, use_advanced=(role == "audit"),
+            model_axis=spec.get("model_axis") or "",
             codex_models_fn=codex_models_fn, agy_models_fn=agy_models_fn,
         )
         entry = {
-            "slot": slot_name,
+            "slot": spec["slot"],
             "engine": slot_opts["engine"],
             "model": slot_opts["model"],
             "effort": slot_opts["effort"],
@@ -1324,12 +1349,17 @@ def auto_stage_slot(
     codex_models_fn=None,
     agy_models_fn=None,
     has_blocking: bool = True,
+    policy: dict | None = None,
+    model_axis: str = "",
 ) -> dict | None:
     """Pick a registered+ready engine for an auxiliary stage (review_lens/verify/closure/merge).
 
     단계 SWRR(db.AUTO_STAGE_RR_STATE)만 쓴다 — 1차 리뷰 비율(db.AUTO_RR_STATE)은 건드리지 않는다.
-    verify · closure 는 고급 모델이 켜진 엔진을 먼저 고르고 고급 모델로 푼다."""
-    want_adv = stage in ("verify", "closure")
+    advanced 축은 고급 모델이 켜진 엔진을 먼저 고른다."""
+    spec = ((policy or {}).get("stages") or {}).get(stage) or {}
+    axis = model_axis or spec.get("model_axis") or ""
+    role = spec.get("role") or ""
+    want_adv = axis == "advanced" if axis else stage in ("verify", "closure")
     prefer = _advanced_enabled_set(c) if want_adv else None
     kw = dict(commit_state=commit_state, availability_fn=availability_fn, repo_policy=repo_policy,
               state_key=db.AUTO_STAGE_RR_STATE, prefer_engines=prefer)
@@ -1339,7 +1369,7 @@ def auto_stage_slot(
     if not eng:
         return None
     slot = resolve_auto_slot(
-        c, eng, stage=stage, use_advanced=want_adv, has_blocking=has_blocking,
+        c, eng, stage=stage, role=role, model_axis=axis, use_advanced=want_adv, has_blocking=has_blocking,
         codex_models_fn=codex_models_fn, agy_models_fn=agy_models_fn,
     )
     return {"slot": stage, **slot}
@@ -1353,7 +1383,7 @@ def resolve(defaults: dict, engine: str) -> dict:
     part = (defaults or {}).get(engine) or {}
     model, effort = part.get("model") or "", part.get("effort") or ""
     if engine == "claude":
-        return contract_opts("claude", model or _clean(config.CFG.get("claude_model")) or CLAUDE_MODELS[0],
+        return contract_opts("claude", model or _clean(config.CFG.get("claude_model")) or _catalog_attr("CLAUDE_MODELS")[0],
                              effort)
     if engine != "codex":   # agy: 빈 값이면 --model/--effort 없이 agy 기본
         return contract_opts(engine, model, effort)

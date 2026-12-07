@@ -20,7 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (approver, comment_digest, commenter, config, db, diagnostic, engines, feedback, ghclient, health,
-               guidelines, handler, keys, poller, pr_classifier, profiles, progress, recap, relax, relax_infer, relax_review, review_store, router, settings, tick, worktree)
+               guidelines, handler, keys, model_catalog, poller, pr_classifier, profiles, progress, recap, relax,
+               relax_infer, relax_review, review_store, router, settings, tick, worktree)
 from .config import CFG
 
 
@@ -964,6 +965,8 @@ def build_review_defaults():
     codex_cfg = engines.codex_config_default()
     codex_eff_model = codex_cfg["model"] or engines.effective_model("codex", "")
     return {**d,
+            "catalog_source": model_catalog.catalog_source(),
+            "catalog_warning": model_catalog.catalog_warning(),
             "pool": pool,
             "light": light,
             "deep": deep,

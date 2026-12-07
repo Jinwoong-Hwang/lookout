@@ -319,7 +319,7 @@ def _resolve_result_json(c, row) -> tuple[dict | None, dict | None]:
 
 
 def _resolve_engine_slot(c, card, requested_engine: str = "") -> tuple[str, str, str] | None:
-    """MF1/C8: Resolve verified engine/model/effort via stage SWRR + `tier='light'`, honoring `repo_policy`,
+    """MF1/C8: Resolve verified engine/model/effort via stage SWRR + the light model axis, honoring `repo_policy`,
     quota cooldowns, and `require_verified_model`."""
     avail = engines.availability()
     repo_policy = profiles.policy_from_card(card) if card is not None else None
@@ -338,6 +338,7 @@ def _resolve_engine_slot(c, card, requested_engine: str = "") -> tuple[str, str,
             commit_state=True,
             availability_fn=lambda: avail,
             repo_policy=repo_policy,
+            model_axis="light",
         )
         if slot and slot.get("engine") in engines.ENGINES:
             seen.add(slot["engine"])
@@ -358,7 +359,7 @@ def _resolve_engine_slot(c, card, requested_engine: str = "") -> tuple[str, str,
             candidates.append((eng, None))
 
     for eng, pre_spec in candidates:
-        spec = pre_spec or engines.resolve_auto_slot(c, eng, stage="comment_digest", tier="light", use_advanced=False)
+        spec = pre_spec or engines.resolve_auto_slot(c, eng, model_axis="light")
         if not spec:
             continue
         model = engines.effective_model(eng, spec.get("model") or "")
