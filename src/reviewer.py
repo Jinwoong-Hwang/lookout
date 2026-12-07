@@ -3,10 +3,12 @@
 Read-only on the target repo. Stale heads are skipped (router/monitor create a
 fresh review card for the new head).
 """
+import concurrent.futures
 import hashlib
 import json as _json
 import os
 import re
+import threading
 import time
 
 from . import (db, doc_planner, engines, feedback, ghclient, guidelines, handler, keys, ledger,
@@ -356,13 +358,28 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
     changed_cache = {}
     judged = set()
     is_doc = (policy or {}).get("profile_type") == "doc"
+    author_login = (author.get("login") or "").strip()
+    extra_assignees = [
+        a for a in ghclient.normalize_logins(author.get("assignees"))
+        if a.lower() != author_login.lower()
+    ]
+    author_label = (
+        f"{author_login} (assignees: {', '.join(extra_assignees)})"
+        if extra_assignees else author_login
+    )
+
+    closure_jobs: list[tuple[dict, list[dict], str, dict]] = []
     for pf in priors:
         if is_doc and not (db.is_my_post(pf["comment_id"]) or pf["comment_id"] == "exists"):
             # M12: unpublished DRYRUN/SILENT rows are never closure targets in doc profile.
             continue
-        if (hybrid or is_doc) and _finding_blocking_level(pf) != "blocking":
+        is_non_blocking = _finding_blocking_level(pf) != "blocking"
+        if (hybrid or is_doc) and is_non_blocking:
             # F2② + S7 + doc F2 parity (M4-3): 비차단·nit는 새 작성자 회신이 도착했을 때만 closure 실행.
             if not all_replies or (pf["last_seen_reply"] or "") == newest_reply:
+                continue
+            # 이미 같은 head에서 최종 종료(resolved/dismissed/deferred)된 비차단 지적은 회신 해시 변동만으로 재판정하지 않음
+            if pf["status"] in ("resolved", "dismissed", "deferred") and (pf["last_judged_head"] or "") == head:
                 continue
         decision_head = pf["decision_head"]
         if pf["status"] in DECIDED and decision_head == head:
@@ -383,23 +400,15 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
         replies = ghclient.trim_author_replies(
             all_replies, pinned=str(pf["decision_comment_id"] or ""))
         detail = _json.loads(pf["body"]) if pf["body"] else {}
-        author_login = (author.get("login") or "").strip()
-        extra_assignees = [
-            a for a in ghclient.normalize_logins(author.get("assignees"))
-            if a.lower() != author_login.lower()
-        ]
-        author_label = (
-            f"{author_login} (assignees: {', '.join(extra_assignees)})"
-            if extra_assignees else author_login
-        )
         if hybrid:
             target_file = pf["file"] or ""
             old_path = renamed.get(target_file, "")
             local_target = (worktree.local_file_diff(card["repo"], merge_base, head, target_file,
                                                     context_lines=8, old_path=old_path)
                             if merge_base and target_file and old_path is not None else None)
-            cdiff, _ = prdiff.pack_target_file(
+            cdiff, cdiff_meta = prdiff.pack_target_file(
                 diff, target_file, budget=CLOSURE_DIFF_CHARS, local_target_diff=local_target)
+            target_diff_ok = bool(cdiff and (not isinstance(cdiff_meta, dict) or (cdiff_meta.get("found") and not cdiff_meta.get("truncated"))))
             cprompt = guidelines.assemble_closure_prompt(
                 gp,
                 tokens={
@@ -415,6 +424,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
             )["prompt"]
         else:
             cdiff, cfiles, _ = prdiff.pack(diff, CLOSURE_DIFF_CHARS, prefer=[pf["file"]])
+            target_diff_ok = bool(cdiff and (not pf["file"] or pf["file"] in cdiff))
             cprompt = prompt_tpl.render(
                 prompt_file, FILE=pf["file"], LINE=pf["line"], TITLE=pf["title"],
                 PROBLEM=detail.get("problem", ""), DIFF=cdiff, FILES=cfiles,
@@ -423,13 +433,45 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
                 REPLIES_JSON=_json.dumps(replies, ensure_ascii=False),
                 PLAN_JSON=doc_planner.dumps(plan or {}),
             )
+        call_opts = dict(opts)
+        # 비차단 closure는 대상 파일 diff가 온전히 포함된 경우에만 worktree 툴 탐색 없이 input_only=True로 빠르게 판정
+        if (hybrid or is_doc) and is_non_blocking and target_diff_ok:
+            call_opts["input_only"] = True
+        closure_jobs.append((pf, replies, cprompt, call_opts))
+
+    abort_ev = threading.Event()
+
+    def _exec_closure_call(cprompt: str, call_opts: dict):
+        if hybrid and abort_ev.is_set():
+            return None, RuntimeError("closure aborted after prior error")
         try:
+            with engines.llm_call_slot():
+                if hybrid and abort_ev.is_set():
+                    return None, RuntimeError("closure aborted after prior error")
+                return engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt, **call_opts), None
+        except Exception as exc:  # noqa: BLE001
             if hybrid:
-                with engines.llm_call_slot():
-                    verdict = engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt, **opts)
-            else:
-                verdict = engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt, **opts)
-        except Exception as e:  # noqa: BLE001 - closure failure must block LGTM
+                abort_ev.set()
+            return None, exc
+
+    max_workers = min(len(closure_jobs), max(1, engines._LLM_LIMITER._limit())) if closure_jobs else 1
+    if len(closure_jobs) <= 1 or max_workers <= 1:
+        job_results = [_exec_closure_call(cp, co) for _, _, cp, co in closure_jobs]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_exec_closure_call, cp, co) for _, _, cp, co in closure_jobs]
+            job_results = []
+            for f in futs:
+                res = f.result()
+                job_results.append(res)
+                if hybrid and res[1] is not None:
+                    abort_ev.set()
+                    for rem in futs:
+                        rem.cancel()
+
+    for (pf, replies, _cprompt, _call_opts), (verdict, err) in zip(closure_jobs, job_results):
+        if err is not None:
+            e = err
             if hybrid:
                 # Should-fix #4 + S6: hybrid에서는 closure 예외 시 기존 결정 필드를 지우지 않고
                 # 실제 closure 엔진 정보를 실어 전파한다.
@@ -437,7 +479,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
                              {"fp": pf["fp"], "error": str(e), "preserved_status": pf["status"],
                               "engine": engine})
                 if isinstance(e, engines.StageEngineError):
-                    raise
+                    raise e
                 raise engines.StageEngineError(
                     f"closure ({engine}) failed: {e}", engine=engine, stage="closure", cause=e
                 ) from e

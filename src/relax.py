@@ -2,7 +2,7 @@
 
 Design contract:
 - Only PR issue comments (`issues/{pr}/comments`) are accepted (never review bodies or hidden HTML comments).
-- Sender identity is verified via immutable GitHub `user.id` (PR author or assignee), rejecting bots and `my_login`.
+- Sender identity is verified via immutable GitHub `user.id` (PR author or assignee), rejecting bots and non-author `my_login` (`T19`). PR author == `my_login` is allowed on their own PR.
 - Local decisions are atomic (`immediate_tx`) and decoupled from GitHub reply publishing (`dry_run`/`silent`/`ui_post_pause`).
 - Permanent PR relax history is derived from `pr_relax_requests`; active PR mode (`converge_only`/`paused`) lives on `pr_review_state`.
 """
@@ -88,19 +88,30 @@ def _valid_safe_path(value: str) -> bool:
     return True
 
 
+def _strip_boilerplate_header_lines(text: str) -> str:
+    """Drop empty shell header lines like `🤝 **리뷰 완화 요청** @user ·` left after token removal."""
+    lines = []
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if "🤝" in s or "리뷰 완화 요청" in s:
+            rem = _MENTION_RE.sub("", s)
+            rem = re.sub(r"(?:🤝|\*\*리뷰 완화 요청\*\*|리뷰 완화 요청)", "", rem)
+            rem = re.sub(r"[`*_·•\-:|\[\]()]+", "", rem)
+            if not rem.strip():
+                continue
+        lines.append(s)
+    return "\n".join(lines).strip()
+
+
 def _extract_evidence_text(cleaned_body: str, token_span: tuple[int, int]) -> tuple[str, str]:
     """Return (display_evidence, substantive_text_for_length_check)."""
     start, end = token_span
     without_token = (cleaned_body[:start] + " " + cleaned_body[end:]).strip()
     # Clean inline backticks left directly around removed token
     without_token = re.sub(r"`\s*`", "", without_token).strip()
-    lines = []
-    for ln in without_token.splitlines():
-        s = ln.strip()
-        if not s:
-            continue
-        lines.append(s)
-    display = "\n".join(lines).strip()[:1200]
+    display = _strip_boilerplate_header_lines(without_token)[:1200]
     substantive = _MENTION_RE.sub("", without_token)
     substantive = _BOILERPLATE_RE.sub("", substantive)
     substantive = re.sub(r"[`*_·•\-:|\[\]()]+", " ", substantive)
@@ -240,8 +251,8 @@ def _resolve_sender_role(
     """Authenticate comment sender against PR author/assignees using immutable user_id (M1/M2).
 
     Returns (role, user_id, user_login) where role is:
-      - 'author' | 'assignee' when authorized
-      - 'self_rejected' when sender == my_login (M1/S4/T19)
+      - 'author' | 'assignee' when authorized (PR author == my_login is allowed for self-PR re-review testing)
+      - 'self_rejected' when sender == my_login on someone else's PR (even if assignee — T19/M1)
       - '' when unauthorized (3rd party or Bot — ignored without DB row, T1)
     """
     user_type = str(comment.get("user_type") or "").strip()
@@ -249,14 +260,17 @@ def _resolve_sender_role(
         return "", "", ""
     login = str(comment.get("user") or comment.get("login") or "").strip()
     uid = str(comment.get("user_id") or "").strip()
+
+    is_pr_author = False
+    if uid and pr_author_id:
+        is_pr_author = uid == str(pr_author_id)
+    elif login and pr_author_login and login.casefold() == pr_author_login.casefold():
+        is_pr_author = True
+    if is_pr_author:
+        return "author", uid, login
+
     if my_login and login and login.casefold() == my_login.casefold():
         return "self_rejected", uid, login
-
-    if uid and pr_author_id:
-        if uid == str(pr_author_id):
-            return "author", uid, login
-    elif login and pr_author_login and login.casefold() == pr_author_login.casefold():
-        return "author", uid, login
 
     for item in pr_assignees or []:
         if not isinstance(item, dict):
@@ -281,8 +295,7 @@ def parse_relax_comments(
 ) -> list[dict]:
     """Filter and parse PR issue comments into authenticated relax candidates (M1/M2/M3).
 
-    Unauthorized (3rd-party/bot) comments and comments addressed to another reviewer are excluded.
-    `self_rejected` (sender == my_login) is also excluded from executable candidates.
+    Unauthorized (3rd-party/bot), non-author `self_rejected`, and other-reviewer (`to != my_login`) comments are excluded.
     """
     out: list[dict] = []
     assignees = list(pr_assignees or [])
@@ -522,7 +535,7 @@ def sync_pr_relax_requests(
                 dup = c.execute(
                     """SELECT id FROM pr_relax_requests
                        WHERE repo=? AND pr_number=? AND request_id=? AND source_comment_id != ?
-                         AND status != 'superseded'
+                         AND status NOT IN ('superseded', 'observed_other')
                        LIMIT 1""",
                     (repo, pr, custom_id, cid),
                 ).fetchone()
@@ -553,7 +566,7 @@ def sync_pr_relax_requests(
                     """SELECT COUNT(DISTINCT source_comment_id) n FROM pr_relax_requests
                        WHERE repo=? AND pr_number=? AND scope=?
                          AND COALESCE(target_file,'')=? AND COALESCE(rule,'')=?
-                         AND status NOT IN ('invalid', 'superseded')
+                         AND status NOT IN ('invalid', 'superseded', 'observed_other')
                          AND source_comment_id != ?""",
                     (repo, pr, scope, target_file, rule, cid),
                 ).fetchone()["n"]
@@ -1173,6 +1186,14 @@ def apply_manual_decision(
             or (target_finding["comment_id"] or "") == "exists"
         ):
             return {"ok": False, "reason": "finding_state"}
+        # M4: Verify selected finding actually belongs to this relax request's rule/file candidate set
+        if row["scope"] == "finding":
+            req_rule = (row["rule"] or "").strip()
+            req_file = _normalize_path(row["target_file"] or "")
+            if req_rule and _finding_rule(target_finding["fp"] or "") != req_rule:
+                return {"ok": False, "reason": "finding_mismatch"}
+            if req_file and _normalize_path(target_finding["file"] or "") != req_file:
+                return {"ok": False, "reason": "finding_mismatch"}
         target_card, why = resolve_commented_card(c, repo, pr)
         if target_card is None:
             return {"ok": False, "reason": why}
@@ -1487,7 +1508,7 @@ def build_author_request_template(
 def list_pr_relax_requests(c, repo: str, pr: int) -> list[dict]:
     rows = c.execute(
         """SELECT * FROM pr_relax_requests
-           WHERE repo=? AND pr_number=? AND status != 'superseded'
+           WHERE repo=? AND pr_number=? AND status NOT IN ('superseded', 'observed_other')
            ORDER BY id DESC""",
         (repo, pr),
     ).fetchall()
@@ -1496,6 +1517,7 @@ def list_pr_relax_requests(c, repo: str, pr: int) -> list[dict]:
     for r in rows:
         d = dict(r)
         d["age_seconds"] = max(0, int(now_ts - float(d["created_at"])))
+        d["evidence_text"] = _strip_boilerplate_header_lines(d.get("evidence_text") or "")[:1200]
         d["reason_label"] = REASON_LABELS.get(d["reason_code"], d["reason_code"])
         d["action_label"] = ACTION_LABELS.get(d["requested_action"], d["requested_action"])
         d["applied_label"] = ACTION_LABELS.get(d["applied_action"] or "none", d["applied_action"] or "none")

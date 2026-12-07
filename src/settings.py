@@ -24,6 +24,7 @@ RISK_MIN_KEYS = (
 SCHEMA = {
     "ui_post_pause": ("bool", None),
     "max_concurrent_diagnostics": ("int", (1, 3)),
+    "max_concurrent_digests": ("int", (1, 3)),
     "notify_enabled": ("bool", None),
     "diagnostic_default_engine": ("enum", VALID_DIAG_ENGINES),
     "diagnostic_use_advanced_default": ("bool", None),
@@ -44,6 +45,12 @@ def default_value(key: str):
             v = int(config.CFG.get("max_concurrent_diagnostics", 3))
         except (TypeError, ValueError):
             v = 3
+        return max(1, min(3, v))
+    if key == "max_concurrent_digests":
+        try:
+            v = int(config.CFG.get("max_concurrent_digests", 1))
+        except (TypeError, ValueError):
+            v = 1
         return max(1, min(3, v))
     if key == "notify_enabled":
         return bool(config.CFG.get("notify_enabled", True))
