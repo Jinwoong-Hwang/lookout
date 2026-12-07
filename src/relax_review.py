@@ -474,7 +474,16 @@ def _select_scoped_findings(c, req) -> tuple[list[dict], str]:
     repo, pr = req["repo"], int(req["pr_number"])
     rows = []
     match_status = "pr_scope"
-    if req["scope"] == "finding":
+    inferred = "origin" in req.keys() and (req["origin"] or "token") == "inferred"
+    if req["scope"] == "finding" and inferred:
+        # S1: 추정 행은 서버가 확정한 finding 하나와 해당 인용만으로 지적 재검토한다.
+        fixed = c.execute(
+            "SELECT * FROM findings WHERE id=? AND repo=? AND pr_number=?",
+            (req["finding_id"], repo, pr),
+        ).fetchone() if req["finding_id"] is not None else None
+        rows = [fixed] if fixed is not None else []
+        match_status = "matched" if rows else "unmatched_target"
+    elif req["scope"] == "finding":
         req_rule = (req["rule"] or "").strip()
         req_file = relax._normalize_path(req["target_file"] or "")
         all_mine = c.execute(
@@ -592,6 +601,8 @@ def collect_scoped_context(c, req, head_sha: str) -> dict:
     ]
     scoped_findings, target_match_status = _select_scoped_findings(c, req)
     evidence_clean = relax._strip_boilerplate_header_lines(req["evidence_text"] or "")[:1200]
+    # S06: 추정 행은 고정 finding 과 그 인용으로만 재검토한다 — 인용 속 파일 언급·댓글 참조로 범위를 넓히지 않는다.
+    inferred = "origin" in req.keys() and (req["origin"] or "token") == "inferred"
 
     # Determine scoped files strictly from target_file + matched findings + explicit file mentions in evidence
     scoped_files_set: set[str] = set()
@@ -601,7 +612,7 @@ def collect_scoped_context(c, req, head_sha: str) -> dict:
         if f["file"]:
             scoped_files_set.add(relax._normalize_path(f["file"]))
     ev_lower = evidence_clean.casefold()
-    for path in changed_files:
+    for path in ([] if inferred else changed_files):
         bn = os.path.basename(path).casefold()
         if path.casefold() in ev_lower or (len(bn) >= 5 and bn in ev_lower):
             scoped_files_set.add(path)
@@ -627,9 +638,12 @@ def collect_scoped_context(c, req, head_sha: str) -> dict:
         remaining_budget -= len(clipped)
 
     # S2: Fetch ONLY explicitly cited same-PR issue comments (#issuecomment-<id> or canonical URL)
-    cited_ids = [
+    own_ids = {str(req["source_comment_id"])}
+    if inferred:
+        own_ids.add(str(req["origin_comment_id"] or ""))
+    cited_ids = [] if inferred else [
         cid for cid in _extract_explicit_comment_citations(evidence_clean, repo, pr)
-        if cid != str(req["source_comment_id"])
+        if cid not in own_ids
     ]
     referenced_comments: list[dict] = []
     ref_status = "none"

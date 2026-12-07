@@ -43,6 +43,7 @@ ACTION_LABELS = {
     "dismiss": "의견 철회",
     "converge_only": "수렴 모드(신규 탐색 중단)",
     "pause_pr": "PR 자동 리뷰 일시 중단",
+    "defer": "후속 이관(추후 반영)",
     "none": "유지(거절)",
 }
 VALID_FINDING_STATUSES = frozenset({
@@ -398,6 +399,7 @@ def sync_pr_relax_requests(
     notify_enabled: bool = True,
 ) -> dict:
     """Idempotently ingest, update, supersede, or withdraw PR relax requests from GitHub issue comments."""
+    scan_started_at = db.now()  # F06: 이 스캔의 관측 시작 — 늦게 도착한 옛 목록이 새 소스를 지우지 않게 한다
     if my_login is None:
         try:
             my_login = ghclient.my_login() or ""
@@ -475,11 +477,20 @@ def sync_pr_relax_requests(
     withdrawn_ids: list[int] = []
     post_edited_ids: list[int] = []
 
+    transferred_ids: list[int] = []
     with db.immediate_tx(c):
+        # 0. F12: 추정 소스였던 원문이 토큰 요청으로 바뀌면 소유권 이전과 추정 자식 철회를 상한 계산 전에 정산한다.
+        from . import relax_infer
+        body_by_cid = {str(cm.get("id") or ""): str(cm.get("body") or "")
+                       for cm in comments or [] if isinstance(cm, dict)}
+        for cand in candidates:
+            transferred_ids += relax_infer.transfer_to_token(
+                c, repo, pr, cand["source_comment_id"], body_by_cid.get(str(cand["source_comment_id"]), ""))
         # 1. Pre-decision deletion, token removal, retargeting, or lost authorization -> withdrawn (M13/SF-3/T24)
         pend_rows = c.execute(
             """SELECT id, source_comment_id FROM pr_relax_requests
-               WHERE repo=? AND pr_number=? AND status='pending_manual' AND requester_role != 'self'""",
+               WHERE repo=? AND pr_number=? AND status='pending_manual' AND requester_role != 'self'
+                 AND COALESCE(origin, 'token') = 'token'""",
             (repo, pr),
         ).fetchall()
         for prow in pend_rows:
@@ -618,6 +629,21 @@ def sync_pr_relax_requests(
             (ts, ts, repo, pr),
         )
 
+    # 설계 v2 1a: 같은 issue 댓글 목록으로 멘션·링크 기반 추정 소스를 기록·예약만 한다(LLM 0회).
+    inferred_res: dict[str, Any] = {}
+    try:
+        from . import relax_infer
+        inferred_res = relax_infer.observe_issue_comments(
+            c, repo, pr, comments=comments, author_identity=author_identity,
+            my_login=my_login, fetch_complete=True, scan_started_at=scan_started_at,
+        )
+        if withdrawn_ids:
+            relax_infer.promote_queued(c, repo, pr)
+        if transferred_ids:
+            relax_infer.settle_sources_for_requests(c, transferred_ids)
+    except Exception as exc:  # noqa: BLE001 - inference bookkeeping must never break token sync
+        db.log_event(c, "relax_infer_observe_error", f"relax:{repo}#{pr}", {"error": str(exc)[:200]})
+
     if created_ids and notify_enabled and _can_notify_pr(c, repo, pr):
         db.log_event(c, "relax_notified", f"relax:{repo}#{pr}", {"created_ids": created_ids})
         try:
@@ -638,6 +664,7 @@ def sync_pr_relax_requests(
         "superseded_ids": superseded_ids,
         "withdrawn_ids": withdrawn_ids,
         "post_edited_ids": post_edited_ids,
+        "inferred_queued_ids": list(inferred_res.get("queued_ids") or []),
     }
 
 
@@ -684,6 +711,13 @@ def maybe_sync_from_root(c, repo: str, pr: int, info: dict | None) -> bool:
     need_periodic = False
     if not cursor_changed and (db.now() - last_scan) >= PERIODIC_SCAN_SEC:
         has_open_blk = db.open_blocking_findings_count(c, repo, pr) > 0
+        # 설계 v2 M1: 비차단만 열린 PR 도 보완 스캔한다(멘션·링크 답글은 커서 밖 편집으로 올 수 있다).
+        has_open_mine = c.execute(
+            f"""SELECT 1 FROM findings WHERE repo=? AND pr_number=?
+                AND status IN ('posted','confirmed','unresolved') AND {db.MY_POST_SQL} LIMIT 1""",
+            (repo, pr),
+        ).fetchone() is not None
+        has_open_blk = has_open_blk or has_open_mine
         has_pending = int(c.execute(
             "SELECT COUNT(*) n FROM pr_relax_requests WHERE repo=? AND pr_number=? AND status='pending_manual'",
             (repo, pr),
@@ -771,19 +805,27 @@ def apply_finding_decision_in_tx(
     follow_up_text: str = "",
     fallback_file_hash: str | None = None,
     enforce_board_membership: bool = True,
+    transition: bool = True,
+    terminal_card_ok: bool = False,
 ) -> dict:
     """M10: Atomic finding decision + blocker recompute + commented->terminal CAS inside an active `immediate_tx`.
 
-    Shared by `dashboard.do_finding_action_detail` and `relax.apply_manual_decision`.
+    Shared by `dashboard.do_finding_action_detail`, `relax.apply_manual_decision` and `relax_infer.decide`.
+    `transition=False` defers the terminal CAS so a batch can perform it once (설계 v2 M7);
+    `terminal_card_ok=True` lets a same-head `lgtm`/`approve_blocked` card record non-blocking sibling decisions.
     """
     repo, pr = finding["repo"], int(finding["pr_number"])
     finding_id = int(finding["id"])
     cur_card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
-    if not cur_card or cur_card["status"] != "commented" or cur_card["head_sha"] != card["head_sha"]:
-        raise FindingDecisionStale("card_changed")
-    cur_card2, why2 = resolve_commented_card(c, repo, pr, cur_card["id"])
-    if cur_card2 is None:
-        raise FindingDecisionStale(why2)
+    if terminal_card_ok:
+        if not cur_card or cur_card["status"] != card["status"] or cur_card["head_sha"] != card["head_sha"]:
+            raise FindingDecisionStale("card_changed")
+    else:
+        if not cur_card or cur_card["status"] != "commented" or cur_card["head_sha"] != card["head_sha"]:
+            raise FindingDecisionStale("card_changed")
+        cur_card2, why2 = resolve_commented_card(c, repo, pr, cur_card["id"])
+        if cur_card2 is None:
+            raise FindingDecisionStale(why2)
     if enforce_board_membership and int(finding["card_id"]) != int(cur_card["id"]):
         shown = {int(r["id"]) for r in db.open_foreign_blocking_findings(c, repo, pr)}
         shown |= {int(r["id"]) for r in db.pending_blocking_decision_findings(c, repo, pr)}
@@ -800,11 +842,11 @@ def apply_finding_decision_in_tx(
     accepted = (
         "deferred"
         if (action == "accept_author_decision" and observed_status == "defer_pending")
-        or action == "operator_defer"
+        or action in ("operator_defer", "relax_defer")
         else "dismissed"
     )
     ts = db.now()
-    if action in ("operator_dismiss", "relax_dismiss", "operator_defer"):
+    if action in ("operator_dismiss", "relax_dismiss", "operator_defer", "relax_defer"):
         dec_file_hash = None
         att_row = c.execute(
             "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
@@ -823,10 +865,10 @@ def apply_finding_decision_in_tx(
         else:
             evidence = approver.LOCAL_ACCEPT_EVIDENCE if foreign else "operator override"
         dk = decision_kind or (
-            "deferred" if action == "operator_defer"
+            "deferred" if action in ("operator_defer", "relax_defer")
             else ("relax" if action == "relax_dismiss" else "")
         )
-        fu_val = (follow_up_text or None) if action == "operator_defer" else None
+        fu_val = (follow_up_text or None) if action in ("operator_defer", "relax_defer") else None
         upd = c.execute(
             """UPDATE findings SET status=?,decision_head=?,decision_comment_id=?,
                  decision_evidence=?,decision_follow_up=?,
@@ -854,10 +896,28 @@ def apply_finding_decision_in_tx(
         "status": accepted,
         "comment_id": decision_comment_id or finding["decision_comment_id"],
         "manual_override": action == "operator_dismiss",
-        "relax_dismiss": action == "relax_dismiss",
+        "relax_dismiss": action in ("relax_dismiss", "relax_defer"),
         "foreign_local_accept": bool(foreign and action == "operator_dismiss"),
         "source_card_id": finding["card_id"],
     })
+    if terminal_card_ok or not transition:
+        return {
+            "transitioned": False,
+            "remaining_blockers": [] if terminal_card_ok else list(db.lgtm_blockers(c, cur_card)),
+            "card_id": int(cur_card["id"]),
+            "head_sha": cur_card["head_sha"] or "",
+        }
+    return finalize_card_transition_in_tx(
+        c, cur_card, via="relax" if action in ("relax_dismiss", "relax_defer") else "operator",
+        finding_id=finding_id,
+    )
+
+
+def finalize_card_transition_in_tx(c, card, *, via: str = "operator", finding_id: int | None = None) -> dict:
+    """Recompute canonical blockers once and perform the single `commented -> terminal` CAS (M10/설계 v2 M7)."""
+    cur_card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+    repo, pr = cur_card["repo"], int(cur_card["pr_number"])
+    ts = db.now()
     cur_pol = profiles.policy_from_card(cur_card)
     is_doc_card = (
         profiles.pipeline_of(cur_card, cur_pol) != "hybrid"
@@ -878,7 +938,7 @@ def apply_finding_decision_in_tx(
         if kick:
             db.log_event(c, "operator_decision_lgtm", cur_card["key"], {
                 "finding_id": finding_id, "terminal": terminal,
-                "via": "relax" if action == "relax_dismiss" else "operator",
+                "via": via,
             })
     return {
         "transitioned": kick,
@@ -1149,11 +1209,15 @@ def apply_manual_decision(
     finding_id: int | None = None,
     note: str = "",
     auto_publish: bool = True,
+    follow_up_ref: str = "",
+    follow_up_due: str = "",
 ) -> dict:
     """Apply an operator's manual accept/decline decision on a pending relax request (M10/M14/Q4).
 
     `decision`: `'accept'` | `'decline'`
     For `'decline'`, `note` must be non-empty (M14 public reason requirement).
+    Inferred rows (설계 v2) accept only their registered target/action; finding-scope rows go through
+    `relax_infer.decide` (defer, CAS, bundled reply).
     """
     if decision not in ("accept", "decline"):
         return {"ok": False, "reason": "bad_decision"}
@@ -1162,6 +1226,57 @@ def apply_manual_decision(
         return {"ok": False, "reason": "not_found"}
     if row["status"] != "pending_manual":
         return {"ok": False, "reason": "not_pending", "status": row["status"]}
+    inferred = (row["origin"] or "token") == "inferred"
+    if inferred:
+        from . import relax_infer
+        if finding_id is not None and row["finding_id"] is not None and int(finding_id) != int(row["finding_id"]):
+            return {"ok": False, "reason": "finding_mismatch"}
+        if decision == "accept" and applied_action not in (None, "", row["requested_action"]):
+            return {"ok": False, "reason": "action_mismatch"}
+        if row["scope"] == "finding":
+            res = relax_infer.decide(c, [{
+                "request_id": int(row["id"]), "decision": decision, "applied_action": applied_action,
+                "note": note, "follow_up_ref": follow_up_ref, "follow_up_due": follow_up_due,
+            }], auto_publish=auto_publish)
+            if not res.get("ok"):
+                return res
+            r0 = res["results"][0]
+            return {
+                "ok": True, "id": int(row["id"]), "status": r0["status"], "applied_action": r0["applied_action"],
+                "transitioned": bool(res.get("transitioned")),
+                "remaining_blockers": list(res.get("remaining_blockers") or []),
+                "reply_status": res.get("reply_status") or "", "reply_comment_url": res.get("reply_comment_url") or "",
+                "pending_siblings": res.get("pending_siblings"),
+            }
+        if decision == "accept":
+            src = c.execute(
+                "SELECT * FROM relax_sources WHERE repo=? AND pr_number=? AND source_kind=? AND comment_id=?",
+                (row["repo"], row["pr_number"], row["origin_kind"], row["origin_comment_id"]),
+            ).fetchone()
+            if (not src or src["status"] != "active" or int(src["revision"]) != int(row["source_revision"] or 0)
+                    or (src["body_sha256"] or "") != (row["body_sha256"] or "")):
+                return {"ok": False, "reason": "source_changed", "stale": True}
+            # F05: 원문 댓글 생존·본문 해시·불변 작성자 ID·현재 권한·head 를 원격에서 다시 확인한다.
+            try:
+                ver = relax_infer.verify_remote_source(src)
+            except (ghclient.GhError, OSError, ValueError, subprocess.TimeoutExpired):
+                return {"ok": False, "reason": "pr_view_failed"}
+            if not ver["ok"]:
+                if ver["reason"] == "pr_not_open":
+                    return {"ok": False, "reason": "pr_not_open"}
+                if ver["reason"] in ("comment_deleted", "comment_changed"):
+                    return {"ok": False, "reason": "source_changed", "stale": True, "detail": ver["reason"]}
+                if ver["reason"] in relax_infer.RECHECK_REASONS:
+                    return {"ok": False, "reason": ver["reason"]}
+                return {"ok": False, "reason": "requester_unauthorized", "detail": ver["reason"]}
+            # M02: PR 모드도 finding 과 같은 정책 — draft 이면 적용하지 않는다.
+            if ver["info"].get("isDraft"):
+                return {"ok": False, "reason": "pr_not_open"}
+            # M03: 요청 행이 기록한 수신 계정이 현재 로그인과 같아야 한다.
+            if relax_infer._norm_login(row["target_login"]) != relax_infer._norm_login(ver["my_login"]):
+                return {"ok": False, "reason": "recipient_changed"}
+            if (row["request_head_sha"] or "") != ver["head"]:
+                return {"ok": False, "reason": "stale_head", "stale_head": True}
 
     clean_note = (note or "").strip()
     if decision == "decline" and not clean_note:
@@ -1177,6 +1292,7 @@ def apply_manual_decision(
     # Resolve target finding & remote PR state OUTSIDE immediate_tx (M10)
     target_finding = None
     target_card = None
+    latest_card = None
     head_sha = ""
     fallback_hashes: dict[str, str] = {}
     if decision == "accept" and eff_action == "dismiss":
@@ -1221,6 +1337,11 @@ def apply_manual_decision(
             (repo, pr),
         ).fetchone()
         head_sha = (latest_card["head_sha"] if latest_card else "") or (row["request_head_sha"] or "")
+        if inferred and decision == "accept":
+            # M02: 원격에서 검증한 요청 head 와 적용할 최신 리뷰 카드의 head 가 같아야 한다.
+            if latest_card is None or (latest_card["head_sha"] or "") != (row["request_head_sha"] or ""):
+                return {"ok": False, "reason": "head_moved", "stale_head": True}
+            head_sha = row["request_head_sha"] or ""
         if decision == "accept" and eff_action == "converge_only":
             pr_st_pre = db.get_pr_review_state(c, repo, pr) or {}
             if not (pr_st_pre.get("reviewed_file_hashes") or pr_st_pre.get("last_file_diff_hashes")):
@@ -1258,6 +1379,26 @@ def apply_manual_decision(
             )
             if cas.rowcount != 1:
                 raise FindingDecisionStale("request_already_decided")
+            if inferred and decision == "accept":
+                # F05: 쓰기 트랜잭션 안에서 소스 revision·해시를 다시 대조한다(수락 중 편집·삭제 경합).
+                src_now = c.execute(
+                    "SELECT * FROM relax_sources WHERE repo=? AND pr_number=? AND source_kind=? AND comment_id=?",
+                    (row["repo"], row["pr_number"], row["origin_kind"], row["origin_comment_id"]),
+                ).fetchone()
+                if (not src_now or src_now["status"] != "active"
+                        or int(src_now["revision"]) != int(row["source_revision"] or 0)
+                        or (src_now["body_sha256"] or "") != (row["body_sha256"] or "")):
+                    raise FindingDecisionStale("source_changed")
+                if row["scope"] == "pr":
+                    # M02: 트랜잭션 안에서 적용할 카드·head 를 다시 대조한다.
+                    card_now = c.execute(
+                        "SELECT id, head_sha FROM cards WHERE repo=? AND pr_number=? AND kind='review' "
+                        "ORDER BY id DESC LIMIT 1",
+                        (repo, pr),
+                    ).fetchone()
+                    if (card_now is None or latest_card is None or int(card_now["id"]) != int(latest_card["id"])
+                            or (card_now["head_sha"] or "") != head_sha):
+                        raise FindingDecisionStale("card_changed")
 
             if decision == "accept":
                 if eff_action == "dismiss":
@@ -1309,6 +1450,12 @@ def apply_manual_decision(
     if decision == "accept" and eff_action == "pause_pr":
         _kill_active_pr_reviews(c, repo, pr)
 
+    try:
+        from . import relax_infer
+        relax_infer.promote_queued(c, repo, pr)
+    except Exception as exc:  # noqa: BLE001 - promotion is best-effort bookkeeping
+        db.log_event(c, "relax_infer_promote_error", f"relax:{repo}#{pr}", {"error": str(exc)[:200]})
+
     if decision == "accept" and eff_action == "dismiss" and target_card is not None:
         try:
             meta = json.loads(target_card["payload"] or "{}") if target_card["payload"] else {}
@@ -1318,7 +1465,17 @@ def apply_manual_decision(
             review_store.project_state_md(c, repo, pr)
 
     reply_res: dict[str, Any] = {"ok": False, "reply_status": "dryrun"}
-    if auto_publish:
+    if inferred:
+        # S3: 추정 요청은 원문 댓글당 1회 묶음 회신으로만 게시한다.
+        from . import relax_infer
+        c.execute("UPDATE pr_relax_requests SET reply_status='bundled', updated_at=? WHERE id=?", (db.now(), row["id"]))
+        src_row = c.execute(
+            "SELECT id FROM relax_sources WHERE repo=? AND pr_number=? AND source_kind=? AND comment_id=?",
+            (repo, pr, row["origin_kind"], row["origin_comment_id"]),
+        ).fetchone()
+        if src_row is not None:
+            reply_res = relax_infer.maybe_publish_source_reply(c, int(src_row["id"]), auto_publish=auto_publish)
+    elif auto_publish:
         reply_res = publish_relax_reply(c, int(row["id"]), force_publish_dryrun=False)
     else:
         c.execute("UPDATE pr_relax_requests SET reply_status='dryrun', updated_at=? WHERE id=?", (db.now(), row["id"]))
@@ -1332,6 +1489,7 @@ def apply_manual_decision(
         "remaining_blockers": remaining_blockers,
         "reply_status": reply_res.get("reply_status") or "dryrun",
         "reply_comment_url": reply_res.get("reply_comment_url") or "",
+        "pending_siblings": reply_res.get("pending_siblings"),
     }
 
 
@@ -1527,6 +1685,26 @@ def list_pr_relax_requests(c, repo: str, pr: int) -> list[dict]:
         d["reason_label"] = REASON_LABELS.get(d["reason_code"], d["reason_code"])
         d["action_label"] = ACTION_LABELS.get(d["requested_action"], d["requested_action"])
         d["applied_label"] = ACTION_LABELS.get(d["applied_action"] or "none", d["applied_action"] or "none")
+        d["origin"] = d.get("origin") or "token"
+        if d["origin"] == "inferred":
+            # N2: confidence 는 결함 신뢰도가 아니라 '요청 의도 분류' 값이다.
+            d["intent_label"] = ACTION_LABELS.get(d["requested_action"], d["requested_action"])
+            d["quote"] = (d.get("quote") or "")[:1200]
+            src = c.execute(
+                "SELECT id, revision, status FROM relax_sources WHERE repo=? AND pr_number=? AND source_kind=? AND comment_id=?",
+                (repo, pr, d.get("origin_kind") or "issue", d.get("origin_comment_id") or ""),
+            ).fetchone()
+            d["source_id"] = int(src["id"]) if src else None
+            d["source_stale"] = bool(
+                src is None or src["status"] != "active" or int(src["revision"]) != int(d.get("source_revision") or 0)
+            )
+            if d.get("finding_id"):
+                fr = c.execute("SELECT title, file, line, blocking_level FROM findings WHERE id=?",
+                               (d["finding_id"],)).fetchone()
+                if fr:
+                    d["finding_title"] = fr["title"] or ""
+                    d["finding_line"] = fr["line"] or ""
+                    d["finding_blocking_level"] = fr["blocking_level"] or "blocking"
         if d["scope"] == "finding" and d["target_status"] == "ambiguous_target" and d["status"] == "pending_manual":
             cand_rows = c.execute(
                 """SELECT id, fp, file, line, title, status FROM findings
@@ -1565,6 +1743,19 @@ def pr_relax_summary(c, repo: str, pr: int) -> dict:
         r for r in rows
         if r["status"] in ("accepted", "declined") and r["reply_status"] in ("dryrun", "post_unknown")
     ]
+    src_unpublished = int(c.execute(
+        """SELECT COUNT(*) n FROM relax_sources WHERE repo=? AND pr_number=?
+             AND reply_status IN ('dryrun','post_unknown')""",
+        (repo, pr),
+    ).fetchone()["n"])
+    needs_class = int(c.execute(
+        """SELECT COUNT(*) n FROM pr_relax_requests WHERE repo=? AND pr_number=? AND origin='inferred'
+             AND status IN ('needs_classification','low_confidence')""",
+        (repo, pr),
+    ).fetchone()["n"]) + int(c.execute(
+        "SELECT COUNT(*) n FROM relax_sources WHERE repo=? AND pr_number=? AND infer_reason='contract_invalid'",
+        (repo, pr),
+    ).fetchone()["n"])
     manual_only = sum(1 for r in accepted_rows if (r["decision_mode"] or "manual") == "manual")
     self_accept = sum(1 for r in accepted_rows if r["decision_mode"] == "self")
     manual_accept = manual_only + self_accept
@@ -1611,7 +1802,8 @@ def pr_relax_summary(c, repo: str, pr: int) -> dict:
         "total_accept_count": manual_accept + auto_accept,
         "active_dismiss_count": active_dismiss_count,
         "chip_mode": chip_mode,
-        "unpublished_reply_count": len(unpublished_rows),
+        "unpublished_reply_count": len(unpublished_rows) + src_unpublished,
+        "inferred_review_count": needs_class,
         "mode": st.get("relax_mode") or "",
         "mode_head": st.get("relax_mode_head") or "",
         "converge_escaped_head": st.get("relax_converge_escaped_head") or "",
@@ -1684,6 +1876,54 @@ def latest_dispositions_by_finding_ids(c, finding_ids: list[int]) -> dict[int, d
     return out
 
 
+def validate_accept_defer(reason: str, follow_up_ref: str, follow_up_due: str) -> str:
+    """`accept_defer` 공통 검증 — 후속 참조·기한·사유가 모두 있어야 한다. 오류 코드 또는 빈 문자열."""
+    if not str(follow_up_ref or "").strip() or not str(follow_up_due or "").strip():
+        return "follow_up_required"
+    if not str(reason or "").strip():
+        return "reason_required"
+    return ""
+
+
+def insert_finding_disposition_in_tx(
+    c,
+    *,
+    finding_id: int,
+    repo: str,
+    pr: int,
+    head_sha: str,
+    disposition: str,
+    defect_status: str,
+    reason: str = "",
+    follow_up_ref: str = "",
+    follow_up_due: str = "",
+    decision_question: str = "",
+    verification_method: str = "",
+    reopen_condition: str = "",
+    decided_by: str = "",
+    same_person: bool = False,
+    hard_floor_flag: bool = False,
+    ts: float | None = None,
+) -> int:
+    """Single INSERT path for `pr_finding_dispositions` (call inside an active transaction)."""
+    ts = db.now() if ts is None else ts
+    return int(c.execute(
+        """INSERT INTO pr_finding_dispositions(
+             finding_id, repo, pr_number, head_sha, disposition, defect_status,
+             reason, follow_up_ref, follow_up_due, decision_question,
+             verification_method, reopen_condition, decided_by_login,
+             same_person_judgment, hard_floor_flag, created_at, updated_at
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            int(finding_id), repo, int(pr), head_sha or "", disposition, defect_status,
+            reason, follow_up_ref, follow_up_due, decision_question,
+            verification_method, reopen_condition, decided_by,
+            1 if same_person else 0, 1 if hard_floor_flag else 0,
+            ts, ts,
+        ),
+    ).lastrowid)
+
+
 def record_finding_disposition(
     c,
     *,
@@ -1720,10 +1960,9 @@ def record_finding_disposition(
     reopen_s = str(reopen_condition or "").strip()[:240]
 
     if disp == "accept_defer":
-        if not fu_ref or not fu_due:
-            return {"ok": False, "error": "follow_up_required"}
-        if not reason_s:
-            return {"ok": False, "error": "reason_required"}
+        err = validate_accept_defer(reason_s, fu_ref, fu_due)
+        if err:
+            return {"ok": False, "error": err}
     elif disp == "request_evidence":
         if not dec_q:
             return {"ok": False, "error": "decision_question_required"}
@@ -1816,21 +2055,12 @@ def record_finding_disposition(
                 remaining_blockers = list(res.get("remaining_blockers") or [])
                 head_sha = res.get("head_sha") or head_sha
 
-            disp_id = int(c.execute(
-                """INSERT INTO pr_finding_dispositions(
-                     finding_id, repo, pr_number, head_sha, disposition, defect_status,
-                     reason, follow_up_ref, follow_up_due, decision_question,
-                     verification_method, reopen_condition, decided_by_login,
-                     same_person_judgment, hard_floor_flag, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    int(finding_id), repo, pr, head_sha, disp, dst,
-                    reason_s, fu_ref, fu_due, dec_q,
-                    ver_m, reopen_s, decided_by,
-                    1 if same_person else 0, 1 if hard_floor_flag else 0,
-                    ts, ts,
-                ),
-            ).lastrowid)
+            disp_id = insert_finding_disposition_in_tx(
+                c, finding_id=int(finding_id), repo=repo, pr=pr, head_sha=head_sha, disposition=disp,
+                defect_status=dst, reason=reason_s, follow_up_ref=fu_ref, follow_up_due=fu_due,
+                decision_question=dec_q, verification_method=ver_m, reopen_condition=reopen_s,
+                decided_by=decided_by, same_person=same_person, hard_floor_flag=hard_floor_flag, ts=ts,
+            )
             db.log_event(c, "finding_disposition_recorded", f"relax:{repo}#{pr}", {
                 "disposition_id": disp_id,
                 "finding_id": int(finding_id),

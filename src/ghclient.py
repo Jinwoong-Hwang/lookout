@@ -157,6 +157,25 @@ def issue_comment_body(repo: str, comment_id: str) -> str:
     return (proc.stdout or "").strip()
 
 
+def issue_comment(repo: str, comment_id: str, *, timeout=None) -> dict | None:
+    """One issue comment in the `issue_comments` shape, or None when GitHub says it no longer exists."""
+    cid = str(comment_id or "").strip()
+    if not cid.isdigit():
+        return None
+    try:
+        proc = _run([
+            "api", f"repos/{repo}/issues/comments/{cid}",
+            "-H", "Accept: application/vnd.github+json",
+            "-q", "{id, html_url, body, created_at, updated_at, user: .user.login, "
+                  "user_id: (.user.id|tostring), user_type: (.user.type // \"\")}",
+        ], **({"timeout": timeout} if timeout is not None else {}))
+    except GhError as exc:
+        if "404" in str(exc) or "Not Found" in str(exc):
+            return None
+        raise
+    return json.loads(proc.stdout)
+
+
 def compare_commits(repo: str, base_sha: str, head_sha: str) -> dict:
     """0-LLM GitHub compare between a previously reviewed head and the current head."""
     if not base_sha or not head_sha or base_sha == head_sha:

@@ -239,6 +239,13 @@ CREATE TABLE IF NOT EXISTS pr_relax_requests (
   reply_nonce            TEXT,
   created_at             REAL NOT NULL,
   updated_at             REAL NOT NULL,
+  origin                 TEXT NOT NULL DEFAULT 'token',
+  origin_comment_id      TEXT,
+  origin_kind            TEXT,
+  quote                  TEXT,
+  confidence             REAL,
+  source_revision        INTEGER,
+  finding_version        REAL,
   UNIQUE(repo, pr_number, source_comment_id, revision)
 );
 CREATE INDEX IF NOT EXISTS idx_relax_pr_status ON pr_relax_requests(repo, pr_number, status);
@@ -385,6 +392,82 @@ CREATE TABLE IF NOT EXISTS pr_finding_dispositions (
 CREATE INDEX IF NOT EXISTS idx_finding_disp_fid ON pr_finding_dispositions(finding_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_finding_disp_pr ON pr_finding_dispositions(repo, pr_number, id DESC);
 
+-- 게시 번호표: 내가 게시(또는 dry-run/silent 기록)한 묶음 본문의 섹션·표시 번호·fp 순서.
+-- 결정된 행을 걸러내기 전, 렌더러가 실제로 찍은 순서 그대로 고정한다(추정 완화 요청 대상 확정용).
+CREATE TABLE IF NOT EXISTS pr_posted_index (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo        TEXT NOT NULL,
+  pr_number   INTEGER NOT NULL,
+  post_key    TEXT NOT NULL,              -- 게시 댓글 URL | dryrun:<card_key> | silent:<card_key>
+  comment_id  TEXT,                       -- 게시 댓글 숫자 ID(있을 때)
+  card_id     INTEGER,
+  head_sha    TEXT,
+  renderer    TEXT,                       -- hybrid | doc | legacy | parsed
+  posted      INTEGER NOT NULL DEFAULT 0, -- 1 = 실제 GitHub 게시
+  ord         INTEGER NOT NULL,           -- 본문 내 출현 순서(0..)
+  section     TEXT NOT NULL,              -- blocking | non_blocking | nit
+  display_no  INTEGER NOT NULL,           -- 섹션 안 표시 번호(1..)
+  fp          TEXT NOT NULL,
+  created_at  REAL NOT NULL,
+  UNIQUE(repo, pr_number, post_key, ord)
+);
+CREATE INDEX IF NOT EXISTS idx_posted_index_cid ON pr_posted_index(repo, pr_number, comment_id);
+
+-- 추정 완화 요청의 원문 소스(1a: issue 댓글). 댓글당 1행, 본문이 바뀌면 revision 이 오른다.
+CREATE TABLE IF NOT EXISTS relax_sources (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo              TEXT NOT NULL,
+  pr_number         INTEGER NOT NULL,
+  source_kind       TEXT NOT NULL,          -- issue (1b: review_comment)
+  comment_id        TEXT NOT NULL,
+  comment_url       TEXT,
+  revision          INTEGER NOT NULL DEFAULT 1,
+  body              TEXT NOT NULL DEFAULT '',
+  body_sha256       TEXT NOT NULL DEFAULT '',
+  author_id         TEXT NOT NULL DEFAULT '',
+  author_login      TEXT NOT NULL DEFAULT '',
+  author_type       TEXT NOT NULL DEFAULT '',
+  author_role       TEXT NOT NULL DEFAULT '',
+  remote_created_at TEXT,
+  remote_updated_at TEXT,
+  fetch_complete    INTEGER NOT NULL DEFAULT 0,
+  trigger_kind      TEXT NOT NULL DEFAULT '', -- mention | link | mention+link
+  trigger_json      TEXT,
+  status            TEXT NOT NULL,           -- active | no_trigger | token_owned | unauthorized | held | before_cutoff | deleted
+  status_reason     TEXT,
+  infer_state       TEXT NOT NULL DEFAULT 'none', -- none | queued | running | done | failed | unknown
+  infer_reason      TEXT,
+  infer_revision    INTEGER,                 -- 이 revision 에 대해 추론을 (시도)했다
+  manual            INTEGER NOT NULL DEFAULT 0,
+  not_before        REAL,
+  attempts          INTEGER NOT NULL DEFAULT 0,
+  engine            TEXT,
+  model             TEXT,
+  effort            TEXT,
+  runner_pid        INTEGER,
+  run_token         TEXT,
+  lease_until       REAL,
+  llm_started_at    REAL,
+  result_json       TEXT,
+  error             TEXT,
+  notified_revision INTEGER,
+  reply_status      TEXT NOT NULL DEFAULT 'none',
+  reply_body        TEXT,
+  reply_nonce       TEXT,
+  reply_comment_url TEXT,
+  reply_request_ids TEXT,
+  run_revision      INTEGER,                 -- 실행(lease)이 소유한 revision (F07)
+  run_body_sha256   TEXT,
+  run_head_sha      TEXT,                    -- 호출 직전에 고정한 PR head (F05)
+  reply_owner       TEXT,                    -- 묶음 회신 게시 시도 소유자 (F15)
+  reply_lease_until REAL,
+  reply_reason      TEXT,
+  created_at        REAL NOT NULL,
+  updated_at        REAL NOT NULL,
+  UNIQUE(repo, pr_number, source_kind, comment_id)
+);
+CREATE INDEX IF NOT EXISTS idx_relax_sources_infer ON relax_sources(infer_state);
+
 CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status);
 CREATE INDEX IF NOT EXISTS idx_findings_card ON findings(card_id);
 CREATE INDEX IF NOT EXISTS idx_inbox_processed ON inbox(processed);
@@ -453,6 +536,28 @@ def init():
         ):
             if name not in pr_state_cols:
                 c.execute(f"ALTER TABLE pr_review_state ADD COLUMN {name} {col_type}")
+        relax_cols = {r["name"] for r in c.execute("PRAGMA table_info(pr_relax_requests)").fetchall()}
+        # 추정(inferred) 자식 행 메타 — UNIQUE 교체 없이 열만 멱등 추가한다(설계 v2 M4).
+        for name, col_type in (
+            ("origin", "TEXT NOT NULL DEFAULT 'token'"),
+            ("origin_comment_id", "TEXT"),
+            ("origin_kind", "TEXT"),
+            ("quote", "TEXT"),
+            ("confidence", "REAL"),
+            ("source_revision", "INTEGER"),
+            ("finding_version", "REAL"),
+        ):
+            if name not in relax_cols:
+                c.execute(f"ALTER TABLE pr_relax_requests ADD COLUMN {name} {col_type}")
+        src_cols = {r["name"] for r in c.execute("PRAGMA table_info(relax_sources)").fetchall()}
+        for name, col_type in (
+            ("run_revision", "INTEGER"), ("run_body_sha256", "TEXT"), ("run_head_sha", "TEXT"),
+            ("reply_owner", "TEXT"), ("reply_lease_until", "REAL"), ("reply_reason", "TEXT"),
+        ):
+            if name not in src_cols:
+                c.execute(f"ALTER TABLE relax_sources ADD COLUMN {name} {col_type}")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_relax_origin ON pr_relax_requests(repo, pr_number, origin_comment_id)")
+        _init_relax_infer_cutoff(c)
         attempt_cols = {r["name"] for r in c.execute("PRAGMA table_info(review_attempts)").fetchall()}
         if "included_file_hashes" not in attempt_cols:
             c.execute("ALTER TABLE review_attempts ADD COLUMN included_file_hashes TEXT")
@@ -461,6 +566,59 @@ def init():
         _migrate_auto_review_from_config(c)
         _migrate_review_defaults_from_config(c)
         _migrate_recap_settings_from_config(c)
+
+
+RELAX_INFER_SINCE = "relax_infer_since"
+
+
+def _init_relax_infer_cutoff(c):
+    """S4: 추정 완화 요청 자동 추론의 배포 기준 시각(ISO-8601 UTC). 처음 한 번만 기록하고 덮어쓰지 않는다."""
+    if get_meta(c, RELAX_INFER_SINCE) is None:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        c.execute("INSERT OR IGNORE INTO meta(k, v) VALUES(?, ?)", (RELAX_INFER_SINCE, stamp))
+
+
+def record_posted_index(
+    c, repo: str, pr: int, post_key: str, entries: list[dict], *,
+    card_id: int | None = None, head_sha: str = "", renderer: str = "", posted: bool = False,
+    comment_id: str = "",
+) -> int:
+    """M2: 게시물별 번호표를 기록한다. 같은 post_key 는 처음 기록만 남긴다(멱등)."""
+    key = str(post_key or "").strip()
+    if not key or not entries:
+        return 0
+    if c.execute(
+        "SELECT 1 FROM pr_posted_index WHERE repo=? AND pr_number=? AND post_key=? LIMIT 1",
+        (repo, int(pr), key),
+    ).fetchone():
+        return 0
+    ts = now()
+    n = 0
+    for ord_, e in enumerate(entries):
+        c.execute(
+            """INSERT OR IGNORE INTO pr_posted_index(
+                 repo, pr_number, post_key, comment_id, card_id, head_sha, renderer, posted,
+                 ord, section, display_no, fp, created_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (repo, int(pr), key, str(comment_id or "") or None, card_id, head_sha or None,
+             renderer or None, 1 if posted else 0, ord_, str(e["section"]), int(e["display_no"]),
+             str(e["fp"]), ts),
+        )
+        n += 1
+    return n
+
+
+def posted_index_for_comment(c, repo: str, pr: int, comment_id: str) -> list[dict]:
+    """M2: 게시 댓글 숫자 ID 의 번호표(ord 순)."""
+    rows = c.execute(
+        """SELECT * FROM pr_posted_index WHERE repo=? AND pr_number=? AND comment_id=?
+           ORDER BY post_key, ord""",
+        (repo, int(pr), str(comment_id)),
+    ).fetchall()
+    if not rows:
+        return []
+    first_key = rows[0]["post_key"]
+    return [dict(r) for r in rows if r["post_key"] == first_key]
 
 
 AUTO_REVIEW_MIGRATED = "auto_review_authors_migrated"
@@ -1861,8 +2019,11 @@ def revalidate_finding(c, card_id, repo, pr, head, fp, title, body, file, line,
         }.items()
     )
     is_relax_dismissed = row["status"] == "dismissed" and _is_relax_decision_row(row)
+    # S2: 추정 완화 요청으로 수락한 후속 이관(deferred)도 같은 파일 diff 면 유지한다 —
+    # 코드가 바뀌었을 때만(해시 변동) 재검증으로 다시 연다.
+    is_relax_deferred = row["status"] == "deferred" and _is_relax_decision_row(row)
     relax_hash_sticky = bool(
-        is_relax_dismissed
+        (is_relax_dismissed or is_relax_deferred)
         and current_file_hash
         and row["decision_file_hash"]
         and str(current_file_hash) == str(row["decision_file_hash"])

@@ -869,7 +869,7 @@ def resolve_auto_slot(
     opts = resolve(defaults, engine)
     model = opts.get("model") or ""
     effort = opts.get("effort") or ""
-    is_light = tier == "light" or stage == "review_lens"
+    is_light = tier == "light" or stage in ("review_lens", "relax_infer")
     is_standard = tier == "standard"
     is_mid_stage = stage in ("closure", "merge") or (stage == "verify" and not has_blocking)
     is_blocking_verify = stage == "verify" and has_blocking

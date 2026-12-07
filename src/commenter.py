@@ -1025,6 +1025,90 @@ def render_hybrid_bundle(
     return "\n".join(blocks).rstrip()
 
 
+_ISSUECOMMENT_ID_RE = re.compile(r"#issuecomment-(\d+)$")
+
+
+def _index_section(f) -> str:
+    try:
+        bl = f["blocking_level"]
+    except (KeyError, IndexError, TypeError):
+        bl = None
+    bl_s = str(bl or "").strip()
+    if bl_s in ("", "blocking"):
+        return "blocking"
+    return "nit" if bl_s == "nit" else "non_blocking"
+
+
+def posted_index_entries(findings, renderer: str) -> list[dict]:
+    """M2: 렌더러가 본문에 찍는 순서·섹션·표시 번호를 그대로 번호표로 만든다.
+
+    - hybrid: 차단은 렌더 순서대로 1..n, 비차단·nit 는 섹션 안에서 1..m(본문은 번호 없이 나열).
+    - doc: 요약 표의 `#`(전역 1..n). 섹션은 `필수 결정`=blocking, 그 밖 non_blocking.
+    - legacy: 전역 1..n. 섹션은 blocking_level.
+    """
+    rows = list(findings or [])
+    out: list[dict] = []
+    if renderer == "hybrid":
+        blocking = [f for f in rows if _is_blocking_row(f)]
+        rest = [f for f in rows if not _is_blocking_row(f)]
+        for i, f in enumerate(blocking, 1):
+            out.append({"section": "blocking", "display_no": i, "fp": f["fp"]})
+        counters: dict[str, int] = {}
+        for f in rest:
+            sec = _index_section(f)
+            counters[sec] = counters.get(sec, 0) + 1
+            out.append({"section": sec, "display_no": counters[sec], "fp": f["fp"]})
+        return out
+    for i, f in enumerate(rows, 1):
+        if renderer == "doc":
+            sec = "blocking" if _doc_severity_badge(f)[1] == "필수 결정" else "non_blocking"
+        else:
+            sec = _index_section(f)
+        out.append({"section": sec, "display_no": i, "fp": f["fp"]})
+    return out
+
+
+def _record_posted_index(c, card, rows, *, renderer: str, post_key: str, posted: bool) -> None:
+    """M2: 게시/dry-run/silent 본문의 번호표를 기록한다. 실패해도 게시 흐름은 막지 않는다."""
+    try:
+        entries = posted_index_entries(rows, renderer)
+        if not entries:
+            return
+        m = _ISSUECOMMENT_ID_RE.search(str(post_key or ""))
+        db.record_posted_index(
+            c, card["repo"], int(card["pr_number"]), post_key, entries,
+            card_id=int(card["id"]), head_sha=card["head_sha"] or "", renderer=renderer,
+            posted=posted, comment_id=(m.group(1) if m else ""),
+        )
+    except Exception as exc:  # noqa: BLE001 - index is advisory for relax inference only
+        db.log_event(c, "posted_index_error", card["key"], {"error": str(exc)[:200]})
+
+
+def _record_landed_index(c, card, pending: dict, url: str, landed: dict) -> None:
+    """F02: nonce 로 착지를 복구한 게시물에도 일반 게시와 같은 번호표를 남긴다.
+
+    전송 전에 `pending_post` 에 고정한 번호표를 우선 쓰고, 없으면(이전 버전 pending) 착지 본문을 역파싱한다.
+    """
+    try:
+        if pending.get("reminder_only"):
+            return
+        entries = pending.get("posted_index")
+        renderer = str(pending.get("index_renderer") or "")
+        if not isinstance(entries, list) or not entries:
+            from . import relax_infer  # lazy: relax_infer → relax → commenter
+            renderer, entries = relax_infer.parse_index_from_body(str(landed.get("body") or ""))
+            if not entries:
+                return
+        m = _ISSUECOMMENT_ID_RE.search(str(url or ""))
+        db.record_posted_index(
+            c, card["repo"], int(card["pr_number"]), url, entries,
+            card_id=int(card["id"]), head_sha=str(pending.get("head") or card["head_sha"] or ""),
+            renderer=renderer, posted=True, comment_id=(m.group(1) if m else str(landed.get("id") or "")),
+        )
+    except Exception as exc:  # noqa: BLE001 - index is advisory for relax inference only
+        db.log_event(c, "posted_index_error", card["key"], {"error": str(exc)[:200]})
+
+
 def _hybrid_intro(fresh: list, *, force: bool, has_blocking: bool) -> str:
     gpolicy = guidelines.load_policy()
     intros = gpolicy["comment_intros"]
@@ -1848,6 +1932,7 @@ def process(c, card):
                           (json.dumps(m_rec, ensure_ascii=False), db.now(), card["id"]))
                 if not hybrid and rec_status not in ("lgtm", "archived", "done"):
                     db.set_status(c, card["id"], "commented")
+                _record_landed_index(c, card, pending, url, landed)
                 db.log_event(c, "comment_post_recovered", card["key"],
                              {"url": url, "ids": sorted(ids), "fps": [f["fp"] for f in landed_findings]})
             if hybrid and rec_status not in ("archived", "done"):
@@ -2020,6 +2105,7 @@ def process(c, card):
     else:
         targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent)
     lgtm_ready = False
+    _index_renderer = "hybrid" if hybrid else ("doc" if is_doc else "legacy")
     if hybrid:
         canon = db.lgtm_blockers(c, card)
         lgtm_ready = (not has_blocking) and (not stale_exception) and (not canon)
@@ -2098,11 +2184,15 @@ def process(c, card):
                      {"fps": fps, "count": len(fresh), "has_large_notice": bool(large_notice)})
     elif silent:
         _mark_rows(c, card, fresh, comment_id="SILENT")
+        if not doc_reminder_only:
+            _record_posted_index(c, card, fresh, renderer=_index_renderer, post_key=f"silent:{card['key']}", posted=False)
         if is_doc:
             _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
         db.log_event(c, "comment_silent", card["key"], {"fps": fps, "body": body})
     elif effective_dry_run:
         _mark_rows(c, card, fresh, comment_id="DRYRUN")
+        if not doc_reminder_only:
+            _record_posted_index(c, card, fresh, renderer=_index_renderer, post_key=f"dryrun:{card['key']}", posted=False)
         if is_doc:
             _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan")
             if doc_reminder_only:
@@ -2161,6 +2251,8 @@ def process(c, card):
                     "blocking_ids": [int(f["id"]) for f in fresh if _is_blocking_row(f)],
                     "snapshots": _row_snapshots(fresh),
                     "head": card["head_sha"] or "",
+                    "index_renderer": _index_renderer,
+                    "posted_index": posted_index_entries(fresh, _index_renderer),
                     "reminder_only": bool(doc_reminder_only),
                     "blocking_posted": bool(roundtrip_blocking),
                     "in_flight": True,
@@ -2222,6 +2314,8 @@ def process(c, card):
                     init_judged_head=(card["head_sha"] or "") if is_doc else "",
                     init_seen_reply=(init_reply if isinstance(init_reply, str) else None) if is_doc else None,
                 )
+                if out and not doc_reminder_only:
+                    _record_posted_index(c, card, fresh, renderer=_index_renderer, post_key=out, posted=True)
                 if is_doc:
                     db.set_last_published_head(c, repo, pr, card["head_sha"] or "", card_id=card["id"])
                 for k in ("pending_post", "owner_check_pending", "doc_reminder", "doc_reminder_plan", "doc_reminder_ready"):
@@ -2387,6 +2481,7 @@ def publish_dryrun(c, card) -> bool:
                 if cur_rec:
                     m_rec = json.loads(cur_rec["payload"]) if cur_rec["payload"] else {}
                     if isinstance(m_rec.get("pending_post"), dict) and str(m_rec["pending_post"].get("nonce") or "") == p_nonce:
+                        m_rec_pending = dict(m_rec["pending_post"])
                         landed_findings = _recoverable_pending_rows(c, card["id"], ids)
                         snap_rows = _apply_pending_snapshots(landed_findings, m_rec["pending_post"].get("snapshots"))
                         landed_fps = [f["fp"] for f in landed_findings]
@@ -2416,6 +2511,7 @@ def publish_dryrun(c, card) -> bool:
                         # F1: 보관(archived)·종료 카드는 복구 정산 시에도 상태를 절대 되살리지 않는다.
                         if cur_rec["status"] not in ("lgtm", "archived", "done"):
                             db.set_status(c, cur_rec["id"], "commented")
+                        _record_landed_index(c, cur_rec, m_rec_pending, url, landed)
                         db.log_event(c, "comment_post_recovered", cur_rec["key"],
                                      {"url": url, "ids": sorted(ids), "fps": landed_fps,
                                       "reminder_only": bool(pending.get("reminder_only"))})
@@ -2585,6 +2681,9 @@ def publish_dryrun(c, card) -> bool:
                 "blocking_ids": [int(f["id"]) for f in claimed_blocking_rows],
                 "snapshots": _row_snapshots(claimed_fresh),
                 "head": cur_row["head_sha"] or "",
+                "index_renderer": ("hybrid" if hybrid else ("doc" if is_doc else "legacy")),
+                "posted_index": posted_index_entries(
+                    claimed_fresh, "hybrid" if hybrid else ("doc" if is_doc else "legacy")),
                 "reminder_only": claimed_reminder_only,
                 "blocking_posted": claimed_blocking_posted,
                 "in_flight": True,
@@ -2688,6 +2787,12 @@ def publish_dryrun(c, card) -> bool:
                 init_judged_head=(card["head_sha"] or "") if is_doc else "",
                 init_seen_reply=(init_reply if isinstance(init_reply, str) else None) if is_doc else None,
             )
+            if out and not claimed_reminder_only:
+                _record_posted_index(
+                    c, card, fresh,
+                    renderer=("hybrid" if hybrid else ("doc" if is_doc else "legacy")),
+                    post_key=out, posted=True,
+                )
             changed_during_send = [f["fp"] for f in fresh if int(f["id"]) not in marked]
             if changed_during_send:
                 db.log_event(c, "publish_dryrun_row_changed", card["key"], {"fps": changed_during_send, "url": out})

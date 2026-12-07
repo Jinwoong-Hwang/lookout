@@ -84,7 +84,7 @@ def _verified_reply(verdict: dict, replies: list[dict]):
                  and evidence in (reply.get("body") or "")), None)
 
 
-def _is_withdrawal(pf, reply: dict, verdict: dict) -> bool:
+def _is_withdrawal(pf, reply: dict, verdict: dict, c=None) -> bool:
     """이 회신이 '기존 결정의 철회' 인가.
 
     두 방향으로 한 번씩 틀렸다. 처음엔 철회 경로가 아예 없어 봇도 사람도 못 여는
@@ -100,9 +100,33 @@ def _is_withdrawal(pf, reply: dict, verdict: dict) -> bool:
     완전한 판별은 결정 당시 회신 본문의 지문을 저장해야 가능하고, 이건 그 전의
     휴리스틱이다.
     """
-    if str(reply["id"]) != str(pf["decision_comment_id"] or ""):
+    # 설계 v2 M6: 추정 완화 수락은 "<kind>:<id>@r<revision>" 로 저장한다 — 같은 답글이면 revision 꼬리를
+    # 떼고 비교해, 이미 결정 근거로 쓴 답글을 새 철회 근거로 보지 않는다.
+    stored_id, _sep, rev = str(pf["decision_comment_id"] or "").partition("@r")
+    if str(reply["id"]) != stored_id:
         return True
     fresh = (verdict.get("reply_evidence") or "").strip()
+    if rev and c is not None:
+        # F11: 추정 완화 수락의 근거는 원문 revision·본문 해시·인용으로 보존된다(finding 에는 URL 라벨만 있다).
+        # 같은 본문이거나 수락한 인용이 그대로 남아 있으면 철회가 아니다.
+        from . import relax_infer  # lazy: relax_infer → relax → commenter/approver
+        kind, _c, cid = stored_id.partition(":")
+        acc = c.execute(
+            """SELECT body_sha256, quote FROM pr_relax_requests WHERE finding_id=? AND origin='inferred'
+                 AND origin_kind=? AND origin_comment_id=? AND status='accepted' ORDER BY id DESC LIMIT 1""",
+            (int(pf["id"]), kind, cid),
+        ).fetchone()
+        if acc is not None:
+            body = str(reply.get("body") or "")
+            if hashlib.sha256(body.encode("utf-8")).hexdigest() == (acc["body_sha256"] or ""):
+                return False
+            quote = relax_infer._norm_quote(acc["quote"] or "")
+            if quote and quote in relax_infer._norm_quote(body):
+                return False
+            fresh_n = relax_infer._norm_quote(fresh)
+            if not fresh_n or (quote and (fresh_n in quote or quote in fresh_n)):
+                return False
+            return True
     stored = (pf["decision_evidence"] or "").strip()
     if not fresh or not stored:
         return False  # 비교할 근거가 없으면 열지 않는다
@@ -369,6 +393,8 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
     )
 
     closure_jobs: list[tuple[dict, list[dict], str, dict]] = []
+    closure_snap: dict[int, object] = {}
+    from . import relax_infer  # lazy: relax_infer → relax → commenter/approver
     for pf in priors:
         if is_doc and not (db.is_my_post(pf["comment_id"]) or pf["comment_id"] == "exists"):
             # M12: unpublished DRYRUN/SILENT rows are never closure targets in doc profile.
@@ -398,7 +424,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
 
         # 이미 근거로 쓴 회신은 예산과 무관하게 남긴다
         replies = ghclient.trim_author_replies(
-            all_replies, pinned=str(pf["decision_comment_id"] or ""))
+            all_replies, pinned=str(pf["decision_comment_id"] or "").split("@r", 1)[0])
         detail = _json.loads(pf["body"]) if pf["body"] else {}
         if hybrid:
             target_file = pf["file"] or ""
@@ -438,6 +464,9 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
         if (hybrid or is_doc) and is_non_blocking and target_diff_ok:
             call_opts["input_only"] = True
         closure_jobs.append((pf, replies, cprompt, call_opts))
+        # 설계 v2 M6: LLM 호출 직전의 행 버전 — 호출 중 운영자 결정이 먼저 오면 결과를 폐기한다.
+        snap_row = c.execute("SELECT updated_at FROM findings WHERE id=?", (pf["id"],)).fetchone()
+        closure_snap[int(pf["id"])] = snap_row["updated_at"] if snap_row else None
 
     abort_ev = threading.Event()
 
@@ -469,99 +498,169 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
                     for rem in futs:
                         rem.cancel()
 
-    for (pf, replies, _cprompt, _call_opts), (verdict, err) in zip(closure_jobs, job_results):
-        if err is not None:
-            e = err
-            if hybrid:
-                # Should-fix #4 + S6: hybrid에서는 closure 예외 시 기존 결정 필드를 지우지 않고
-                # 실제 closure 엔진 정보를 실어 전파한다.
-                db.log_event(c, "finding_closure_error", card["key"],
-                             {"fp": pf["fp"], "error": str(e), "preserved_status": pf["status"],
-                              "engine": engine})
-                if isinstance(e, engines.StageEngineError):
-                    raise e
-                raise engines.StageEngineError(
-                    f"closure ({engine}) failed: {e}", engine=engine, stage="closure", cause=e
-                ) from e
-            db.clear_finding_decision(c, pf["id"], "unresolved")
-            # 판정한 것으로 친다 — 실패를 '조용히 넘어간 지적' 으로 두면 LGTM 을
-            # 막으려던 의도가 쿨다운에 먹힌다
-            judged.add(pf["fp"])
-            db.log_event(c, "finding_closure_error", card["key"],
-                         {"fp": pf["fp"], "error": str(e)})
-            continue
-        status = verdict.get("status")
-        if status not in {"resolved", "dismissed", "deferred", "unresolved"}:
-            status = "resolved" if verdict.get("resolved") else "unresolved"
-        evidence = (verdict.get("evidence") or "").strip()
-        verified_reply = _verified_reply(verdict, replies)
-        follow_up = _verified_follow_up(verdict, verified_reply) if status == "deferred" else ""
-        raw_dk = str(verdict.get("decision_kind") or "").strip().lower()
-        decision_kind = raw_dk if raw_dk in VALID_DECISION_KINDS else None
-        dec_hash = (file_hashes or {}).get(pf["file"])
-        if (hybrid or is_doc) and _finding_blocking_level(pf) != "blocking":
-            # F2 + F8: hybrid·doc 비차단·권장 보완은 검증된 작성자 회신 시 운영자 대기 없이 즉시 dismissed/deferred.
-            if status in {"dismissed", "deferred"} and verified_reply:
-                db.set_finding_decision(
-                    c, pf["id"], status, card["head_sha"], verified_reply["id"],
-                    (verdict.get("reply_evidence") or "").strip(), follow_up,
-                    decision_file_hash=dec_hash, decision_kind=decision_kind,
+    closure_superseded: list[int] = []
+    pending_raise: BaseException | None = None
+    try:
+        for job, result in zip(closure_jobs, job_results):
+            with db.immediate_tx(c):
+                # F10: 판정 결과의 성공·오류 쓰기를 해석 당시 finding 버전·대상 head 조건으로 한 트랜잭션에 묶는다.
+                pending_raise = _apply_closure_verdict(
+                    c, card, job, result, closure_snap=closure_snap, head=head, hybrid=hybrid, is_doc=is_doc,
+                    engine=engine, file_hashes=file_hashes, newest_reply=newest_reply, judged=judged,
+                    superseded=closure_superseded,
                 )
-            elif status == "resolved":
-                db.set_finding_status(c, pf["id"], "resolved")
-            db.mark_finding_judged(c, pf["id"], head, newest_reply)
-            judged.add(pf["fp"])
-            continue
-        if pf["status"] in {"dismissed", "deferred"} and status == pf["status"]:
-            # A new head rechecks the decision, but keeps the accepted author's
-            # original evidence/reference unless current code refutes it.
-            db.set_finding_status(c, pf["id"], status)
-        elif status in {"dismissed", "deferred"} and verified_reply:
-            status = "dismiss_pending" if status == "dismissed" else "defer_pending"
-            db.set_finding_decision(
-                c, pf["id"], status, card["head_sha"], verified_reply["id"],
-                (verdict.get("reply_evidence") or "").strip(),
-                follow_up,
-                decision_file_hash=dec_hash, decision_kind=decision_kind,
+            if pending_raise is not None:
+                break
+    finally:
+        relax_infer.settle_sources_for_requests(c, closure_superseded)
+    if pending_raise is not None:
+        raise pending_raise
+    return judged
+
+
+def _apply_closure_verdict(c, card, job, result, *, closure_snap, head, hybrid, is_doc, engine, file_hashes,
+                           newest_reply, judged, superseded) -> BaseException | None:
+    """One finding's closure result, inside the caller's `immediate_tx`. Returns an exception to raise after commit."""
+    from . import relax_infer  # lazy: relax_infer → relax → commenter/approver
+    pf, replies, _cprompt, _call_opts = job
+    verdict, err = result
+    cur_row = c.execute("SELECT updated_at FROM findings WHERE id=?", (pf["id"],)).fetchone()
+    card_row = c.execute("SELECT head_sha FROM cards WHERE id=?", (card["id"],)).fetchone()
+    if (cur_row is None or cur_row["updated_at"] != closure_snap.get(int(pf["id"]))
+            or card_row is None or (card_row["head_sha"] or "") != (card["head_sha"] or "")):
+        # 운영자(또는 추정 완화 수락)가 먼저 결정했거나 대상 head 가 바뀌었다 — 성공·실패 결과 모두 폐기(M6 CAS).
+        db.log_event(c, "finding_closure_discarded_stale", card["key"], {"fp": pf["fp"]})
+        return None
+    if err is not None:
+        e = err
+        if hybrid:
+            # Should-fix #4 + S6: hybrid에서는 closure 예외 시 기존 결정 필드를 지우지 않고
+            # 실제 closure 엔진 정보를 실어 전파한다.
+            db.log_event(c, "finding_closure_error", card["key"],
+                         {"fp": pf["fp"], "error": str(e), "preserved_status": pf["status"],
+                          "engine": engine})
+            if isinstance(e, engines.StageEngineError):
+                return e
+            wrapped = engines.StageEngineError(
+                f"closure ({engine}) failed: {e}", engine=engine, stage="closure", cause=e
             )
-        elif (pf["status"] in DECIDED and status == "unresolved" and verified_reply
-              and _is_withdrawal(pf, verified_reply, verdict)):
-            # 작성자가 답을 뒤집었다 — 검증된 인용이 근거다. 보류 유지 분기보다
-            # 먼저 와야 한다. 안 그러면 철회 경로가 아예 막혀, 봇도 사람도 못 여는
-            # 일방통행이 된다.
-            #
-            # 단 '결정 근거로 이미 쓴 그 글' 은 철회 근거가 될 수 없다 — 판정기가
-            # 원래 보류 문구를 그대로 인용해 스스로 열어버린다(셀프 리뷰 2회차).
-            db.clear_finding_decision(c, pf["id"], status)
-        elif pf["status"] in DEFERRED and status != "resolved":
-            # 보류는 "고장 난 걸 아는데 지금 안 고친다" 는 뜻이라, "아직 고장 나
-            # 있다" 는 코드 근거로는 재개될 수 없다 — 동어반복이기 때문이다.
-            # #10066 재현에서 판정기가 작성자가 보류한 내용을 그대로 인용해
-            # (심지어 "PO 결정 대기" 라고 적힌 코드 주석까지) 재개를 시도했고,
-            # 게시 직전 재확인이 아니었으면 리마인드가 다시 나갔다. 철회는
-            # 작성자의 새 회신이나 운영자만 할 수 있다.
-            status = pf["status"]
-            db.set_finding_status(c, pf["id"], status)
-        elif pf["status"] in DECIDED and status != "resolved" and not evidence:
-            # 새 head 재확인에서 반박 근거가 없으면 이전 결정을 그대로 둔다.
-            # 예전엔 dismissed/deferred 만 지켜서, 운영자 수용을 기다리던 *_pending
-            # 이 다음 커밋에 조용히 unresolved 로 떨어져 리마인드가 다시 나갔다.
-            status = pf["status"]
-            db.set_finding_status(c, pf["id"], status)
-        elif status in {"dismissed", "deferred"}:
-            status = "unresolved"
-            db.clear_finding_decision(c, pf["id"], status)
-        else:
-            db.clear_finding_decision(c, pf["id"], status)
+            wrapped.__cause__ = e
+            return wrapped
+        db.clear_finding_decision(c, pf["id"], "unresolved")
+        # 판정한 것으로 친다 — 실패를 '조용히 넘어간 지적' 으로 두면 LGTM 을
+        # 막으려던 의도가 쿨다운에 먹힌다
+        judged.add(pf["fp"])
+        db.log_event(c, "finding_closure_error", card["key"],
+                     {"fp": pf["fp"], "error": str(e)})
+        return None
+    status = verdict.get("status")
+    if status not in {"resolved", "dismissed", "deferred", "unresolved"}:
+        status = "resolved" if verdict.get("resolved") else "unresolved"
+    evidence = (verdict.get("evidence") or "").strip()
+    verified_reply = _verified_reply(verdict, replies)
+    follow_up = _verified_follow_up(verdict, verified_reply) if status == "deferred" else ""
+    raw_dk = str(verdict.get("decision_kind") or "").strip().lower()
+    decision_kind = raw_dk if raw_dk in VALID_DECISION_KINDS else None
+    dec_hash = (file_hashes or {}).get(pf["file"])
+    if (status in {"dismissed", "deferred"} and verified_reply and pf["status"] in {"dismissed", "deferred"}
+            and "@r" in str(pf["decision_comment_id"] or "")
+            and not _is_withdrawal(pf, verified_reply, verdict, c)):
+        # M10: 운영자가 수락한 추정 완화 결정(`@r`)의 출처를 다시 근거로 든 판정은 blocking/non-blocking 과
+        # 무관하게 독립 근거가 아니다 — 처분명이 달라도 기존 이관·기한·출처를 그대로 둔다.
+        db.set_finding_status(c, pf["id"], pf["status"])
         db.mark_finding_judged(c, pf["id"], head, newest_reply)
         judged.add(pf["fp"])
-        db.log_event(c, "finding_closure", card["key"],
-                     {"fp": pf["fp"], "status": status,
-                      "replies_seen": len(replies),
-                      "evidence": evidence,
-                      "reply_comment_id": verified_reply["id"] if verified_reply else "",
-                      "reply_evidence": (verdict.get("reply_evidence") or "").strip()})
-    return judged
+        db.log_event(c, "finding_closure_kept_accepted_relax", card["key"],
+                     {"fp": pf["fp"], "status": pf["status"], "verdict_status": status,
+                      "reply_comment_id": verified_reply.get("id")})
+        return None
+    # 설계 v2 M6 단일 처리 주체: 같은 답글에서 추정 완화 요청이 대기·거절 중이면 closure 는 그 답글로
+    # 철회·이관을 결정하지 않는다(코드 수정 resolved 만 허용, 그때 대기 요청은 superseded).
+    if status == "resolved":
+        if not evidence and relax_infer.has_pending_inferred(c, int(pf["id"])):
+            # F10: 코드 수정 근거가 없는 resolved 는 진행 중인 운영자 결정을 덮지 않는다.
+            db.log_event(c, "finding_closure_resolved_without_evidence", card["key"],
+                         {"fp": pf["fp"], "status": pf["status"]})
+            db.mark_finding_judged(c, pf["id"], head, newest_reply)
+            judged.add(pf["fp"])
+            return None
+        superseded += relax_infer.supersede_pending_for_finding(c, int(pf["id"]), "closure_resolved")
+    elif verified_reply and status in {"dismissed", "deferred"} and relax_infer.closure_blocked_by_inferred(
+            c, int(pf["id"]), str(verified_reply.get("id") or "")):
+        db.log_event(c, "finding_closure_deferred_to_inferred", card["key"],
+                     {"fp": pf["fp"], "status": status, "reply_comment_id": verified_reply.get("id")})
+        db.mark_finding_judged(c, pf["id"], head, newest_reply)
+        judged.add(pf["fp"])
+        return None
+    elif verified_reply and status in {"dismissed", "deferred"}:
+        superseded += relax_infer.supersede_pending_for_finding(c, int(pf["id"]), "closure_decided")
+    if (hybrid or is_doc) and _finding_blocking_level(pf) != "blocking":
+        # F2 + F8: hybrid·doc 비차단·권장 보완은 검증된 작성자 회신 시 운영자 대기 없이 즉시 dismissed/deferred.
+        if status in {"dismissed", "deferred"} and pf["status"] == status \
+                and "@r" in str(pf["decision_comment_id"] or ""):
+            # F11: 추정 완화 수락으로 이미 같은 상태면 결정 출처·후속 참조를 다시 쓰지 않는다.
+            db.set_finding_status(c, pf["id"], status)
+        elif status in {"dismissed", "deferred"} and verified_reply:
+            db.set_finding_decision(
+                c, pf["id"], status, card["head_sha"], verified_reply["id"],
+                (verdict.get("reply_evidence") or "").strip(), follow_up,
+                decision_file_hash=dec_hash, decision_kind=decision_kind,
+            )
+        elif status == "resolved":
+            db.set_finding_status(c, pf["id"], "resolved")
+        db.mark_finding_judged(c, pf["id"], head, newest_reply)
+        judged.add(pf["fp"])
+        return None
+    if pf["status"] in {"dismissed", "deferred"} and status == pf["status"]:
+        # A new head rechecks the decision, but keeps the accepted author's
+        # original evidence/reference unless current code refutes it.
+        db.set_finding_status(c, pf["id"], status)
+    elif status in {"dismissed", "deferred"} and verified_reply:
+        status = "dismiss_pending" if status == "dismissed" else "defer_pending"
+        db.set_finding_decision(
+            c, pf["id"], status, card["head_sha"], verified_reply["id"],
+            (verdict.get("reply_evidence") or "").strip(),
+            follow_up,
+            decision_file_hash=dec_hash, decision_kind=decision_kind,
+        )
+    elif (pf["status"] in DECIDED and status == "unresolved" and verified_reply
+          and _is_withdrawal(pf, verified_reply, verdict, c)):
+        # 작성자가 답을 뒤집었다 — 검증된 인용이 근거다. 보류 유지 분기보다
+        # 먼저 와야 한다. 안 그러면 철회 경로가 아예 막혀, 봇도 사람도 못 여는
+        # 일방통행이 된다.
+        #
+        # 단 '결정 근거로 이미 쓴 그 글' 은 철회 근거가 될 수 없다 — 판정기가
+        # 원래 보류 문구를 그대로 인용해 스스로 열어버린다(셀프 리뷰 2회차).
+        db.clear_finding_decision(c, pf["id"], status)
+    elif pf["status"] in DEFERRED and status != "resolved":
+        # 보류는 "고장 난 걸 아는데 지금 안 고친다" 는 뜻이라, "아직 고장 나
+        # 있다" 는 코드 근거로는 재개될 수 없다 — 동어반복이기 때문이다.
+        # #10066 재현에서 판정기가 작성자가 보류한 내용을 그대로 인용해
+        # (심지어 "PO 결정 대기" 라고 적힌 코드 주석까지) 재개를 시도했고,
+        # 게시 직전 재확인이 아니었으면 리마인드가 다시 나갔다. 철회는
+        # 작성자의 새 회신이나 운영자만 할 수 있다.
+        status = pf["status"]
+        db.set_finding_status(c, pf["id"], status)
+    elif pf["status"] in DECIDED and status != "resolved" and not evidence:
+        # 새 head 재확인에서 반박 근거가 없으면 이전 결정을 그대로 둔다.
+        # 예전엔 dismissed/deferred 만 지켜서, 운영자 수용을 기다리던 *_pending
+        # 이 다음 커밋에 조용히 unresolved 로 떨어져 리마인드가 다시 나갔다.
+        status = pf["status"]
+        db.set_finding_status(c, pf["id"], status)
+    elif status in {"dismissed", "deferred"}:
+        status = "unresolved"
+        db.clear_finding_decision(c, pf["id"], status)
+    else:
+        db.clear_finding_decision(c, pf["id"], status)
+    db.mark_finding_judged(c, pf["id"], head, newest_reply)
+    judged.add(pf["fp"])
+    db.log_event(c, "finding_closure", card["key"],
+                 {"fp": pf["fp"], "status": status,
+                  "replies_seen": len(replies),
+                  "evidence": evidence,
+                  "reply_comment_id": verified_reply["id"] if verified_reply else "",
+                  "reply_evidence": (verdict.get("reply_evidence") or "").strip()})
+    return None
 
 
 def refresh_author_decisions(c, card):

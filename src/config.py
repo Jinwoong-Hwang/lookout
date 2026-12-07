@@ -169,6 +169,8 @@ def load():
     cfg.setdefault("diagnostic_lease_seconds", 2100)
     cfg.setdefault("max_concurrent_digests", 1)
     cfg.setdefault("comment_digest_lease_seconds", 900)
+    cfg.setdefault("max_concurrent_relax_infer", 1)
+    cfg.setdefault("relax_infer_lease_seconds", 600)
     return cfg
 
 

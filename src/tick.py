@@ -384,6 +384,14 @@ def run_fast_once(*, include_poll: bool = True, include_monitor: bool = True,
     finally:
         _FAST_THREAD_LOCK.release()
 
+    # 설계 v2 M8: 추정 완화 요청 추론은 fast.lock 밖에서 별도 프로세스로만 띄운다(이 루프 LLM 0회).
+    try:
+        from . import relax_infer
+        with db.connect() as c:
+            relax_infer.dispatch_queued(c)
+    except Exception:
+        LOG.exception("relax_infer dispatch failed")
+
     if include_health:
         try:
             health.refresh_dirty_batch()
