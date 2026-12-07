@@ -361,6 +361,30 @@ CREATE INDEX IF NOT EXISTS idx_relax_review_req ON pr_relax_reviews(request_id, 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_relax_review_active ON pr_relax_reviews(request_id)
   WHERE status = 'running';
 
+CREATE TABLE IF NOT EXISTS pr_finding_dispositions (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  finding_id           INTEGER NOT NULL,
+  repo                 TEXT NOT NULL,
+  pr_number            INTEGER NOT NULL,
+  head_sha             TEXT NOT NULL,
+  disposition          TEXT NOT NULL,
+  defect_status        TEXT NOT NULL DEFAULT 'unverified',
+  reason               TEXT NOT NULL DEFAULT '',
+  follow_up_ref        TEXT NOT NULL DEFAULT '',
+  follow_up_due        TEXT NOT NULL DEFAULT '',
+  decision_question    TEXT NOT NULL DEFAULT '',
+  verification_method  TEXT NOT NULL DEFAULT '',
+  reopen_condition     TEXT NOT NULL DEFAULT '',
+  decided_by_login     TEXT NOT NULL DEFAULT '',
+  same_person_judgment INTEGER NOT NULL DEFAULT 0,
+  hard_floor_flag      INTEGER NOT NULL DEFAULT 0,
+  created_at           REAL NOT NULL,
+  updated_at           REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_finding_disp_fid ON pr_finding_dispositions(finding_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_finding_disp_pr ON pr_finding_dispositions(repo, pr_number, id DESC);
+
 CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status);
 CREATE INDEX IF NOT EXISTS idx_findings_card ON findings(card_id);
 CREATE INDEX IF NOT EXISTS idx_inbox_processed ON inbox(processed);

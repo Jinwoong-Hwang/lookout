@@ -768,6 +768,7 @@ def apply_finding_decision_in_tx(
     evidence_label: str = "",
     decision_kind: str = "",
     decision_comment_id: str = "",
+    follow_up_text: str = "",
     fallback_file_hash: str | None = None,
     enforce_board_membership: bool = True,
 ) -> dict:
@@ -798,11 +799,12 @@ def apply_finding_decision_in_tx(
     foreign = observed_cid == "exists"
     accepted = (
         "deferred"
-        if action == "accept_author_decision" and observed_status == "defer_pending"
+        if (action == "accept_author_decision" and observed_status == "defer_pending")
+        or action == "operator_defer"
         else "dismissed"
     )
     ts = db.now()
-    if action in ("operator_dismiss", "relax_dismiss"):
+    if action in ("operator_dismiss", "relax_dismiss", "operator_defer"):
         dec_file_hash = None
         att_row = c.execute(
             "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
@@ -820,17 +822,21 @@ def apply_finding_decision_in_tx(
             evidence = evidence_label
         else:
             evidence = approver.LOCAL_ACCEPT_EVIDENCE if foreign else "operator override"
-        dk = decision_kind or ("relax" if action == "relax_dismiss" else "")
+        dk = decision_kind or (
+            "deferred" if action == "operator_defer"
+            else ("relax" if action == "relax_dismiss" else "")
+        )
+        fu_val = (follow_up_text or None) if action == "operator_defer" else None
         upd = c.execute(
             """UPDATE findings SET status=?,decision_head=?,decision_comment_id=?,
-                 decision_evidence=?,decision_follow_up=NULL,
+                 decision_evidence=?,decision_follow_up=?,
                  decision_file_hash=COALESCE(?, decision_file_hash),
                  decision_kind=COALESCE(NULLIF(?, ''), decision_kind),
                  updated_at=? WHERE id=? AND status=?
                  AND COALESCE(comment_id,'')=? AND updated_at=?""",
             (
                 accepted, cur_card["head_sha"], decision_comment_id,
-                evidence, dec_file_hash, dk, ts,
+                evidence, fu_val, dec_file_hash, dk, ts,
                 finding_id, observed_status, observed_cid, observed_updated,
             ),
         )
@@ -1618,3 +1624,235 @@ def pr_relax_summary(c, repo: str, pr: int) -> dict:
 
 def bulk_pr_relax_summaries(c, pr_keys: set[tuple[str, int]]) -> dict[tuple[str, int], dict]:
     return {pk: pr_relax_summary(c, pk[0], pk[1]) for pk in pr_keys}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 1: Per-Finding 4-Disposition Workflow
+#   Separates `defect_status` (confirmed / refuted / unverified) from
+#   merge-blocking `disposition` (keep_blocking / accept_defer / request_evidence / dismiss_false_positive).
+#   NEVER reuses Lookout's dismissed-family `proof_requested` kind for `request_evidence`.
+# ─────────────────────────────────────────────────────────────────────────────
+VALID_DISPOSITIONS = frozenset({
+    "keep_blocking",
+    "accept_defer",
+    "request_evidence",
+    "dismiss_false_positive",
+})
+DISPOSITION_LABELS = {
+    "keep_blocking": "차단 유지",
+    "accept_defer": "후속 이관 수락",
+    "request_evidence": "증거 요청",
+    "dismiss_false_positive": "오탐 종료",
+}
+VALID_DEFECT_STATUSES = frozenset({"confirmed", "refuted", "unverified"})
+DEFECT_STATUS_LABELS = {
+    "confirmed": "결함 존재",
+    "refuted": "결함 반박됨",
+    "unverified": "미확인",
+}
+
+
+def _serialize_disposition(row) -> dict:
+    d = dict(row)
+    d["id"] = int(d["id"])
+    d["finding_id"] = int(d["finding_id"])
+    d["pr_number"] = int(d["pr_number"])
+    d["same_person_judgment"] = bool(d.get("same_person_judgment"))
+    d["hard_floor_flag"] = bool(d.get("hard_floor_flag"))
+    d["disposition_label"] = DISPOSITION_LABELS.get(d.get("disposition") or "", d.get("disposition") or "")
+    d["defect_status_label"] = DEFECT_STATUS_LABELS.get(d.get("defect_status") or "", d.get("defect_status") or "")
+    return d
+
+
+def latest_dispositions_by_finding_ids(c, finding_ids: list[int]) -> dict[int, dict]:
+    """Return {finding_id: latest serialized disposition} for the given finding IDs."""
+    ids = [int(x) for x in finding_ids if x is not None]
+    if not ids:
+        return {}
+    out: dict[int, dict] = {}
+    placeholders = ",".join("?" * len(ids))
+    rows = c.execute(
+        f"""SELECT * FROM pr_finding_dispositions
+            WHERE finding_id IN ({placeholders})
+            ORDER BY id DESC""",
+        ids,
+    ).fetchall()
+    for r in rows:
+        fid = int(r["finding_id"])
+        if fid not in out:
+            out[fid] = _serialize_disposition(r)
+    return out
+
+
+def record_finding_disposition(
+    c,
+    *,
+    finding_id: int,
+    disposition: str,
+    defect_status: str = "unverified",
+    reason: str = "",
+    follow_up_ref: str = "",
+    follow_up_due: str = "",
+    decision_question: str = "",
+    verification_method: str = "",
+    reopen_condition: str = "",
+    hard_floor_flag: bool = False,
+    my_login: str | None = None,
+) -> dict:
+    """Record an explicit 4-disposition judgment on a single open finding.
+
+    - `keep_blocking` & `request_evidence`: keep the finding OPEN/BLOCKING (0 unblock, 0 GitHub writes).
+    - `accept_defer`: requires follow-up issue/link + due date + reason; marks finding `deferred` (NOT resolved).
+    - `dismiss_false_positive`: requires refutation reason; marks finding `dismissed` (`disputed_guard`).
+    """
+    disp = str(disposition or "").strip().casefold()
+    if disp not in VALID_DISPOSITIONS:
+        return {"ok": False, "error": "invalid_disposition"}
+    dst = str(defect_status or "unverified").strip().casefold()
+    if dst not in VALID_DEFECT_STATUSES:
+        return {"ok": False, "error": "invalid_defect_status"}
+
+    reason_s = str(reason or "").strip()[:500]
+    fu_ref = str(follow_up_ref or "").strip()[:240]
+    fu_due = str(follow_up_due or "").strip()[:80]
+    dec_q = str(decision_question or "").strip()[:240]
+    ver_m = str(verification_method or "").strip()[:240]
+    reopen_s = str(reopen_condition or "").strip()[:240]
+
+    if disp == "accept_defer":
+        if not fu_ref or not fu_due:
+            return {"ok": False, "error": "follow_up_required"}
+        if not reason_s:
+            return {"ok": False, "error": "reason_required"}
+    elif disp == "request_evidence":
+        if not dec_q:
+            return {"ok": False, "error": "decision_question_required"}
+    elif disp in ("keep_blocking", "dismiss_false_positive"):
+        if not reason_s:
+            return {"ok": False, "error": "reason_required"}
+
+    f = c.execute("SELECT * FROM findings WHERE id=?", (int(finding_id),)).fetchone()
+    if not f:
+        return {"ok": False, "error": "finding_not_found"}
+    if f["status"] not in VALID_FINDING_STATUSES:
+        return {"ok": False, "error": "finding_not_open"}
+
+    repo, pr = f["repo"], int(f["pr_number"])
+    card = c.execute(
+        "SELECT * FROM cards WHERE id=?", (int(f["card_id"]),)
+    ).fetchone()
+    if card is None:
+        card = c.execute(
+            "SELECT * FROM cards WHERE repo=? AND pr_number=? AND kind='review' ORDER BY id DESC LIMIT 1",
+            (repo, pr),
+        ).fetchone()
+    card_author = ""
+    head_sha = ""
+    if card is not None:
+        head_sha = card["head_sha"] or ""
+        try:
+            card_meta = json.loads(card["payload"] or "{}") if "payload" in card.keys() else {}
+            if isinstance(card_meta, str):
+                card_meta = json.loads(card_meta)
+            card_author = str((card_meta or {}).get("author") or "")
+        except ValueError:
+            card_author = ""
+
+    if my_login is None:
+        try:
+            my_login = ghclient.my_login() or ""
+        except Exception:  # noqa: BLE001
+            my_login = ""
+    decided_by = str(my_login or "").strip()
+    same_person = bool(decided_by and card_author and decided_by.casefold() == card_author.casefold())
+
+    unblocks = disp in ("accept_defer", "dismiss_false_positive")
+    target_card = None
+    if unblocks:
+        target_card, why = resolve_commented_card(c, repo, pr)
+        if target_card is None:
+            return {"ok": False, "error": why or "card_not_commented"}
+        head_sha = target_card["head_sha"] or head_sha
+        try:
+            remote = ghclient.pr_view(repo, pr, timeout=15)
+        except (ghclient.GhError, OSError, ValueError, subprocess.TimeoutExpired):
+            return {"ok": False, "error": "remote_unavailable"}
+        if not isinstance(remote, dict) or remote.get("state") != "OPEN":
+            return {"ok": False, "error": "pr_not_open"}
+        if target_card["head_sha"] and remote.get("headRefOid") and remote.get("headRefOid") != target_card["head_sha"]:
+            return {"ok": False, "error": "head_changed"}
+
+    ts = db.now()
+    transitioned = False
+    remaining_blockers: list[str] = []
+    try:
+        with db.immediate_tx(c):
+            fresh_f = c.execute("SELECT * FROM findings WHERE id=?", (int(finding_id),)).fetchone()
+            if not fresh_f or fresh_f["status"] not in VALID_FINDING_STATUSES:
+                return {"ok": False, "error": "finding_changed"}
+            if unblocks and target_card is not None:
+                if disp == "accept_defer":
+                    res = apply_finding_decision_in_tx(
+                        c,
+                        finding=fresh_f,
+                        card=target_card,
+                        action="operator_defer",
+                        evidence_label=f"후속 이관 수락: {reason_s}",
+                        decision_kind="deferred",
+                        follow_up_text=f"{fu_ref} (기한: {fu_due})",
+                        enforce_board_membership=False,
+                    )
+                else:
+                    res = apply_finding_decision_in_tx(
+                        c,
+                        finding=fresh_f,
+                        card=target_card,
+                        action="operator_dismiss",
+                        evidence_label=f"오탐 종료: {reason_s}",
+                        decision_kind="disputed_guard",
+                        enforce_board_membership=False,
+                    )
+                transitioned = bool(res.get("transitioned"))
+                remaining_blockers = list(res.get("remaining_blockers") or [])
+                head_sha = res.get("head_sha") or head_sha
+
+            disp_id = int(c.execute(
+                """INSERT INTO pr_finding_dispositions(
+                     finding_id, repo, pr_number, head_sha, disposition, defect_status,
+                     reason, follow_up_ref, follow_up_due, decision_question,
+                     verification_method, reopen_condition, decided_by_login,
+                     same_person_judgment, hard_floor_flag, created_at, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    int(finding_id), repo, pr, head_sha, disp, dst,
+                    reason_s, fu_ref, fu_due, dec_q,
+                    ver_m, reopen_s, decided_by,
+                    1 if same_person else 0, 1 if hard_floor_flag else 0,
+                    ts, ts,
+                ),
+            ).lastrowid)
+            db.log_event(c, "finding_disposition_recorded", f"relax:{repo}#{pr}", {
+                "disposition_id": disp_id,
+                "finding_id": int(finding_id),
+                "disposition": disp,
+                "defect_status": dst,
+                "same_person_judgment": same_person,
+                "hard_floor_flag": bool(hard_floor_flag),
+                "unblocked": unblocks,
+            })
+    except FindingDecisionStale as exc:
+        return {"ok": False, "error": str(exc) or "finding_changed"}
+
+    return {
+        "ok": True,
+        "disposition_id": disp_id,
+        "finding_id": int(finding_id),
+        "disposition": disp,
+        "disposition_label": DISPOSITION_LABELS[disp],
+        "defect_status": dst,
+        "defect_status_label": DEFECT_STATUS_LABELS[dst],
+        "same_person_judgment": same_person,
+        "hard_floor_flag": bool(hard_floor_flag),
+        "transitioned": transitioned,
+        "remaining_blockers": remaining_blockers,
+    }

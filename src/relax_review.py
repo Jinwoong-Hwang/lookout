@@ -45,6 +45,35 @@ VERDICT_LABELS = {
     "decline": "거절 추천",
     "needs_check": "추가 확인 필요",
 }
+VALID_DISPOSITIONS = frozenset({
+    "keep_blocking",
+    "accept_defer",
+    "request_evidence",
+    "dismiss_false_positive",
+})
+DISPOSITION_LABELS = {
+    "keep_blocking": "차단 유지",
+    "accept_defer": "후속 이관 수락",
+    "request_evidence": "증거 요청",
+    "dismiss_false_positive": "오탐 종료",
+}
+VALID_DEFECT_STATUSES = frozenset({"confirmed", "refuted", "unverified"})
+DEFECT_STATUS_LABELS = {
+    "confirmed": "결함 존재",
+    "refuted": "결함 반박됨",
+    "unverified": "미확인",
+}
+_DISPOSITION_TO_VERDICT = {
+    "accept_defer": "accept",
+    "dismiss_false_positive": "accept",
+    "keep_blocking": "decline",
+    "request_evidence": "needs_check",
+}
+_VERDICT_TO_DISPOSITION = {
+    "accept": "dismiss_false_positive",
+    "decline": "keep_blocking",
+    "needs_check": "request_evidence",
+}
 VALID_CHECK_STATUSES = frozenset({"supported", "partial", "refuted", "unverified"})
 _SAFE_ERROR_CODES = frozenset({
     "invalid_result",
@@ -205,6 +234,12 @@ def serialize_review(row, *, current_head: str = "", current_revision: int | Non
     )
     raw_err = row["error"] or ""
     safe_err = raw_err if (not raw_err or raw_err in _SAFE_ERROR_CODES or raw_err in ("cancelled", "orphaned", "launch_failed")) else "review_failed"
+    disp = (parsed.get("disposition") if isinstance(parsed, dict) else "") or _VERDICT_TO_DISPOSITION.get(row["verdict"] or "", "")
+    if disp not in VALID_DISPOSITIONS:
+        disp = ""
+    defect_st = (parsed.get("defect_status") if isinstance(parsed, dict) else "") or ""
+    if defect_st not in VALID_DEFECT_STATUSES:
+        defect_st = ""
     return {
         "id": int(row["id"]),
         "request_id": int(row["request_id"]),
@@ -217,6 +252,10 @@ def serialize_review(row, *, current_head: str = "", current_revision: int | Non
         "effort": row["effort"] or "",
         "verdict": row["verdict"] or "",
         "verdict_label": VERDICT_LABELS.get(row["verdict"] or "", ""),
+        "disposition": disp,
+        "disposition_label": DISPOSITION_LABELS.get(disp, ""),
+        "defect_status": defect_st,
+        "defect_status_label": DEFECT_STATUS_LABELS.get(defect_st, ""),
         "result": parsed,
         "stale": stale,
         "stale_reason": stale_reason,
@@ -664,9 +703,30 @@ def validate_review_result(raw_llm: dict, ctx: dict) -> dict:
     if comment_digest.has_secret(json.dumps(raw_llm, ensure_ascii=False)):
         raise ValueError("secret_detected")
 
-    verdict = str(raw_llm.get("verdict") or "needs_check").strip().casefold()
-    if verdict not in VALID_VERDICTS:
-        verdict = "needs_check"
+    raw_disp = str(raw_llm.get("disposition") or "").strip().casefold()
+    raw_verdict = str(raw_llm.get("verdict") or "").strip().casefold()
+    if raw_disp in VALID_DISPOSITIONS:
+        disposition = raw_disp
+        verdict = _DISPOSITION_TO_VERDICT[disposition]
+    else:
+        verdict = raw_verdict if raw_verdict in VALID_VERDICTS else "needs_check"
+        disposition = _VERDICT_TO_DISPOSITION[verdict]
+
+    defect_status = str(raw_llm.get("defect_status") or "").strip().casefold()
+    if defect_status not in VALID_DEFECT_STATUSES:
+        if disposition == "dismiss_false_positive":
+            defect_status = "refuted"
+        elif disposition in ("keep_blocking", "accept_defer"):
+            defect_status = "confirmed"
+        else:
+            defect_status = "unverified"
+
+    decision_question = comment_digest._sanitize_output_text(
+        _strip_relax_tokens(str(raw_llm.get("decision_question") or "")), 180
+    )
+    verification_method = comment_digest._sanitize_output_text(
+        _strip_relax_tokens(str(raw_llm.get("verification_method") or "")), 180
+    )
 
     summary = comment_digest._sanitize_output_text(_strip_relax_tokens(str(raw_llm.get("summary") or "")), 160)
     if not summary:
@@ -717,16 +777,29 @@ def validate_review_result(raw_llm: dict, ctx: dict) -> dict:
         or not has_supported_check
         or ctx.get("target_match_status") in ("unmatched_target", "ambiguous_target")
     ):
+        disposition = "request_evidence"
         verdict = "needs_check"
+        defect_status = "unverified"
         evidence_downgraded = True
         suggested_note = ""
+        if not decision_question:
+            decision_question = "실제 변경 diff 또는 검증 근거로 해당 지적이 해소·비해당임을 확인할 수 있나요?"
         if "실제 관련 diff 또는 확인된 검증 근거가 부족해 수락 추천을 보류했습니다." not in risks_out:
             risks_out.insert(0, "실제 관련 diff 또는 확인된 검증 근거가 부족해 수락 추천을 보류했습니다.")
+
+    if disposition == "request_evidence" and not decision_question:
+        decision_question = "판정을 바꿀 핵심 확인 질문(재현 결과·테스트·호출 경로)을 작성자에게 확인해 주세요."
 
     req_meta = ctx.get("request") or {}
     return {
         "verdict": verdict,
         "verdict_label": VERDICT_LABELS[verdict],
+        "disposition": disposition,
+        "disposition_label": DISPOSITION_LABELS[disposition],
+        "defect_status": defect_status,
+        "defect_status_label": DEFECT_STATUS_LABELS[defect_status],
+        "decision_question": decision_question,
+        "verification_method": verification_method,
         "evidence_downgraded": evidence_downgraded,
         "summary": summary,
         "checks": checks_out,

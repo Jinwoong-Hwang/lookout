@@ -226,6 +226,10 @@ def build_board():
                     if int(xr["id"]) not in seen_ids:
                         seen_ids.add(int(xr["id"]))
                         f_rows.append(xr)
+            try:
+                disp_by_fid = relax.latest_dispositions_by_finding_ids(c, [int(f["id"]) for f in f_rows])
+            except sqlite3.OperationalError:
+                disp_by_fid = {}
             for f in f_rows:
                 detail = json.loads(f["body"]) if f["body"] else {}
                 findings.append({
@@ -244,6 +248,7 @@ def build_board():
                     "decision_comment_id": f["decision_comment_id"],
                     "decision_evidence": f["decision_evidence"],
                     "decision_follow_up": f["decision_follow_up"],
+                    "latest_disposition": disp_by_fid.get(int(f["id"])),
                     "updated_at": f["updated_at"],
                 })
             # 마지막 게시 시도가 조용히 끝났으면 그 사유를 카드가 말해야 한다 —
@@ -2160,6 +2165,17 @@ a.cd-src:hover{border-color:var(--accent);color:var(--accent)}
 .rlx-ai-foot{margin-top:7px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)}
 .rlx-ai-apply{height:26px;padding:0 9px;border-radius:6px;font-size:11.5px;font-weight:600;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
 .rlx-ai-apply:hover{border-color:var(--accent);color:var(--accent)}
+.disp-q-box{margin-top:6px;padding:7px 9px;border-radius:7px;background:rgba(251,191,36,.10);border:1px solid rgba(251,191,36,.35);font-size:12px;line-height:1.48;color:var(--ink)}
+.disp-box{margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);font-size:12px;line-height:1.48}
+.disp-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px}
+.disp-drawer{margin-top:8px;border:1px dashed var(--line);border-radius:8px;padding:6px 9px;background:var(--panel2)}
+.disp-drawer>summary{cursor:pointer;font-size:12px;font-weight:650;color:var(--ink);list-style:none}
+.disp-drawer>summary::-webkit-details-marker{display:none}
+.disp-form{margin-top:8px;display:flex;flex-direction:column;gap:6px}
+.disp-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.disp-inp{width:100%;height:30px;padding:0 9px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font-size:12px}
+.disp-warn{padding:6px 8px;border-radius:6px;background:rgba(251,113,133,.10);border:1px solid rgba(251,113,133,.35);font-size:11.5px;color:#fb7185}
+.disp-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:2px}
 .mgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
 .mstat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:9px 11px;min-width:0}
 .mstat-k{font-size:11px;font-weight:650;color:var(--muted);margin-bottom:3px}
@@ -4741,6 +4757,8 @@ function openModal(c,focus){
           :`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 의견을 이미 올렸습니다. 중복 게시를 피하려고 묶음에서 뺐습니다.</div>`):''}
         ${gk==='gate'?`<div class="lbl2">작성자 답변</div><div class="tbody">${renderMiniMd(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">추후 반영 참조</div><div class="tbody">${renderMiniMd(f.decision_follow_up||'참조 없음')}</div>`:''}${actionable?`<div class="btns"><button class="go" ${fadAttrs(f,c,'accept_author_decision',false)}>답변 수용</button></div>`:''}`:''}
         ${(f.status==='deferred'||f.status==='dismissed')&&f.decision_evidence?`<div class="lbl2">${['operator override',LOCAL_ACCEPT_EV].includes(f.decision_evidence)?'처리 이력':'작성자 결정 근거'}</div><div class="tbody">${renderMiniMd(f.decision_evidence==='operator override'?'운영자가 직접 의견을 철회했습니다.':f.decision_evidence===LOCAL_ACCEPT_EV?'운영자가 다른 리뷰어의 차단 지적을 로컬에서 수용·해제했습니다(코드 수정 확인 아님).':f.decision_evidence)}</div>`:''}
+        ${f.latest_disposition?renderFindingDispositionBadge(f.latest_disposition):''}
+        ${(gk==='ours'||gk==='gate')&&actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}
         ${gk==='ours'&&actionable&&['posted','confirmed','unresolved'].includes(f.status)?`<div class="btns"><button class="btn-withdraw" ${fadAttrs(f,c,'operator_dismiss',false)}>의견 철회</button></div>`:''}
       </div>`;
     };
@@ -5085,9 +5103,21 @@ function renderRelaxAiReviewHtml(reqId,rv){
   }
   if(rv.status==='ready'&&rv.result){
     const res=rv.result;
-    const vCls=res.verdict==='accept'?'v-accept':(res.verdict==='decline'?'v-decline':'v-needs');
-    const vCol=res.verdict==='accept'?'#4ade80':(res.verdict==='decline'?'#fb7185':'#fbbf24');
-    const vIcon=res.verdict==='accept'?'✅':(res.verdict==='decline'?'❌':'⚠️');
+    const disp=res.disposition||rv.disposition||'';
+    const dispMeta={
+      keep_blocking:['v-decline','#fb7185','🚫','차단 유지'],
+      accept_defer:['v-accept','#4ade80','📌','후속 이관 수락'],
+      request_evidence:['v-needs','#fbbf24','❓','증거 요청'],
+      dismiss_false_positive:['v-accept','#34d399','✅','오탐 종료'],
+    }[disp];
+    const vCls=dispMeta?dispMeta[0]:(res.verdict==='accept'?'v-accept':(res.verdict==='decline'?'v-decline':'v-needs'));
+    const vCol=dispMeta?dispMeta[1]:(res.verdict==='accept'?'#4ade80':(res.verdict==='decline'?'#fb7185':'#fbbf24'));
+    const vIcon=dispMeta?dispMeta[2]:(res.verdict==='accept'?'✅':(res.verdict==='decline'?'❌':'⚠️'));
+    const vLbl=res.disposition_label||rv.disposition_label||(dispMeta?dispMeta[3]:(res.verdict_label||rv.verdict_label||'검토 완료'));
+    const defSt=res.defect_status||rv.defect_status||'';
+    const defCol=defSt==='confirmed'?'#fb7185':(defSt==='refuted'?'#34d399':'#9fabbe');
+    const defLbl=res.defect_status_label||rv.defect_status_label||'';
+    const defPill=defLbl?` <span class="stag" style="${pill(defCol)}" title="결함 유무(머지 차단 처분과 분리)">${esc(defLbl)}</span>`:'';
     const meta=[rv.model||rv.engine,rv.effort].filter(Boolean).join(' · ');
     const stMap={supported:['✓','#4ade80','확인됨'],partial:['△','#fbbf24','부분 확인'],refuted:['✕','#fb7185','반박·불일치'],unverified:['?','#9fabbe','미확인']};
     const checks=Array.isArray(res.checks)?res.checks:[];
@@ -5095,6 +5125,7 @@ function renderRelaxAiReviewHtml(reqId,rv){
       const sm=stMap[ch.status]||stMap.unverified;
       return `<li><span style="color:${sm[1]};font-weight:750;flex:0 0 auto" title="${sm[2]}">${sm[0]}</span><div><b>${esc(ch.claim)}</b>${ch.evidence?' — <span style="color:var(--muted)">'+esc(ch.evidence)+'</span>':''}</div></li>`;
     }).join('')}</ul>`:'';
+    const qHtml=res.decision_question?`<div class="disp-q-box"><b>❓ 판정을 바꿀 질문:</b> ${esc(res.decision_question)}${res.verification_method?`<div style="margin-top:3px;font-size:11.5px;color:var(--muted)"><b>확인 방법:</b> ${esc(res.verification_method)}</div>`:''}</div>`:'';
     const risks=Array.isArray(res.residual_risks)?res.residual_risks:[];
     const riskHtml=risks.length?`<div class="rlx-ai-risks"><b>잔여 확인 사항:</b> ${risks.map(x=>esc(x)).join(' · ')}</div>`:'';
     const files=Array.isArray(res.scoped_files)?res.scoped_files:[];
@@ -5109,10 +5140,10 @@ function renderRelaxAiReviewHtml(reqId,rv){
     return `<div class="rlx-ai-box ${vCls}">
       ${staleWarn}
       <div class="rlx-ai-head">
-        <span><span class="stag" style="${pill(vCol)}">${vIcon} ${esc(res.verdict_label||rv.verdict_label||'검토 완료')}</span> <b style="margin-left:4px">${esc(res.summary||'')}</b></span>
+        <span><span class="stag" style="${pill(vCol)}">${vIcon} ${esc(vLbl)}</span>${defPill} <b style="margin-left:4px">${esc(res.summary||'')}</b></span>
         ${meta?`<span style="font-size:11px;color:var(--muted)">${esc(meta)}</span>`:''}
       </div>
-      ${checkHtml}${riskHtml}
+      ${qHtml}${checkHtml}${riskHtml}
       <div class="rlx-ai-foot"><span>${esc(scopeTxt)}</span>${applyBtn}</div>
     </div>`;
   }
@@ -5292,6 +5323,116 @@ async function relaxDecide(reqId,decision,appliedAction,defaultFindingId){
   showToast(decision==='accept'?'완화 요청을 수락했습니다':'완화 요청을 거절했습니다',false);
   await load();
   if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+}
+function renderFindingDispositionBadge(d){
+  if(!d)return '';
+  const m={
+    keep_blocking:['#fb7185','🚫','차단 유지'],
+    accept_defer:['#4ade80','📌','후속 이관 수락'],
+    request_evidence:['#fbbf24','❓','증거 요청'],
+    dismiss_false_positive:['#34d399','✅','오탐 종료'],
+  }[d.disposition]||['#9fabbe','⚖️',d.disposition_label||d.disposition];
+  const defCol=d.defect_status==='confirmed'?'#fb7185':(d.defect_status==='refuted'?'#34d399':'#9fabbe');
+  const bits=[];
+  if(d.decision_question)bits.push(`<div><b>❓ 판정을 바꿀 질문:</b> ${esc(d.decision_question)}${d.verification_method?' <span style="color:var(--muted)">(확인: '+esc(d.verification_method)+')</span>':''}</div>`);
+  if(d.follow_up_ref||d.follow_up_due)bits.push(`<div><b>📌 후속 이관:</b> ${esc(d.follow_up_ref||'-')}${d.follow_up_due?' · 기한 '+esc(d.follow_up_due):''}</div>`);
+  if(d.reason)bits.push(`<div style="color:var(--muted)">${esc(d.reason)}</div>`);
+  return `<div class="disp-box">
+    <div class="disp-head">
+      <span class="stag" style="${pill(m[0])}">${m[1]} ${esc(d.disposition_label||m[2])}</span>
+      ${d.defect_status_label?`<span class="stag" style="${pill(defCol)}">${esc(d.defect_status_label)}</span>`:''}
+      ${d.same_person_judgment?`<span class="stag" style="${pill('#a78bfa')}">👤 동일 담당자 판단</span>`:''}
+      ${d.hard_floor_flag?`<span class="stag" style="${pill('#fb7185')}">🛡️ Hard-Floor</span>`:''}
+    </div>
+    ${bits.join('')}
+  </div>`;
+}
+function renderFindingDispositionDrawer(f,c){
+  const fid=Number(f.id);
+  const cur=f.latest_disposition||{};
+  const defDisp=cur.disposition||'keep_blocking';
+  const defSt=cur.defect_status||'confirmed';
+  return `<details class="disp-drawer">
+    <summary>⚖️ 처분 기록 (차단 유지 · 증거 요청 · 후속 이관 · 오탐 종료)</summary>
+    <div class="disp-form" id="dispForm_${fid}">
+      <div class="disp-grid">
+        <select class="disp-inp" id="dispType_${fid}" onchange="onDispTypeChange(${fid})">
+          <option value="keep_blocking"${defDisp==='keep_blocking'?' selected':''}>🚫 차단 유지 (머지 차단 유지)</option>
+          <option value="request_evidence"${defDisp==='request_evidence'?' selected':''}>❓ 증거 요청 (차단 유지·질문 1개)</option>
+          <option value="accept_defer"${defDisp==='accept_defer'?' selected':''}>📌 후속 이관 수락 (이슈+기한 필수)</option>
+          <option value="dismiss_false_positive"${defDisp==='dismiss_false_positive'?' selected':''}>✅ 오탐 종료 (결함 반박·해제)</option>
+        </select>
+        <select class="disp-inp" id="dispDefect_${fid}" title="결함 존재 여부(머지 차단과 분리)">
+          <option value="confirmed"${defSt==='confirmed'?' selected':''}>결함 존재 (confirmed)</option>
+          <option value="unverified"${defSt==='unverified'?' selected':''}>결함 미확인 (unverified)</option>
+          <option value="refuted"${defSt==='refuted'?' selected':''}>결함 반박됨 (refuted)</option>
+        </select>
+      </div>
+      <div id="dispEvFields_${fid}"${defDisp==='request_evidence'?'':' hidden'}>
+        <input class="disp-inp" id="dispQ_${fid}" type="text" placeholder="판정을 바꿀 핵심 질문 1개 (필수)" value="${escA(cur.decision_question||'')}" style="margin-bottom:5px">
+        <input class="disp-inp" id="dispVer_${fid}" type="text" placeholder="확인 방법 — 테스트·로그·호출 경로 등 (선택)" value="${escA(cur.verification_method||'')}">
+      </div>
+      <div id="dispDeferFields_${fid}"${defDisp==='accept_defer'?'':' hidden'}>
+        <div class="disp-grid">
+          <input class="disp-inp" id="dispFuRef_${fid}" type="text" placeholder="후속 이슈/링크 (필수)" value="${escA(cur.follow_up_ref||'')}">
+          <input class="disp-inp" id="dispFuDue_${fid}" type="text" placeholder="기한/마일스톤 예: 2026-12-20 (필수)" value="${escA(cur.follow_up_due||'')}">
+        </div>
+      </div>
+      <input class="disp-inp" id="dispReason_${fid}" type="text" placeholder="${defDisp==='request_evidence'?'추가 메모 (선택)':'판단 근거 / 이관·반박 사유 (필수)'}" value="${escA(cur.reason||'')}">
+      <div id="dispHfWarn_${fid}" class="disp-warn" hidden>🛡️ 보안·계정격리·데이터안전(Hard-Floor) 지적을 해제/이관하려 합니다. 반박 근거와 리스크를 반드시 재확인하세요.</div>
+      <div class="disp-foot">
+        <label style="font-size:11.5px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+          <input type="checkbox" id="dispHf_${fid}"${cur.hard_floor_flag?' checked':''} onchange="onDispTypeChange(${fid})"> 🛡️ Hard-Floor (보안·계정격리·데이터안전)
+        </label>
+        <button type="button" class="rlx-btn rlx-btn-review" onclick="submitFindingDisposition(${fid},this)">⚖️ 처분 저장</button>
+      </div>
+    </div>
+  </details>`;
+}
+function onDispTypeChange(fid){
+  const tEl=document.getElementById('dispType_'+fid);
+  const dEl=document.getElementById('dispDefect_'+fid);
+  const evEl=document.getElementById('dispEvFields_'+fid);
+  const dfEl=document.getElementById('dispDeferFields_'+fid);
+  const rEl=document.getElementById('dispReason_'+fid);
+  const hfEl=document.getElementById('dispHf_'+fid);
+  const warnEl=document.getElementById('dispHfWarn_'+fid);
+  if(!tEl)return;
+  const v=tEl.value;
+  if(evEl)evEl.hidden=(v!=='request_evidence');
+  if(dfEl)dfEl.hidden=(v!=='accept_defer');
+  if(rEl)rEl.placeholder=(v==='request_evidence'?'추가 메모 (선택)':'판단 근거 / 이관·반박 사유 (필수)');
+  if(dEl){
+    if(v==='dismiss_false_positive')dEl.value='refuted';
+    else if(v==='request_evidence')dEl.value='unverified';
+    else dEl.value='confirmed';
+  }
+  if(warnEl){
+    warnEl.hidden=!(hfEl&&hfEl.checked&&(v==='accept_defer'||v==='dismiss_false_positive'));
+  }
+}
+async function submitFindingDisposition(fid,btn){
+  const disposition=(document.getElementById('dispType_'+fid)||{}).value||'';
+  const defect_status=(document.getElementById('dispDefect_'+fid)||{}).value||'unverified';
+  const reason=((document.getElementById('dispReason_'+fid)||{}).value||'').trim();
+  const follow_up_ref=((document.getElementById('dispFuRef_'+fid)||{}).value||'').trim();
+  const follow_up_due=((document.getElementById('dispFuDue_'+fid)||{}).value||'').trim();
+  const decision_question=((document.getElementById('dispQ_'+fid)||{}).value||'').trim();
+  const verification_method=((document.getElementById('dispVer_'+fid)||{}).value||'').trim();
+  const hard_floor_flag=Boolean((document.getElementById('dispHf_'+fid)||{}).checked);
+  if(disposition==='request_evidence'&&!decision_question){showToast('증거 요청 시 판정을 바꿀 핵심 질문 1개를 입력하세요',false);return;}
+  if(disposition==='accept_defer'&&(!follow_up_ref||!follow_up_due||!reason)){showToast('후속 이관 수락 시 이슈/링크, 기한, 이관 사유가 모두 필요합니다',false);return;}
+  if((disposition==='keep_blocking'||disposition==='dismiss_false_positive')&&!reason){showToast('판단 근거 또는 반박 사유를 입력하세요',false);return;}
+  if(btn)btn.disabled=true;
+  try{
+    const r=await fetch('/api/finding-disposition',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+      body:JSON.stringify({finding_id:fid,disposition,defect_status,reason,follow_up_ref,follow_up_due,decision_question,verification_method,hard_floor_flag})});
+    const j=await r.json();
+    if(!j.ok){showToast('처분 저장 실패: '+esc(j.error||j.reason||'unknown'),false);return;}
+    showToast(`처분 기록 완료: ${j.disposition_label||disposition}`,false);
+    await load();
+  }catch(e){showToast('처분 저장 중 오류가 발생했습니다',false);}
+  finally{if(btn)btn.disabled=false;}
 }
 async function relaxPublishReply(reqId){
   if(!confirm('저장된 완화 응답 댓글을 GitHub PR에 실제로 게시할까요?'))return;
@@ -6244,6 +6385,50 @@ class Handler(BaseHTTPRequestHandler):
             if res.get("promoted_card_id"):
                 _kick_fast_stages()
             self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/finding-disposition":
+            try:
+                fid_raw = data.get("finding_id")
+                if isinstance(fid_raw, bool) or fid_raw is None:
+                    raise ValueError("finding_id")
+                fid_val = int(fid_raw)
+                if fid_val <= 0:
+                    raise ValueError("finding_id")
+                hf_raw = data.get("hard_floor_flag", False)
+                if not isinstance(hf_raw, bool):
+                    raise ValueError("hard_floor_flag")
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"error":"invalid_request"}')
+                return
+            try:
+                with db.connect() as c:
+                    res = relax.record_finding_disposition(
+                        c,
+                        finding_id=fid_val,
+                        disposition=str(data.get("disposition") or ""),
+                        defect_status=str(data.get("defect_status") or "unverified"),
+                        reason=str(data.get("reason") or ""),
+                        follow_up_ref=str(data.get("follow_up_ref") or ""),
+                        follow_up_due=str(data.get("follow_up_due") or ""),
+                        decision_question=str(data.get("decision_question") or ""),
+                        verification_method=str(data.get("verification_method") or ""),
+                        reopen_condition=str(data.get("reopen_condition") or ""),
+                        hard_floor_flag=hf_raw,
+                    )
+            except sqlite3.OperationalError:
+                self._send(503, '{"ok":false,"error":"db_busy"}')
+                return
+            if res.get("transitioned"):
+                _kick_fast_stages()
+            err_code = res.get("error") or ""
+            status = 200 if res.get("ok") else (
+                404 if err_code == "finding_not_found" else (
+                    503 if err_code == "remote_unavailable" else (
+                        400 if err_code in ("invalid_disposition", "invalid_defect_status", "follow_up_required", "decision_question_required", "reason_required") else 409
+                    )
+                )
+            )
+            self._send(status, json.dumps(res, ensure_ascii=False))
             return
         else:
             self._send(404, "{}")

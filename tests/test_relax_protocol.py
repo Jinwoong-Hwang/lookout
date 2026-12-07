@@ -1375,6 +1375,196 @@ class RelaxProtocolPhase1Test(unittest.TestCase):
             )
         self.assertEqual(active_cnt["max"], 1)
 
+    # ── Stage 1: 4-Disposition Review Workflow (relax_review + pr_finding_dispositions + HTTP API) ──
+    def test_stage1_four_dispositions_workflow_and_api(self):
+        # 1. relax_review.validate_review_result 4-disposition + defect_status separation
+        ctx_ok = {
+            "repo": REPO, "pr_number": PR, "head_sha": HEAD1, "base_sha": "0" * 40,
+            "diff_source": "github_compare_ro", "target_match_status": "matched",
+            "request": {"id": 1, "revision": 1},
+            "scoped_findings": [{"id": 10}],
+            "diff_slices": [{"file": "src/a.py", "diff": "+x = 1", "truncated": False}],
+        }
+        v_defer = relax_review.validate_review_result({
+            "disposition": "accept_defer",
+            "defect_status": "confirmed",
+            "summary": "결함은 존재하나 이번 PR 범위 밖이라 후속 이슈로 이관 가능",
+            "checks": [{"claim": "후속 이관 요청", "status": "supported", "evidence": "src/a.py diff 확인"}],
+            "residual_risks": [],
+            "suggested_note": "후속 이슈 #99 로 이관 수락합니다.",
+            "scoped_files": ["src/a.py"],
+        }, ctx_ok)
+        self.assertEqual(v_defer["disposition"], "accept_defer")
+        self.assertEqual(v_defer["disposition_label"], "후속 이관 수락")
+        self.assertEqual(v_defer["defect_status"], "confirmed")
+        self.assertEqual(v_defer["defect_status_label"], "결함 존재")
+        self.assertEqual(v_defer["verdict"], "accept")
+
+        v_ev = relax_review.validate_review_result({
+            "disposition": "request_evidence",
+            "defect_status": "unverified",
+            "decision_question": "세션 만료 후 재로그인 시 refresh token 이 무효화되나요?",
+            "verification_method": "auth_session_test.py 통합 테스트 로그",
+            "summary": "런타임 동작 증거 확인 필요",
+            "checks": [{"claim": "토큰 무효화", "status": "unverified", "evidence": "diff 에 테스트 없음"}],
+            "scoped_files": ["src/a.py"],
+        }, ctx_ok)
+        self.assertEqual(v_ev["disposition"], "request_evidence")
+        self.assertEqual(v_ev["verdict"], "needs_check")
+        self.assertIn("refresh token", v_ev["decision_question"])
+        self.assertIn("auth_session_test.py", v_ev["verification_method"])
+
+        # Evidence downgrade forces request_evidence + clears suggested_note + sets fallback question
+        ctx_no_diff = {**ctx_ok, "diff_slices": []}
+        v_down = relax_review.validate_review_result({
+            "disposition": "dismiss_false_positive",
+            "defect_status": "refuted",
+            "summary": "오탐",
+            "checks": [{"claim": "오탐", "status": "supported", "evidence": "확인"}],
+            "suggested_note": "수락합니다",
+        }, ctx_no_diff)
+        self.assertTrue(v_down["evidence_downgraded"])
+        self.assertEqual(v_down["disposition"], "request_evidence")
+        self.assertEqual(v_down["verdict"], "needs_check")
+        self.assertEqual(v_down["defect_status"], "unverified")
+        self.assertEqual(v_down["suggested_note"], "")
+        self.assertTrue(v_down["decision_question"])
+
+        # 2. Per-finding 4-disposition recording (keep_blocking, request_evidence, accept_defer, dismiss_false_positive)
+        cid, _ = self._seed_review_card(head=HEAD1, status="commented")
+        fid1, _ = self._seed_finding(cid, head=HEAD1, file="src/auth.py", rule="token-leak", status="posted")
+        fid2, _ = self._seed_finding(cid, head=HEAD1, file="src/cache.py", rule="stale-key", status="posted")
+
+        # Validation failures
+        self.assertEqual(
+            relax.record_finding_disposition(self.c, finding_id=fid1, disposition="accept_defer", reason="이관")["error"],
+            "follow_up_required",
+        )
+        self.assertEqual(
+            relax.record_finding_disposition(self.c, finding_id=fid1, disposition="request_evidence")["error"],
+            "decision_question_required",
+        )
+        self.assertEqual(
+            relax.record_finding_disposition(self.c, finding_id=fid1, disposition="keep_blocking")["error"],
+            "reason_required",
+        )
+
+        # request_evidence keeps finding OPEN & BLOCKING (never reuses proof_requested / never unblocks)
+        r_ev = relax.record_finding_disposition(
+            self.c,
+            finding_id=fid1,
+            disposition="request_evidence",
+            defect_status="unverified",
+            decision_question="멀티테넌트 요청에서 cache key 가 tenant_id 로 분리되나요?",
+            verification_method="tenant isolation unit test",
+            hard_floor_flag=True,
+            my_login=AUTHOR_LOGIN,  # matches card author -> same_person_judgment=True
+        )
+        self.assertTrue(r_ev["ok"])
+        self.assertTrue(r_ev["same_person_judgment"])
+        self.assertTrue(r_ev["hard_floor_flag"])
+        self.assertFalse(r_ev["transitioned"])
+        f1_after_ev = self.c.execute("SELECT status, decision_kind FROM findings WHERE id=?", (fid1,)).fetchone()
+        self.assertEqual(f1_after_ev["status"], "posted")
+        self.assertNotEqual(f1_after_ev["decision_kind"] or "", "proof_requested")
+
+        # keep_blocking also keeps finding OPEN & BLOCKING
+        r_kb = relax.record_finding_disposition(
+            self.c,
+            finding_id=fid1,
+            disposition="keep_blocking",
+            defect_status="confirmed",
+            reason="계정 격리 위반 가능성 있어 수정 전 머지 불가",
+            my_login=REVIEWER_LOGIN,
+        )
+        self.assertTrue(r_kb["ok"])
+        self.assertFalse(r_kb["same_person_judgment"])
+        self.assertEqual(
+            self.c.execute("SELECT status FROM findings WHERE id=?", (fid1,)).fetchone()["status"],
+            "posted",
+        )
+
+        # latest_dispositions_by_finding_ids returns the newest disposition (keep_blocking)
+        disp_map = relax.latest_dispositions_by_finding_ids(self.c, [fid1, fid2])
+        self.assertEqual(disp_map[fid1]["disposition"], "keep_blocking")
+        self.assertNotIn(fid2, disp_map)
+
+        # accept_defer transitions fid2 -> deferred (NOT resolved) with follow_up_ref + due
+        with patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "headRefOid": HEAD1}):
+            r_def = relax.record_finding_disposition(
+                self.c,
+                finding_id=fid2,
+                disposition="accept_defer",
+                defect_status="confirmed",
+                reason="기존 레거시 경로 정리와 함께 후속 처리",
+                follow_up_ref="https://github.com/org/repo/issues/456",
+                follow_up_due="2026-12-20",
+                my_login=REVIEWER_LOGIN,
+            )
+        self.assertTrue(r_def["ok"])
+        f2_row = self.c.execute("SELECT status, decision_kind, decision_follow_up FROM findings WHERE id=?", (fid2,)).fetchone()
+        self.assertEqual(f2_row["status"], "deferred")
+        self.assertEqual(f2_row["decision_kind"], "deferred")
+        self.assertIn("issues/456", f2_row["decision_follow_up"])
+        self.assertIn("2026-12-20", f2_row["decision_follow_up"])
+
+        # 3. HTTP POST /api/finding-disposition + build_board attachment
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def _post(path, payload):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Host": f"127.0.0.1:{port}",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "X-Lookout-Action": "1",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as he:
+                    return he.code, json.loads(he.read().decode("utf-8"))
+
+            # Missing decision_question -> 400
+            st_bad, body_bad = _post("/api/finding-disposition", {
+                "finding_id": fid1, "disposition": "request_evidence",
+            })
+            self.assertEqual(st_bad, 400)
+            self.assertEqual(body_bad["error"], "decision_question_required")
+
+            # Valid dismiss_false_positive -> 200, fid1 dismissed (disputed_guard)
+            with patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "headRefOid": HEAD1}), \
+                 patch.object(ghclient, "my_login", return_value=REVIEWER_LOGIN):
+                st_ok, body_ok = _post("/api/finding-disposition", {
+                    "finding_id": fid1,
+                    "disposition": "dismiss_false_positive",
+                    "defect_status": "refuted",
+                    "reason": "상위 미들웨어에서 이미 tenant_id 검증이 강제됨을 확인",
+                })
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(body_ok["ok"])
+            f1_final = self.c.execute("SELECT status, decision_kind FROM findings WHERE id=?", (fid1,)).fetchone()
+            self.assertEqual(f1_final["status"], "dismissed")
+            self.assertEqual(f1_final["decision_kind"], "disputed_guard")
+
+            # build_board() attaches latest_disposition onto findings
+            all_cards = dashboard.build_board()
+            target_c = next(c for c in all_cards if c["id"] == cid)
+            f1_board = next(f for f in target_c["findings"] if f["id"] == fid1)
+            self.assertEqual(f1_board["latest_disposition"]["disposition"], "dismiss_false_positive")
+            self.assertEqual(f1_board["latest_disposition"]["defect_status"], "refuted")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()
