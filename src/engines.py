@@ -2,6 +2,7 @@
 review/verify stages: 'claude' (Claude Code), 'codex' (OpenAI Codex),
 or 'agy' (Google Antigravity CLI)."""
 import contextlib
+import datetime
 import json
 import os
 import re
@@ -94,6 +95,154 @@ def quota_retry_hint(text: str) -> str:
     """엔진이 알려주는 재시도 시각(예: "try again at 8:25 PM")을 그대로 뽑아온다."""
     m = re.search(r"try again (?:at|after|in) ([^.\n|]{1,40})", text or "", re.I)
     return m.group(1).strip() if m else ""
+
+
+DEFAULT_QUOTA_COOLDOWN_SEC = 1800   # 30분 (재시도 힌트가 없을 때)
+MIN_QUOTA_COOLDOWN_SEC = 60         # 최소 1분
+MAX_QUOTA_COOLDOWN_SEC = 21600      # 최대 6시간
+
+
+def _parse_quota_cooldown_seconds(
+    error_text: str,
+    *,
+    now: float | None = None,
+    default_seconds: int = DEFAULT_QUOTA_COOLDOWN_SEC,
+) -> int:
+    """에러 메시지의 재시도 힌트(상대 시간 또는 시각)를 초 단위로 해석해 안전 범위로 제한한다."""
+    text = error_text or ""
+    hint = quota_retry_hint(text)
+    rel_target = hint
+    if not rel_target:
+        m_ctx = re.search(
+            r"\b(?:retry|wait|reset(?:s)?|resumes?|available)\s+(?:in|after)\s+([^.\n|]{1,40})",
+            text,
+            re.I,
+        )
+        rel_target = m_ctx.group(1).strip() if m_ctx else ""
+    # 1) 상대 시간: "in 15 minutes", "1h 30m", "45s", "2 hours" 등 (재시도 문맥 내에서만 추출)
+    rel_matches = (
+        re.findall(
+            r"(\d+)\s*(hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
+            rel_target,
+            re.I,
+        )
+        if rel_target
+        else []
+    )
+    if rel_matches:
+        total = 0
+        for num_s, unit in rel_matches:
+            n = int(num_s)
+            u = unit.lower()
+            if u.startswith("h"):
+                total += n * 3600
+            elif u.startswith("m"):
+                total += n * 60
+            else:
+                total += n
+        if total > 0:
+            return max(MIN_QUOTA_COOLDOWN_SEC, min(MAX_QUOTA_COOLDOWN_SEC, total))
+    # 2) 시각 힌트: "8:25 PM", "20:25" (hint가 추출된 경우에만 오탐 방지)
+    if hint:
+        m_t = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", hint, re.I)
+        if m_t:
+            hh = int(m_t.group(1))
+            mm = int(m_t.group(2) or 0)
+            ampm = (m_t.group(3) or "").lower()
+            if ampm == "pm" and 1 <= hh <= 11:
+                hh += 12
+            elif ampm == "am" and hh == 12:
+                hh = 0
+            if 0 <= hh <= 23 and 0 <= mm <= 59 and (ampm or m_t.group(2) is not None):
+                ts = time.time() if now is None else float(now)
+                dt_now = datetime.datetime.fromtimestamp(ts)
+                dt_target = dt_now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if dt_target <= dt_now:
+                    dt_target += datetime.timedelta(days=1)
+                diff = int((dt_target - dt_now).total_seconds())
+                if diff > 0:
+                    return max(MIN_QUOTA_COOLDOWN_SEC, min(MAX_QUOTA_COOLDOWN_SEC, diff))
+    return max(MIN_QUOTA_COOLDOWN_SEC, min(MAX_QUOTA_COOLDOWN_SEC, int(default_seconds)))
+
+
+def _load_cooldowns_raw(c) -> dict:
+    raw = db.get_meta(c, db.ENGINE_COOLDOWNS)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def active_cooldowns(c, *, now: float | None = None) -> dict[str, dict]:
+    """현재 쿨다운이 유효한(until > now) 엔진 맵을 돌려준다."""
+    ts = db.now() if now is None else float(now)
+    raw = _load_cooldowns_raw(c)
+    out: dict[str, dict] = {}
+    for eng in ENGINES:
+        entry = raw.get(eng)
+        if not isinstance(entry, dict):
+            continue
+        try:
+            until = float(entry.get("until") or 0)
+        except (TypeError, ValueError):
+            continue
+        if until > ts:
+            out[eng] = {
+                "until": until,
+                "remaining_seconds": max(1, int(until - ts)),
+                "at": float(entry.get("at") or 0),
+                "retry_hint": str(entry.get("retry_hint") or ""),
+                "reason": str(entry.get("reason") or ""),
+            }
+    return out
+
+
+def mark_engine_cooldown(
+    c,
+    engine: str,
+    error_text: str = "",
+    *,
+    seconds: int | None = None,
+    now: float | None = None,
+) -> dict | None:
+    """쿼터/레이트리밋 소진 엔진을 임시 쿨다운에 등록해 다른 엔진으로 자동 우회시킨다."""
+    if engine not in ENGINES:
+        return None
+    ts = db.now() if now is None else float(now)
+    dur = (
+        max(MIN_QUOTA_COOLDOWN_SEC, min(MAX_QUOTA_COOLDOWN_SEC, int(seconds)))
+        if seconds is not None
+        else _parse_quota_cooldown_seconds(error_text, now=ts)
+    )
+    until = ts + dur
+    cur = active_cooldowns(c, now=ts)
+    prev = cur.get(engine)
+    if prev and float(prev.get("until") or 0) > until:
+        until = float(prev["until"])
+    entry = {
+        "until": until,
+        "at": ts,
+        "retry_hint": quota_retry_hint(error_text),
+        "reason": (error_text or "")[:180],
+    }
+    store = {e: {k: v for k, v in info.items() if k != "remaining_seconds"} for e, info in cur.items()}
+    store[engine] = entry
+    db.set_meta(c, db.ENGINE_COOLDOWNS, json.dumps(store, ensure_ascii=False))
+    return {**entry, "remaining_seconds": max(1, int(until - ts))}
+
+
+def clear_engine_cooldown(c, engine: str | None = None) -> dict:
+    """엔진 쿨다운을 해제한다 (engine=None 이면 전체 해제)."""
+    if engine is None:
+        db.set_meta(c, db.ENGINE_COOLDOWNS, "{}")
+        return {}
+    cur = _load_cooldowns_raw(c)
+    cur.pop(engine, None)
+    db.set_meta(c, db.ENGINE_COOLDOWNS, json.dumps(cur, ensure_ascii=False))
+    return active_cooldowns(c)
 
 
 def run(prompt: str, engine: str = "claude", **kw) -> str:
@@ -257,6 +406,13 @@ DEFAULT_AUTO_POOL = {
     "claude": {"enabled": True, "weight": 3},
     "codex": {"enabled": False, "weight": 6},
     "agy": {"enabled": False, "weight": 1},
+}
+
+# 엔진별 경량 모델(보조·요약·렌즈·완화 해석) 기본값 — 모두 opt-in. 켜면 보조 단계에 지정 모델을 쓴다.
+DEFAULT_LIGHT_MODELS = {
+    "claude": {"enabled": False, "model": "claude-sonnet-5-5", "effort": "medium"},
+    "codex": {"enabled": False, "model": "gpt-6.2-sol", "effort": "high"},
+    "agy": {"enabled": False, "model": "gemini-4-neon-medium", "effort": ""},
 }
 
 # 엔진별 심층 모델(3-Axis 중간 축) 기본값 — 모두 opt-in. 켜면 고위험·대형 1차 리뷰 및 단일 심층 선택에 쓴다.
@@ -690,6 +846,42 @@ def normalize_advanced_models(data, strict: bool = False):
     return _normalize_tier_models(data, DEFAULT_ADVANCED_MODELS, strict=strict)
 
 
+def normalize_light_models(data, strict: bool = False):
+    """엔진별 경량 모델 설정 정규화. strict=True 면 잘못된 항목에 None (원자적 거부)."""
+    return _normalize_tier_models(data, DEFAULT_LIGHT_MODELS, strict=strict)
+
+
+def light_models(c) -> dict:
+    raw = db.get_meta(c, db.LIGHT_MODELS)
+    try:
+        data = json.loads(raw) if raw else None
+    except ValueError:
+        data = None
+    return normalize_light_models(data if isinstance(data, dict) else DEFAULT_LIGHT_MODELS)
+
+
+def save_light_models(c, data):
+    """대시보드 저장. 틀린 값이 있으면 아무것도 바꾸지 않고 None."""
+    clean = normalize_light_models(data, strict=True)
+    if clean is None:
+        return None
+    db.set_meta(c, db.LIGHT_MODELS, json.dumps(clean, ensure_ascii=False))
+    return clean
+
+
+def resolve_light(light_cfg: dict, engine: str) -> dict:
+    """대시보드 표시용 — 이 엔진의 경량 모델 {enabled, model, effort}."""
+    part = ((light_cfg or {}).get(engine) or {}) if isinstance(light_cfg, dict) else {}
+    dflt = DEFAULT_LIGHT_MODELS.get(engine) or {"enabled": False, "model": "", "effort": ""}
+    model = _clean(part.get("model")) or dflt["model"]
+    effort = _clean(part.get("effort"))
+    if engine == "agy" and model.endswith(_AGY_EFFORT_SUFFIXES):
+        effort = ""
+    elif engine != "agy":
+        effort = effort if effort in ADVANCED_EFFORTS else (dflt["effort"] or "medium")
+    return {"enabled": bool(part.get("enabled")), "model": model, "effort": effort}
+
+
 def normalize_deep_models(data, strict: bool = False):
     """엔진별 심층 모델 설정 정규화. strict=True 면 잘못된 항목에 None (원자적 거부)."""
     return _normalize_tier_models(data, DEFAULT_DEEP_MODELS, strict=strict)
@@ -794,12 +986,19 @@ def _repo_allowed_engines(repo_policy: dict | None) -> set[str] | None:
     return None
 
 
-def _eligible_weights(c, availability_fn=None, repo_policy: dict | None = None) -> dict[str, int]:
-    """registered + ready (+ repo-allowed) 엔진의 Auto 가중치."""
+def _eligible_weights(
+    c,
+    availability_fn=None,
+    repo_policy: dict | None = None,
+    *,
+    exclude_cooldowns: bool = True,
+) -> dict[str, int]:
+    """registered + ready (+ repo-allowed) 엔진의 Auto 가중치.
+    exclude_cooldowns=True 일 때 쿨다운 중이지 않은 엔진이 하나라도 남아 있으면 쿨다운 엔진을 자동 우회한다."""
     pool = auto_pool(c)
     avail = (availability_fn or availability)()
     allowed_engs = _repo_allowed_engines(repo_policy)
-    return {
+    base = {
         e: int(pool[e]["weight"])
         for e in ENGINES
         if pool.get(e, {}).get("enabled")
@@ -807,6 +1006,13 @@ def _eligible_weights(c, availability_fn=None, repo_policy: dict | None = None) 
         and avail.get(e, {}).get("ready")
         and (allowed_engs is None or e in allowed_engs)
     }
+    if not base or not exclude_cooldowns:
+        return base
+    cooled = set(active_cooldowns(c).keys())
+    if not cooled:
+        return base
+    fresh = {e: w for e, w in base.items() if e not in cooled}
+    return fresh or base
 
 
 def _load_rr_state(c, key: str) -> dict:
@@ -934,7 +1140,17 @@ def resolve_auto_slot(
     opts = resolve(defaults, engine)
     model = opts.get("model") or ""
     effort = opts.get("effort") or ""
-    is_light = tier == "light" or stage in ("review_lens", "relax_infer")
+    is_light = tier == "light" or stage in ("review_lens", "relax_infer", "comment_digest")
+    if is_light:
+        light = light_models(c).get(engine) or {}
+        if light.get("enabled"):
+            l_model = light.get("model") or DEFAULT_LIGHT_MODELS[engine]["model"]
+            l_effort = _clamp_advanced_effort(light.get("effort") or DEFAULT_LIGHT_MODELS[engine]["effort"] or "medium")
+            if engine in ("claude", "codex"):
+                return {"engine": engine, "model": l_model, "effort": enforce_effort(engine, l_model, l_effort),
+                        "require_verified_model": True}
+            effort_out = "" if is_agy_suffix_model(l_model) else l_effort
+            return {"engine": engine, "model": l_model, "effort": effort_out, "require_verified_model": True}
     is_standard = tier == "standard"
     is_mid_stage = stage in ("closure", "merge") or (stage == "verify" and not has_blocking)
     is_blocking_verify = stage == "verify" and has_blocking

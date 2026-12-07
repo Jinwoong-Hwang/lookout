@@ -14,8 +14,8 @@ import time
 import unittest
 from unittest import mock
 
-from src import (agy_runner, claude_runner, codex_runner, config, dashboard, db, engines, ghclient, guidelines, handler,
-                 ledger, prdiff, profiles, prompt_tpl, reviewer, router, verifier, worktree)
+from src import (agy_runner, claude_runner, codex_runner, comment_digest, config, dashboard, db, engines, ghclient,
+                 guidelines, handler, ledger, prdiff, profiles, prompt_tpl, reviewer, router, tick, verifier, worktree)
 
 CODEX_LIST = [
     {"slug": "gpt-6.2-sol", "efforts": ["low", "medium", "high", "xhigh"]},
@@ -1341,6 +1341,104 @@ class ThreeAxisModelTest(_DbMixin, unittest.TestCase):
         with mock.patch.object(engines, "is_review_mode_ready", return_value=True), \
                 mock.patch.object(dashboard, "kick_tick"):
             self.assertFalse(dashboard.do_action("start", cid, "claude", model_tier="deep"))
+
+
+class LightModelAndCooldownTest(_DbMixin, unittest.TestCase):
+    """엔진별 경량 모델 + 보조 작업 단계 SWRR + 쿼터 쿨다운 자동 우회 검증."""
+
+    def test_light_model_config_and_routing(self):
+        light_cfg = {
+            "claude": {"enabled": True, "model": "claude-sonnet-5-5", "effort": "medium"},
+            "codex": {"enabled": True, "model": "gpt-6.2-sol", "effort": "high"},
+            "agy": {"enabled": True, "model": "gemini-4-neon-medium", "effort": ""},
+        }
+        self.assertTrue(dashboard.do_review_defaults({
+            **BASE_DEFAULTS, "pool": _pool(COMBOS["all_three"]), "light": light_cfg,
+        }))
+        built = dashboard.build_review_defaults()
+        self.assertEqual(built["resolved_light"]["claude"], {"enabled": True, "model": "claude-sonnet-5-5", "effort": "medium"})
+        self.assertEqual(built["resolved_light"]["agy"], {"enabled": True, "model": "gemini-4-neon-medium", "effort": ""})
+        # 계약 위반(codex gpt-6.2-sol low)은 원자적으로 거부
+        bad_light = {**light_cfg, "codex": {"enabled": True, "model": "gpt-6.2-sol", "effort": "low"}}
+        self.assertFalse(dashboard.do_review_defaults({
+            **BASE_DEFAULTS, "pool": _pool(COMBOS["all_three"]), "light": bad_light,
+        }))
+
+        with db.connect() as c:
+            for kw in ({"tier": "light"}, {"stage": "review_lens"}, {"stage": "relax_infer"}, {"stage": "comment_digest"}):
+                slot = engines.resolve_auto_slot(c, "claude", **kw)
+                self.assertEqual((slot["model"], slot["effort"]), ("claude-sonnet-5-5", "medium"), kw)
+                self.assertTrue(slot.get("require_verified_model"))
+
+    def test_quota_cooldown_parse_and_failover(self):
+        t0 = 1_800_000_000.0
+        with db.connect() as c:
+            self._configure(c, COMBOS["claude_codex"], adv_on=False)
+            entry = engines.mark_engine_cooldown(c, "claude", "Claude usage limit reached. Try again in 15 minutes.", now=t0)
+            self.assertIsNotNone(entry)
+            self.assertEqual(entry["remaining_seconds"], 900)
+            self.assertIn("claude", engines.active_cooldowns(c, now=t0 + 100))
+            self.assertNotIn("claude", engines.active_cooldowns(c, now=t0 + 901))
+            # 비-재시도 문맥 숫자("5h window", "1m")는 오파싱하지 않고 기본 쿨다운으로 폴백
+            self.assertEqual(
+                engines._parse_quota_cooldown_seconds("Usage limit reached (5h window, 1000 tokens / 1m)"),
+                engines.DEFAULT_QUOTA_COOLDOWN_SEC,
+            )
+            self.assertEqual(
+                engines._parse_quota_cooldown_seconds("Rate limit exceeded, please retry after 1h 30m."),
+                5400,
+            )
+
+            # 현재 시각 기준 claude 쿨다운 등록 → codex로 자동 우회
+            engines.mark_engine_cooldown(c, "claude", "rate limit exceeded", seconds=1800)
+            picks = [engines.pick_auto_engine(c, commit_state=True) for _ in range(5)]
+            self.assertEqual(picks, ["codex"] * 5)
+            stage_slot = engines.auto_stage_slot(c, "comment_digest", commit_state=True)
+            self.assertEqual(stage_slot["engine"], "codex")
+
+            # 모든 등록 엔진이 쿨다운이면 안전 폴백으로 None 대신 후보 반환
+            engines.mark_engine_cooldown(c, "codex", "You've hit your usage limit", seconds=1800)
+            fallback_eng = engines.pick_auto_engine(c, commit_state=False)
+            self.assertIn(fallback_eng, ("claude", "codex"))
+
+            # 해제하면 정상 복귀
+            engines.clear_engine_cooldown(c)
+            self.assertEqual(engines.active_cooldowns(c), {})
+
+    def test_requeue_quota_marks_cooldown_and_dashboard_exposes_it(self):
+        with db.connect() as c:
+            self._configure(c, COMBOS["claude_codex"], adv_on=False)
+            cid = db.upsert_card(c, "quota-cd", "review", "o/r", 12, status="reviewing", head_sha="a" * 40)
+            db.set_engine(c, cid, "claude")
+            card = c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+            with mock.patch.object(tick.notify, "send"):
+                tick._requeue_quota(c, card, "review", "Claude usage limit reached. Try again in 20 minutes.")
+            cds = engines.active_cooldowns(c)
+            self.assertIn("claude", cds)
+            self.assertGreater(cds["claude"]["remaining_seconds"], 1000)
+        built = dashboard.build_review_defaults()
+        self.assertIn("claude", built["cooldowns"])
+
+    def test_comment_digest_uses_stage_swrr_and_skips_cooldown(self):
+        with db.connect() as c:
+            self._configure(c, COMBOS["claude_codex"], adv_on=False)
+            cid = db.upsert_card(c, "digest-swrr", "review", "o/r", 33, status="triage", head_sha="b" * 40)
+            card = c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+            picked = []
+            for _ in range(6):
+                res = comment_digest._resolve_engine_slot(c, card, requested_engine="")
+                self.assertIsNotNone(res)
+                picked.append(res[0])
+            # claude(3) + codex(6) 비율대로 두 엔진 모두 사용되며 1차 리뷰 SWRR은 건드리지 않음
+            self.assertIn("claude", picked)
+            self.assertIn("codex", picked)
+            self.assertEqual(db.get_meta(c, db.AUTO_RR_STATE), "{}")
+            self.assertNotEqual(db.get_meta(c, db.AUTO_STAGE_RR_STATE) or "{}", "{}")
+
+            # codex 쿨다운 등록 시 자동으로 claude로 우회
+            engines.mark_engine_cooldown(c, "codex", "usage limit", seconds=1800)
+            after_cd = [comment_digest._resolve_engine_slot(c, card, requested_engine="")[0] for _ in range(4)]
+            self.assertEqual(after_cd, ["claude"] * 4)
 
 
 if __name__ == "__main__":

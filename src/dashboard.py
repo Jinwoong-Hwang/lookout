@@ -955,17 +955,22 @@ def build_review_defaults():
     with db.connect() as c:
         d = engines.review_defaults(c)
         pool = engines.auto_pool(c)
+        light = engines.light_models(c)
         deep = engines.deep_models(c)
         adv = engines.advanced_models(c)
+        cooldowns = engines.active_cooldowns(c)
     codex_listed = engines.codex_models()
     agy_listed = engines.agy_models()
     codex_cfg = engines.codex_config_default()
     codex_eff_model = codex_cfg["model"] or engines.effective_model("codex", "")
     return {**d,
             "pool": pool,
+            "light": light,
             "deep": deep,
             "advanced": adv,
+            "cooldowns": cooldowns,
             "resolved": {e: engines.resolve(d, e) for e in engines.REVIEW_MODES},
+            "resolved_light": {e: engines.resolve_light(light, e) for e in engines.ENGINES},
             "resolved_deep": {e: engines.resolve_deep(deep, e) for e in engines.ENGINES},
             "resolved_advanced": {e: engines.resolve_advanced(adv, e) for e in engines.ENGINES},
             "options": {
@@ -977,6 +982,7 @@ def build_review_defaults():
                           "config": {**codex_cfg, "model": codex_eff_model}},
                 "agy": {"models": agy_listed, "efforts": list(engines.AGY_EFFORTS)},
                 "advanced_efforts": list(engines.ADVANCED_EFFORTS),
+                "light_defaults": engines.DEFAULT_LIGHT_MODELS,
                 "deep_defaults": engines.DEFAULT_DEEP_MODELS,
                 "advanced_defaults": engines.DEFAULT_ADVANCED_MODELS,
                 "codex_sol_forbidden_efforts": sorted(engines.CODEX_SOL_FORBIDDEN_EFFORTS),
@@ -998,10 +1004,13 @@ def do_review_defaults(data):
     if not isinstance(data, dict):
         return False
     pool_in = data.get("pool")
+    light_in = data.get("light")
     deep_in = data.get("deep")
     adv_in = data.get("advanced")
-    # 하나라도 틀리면 review_defaults · auto_pool · deep · advanced 를 건드리지 않는다
+    # 하나라도 틀리면 review_defaults · auto_pool · light · deep · advanced 를 건드리지 않는다
     if "pool" in data and engines.normalize_auto_pool(pool_in, strict=True) is None:
+        return False
+    if "light" in data and engines.normalize_light_models(light_in, strict=True) is None:
         return False
     if "deep" in data and engines.normalize_deep_models(deep_in, strict=True) is None:
         return False
@@ -1014,6 +1023,7 @@ def do_review_defaults(data):
             c.execute("BEGIN IMMEDIATE")   # 잠금 대기 초과도 아래 OperationalError 처리로
             before = engines.review_defaults(c)
             before_pool = engines.auto_pool(c)
+            before_light = engines.light_models(c)
             before_deep = engines.deep_models(c)
             before_adv = engines.advanced_models(c)
             effective_pool = (engines.normalize_auto_pool(pool_in, strict=True)
@@ -1026,13 +1036,15 @@ def do_review_defaults(data):
                     return False
             saved = engines.save_review_defaults(c, data)
             saved_pool = engines.save_auto_pool(c, pool_in) if "pool" in data else before_pool
+            saved_light = engines.save_light_models(c, light_in) if "light" in data else before_light
             saved_deep = engines.save_deep_models(c, deep_in) if "deep" in data else before_deep
             saved_adv = engines.save_advanced_models(c, adv_in) if "advanced" in data else before_adv
-            if saved is None or saved_pool is None or saved_deep is None or saved_adv is None:
+            if saved is None or saved_pool is None or saved_light is None or saved_deep is None or saved_adv is None:
                 c.execute("ROLLBACK")
                 return False
             db.log_event(c, "operator_review_defaults", None,
                          {"from": before, "to": saved, "pool_from": before_pool, "pool_to": saved_pool,
+                          "light_from": before_light, "light_to": saved_light,
                           "deep_from": before_deep, "deep_to": saved_deep,
                           "advanced_from": before_adv, "advanced_to": saved_adv})
             c.execute("COMMIT")
@@ -2041,6 +2053,8 @@ button.rdbtn .warn{color:var(--warn)}
 .rdeng .rdtag{margin-left:auto;font-size:11px;font-weight:700;color:var(--btn-accent-fg);background:var(--btn-accent-bg);
   border:1px solid var(--btn-accent-bd);border-radius:20px;padding:1px 8px;white-space:nowrap}
 .rdeng .rdstate{margin-left:auto;font-size:11px;color:var(--warn);white-space:nowrap}
+.rdeng .rdcool{font-size:10.5px;font-weight:700;color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent);
+  border:1px solid color-mix(in srgb,var(--warn) 35%,transparent);border-radius:20px;padding:1px 7px;white-space:nowrap}
 .rdeng .rdtop{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-height:26px}
 .rdeng .rdtop .rdhead{flex:0 0 auto}
 .rdeng .rdtop .rdreg{display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;font-weight:600;color:var(--muted)}
@@ -3233,6 +3247,10 @@ function rdAdvAgyOk(m){
   if(m&&m.startsWith('gemini-4-carbon-'))return /-(low|medium|high)$/.test(m)&&rdAgyOk(m);
   if(rdAgyFamily(m))return /-(medium|high|xhigh)$/.test(m)&&rdAgyOk(m);
   return !RD_AGY_SUFFIX.test(m)||/-(medium|high|xhigh)$/.test(m);}
+function rdDefaultLight(){return JSON.parse(JSON.stringify((RD.options&&RD.options.light_defaults)||{
+  claude:{enabled:false,model:'claude-sonnet-5-5',effort:'medium'},
+  codex:{enabled:false,model:'gpt-6.2-sol',effort:'high'},
+  agy:{enabled:false,model:'gemini-4-neon-medium',effort:''}}));}
 function rdDefaultDeep(){return JSON.parse(JSON.stringify((RD.options&&RD.options.deep_defaults)||{
   claude:{enabled:false,model:'claude-opus-5-5',effort:'high'},
   codex:{enabled:false,model:'gpt-6.2-sol',effort:'xhigh'},
@@ -3312,9 +3330,44 @@ function rdAdvTyped(e,v){const a=RD_DRAFT.advanced[e];a.model=v.trim();
   rdAdvFix(e,a);
   const w=document.getElementById('rdadveff-'+e);if(w)w.innerHTML=rdAdvEffSel(e,a);
   const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
+function rdLightModelOpts(e,cur){
+  let list;
+  if(e==='claude')list=['claude-sonnet-5-5',...RD.options.claude.models];
+  else if(e==='codex')list=['gpt-6.2-sol',...RD.options.codex.models.map(m=>m.slug)];
+  else list=['gemini-4-neon-medium','gemini-4-neon-high','gemini-4-carbon-low',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
+  const opts=[...new Set(list)].map(m=>[m,m]);
+  if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(e==='codex'?' (목록에 없음)':'')]);
+  return e==='codex'?opts:[...opts,['__custom','직접 입력…']];}
+function rdLightEffSel(e,a){
+  if(e==='agy'&&rdAgySuffix(a.model||''))return '<select disabled><option>모델 접미사로 결정</option></select>';
+  return `<select onchange="rdLightSet('${e}','effort',this.value)">`
+    +rdAdvEfforts(e,a.model).map(x=>`<option value="${escA(x)}"${x===(a.effort||'medium')?' selected':''}>${esc(x)}</option>`).join('')+'</select>';}
+function rdLightBlock(e){const a=(RD_DRAFT.light||{})[e]||{enabled:false,model:'',effort:''};
+  const ck=`light-${e}`;
+  const cur=RD_CUSTOM[ck]?'__custom':a.model;
+  const msel=`<select onchange="rdLightSet('${e}','model',this.value)">`
+    +rdLightModelOpts(e,a.model).map(([val,t])=>`<option value="${escA(val)}"${val===cur?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
+  return `<div class="rdax${a.enabled?'':' dis'}">
+    <label class="rdax-lbl" title="경량 모델 (댓글 요약·렌즈·완화 해석 등 보조 작업 전용 · 등록 에이전트 비율대로 분산)"><input type="checkbox"${a.enabled?' checked':''} onchange="rdLightSet('${e}','enabled',this.checked)">경량</label>
+    <div class="rdax-mod">${msel}${RD_CUSTOM[ck]
+      ?`<input class="rdin" value="${escA(a.model)}" placeholder="모델 이름" spellcheck="false" oninput="rdLightTyped('${e}',this.value)">`:''}</div>
+    <div class="rdax-eff" id="rdlighteff-${e}">${rdLightEffSel(e,a)}</div>
+  </div>`;}
+function rdLightSet(e,k,v){const lt=RD_DRAFT.light||(RD_DRAFT.light=rdDefaultLight());
+  const a=lt[e]||(lt[e]={enabled:false,model:'',effort:''});const ck=`light-${e}`;
+  if(k==='enabled')a.enabled=!!v;
+  else if(k==='model'&&v==='__custom')RD_CUSTOM[ck]=true;
+  else if(k==='model'){RD_CUSTOM[ck]=false;a.model=v;}
+  else if(k==='effort'&&rdAdvEfforts().includes(v))a.effort=v;
+  rdAdvFix(e,a);
+  renderRd();}
+function rdLightTyped(e,v){const a=RD_DRAFT.light[e];a.model=v.trim();
+  rdAdvFix(e,a);
+  const w=document.getElementById('rdlighteff-'+e);if(w)w.innerHTML=rdLightEffSel(e,a);
+  const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
 function rdDefaultPool(){return {claude:{enabled:true,weight:3},codex:{enabled:false,weight:6},agy:{enabled:false,weight:1}};}
 function rdSaved(){return {engine:RD.engine,claude:RD.claude,codex:RD.codex,agy:RD.agy,pool:RD.pool||rdDefaultPool(),
-  deep:RD.deep||rdDefaultDeep(),advanced:RD.advanced||rdDefaultAdv()};}
+  light:RD.light||rdDefaultLight(),deep:RD.deep||rdDefaultDeep(),advanced:RD.advanced||rdDefaultAdv()};}
 function rdDirty(){return JSON.stringify(RD_DRAFT)!==JSON.stringify(rdSaved());}
 function rdPoolTotal(pool){return ['claude','codex','agy'].reduce((s,e)=>s+(pool[e]&&pool[e].enabled?Math.max(0,Number(pool[e].weight)||0):0),0);}
 function rdPoolSummary(pool){
@@ -3344,6 +3397,8 @@ function rdCard(e){const d=RD_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
     +opts.map(([val,t])=>`<option value="${escA(val)}"${val===v?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
   const tag=on?'<span class="rdtag">자동 리뷰</span>'
     :(ok?(reg?'':'<span class="rdstate">미등록</span>'):`<span class="rdstate">${esc(engReason(e))}</span>`);
+  const cd=(RD.cooldowns||{})[e];
+  const cdBadge=cd?`<span class="rdcool" title="${escA(cd.retry_hint?`쿼터 소진 · ${cd.retry_hint} 이후 복귀`:'쿼터 소진 · 임시 우회 중')}">⏳ 쿨다운 ${Math.max(1,Math.ceil((cd.remaining_seconds||60)/60))}분</span>`:'';
   const nowTxt=rdNow(e);
   const showNow=!reg||nowTxt.startsWith('바뀜');
   return `<div class="rdeng${on?' on':''}${ok?'':' off'}${reg?'':' unreg'}">
@@ -3352,7 +3407,7 @@ function rdCard(e){const d=RD_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
         <span class="rdname">${ENG_NAME[e]}</span></label>
       <label class="rdreg" title="${e==='claude'?'기본 에이전트':'선택 등록 에이전트'}"><input type="checkbox"${reg?' checked':''} onchange="rdPoolToggle('${e}',this.checked)">등록</label>
       <span class="rdw">비율 <input type="number" min="1" max="100" value="${Number(p.weight)||1}"${reg?'':' disabled'} oninput="rdPoolWeight('${e}',this.value)" onblur="this.value=RD_DRAFT.pool['${e}'].weight"><span class="rdpct" id="rdpct-${e}">${reg?pct+'%':'0%'}</span></span>
-      ${tag}
+      ${cdBadge}${tag}
     </div>
     <div class="rdaxes">
       <div class="rdax">
@@ -3363,6 +3418,7 @@ function rdCard(e){const d=RD_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
       </div>
       ${rdDeepBlock(e)}
       ${rdAdvBlock(e)}
+      ${rdLightBlock(e)}
     </div>
     <div class="rdnow${nowTxt.startsWith('바뀜')?' dirty':''}" id="rdnow-${e}"${showNow?'':' hidden'}>${nowTxt}</div></div>`;}
 function rdAutoCard(){const d=RD_DRAFT,on=d.engine==='auto';
@@ -3401,7 +3457,7 @@ function renderRd(){
   m.className='modal mflex rdmodal';
   m.innerHTML=`<div class="mhead"><div class="mhead-simple"><h3>🤖 자동 리뷰 · 에이전트 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div></div>
     <div class="mbody">
-    <div class="rdlead"><b>표준</b>(일상) · <b>심층</b>(고위험 1차) · <b>고급</b>(엄격 감사·검증, Fail-Closed) 3축을 설정합니다. <b>Auto</b>는 등록된 에이전트를 비율대로 배정합니다.</div>
+    <div class="rdlead"><b>표준</b>(일상) · <b>심층</b>(고위험 1차) · <b>고급</b>(엄격 감사·검증, Fail-Closed) · <b>경량</b>(보조·요약)을 설정합니다. <b>Auto</b>는 비율대로 배정하며 쿼터 소진 엔진은 자동 우회합니다.</div>
     ${rdAutoCard()}
     ${RD_ENGINES.map(rdCard).join('')}
     </div>

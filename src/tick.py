@@ -150,9 +150,10 @@ def _clear_pinned_auto_slots(c, card_id: int):
 
 def _requeue_quota(c, card, label, msg, engine_override: str | None = None):
     """엔진 토큰/쿼터 소진 — 실패가 아니라 '지금은 못 돎'. 재시도 예산을 태우지 않고
-    대기목록(triage)으로 되돌리고 사람에게 알린다."""
+    대기목록(triage)으로 되돌리고 사람에게 알리며, 해당 엔진을 임시 쿨다운해 다른 엔진으로 우회한다."""
     engine = engine_override or card["engine"] or "claude"
     hint = engines.quota_retry_hint(msg)
+    engines.mark_engine_cooldown(c, engine, msg)
     _clear_pinned_auto_slots(c, card["id"])
     if not db.set_status_if_active(c, card["id"], "triage"):
         return

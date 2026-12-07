@@ -1755,6 +1755,8 @@ def run_infer_job(src_id: int, *, token: str | None = None, revision: int | None
                     timeout=int(max(30, min(240, lease_left - 30))), input_only=True,
                 )
             except Exception as exc:  # noqa: BLE001 - after the call started: never auto re-issue
+                if engines.is_quota_error(str(exc)):
+                    engines.mark_engine_cooldown(c, row["engine"] or "claude", str(exc))
                 _finish_owned(c, src_id, token, "failed", "llm_error",
                               error=comment_digest.redact_secrets(str(exc), 280))
                 return {"ok": False, "reason": "llm_error", "calls": 1}

@@ -319,26 +319,46 @@ def _resolve_result_json(c, row) -> tuple[dict | None, dict | None]:
 
 
 def _resolve_engine_slot(c, card, requested_engine: str = "") -> tuple[str, str, str] | None:
-    """MF1/C8: Resolve verified engine/model/effort via `tier='light'`, honoring `repo_policy` and `require_verified_model`."""
+    """MF1/C8: Resolve verified engine/model/effort via stage SWRR + `tier='light'`, honoring `repo_policy`,
+    quota cooldowns, and `require_verified_model`."""
     avail = engines.availability()
     repo_policy = profiles.policy_from_card(card) if card is not None else None
     reg = list(engines.registered_engines(c))
+    candidates: list[tuple[str, dict | None]] = []
     if requested_engine:
         if requested_engine not in engines.ENGINES or not avail.get(requested_engine, {}).get("ready"):
             return None
-        candidates = [requested_engine]
+        candidates = [(requested_engine, None)]
     else:
+        seen: set[str] = set()
+        # 1) 단계 SWRR(db.AUTO_STAGE_RR_STATE)로 등록+가용(+비쿨다운) 엔진을 비율대로 순환 배정
+        slot = engines.auto_stage_slot(
+            c,
+            "comment_digest",
+            commit_state=True,
+            availability_fn=lambda: avail,
+            repo_policy=repo_policy,
+        )
+        if slot and slot.get("engine") in engines.ENGINES:
+            seen.add(slot["engine"])
+            candidates.append((slot["engine"], slot))
+        # 2) 폴백 후보: 비쿨다운 등록 엔진 우선 → 쿨다운 엔진 → 기본 엔진
+        cooled = set(engines.active_cooldowns(c).keys())
+        fallback_engs = [e for e in reg if e not in seen and e in engines.ENGINES and avail.get(e, {}).get("ready")]
         default_eng = engines.default_engine(c)
-        ordered = []
-        if default_eng in engines.ENGINES and avail.get(default_eng, {}).get("ready"):
-            ordered.append(default_eng)
-        for eng in reg:
-            if eng not in ordered and eng in engines.ENGINES and avail.get(eng, {}).get("ready"):
-                ordered.append(eng)
-        candidates = ordered
+        if (
+            default_eng in engines.ENGINES
+            and default_eng not in seen
+            and default_eng not in fallback_engs
+            and avail.get(default_eng, {}).get("ready")
+        ):
+            fallback_engs.append(default_eng)
+        fallback_engs.sort(key=lambda e: 1 if e in cooled else 0)
+        for eng in fallback_engs:
+            candidates.append((eng, None))
 
-    for eng in candidates:
-        spec = engines.resolve_auto_slot(c, eng, tier="light", use_advanced=False)
+    for eng, pre_spec in candidates:
+        spec = pre_spec or engines.resolve_auto_slot(c, eng, stage="comment_digest", tier="light", use_advanced=False)
         if not spec:
             continue
         model = engines.effective_model(eng, spec.get("model") or "")
@@ -1593,6 +1613,8 @@ def run_digest_job(digest_id: int, *, force: bool = False):
             )
             _prune_old_rows(c, repo, pr)
         except Exception as exc:  # noqa: BLE001
+            if engines.is_quota_error(str(exc)):
+                engines.mark_engine_cooldown(c, eng, str(exc))
             _fail(c, digest_id, token, redact_secrets(str(exc), 280))
 
 

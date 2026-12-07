@@ -710,9 +710,11 @@ def _migrate_auto_review_from_config(c):
 REVIEW_DEFAULTS = "review_defaults"
 AUTO_POOL = "auto_agent_pool"
 AUTO_RR_STATE = "auto_rr_state"
-AUTO_STAGE_RR_STATE = "auto_stage_rr_state"   # 엄격 감사(2nd slot) · verify · closure · merge · review_lens 전용 SWRR
+AUTO_STAGE_RR_STATE = "auto_stage_rr_state"   # 엄격 감사(2nd slot) · verify · closure · merge · review_lens · relax_infer · comment_digest 전용 SWRR
+LIGHT_MODELS = "light_models"                 # 엔진별 경량 모델(보조·요약·렌즈·완화 해석) 설정
 DEEP_MODELS = "deep_models"                   # 엔진별 심층 모델(Opus high · Sol xhigh · Neon high) 설정
 ADVANCED_MODELS = "advanced_models"           # 엔진별 고급 모델(Fable · Astra · Carbon) 설정
+ENGINE_COOLDOWNS = "engine_cooldowns"         # 쿼터/레이트리밋 소진 엔진 임시 쿨다운 맵
 
 
 def review_defaults_from_config(cfg=None) -> dict:
