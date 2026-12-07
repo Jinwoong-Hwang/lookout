@@ -531,7 +531,7 @@ def _card_model_tier(c, card) -> str | None:
 
 
 def _resolve_model_tier(c, card, chosen_engine, model_tier) -> str | None:
-    """단일 엔진이면 'base'/'advanced', Auto 면 None. 고급 모델이 꺼진 엔진에 'advanced' 를 고르면 False."""
+    """단일 엔진이면 'base'/'deep'/'advanced', Auto 면 None. 꺼진 축을 고르면 False."""
     if chosen_engine not in engines.ENGINES:
         return None
     tier = model_tier if model_tier in engines.SINGLE_MODEL_TIERS else None
@@ -539,6 +539,8 @@ def _resolve_model_tier(c, card, chosen_engine, model_tier) -> str | None:
         inherited = _card_model_tier(c, card)
         tier = inherited if (inherited and (card["engine"] or "") == chosen_engine) else "base"
     if tier == "advanced" and not (engines.advanced_models(c).get(chosen_engine) or {}).get("enabled"):
+        return False
+    if tier == "deep" and not (engines.deep_models(c).get(chosen_engine) or {}).get("enabled"):
         return False
     return tier
 
@@ -953,6 +955,7 @@ def build_review_defaults():
     with db.connect() as c:
         d = engines.review_defaults(c)
         pool = engines.auto_pool(c)
+        deep = engines.deep_models(c)
         adv = engines.advanced_models(c)
     codex_listed = engines.codex_models()
     agy_listed = engines.agy_models()
@@ -960,8 +963,10 @@ def build_review_defaults():
     codex_eff_model = codex_cfg["model"] or engines.effective_model("codex", "")
     return {**d,
             "pool": pool,
+            "deep": deep,
             "advanced": adv,
             "resolved": {e: engines.resolve(d, e) for e in engines.REVIEW_MODES},
+            "resolved_deep": {e: engines.resolve_deep(deep, e) for e in engines.ENGINES},
             "resolved_advanced": {e: engines.resolve_advanced(adv, e) for e in engines.ENGINES},
             "options": {
                 "claude": {"models": list(engines.CLAUDE_MODELS),
@@ -972,6 +977,7 @@ def build_review_defaults():
                           "config": {**codex_cfg, "model": codex_eff_model}},
                 "agy": {"models": agy_listed, "efforts": list(engines.AGY_EFFORTS)},
                 "advanced_efforts": list(engines.ADVANCED_EFFORTS),
+                "deep_defaults": engines.DEFAULT_DEEP_MODELS,
                 "advanced_defaults": engines.DEFAULT_ADVANCED_MODELS,
                 "codex_sol_forbidden_efforts": sorted(engines.CODEX_SOL_FORBIDDEN_EFFORTS),
                 "effort_contract": {m: list(v) for m, v in engines.MODEL_EFFORT_CONTRACT.items()},
@@ -992,9 +998,12 @@ def do_review_defaults(data):
     if not isinstance(data, dict):
         return False
     pool_in = data.get("pool")
+    deep_in = data.get("deep")
     adv_in = data.get("advanced")
-    # 하나라도 틀리면 review_defaults · auto_pool · advanced 를 건드리지 않는다
+    # 하나라도 틀리면 review_defaults · auto_pool · deep · advanced 를 건드리지 않는다
     if "pool" in data and engines.normalize_auto_pool(pool_in, strict=True) is None:
+        return False
+    if "deep" in data and engines.normalize_deep_models(deep_in, strict=True) is None:
         return False
     if "advanced" in data and engines.normalize_advanced_models(adv_in, strict=True) is None:
         return False
@@ -1005,6 +1014,7 @@ def do_review_defaults(data):
             c.execute("BEGIN IMMEDIATE")   # 잠금 대기 초과도 아래 OperationalError 처리로
             before = engines.review_defaults(c)
             before_pool = engines.auto_pool(c)
+            before_deep = engines.deep_models(c)
             before_adv = engines.advanced_models(c)
             effective_pool = (engines.normalize_auto_pool(pool_in, strict=True)
                               if "pool" in data else before_pool)
@@ -1016,12 +1026,14 @@ def do_review_defaults(data):
                     return False
             saved = engines.save_review_defaults(c, data)
             saved_pool = engines.save_auto_pool(c, pool_in) if "pool" in data else before_pool
+            saved_deep = engines.save_deep_models(c, deep_in) if "deep" in data else before_deep
             saved_adv = engines.save_advanced_models(c, adv_in) if "advanced" in data else before_adv
-            if saved is None or saved_pool is None or saved_adv is None:
+            if saved is None or saved_pool is None or saved_deep is None or saved_adv is None:
                 c.execute("ROLLBACK")
                 return False
             db.log_event(c, "operator_review_defaults", None,
                          {"from": before, "to": saved, "pool_from": before_pool, "pool_to": saved_pool,
+                          "deep_from": before_deep, "deep_to": saved_deep,
                           "advanced_from": before_adv, "advanced_to": saved_adv})
             c.execute("COMMIT")
         except sqlite3.OperationalError as e:
@@ -2015,41 +2027,45 @@ button.rdbtn{font-size:12px;font-weight:600;padding:0 11px;color:var(--muted);mi
   overflow:hidden;text-overflow:ellipsis;max-width:260px}
 button.rdbtn b{color:var(--ink);font-weight:700}
 button.rdbtn .warn{color:var(--warn)}
-.modal.rdmodal{max-width:620px}
-.rdlead{color:var(--muted);font-size:13px;line-height:1.6;margin:4px 0 16px}
+.modal.rdmodal{max-width:660px}
+.rdlead{color:var(--muted);font-size:12px;line-height:1.5;margin:0 0 10px}
 .rdquote{margin:0 0 14px;padding:8px 12px;border-left:3px solid var(--accent);background:var(--panel2);border-radius:0 8px 8px 0;font-size:12px;line-height:1.55;color:var(--muted)}
-.rdeng{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0 0 10px;background:var(--panel2)}
+.rdeng{border:1px solid var(--line);border-radius:11px;padding:10px 13px;margin:0 0 8px;background:var(--panel2)}
+.rdeng:last-child{margin-bottom:0}
 .rdeng.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
-.rdeng.off .rdname,.rdeng.off .rdfields{opacity:.6}
-.rdeng .rdhead{display:flex;align-items:center;gap:10px;cursor:pointer;min-height:24px}
+.rdeng.off .rdname,.rdeng.off .rdfields,.rdeng.off .rdaxes{opacity:.6}
+.rdeng .rdhead{display:flex;align-items:center;gap:8px;cursor:pointer;min-height:22px}
 .rdeng.off .rdhead{cursor:not-allowed}
-.rdeng .rdhead input{accent-color:var(--accent);width:16px;height:16px;margin:0;flex:0 0 auto}
-.rdeng .rdname{font-weight:750;font-size:14px}
-.rdeng .rdtag{margin-left:auto;font-size:11.5px;font-weight:700;color:var(--btn-accent-fg);background:var(--btn-accent-bg);
-  border:1px solid var(--btn-accent-bd);border-radius:20px;padding:1px 9px;white-space:nowrap}
-.rdeng .rdstate{margin-left:auto;font-size:11.5px;color:var(--warn);white-space:nowrap}
+.rdeng .rdhead input{accent-color:var(--accent);width:15px;height:15px;margin:0;flex:0 0 auto}
+.rdeng .rdname{font-weight:750;font-size:13.5px}
+.rdeng .rdtag{margin-left:auto;font-size:11px;font-weight:700;color:var(--btn-accent-fg);background:var(--btn-accent-bg);
+  border:1px solid var(--btn-accent-bd);border-radius:20px;padding:1px 8px;white-space:nowrap}
+.rdeng .rdstate{margin-left:auto;font-size:11px;color:var(--warn);white-space:nowrap}
+.rdeng .rdtop{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-height:26px}
+.rdeng .rdtop .rdhead{flex:0 0 auto}
+.rdeng .rdtop .rdreg{display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;font-weight:600;color:var(--muted)}
+.rdeng .rdtop .rdreg input{accent-color:var(--accent);width:14px;height:14px;margin:0}
+.rdeng .rdtop .rdw{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);margin-left:auto}
+.rdeng .rdtop .rdw input[type=number]{width:48px;font:inherit;font-size:12px;color:var(--ink);background:var(--bg);
+  border:1px solid var(--line);border-radius:6px;padding:2px 5px;text-align:center}
+.rdeng .rdtop .rdpct{font-size:11.5px;color:var(--accent);font-weight:700;min-width:32px;text-align:right}
+.rdeng .rdtop .rdtag,.rdeng .rdtop .rdstate{margin-left:4px}
 .rdeng .rdfields{display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:10px;margin:10px 0 0 26px}
 .rdeng .rdfields label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--dim);font-weight:600;min-width:0}
-.rdeng select,.rdeng .rdin{font:inherit;font-size:13px;color:var(--ink);background:var(--bg);border:1px solid var(--line);
-  border-radius:8px;padding:6px 8px;width:100%;min-width:0}
-.rdeng .rdin{margin-top:6px;font-family:ui-monospace,Menlo,monospace}
-.rdeng .rdnow{margin:8px 0 0 26px;font-size:11.5px;color:var(--dim)}
+.rdeng select,.rdeng .rdin{font:inherit;font-size:12.5px;color:var(--ink);background:var(--bg);border:1px solid var(--line);
+  border-radius:7px;padding:4px 8px;width:100%;min-width:0}
+.rdeng .rdin{margin-top:4px;font-family:ui-monospace,Menlo,monospace}
+.rdeng .rdaxes{display:flex;flex-direction:column;gap:5px;margin:8px 0 0 22px}
+.rdeng .rdax{display:grid;grid-template-columns:68px minmax(0,1fr) 134px;gap:7px;align-items:center}
+.rdeng .rdax-lbl{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:650;color:var(--ink);white-space:nowrap;cursor:pointer}
+.rdeng .rdax-lbl.std{padding-left:19px;color:var(--muted);cursor:default}
+.rdeng .rdax-lbl input{accent-color:var(--accent);width:14px;height:14px;margin:0}
+.rdeng .rdax-mod,.rdeng .rdax-eff{min-width:0}
+.rdeng .rdax.dis .rdax-mod,.rdeng .rdax.dis .rdax-eff{opacity:.45;pointer-events:none}
+.rdeng .rdnow{margin:6px 0 0 22px;font-size:11px;color:var(--dim)}
 .rdeng .rdnow.dirty{color:var(--warn)}
-.rdpool{display:flex;align-items:center;gap:10px;margin:8px 0 0 26px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
-.rdpool label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:var(--ink)}
-.rdpool input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px;margin:0}
-.rdpool .rdw{display:inline-flex;align-items:center;gap:5px;margin-left:auto}
-.rdpool .rdw input[type=number]{width:56px;font:inherit;font-size:12.5px;color:var(--ink);background:var(--bg);
-  border:1px solid var(--line);border-radius:7px;padding:3px 6px;text-align:center}
-.rdpool .rdpct{font-size:11.5px;color:var(--accent);font-weight:700;min-width:36px;text-align:right}
 .rdeng.unreg{opacity:.72}
-.rdeng .rdadv{margin:10px 0 0 26px;padding:8px 10px;border:1px dashed var(--line);border-radius:10px}
-.rdeng .rdadv .rdadvon{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;font-weight:600;color:var(--ink)}
-.rdeng .rdadv .rdadvon input{accent-color:var(--accent);width:15px;height:15px;margin:0}
-.rdeng .rdadv .rdfields{margin:8px 0 0 0}
-.rdeng .rdadv .rdfields.dis{opacity:.55;pointer-events:none}
-.rdeng .rdadv .rdadvhint{margin-top:6px;font-size:11.5px;color:var(--dim)}
-.rdeng.unreg .rdadv{opacity:.55;pointer-events:none}
+.rdeng.unreg .rdaxes{opacity:.5;pointer-events:none}
 .rdeng.unreg .rdfields{opacity:.55;pointer-events:none}
 .rdfoot{display:flex;align-items:center;gap:8px;margin-top:16px;flex-wrap:wrap}
 .rdfoot .rdhint{font-size:12px;color:var(--muted);flex:1 1 260px}
@@ -2148,6 +2164,8 @@ background:transparent;border:none;border-radius:6px;opacity:.45;margin:-1px -3p
 .mhead-l{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
 .mhead-r{display:flex;align-items:center;gap:6px;flex:0 0 auto}
 .mhead-simple{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+.modal.mflex .mhead .mhead-simple{margin-bottom:0}
+.modal.mflex .mfoot.rdfoot{margin-top:0}
 .mhead-simple h3{min-width:0}
 .mclose{width:28px;height:28px;padding:0;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;
   background:transparent;border:1px solid transparent;color:var(--muted);font-size:14px;line-height:1;flex:0 0 auto}
@@ -2807,7 +2825,7 @@ function resetRiskOv(){resetDraftOv(RISK_SETTING_META.map(x=>x.k));}
 function renderSettingsModal(){
   closeDiag();
   const m=document.getElementById('modal');
-  m.className='modal rdmodal';
+  m.className='modal mflex rdmodal';
   const d=SETTINGS_DRAFT||settingsSaved();
   const ov=d.overrides;
   const def=SETTINGS.defaults||{};
@@ -2836,7 +2854,8 @@ function renderSettingsModal(){
   const riskInputs=RISK_SETTING_META.map(x=>`<label class="set-num"><span>${x.l} (${x.u})</span><input type="number" min="${x.min}" max="${x.max}" value="${ov[x.k]}" onchange="setDraftOv('${x.k}',Math.max(${x.min},Math.min(${x.max},parseInt(this.value,10)||${ov[x.k]})))"></label>`).join('');
   const lastTxt=SETTINGS.last_poll?new Date(SETTINGS.last_poll*1000).toLocaleTimeString('ko-KR',{hour12:false}):'기록 없음';
   const rdSummary=(RD&&RD.resolved)?rdLabel(RD.engine,RD.resolved[RD.engine]):'불러오는 중…';
-  m.innerHTML=`<div class="mhead-simple"><h3>⚙️ 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
+  m.innerHTML=`<div class="mhead"><div class="mhead-simple"><h3>⚙️ 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div></div>
+    <div class="mbody">
     <div class="rdlead">저장하면 프로세스 재시작 없이 대시보드·데몬·리뷰 흐름 진단에 즉시 반영됩니다.</div>
     <div class="rdeng on">
       <div class="rdhead" style="cursor:default"><span class="rdname">🛡️ 안전 · 외부 게시 상태</span>${srcBadge('ui_post_pause')}</div>
@@ -2898,7 +2917,8 @@ function renderSettingsModal(){
         <button type="button" onclick="openReviewDefaults()">에이전트 설정 열기 →</button>
       </div>
     </div>
-    <div class="rdfoot">
+    </div>
+    <div class="mfoot rdfoot">
       <span class="rdhint">저장하면 프로세스 재시작 없이 즉시 반영됩니다.</span>
       <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="setSave"${settingsDirty()?'':' disabled'} onclick="saveSettings(event)">저장</button></span>
     </div>`;
@@ -3200,27 +3220,66 @@ function rdEffSel(e,cur,setter){
   if(e==='agy'&&rdAgySuffix(cur.model))return '<select disabled><option>모델 접미사로 결정</option></select>';
   return `<select onchange="${setter}('${e}.effort',this.value)">`
     +rdEffortOpts(e,cur.model,true).map(([val,t])=>`<option value="${escA(val)}"${val===cur.effort?' selected':''}>${esc(t)}</option>`).join('')+'</select>';}
-// 고급 모델(엄격 감사 · 독립 검증) — effort 는 medium/high 만, agy 는 모델 접미사가 effort
+// 고급 모델(엄격 감사 · 독립 검증) — effort 는 low/medium/high/xhigh (모델별 계약 제한), agy 는 모델 접미사가 effort
 function rdDefaultAdv(){return JSON.parse(JSON.stringify((RD.options&&RD.options.advanced_defaults)||{
   claude:{enabled:false,model:'claude-fable-5-2',effort:'high'},
   codex:{enabled:false,model:'gpt-6.2-astra',effort:'high'},
   agy:{enabled:false,model:'gemini-4-carbon-high',effort:''}}));}
-function rdAdvEfforts(e,model){const base=(RD.options&&RD.options.advanced_efforts)||['medium','high'];
+function rdAdvEfforts(e,model){const base=(RD.options&&RD.options.advanced_efforts)||['low','medium','high','xhigh'];
   const allow=e?rdContract(e,model):null;
   return allow?base.filter(x=>allow.includes(x)):base;}
 function rdAdvAgyOk(m){
-  // 알려진 계열(neon · carbon)은 접미사 정규식과 무관하게 계열 계약부터 본다(carbon-ultra 같은 값 제외)
+  // 알려진 계열(neon · carbon)은 접미사 정규식과 무관하게 계열 계약부터 본다(carbon-ultra · carbon-xhigh 제외)
   if(m&&m.startsWith('gemini-4-carbon-'))return /-(low|medium|high)$/.test(m)&&rdAgyOk(m);
-  if(rdAgyFamily(m))return /-(medium|high)$/.test(m)&&rdAgyOk(m);
-  return !RD_AGY_SUFFIX.test(m)||/-(medium|high)$/.test(m);}
+  if(rdAgyFamily(m))return /-(medium|high|xhigh)$/.test(m)&&rdAgyOk(m);
+  return !RD_AGY_SUFFIX.test(m)||/-(medium|high|xhigh)$/.test(m);}
+function rdDefaultDeep(){return JSON.parse(JSON.stringify((RD.options&&RD.options.deep_defaults)||{
+  claude:{enabled:false,model:'claude-opus-5-5',effort:'high'},
+  codex:{enabled:false,model:'gpt-6.2-sol',effort:'xhigh'},
+  agy:{enabled:false,model:'gemini-4-neon-high',effort:''}}));}
 function rdAdvModelOpts(e,cur){
   let list;
   if(e==='claude')list=['claude-fable-5-2',...RD.options.claude.models];
   else if(e==='codex')list=['gpt-6.2-astra',...RD.options.codex.models.map(m=>m.slug)];
-  else list=['gemini-4-carbon-high','gemini-4-carbon-medium','gemini-4-carbon-low',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
+  else list=['gemini-4-carbon-high','gemini-4-carbon-medium','gemini-4-carbon-low','gemini-4-neon-xhigh',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
   const opts=[...new Set(list)].map(m=>[m,m]);
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(e==='codex'?' (목록에 없음)':'')]);
   return e==='codex'?opts:[...opts,['__custom','직접 입력…']];}
+function rdDeepModelOpts(e,cur){
+  let list;
+  if(e==='claude')list=['claude-opus-5-5',...RD.options.claude.models];
+  else if(e==='codex')list=['gpt-6.2-sol',...RD.options.codex.models.map(m=>m.slug)];
+  else list=['gemini-4-neon-high','gemini-4-neon-xhigh','gemini-4-neon-medium','gemini-4-carbon-high','gemini-4-carbon-medium','gemini-4-carbon-low',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
+  const opts=[...new Set(list)].map(m=>[m,m]);
+  if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(e==='codex'?' (목록에 없음)':'')]);
+  return e==='codex'?opts:[...opts,['__custom','직접 입력…']];}
+function rdDeepEffSel(e,a){
+  if(e==='agy'&&rdAgySuffix(a.model||''))return '<select disabled><option>모델 접미사로 결정</option></select>';
+  return `<select onchange="rdDeepSet('${e}','effort',this.value)">`
+    +rdAdvEfforts(e,a.model).map(x=>`<option value="${escA(x)}"${x===(a.effort||'high')?' selected':''}>${esc(x)}</option>`).join('')+'</select>';}
+function rdDeepBlock(e){const a=(RD_DRAFT.deep||{})[e]||{enabled:false,model:'',effort:''};
+  const ck=`deep-${e}`;
+  const cur=RD_CUSTOM[ck]?'__custom':a.model;
+  const msel=`<select onchange="rdDeepSet('${e}','model',this.value)">`
+    +rdDeepModelOpts(e,a.model).map(([val,t])=>`<option value="${escA(val)}"${val===cur?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
+  return `<div class="rdax${a.enabled?'':' dis'}">
+    <label class="rdax-lbl" title="심층 모델 사용 (고위험·대형 1차 리뷰 및 단일 심층 선택 · Fail-Closed)"><input type="checkbox"${a.enabled?' checked':''} onchange="rdDeepSet('${e}','enabled',this.checked)">심층</label>
+    <div class="rdax-mod">${msel}${RD_CUSTOM[ck]
+      ?`<input class="rdin" value="${escA(a.model)}" placeholder="모델 이름" spellcheck="false" oninput="rdDeepTyped('${e}',this.value)">`:''}</div>
+    <div class="rdax-eff" id="rddeepeff-${e}">${rdDeepEffSel(e,a)}</div>
+  </div>`;}
+function rdDeepSet(e,k,v){const dp=RD_DRAFT.deep||(RD_DRAFT.deep=rdDefaultDeep());
+  const a=dp[e]||(dp[e]={enabled:false,model:'',effort:''});const ck=`deep-${e}`;
+  if(k==='enabled')a.enabled=!!v;
+  else if(k==='model'&&v==='__custom')RD_CUSTOM[ck]=true;
+  else if(k==='model'){RD_CUSTOM[ck]=false;a.model=v;}
+  else if(k==='effort'&&rdAdvEfforts().includes(v))a.effort=v;
+  rdAdvFix(e,a);
+  renderRd();}
+function rdDeepTyped(e,v){const a=RD_DRAFT.deep[e];a.model=v.trim();
+  rdAdvFix(e,a);
+  const w=document.getElementById('rddeepeff-'+e);if(w)w.innerHTML=rdDeepEffSel(e,a);
+  const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
 function rdAdvEffSel(e,a){
   if(e==='agy'&&rdAgySuffix(a.model||''))return '<select disabled><option>모델 접미사로 결정</option></select>';
   return `<select onchange="rdAdvSet('${e}','effort',this.value)">`
@@ -3230,14 +3289,12 @@ function rdAdvBlock(e){const a=(RD_DRAFT.advanced||{})[e]||{enabled:false,model:
   const cur=RD_CUSTOM[ck]?'__custom':a.model;
   const msel=`<select onchange="rdAdvSet('${e}','model',this.value)">`
     +rdAdvModelOpts(e,a.model).map(([val,t])=>`<option value="${escA(val)}"${val===cur?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
-  return `<div class="rdadv">
-    <label class="rdadvon"><input type="checkbox"${a.enabled?' checked':''} onchange="rdAdvSet('${e}','enabled',this.checked)">고급 모델 사용 (엄격 감사·독립 검증)</label>
-    <div class="rdfields${a.enabled?'':' dis'}">
-      <label>고급 모델${msel}${RD_CUSTOM[ck]
-        ?`<input class="rdin" value="${escA(a.model)}" placeholder="모델 이름" spellcheck="false" oninput="rdAdvTyped('${e}',this.value)">`:''}</label>
-      <label>effort<span id="rdadveff-${e}">${rdAdvEffSel(e,a)}</span></label>
-    </div>
-    ${a.enabled?'<div class="rdadvhint">엄격 감사·독립 검증에 사용 · 사용 불가 시 임의 전환 없이 보류 (Fail-Closed)</div>':''}</div>`;}
+  return `<div class="rdax${a.enabled?'':' dis'}">
+    <label class="rdax-lbl" title="고급 모델 사용 (엄격 감사·독립 검증) — 사용 불가 시 임의 전환 없이 보류 (Fail-Closed)"><input type="checkbox"${a.enabled?' checked':''} onchange="rdAdvSet('${e}','enabled',this.checked)">고급</label>
+    <div class="rdax-mod">${msel}${RD_CUSTOM[ck]
+      ?`<input class="rdin" value="${escA(a.model)}" placeholder="모델 이름" spellcheck="false" oninput="rdAdvTyped('${e}',this.value)">`:''}</div>
+    <div class="rdax-eff" id="rdadveff-${e}">${rdAdvEffSel(e,a)}</div>
+  </div>`;}
 function rdAdvFix(e,a){
   if(e==='agy'){if(rdAgySuffix(a.model||'')||!rdAdvEfforts().includes(a.effort))a.effort='';return;}
   const effs=rdAdvEfforts(e,a.model);
@@ -3257,7 +3314,7 @@ function rdAdvTyped(e,v){const a=RD_DRAFT.advanced[e];a.model=v.trim();
   const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
 function rdDefaultPool(){return {claude:{enabled:true,weight:3},codex:{enabled:false,weight:6},agy:{enabled:false,weight:1}};}
 function rdSaved(){return {engine:RD.engine,claude:RD.claude,codex:RD.codex,agy:RD.agy,pool:RD.pool||rdDefaultPool(),
-  advanced:RD.advanced||rdDefaultAdv()};}
+  deep:RD.deep||rdDefaultDeep(),advanced:RD.advanced||rdDefaultAdv()};}
 function rdDirty(){return JSON.stringify(RD_DRAFT)!==JSON.stringify(rdSaved());}
 function rdPoolTotal(pool){return ['claude','codex','agy'].reduce((s,e)=>s+(pool[e]&&pool[e].enabled?Math.max(0,Number(pool[e].weight)||0):0),0);}
 function rdPoolSummary(pool){
@@ -3285,23 +3342,29 @@ function rdCard(e){const d=RD_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
   const pct=reg&&tot?Math.round((Number(p.weight)||0)*100/tot):0;
   const sel=(k,opts,v)=>`<select onchange="rdSet('${e}.${k}',this.value)">`
     +opts.map(([val,t])=>`<option value="${escA(val)}"${val===v?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
-  const tag=on?'<span class="rdtag">자동 리뷰에 사용</span>'
-    :(ok?(reg?'':'<span class="rdstate">미등록 (옵션)</span>'):`<span class="rdstate">${esc(engReason(e))}</span>`);
-  const roleHint=e==='claude'?'기본 에이전트':'사용자 옵션';
+  const tag=on?'<span class="rdtag">자동 리뷰</span>'
+    :(ok?(reg?'':'<span class="rdstate">미등록</span>'):`<span class="rdstate">${esc(engReason(e))}</span>`);
+  const nowTxt=rdNow(e);
+  const showNow=!reg||nowTxt.startsWith('바뀜');
   return `<div class="rdeng${on?' on':''}${ok?'':' off'}${reg?'':' unreg'}">
-    <label class="rdhead"><input type="radio" name="rdeng"${on?' checked':''}${ok&&reg?'':' disabled'} onchange="rdSet('engine','${e}')">
-      <span class="rdname">${ENG_NAME[e]}</span>${tag}</label>
-    <div class="rdpool">
-      <label><input type="checkbox"${reg?' checked':''} onchange="rdPoolToggle('${e}',this.checked)">사용 등록 (${roleHint})</label>
+    <div class="rdtop">
+      <label class="rdhead"><input type="radio" name="rdeng"${on?' checked':''}${ok&&reg?'':' disabled'} onchange="rdSet('engine','${e}')">
+        <span class="rdname">${ENG_NAME[e]}</span></label>
+      <label class="rdreg" title="${e==='claude'?'기본 에이전트':'선택 등록 에이전트'}"><input type="checkbox"${reg?' checked':''} onchange="rdPoolToggle('${e}',this.checked)">등록</label>
       <span class="rdw">비율 <input type="number" min="1" max="100" value="${Number(p.weight)||1}"${reg?'':' disabled'} oninput="rdPoolWeight('${e}',this.value)" onblur="this.value=RD_DRAFT.pool['${e}'].weight"><span class="rdpct" id="rdpct-${e}">${reg?pct+'%':'0%'}</span></span>
+      ${tag}
     </div>
-    <div class="rdfields">
-      <label>기본 모델${sel('model',rdModelOpts(e,cur.model),RD_CUSTOM[e]?'__custom':cur.model)}${RD_CUSTOM[e]
-        ?`<input class="rdin" value="${escA(cur.model)}" placeholder="${e==='claude'?'예: claude-opus-5-5':'모델 이름'}" spellcheck="false" oninput="rdTyped('${e}',this.value)">`:''}</label>
-      <label>effort<span id="rdeff-${e}">${rdEffSel(e,cur,'rdSet')}</span></label>
+    <div class="rdaxes">
+      <div class="rdax">
+        <span class="rdax-lbl std" title="표준 모델 (일상 PR · 기본 단일 리뷰)">표준</span>
+        <div class="rdax-mod">${sel('model',rdModelOpts(e,cur.model),RD_CUSTOM[e]?'__custom':cur.model)}${RD_CUSTOM[e]
+          ?`<input class="rdin" value="${escA(cur.model)}" placeholder="${e==='claude'?'예: claude-opus-5-5':'모델 이름'}" spellcheck="false" oninput="rdTyped('${e}',this.value)">`:''}</div>
+        <div class="rdax-eff" id="rdeff-${e}">${rdEffSel(e,cur,'rdSet')}</div>
+      </div>
+      ${rdDeepBlock(e)}
+      ${rdAdvBlock(e)}
     </div>
-    ${rdAdvBlock(e)}
-    <div class="rdnow${rdNow(e).startsWith('바뀜')?' dirty':''}" id="rdnow-${e}">${rdNow(e)}</div></div>`;}
+    <div class="rdnow${nowTxt.startsWith('바뀜')?' dirty':''}" id="rdnow-${e}"${showNow?'':' hidden'}>${nowTxt}</div></div>`;}
 function rdAutoCard(){const d=RD_DRAFT,on=d.engine==='auto';
   const pool=d.pool||rdDefaultPool();
   const ok=['claude','codex','agy'].some(x=>pool[x]&&pool[x].enabled&&ENGINES&&ENGINES[x]&&ENGINES[x].ready);
@@ -3335,13 +3398,14 @@ function rdPoolWeight(e,v){
 function renderRd(){
   closeDiag();
   const m=document.getElementById('modal');
-  m.className='modal rdmodal';
-  m.innerHTML=`<div class="mhead-simple"><h3>🤖 자동 리뷰 · 에이전트 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
-    <div class="rdlead"><b>Claude</b>는 기본 에이전트이며 <b>Codex · Agy</b>는 선택 등록할 수 있습니다.
-      <b>Auto</b> 모드에서는 등록된 에이전트만 아래 비율(가중치)대로 균형 있게 배정합니다.</div>
+  m.className='modal mflex rdmodal';
+  m.innerHTML=`<div class="mhead"><div class="mhead-simple"><h3>🤖 자동 리뷰 · 에이전트 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div></div>
+    <div class="mbody">
+    <div class="rdlead"><b>표준</b>(일상) · <b>심층</b>(고위험 1차) · <b>고급</b>(엄격 감사·검증, Fail-Closed) 3축을 설정합니다. <b>Auto</b>는 등록된 에이전트를 비율대로 배정합니다.</div>
     ${rdAutoCard()}
     ${RD_ENGINES.map(rdCard).join('')}
-    <div class="rdfoot"><span class="rdhint">저장하면 다음에 시작하는 리뷰부터 적용됩니다. 이미 돌고 있는 리뷰는 시작할 때의 모델로 끝납니다.</span>
+    </div>
+    <div class="mfoot rdfoot"><span class="rdhint">저장하면 다음에 시작하는 리뷰부터 적용됩니다. 이미 돌고 있는 리뷰는 시작할 때의 모델로 끝납니다.</span>
       <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rdSave"${rdDirty()?'':' disabled'} onclick="saveRd(event)">저장</button></span></div>`;}
 function rdSet(path,v){const d=RD_DRAFT;
   if(path==='engine'){d.engine=v;renderRd();return;}
@@ -3357,12 +3421,12 @@ function rdTyped(e,v){RD_DRAFT[e].model=v.trim();
   RD_DRAFT[e].effort=rdClampEffort(e,RD_DRAFT[e].model,RD_DRAFT[e].effort);
   const w=document.getElementById('rdeff-'+e);if(w)w.innerHTML=rdEffSel(e,RD_DRAFT[e],'rdSet');
   const n=document.getElementById('rdnow-'+e);
-  if(n){n.innerHTML=rdNow(e);n.classList.toggle('dirty',rdNow(e).startsWith('바뀜'));}
+  if(n){const txt=rdNow(e);n.innerHTML=txt;n.classList.toggle('dirty',txt.startsWith('바뀜'));n.hidden=!txt.startsWith('바뀜');}
   const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
 async function saveRd(e){e.stopPropagation();
   let j={};
   try{const r=await fetch('/api/review-defaults',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(RD_DRAFT)});j=await r.json();}catch(err){}
-  if(!j.ok){showToast('저장하지 못했습니다 — 등록된 에이전트·모델 이름·비율(1~100)·고급 모델(effort medium/high)을 확인하세요',false);return;}
+  if(!j.ok){showToast('저장하지 못했습니다 — 등록된 에이전트·모델 이름·비율(1~100)·고급 모델(effort low/medium/high/xhigh)을 확인하세요',false);return;}
   try{RD=await (await fetch('/api/review-defaults')).json();}catch(err){}
   renderRdBtn();closeM();load();
   showToast('저장됨 — 다음 리뷰부터 '+esc(rdLabel(RD.engine,RD.resolved[RD.engine])),false);}
@@ -3388,15 +3452,19 @@ function toggleSplit(e,id){
   const autoSub=ap?`${ap.tier} · ${ap.short_label} (예상)`:'하이브리드 · 티어별 자동';
   const ready=['claude','codex','agy'].filter(x=>engRegistered(x)&&engReady(x));
   const sub=eng=>{const o=RD&&RD.resolved&&RD.resolved[eng];
-    return o?[o.model||`${eng} 기본`,o.effort].filter(Boolean).join(' · '):`${eng} 단일`;};
+    return o?[o.model||`${eng} 표준`,o.effort].filter(Boolean).join(' · '):`${eng} 단일`;};
+  const deepSub=eng=>{const o=RD&&RD.resolved_deep&&RD.resolved_deep[eng];
+    return o&&o.enabled?[o.model,o.effort].filter(Boolean).join(' · '):'';};
   const advSub=eng=>{const o=RD&&RD.resolved_advanced&&RD.resolved_advanced[eng];
     return o&&o.enabled?[o.model,o.effort].filter(Boolean).join(' · '):'';};
   m.innerHTML=`<button class="sm-item" onclick="pickSplit(event,${id},'auto')">
       <span class="sm-name">⚡ Auto</span><span class="sm-sub">${esc(autoSub)}</span></button>
     <div class="sm-sep"></div>`
-    +ready.map(eng=>{const a=advSub(eng);
-      return `<button class="sm-item" title="단일 모델 1개로만 리뷰·검증·closure 를 수행합니다" onclick="pickSplit(event,${id},'${eng}','base')">
-      <span class="sm-name">${ENG_NAME[eng]} · 기본</span><span class="sm-sub">${esc(sub(eng))}</span></button>`
+    +ready.map(eng=>{const dp=deepSub(eng),a=advSub(eng);
+      return `<button class="sm-item" title="표준 모델 1개로만 리뷰·검증·closure 를 수행합니다" onclick="pickSplit(event,${id},'${eng}','base')">
+      <span class="sm-name">${ENG_NAME[eng]} · 표준</span><span class="sm-sub">${esc(sub(eng))}</span></button>`
+      +(dp?`<button class="sm-item" title="심층 모델 1개로만 리뷰·검증·closure 를 수행합니다" onclick="pickSplit(event,${id},'${eng}','deep')">
+      <span class="sm-name">${ENG_NAME[eng]} · 심층</span><span class="sm-sub">${esc(dp)}</span></button>`:'')
       +(a?`<button class="sm-item" title="고급 모델 1개로만 리뷰·검증·closure 를 수행합니다" onclick="pickSplit(event,${id},'${eng}','advanced')">
       <span class="sm-name">${ENG_NAME[eng]} · 고급</span><span class="sm-sub">${esc(a)}</span></button>`:'');}).join('');
   m.classList.add('show');
@@ -3420,7 +3488,7 @@ function reviewButtons(id,ap){
     :'Auto (하이브리드) — PR 티어별 최적 모델 자동 선택';
   return `<div class="rev"><div class="splitbtn">
     <button class="split-main" title="${escA(autoTip)}" onclick="act(event,'start',${id},'auto')">⚡ Auto 리뷰</button>
-    <button class="split-toggle" title="단일 모델 직접 선택 (Claude · Codex · Agy / 기본 또는 고급)" onclick="toggleSplit(event,${id})">▾</button>
+    <button class="split-toggle" title="단일 모델 직접 선택 (Claude · Codex · Agy / 표준·심층·고급)" onclick="toggleSplit(event,${id})">▾</button>
   </div></div>`;
 }
 async function loadMentions(){
@@ -3600,13 +3668,15 @@ function rcsCard(e){const d=RCS_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
     </div></div>`;}
 function renderRcs(){
   closeDiag();
-  const m=document.getElementById('modal');m.className='modal rdmodal';
-  m.innerHTML=`<div class="mhead-simple"><h3>🗂 세션 요약 엔진 · 모델</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
+  const m=document.getElementById('modal');m.className='modal mflex rdmodal';
+  m.innerHTML=`<div class="mhead"><div class="mhead-simple"><h3>🗂 세션 요약 엔진 · 모델</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div></div>
+    <div class="mbody">
     <div class="rdlead">요약에 쓸 엔진을 하나 고르고, 엔진마다 쓸 모델과 effort 를 정합니다. 자동으로 만들 때도,
       ✨ 지금 만들기 · ↻ 다시 만들기를 누를 때도 이걸 씁니다. 고른 엔진을 쓸 수 없으면(설치 · 로그인 안 됨) 쓸 수 있는 엔진으로 만듭니다.
       자동 요약을 켜고 끄는 건 바깥의 <b>자동 요약</b> 스위치에서 합니다.</div>
     ${RC_ENGINES.map(rcsCard).join('')}
-    <div class="rdfoot"><span class="rdhint">저장하면 다음에 만드는 요약부터 적용됩니다.</span>
+    </div>
+    <div class="mfoot rdfoot"><span class="rdhint">저장하면 다음에 만드는 요약부터 적용됩니다.</span>
       <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rcsSave"${rcsDirty()?'':' disabled'} onclick="saveRcs(event)">저장</button></span></div>`;}
 function rcsSet(path,v){const d=RCS_DRAFT;
   if(path==='engine'){d.engine=v;renderRcs();return;}
@@ -3671,13 +3741,15 @@ function copyFeedbackPrompt(e){
 }
 function openFeedbackPromptModal(){
   const m=document.getElementById('modal');
-  m.className='modal rdmodal';
-  m.innerHTML=`<div class="mhead-simple"><h3>📋 개발 에이전트 피드백 지침 (옵트인)</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div>
+  m.className='modal mflex rdmodal';
+  m.innerHTML=`<div class="mhead"><div class="mhead-simple"><h3>📋 개발 에이전트 피드백 지침 (옵트인)</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div></div>
+    <div class="mbody">
     <div class="rdlead" style="margin-bottom:10px">아래 지침을 본인 개발 에이전트 설정(<code>AGENTS.md</code> 또는 <code>CLAUDE.md</code>)에 추가하면,
       차단 리뷰 의견 중 정말 <b>효과적</b>이었거나 <b>과도</b>했던 항목만 PR 답글 하단에 숨김 태그로 자동 기록합니다.</div>
     <blockquote class="rdquote">LGTM · 비차단 댓글에는 스키마를 붙이지 않으며, 숨김 HTML 주석(<code>&lt;!-- ... --&gt;</code>)이라 페이지에는 노출되지 않습니다.</blockquote>
     <div class="cmt" style="font-family:ui-monospace,Menlo,monospace;font-size:12px">${esc(AGENT_FEEDBACK_PROMPT)}</div>
-    <div class="rdfoot" style="justify-content:flex-end">
+    </div>
+    <div class="mfoot rdfoot" style="justify-content:flex-end">
       <span class="rdbtns"><button onclick="closeM()">닫기</button><button class="go" onclick="copyFeedbackPrompt(event)">📋 지침 복사</button></span>
     </div>`;
   document.getElementById('ov').classList.add('show');
@@ -4194,14 +4266,23 @@ function fmtEtaShort(rem,over){
   if(rem<=10)return '곧 완료';
   return '약 ~'+fmtDur(rem)+' 남음';
 }
+function fmtVerifyModel(p){
+  if(!p||p.stage!=='verifying')return '';
+  const base=[p.engine,p.model].filter(Boolean).join('/');
+  if(!base)return '';
+  return p.effort?`${base} (${p.effort})`:base;
+}
 function renderCardProgress(p){
   if(!p)return '';
   const left=p.stage==='verifying'&&p.total?`${p.done}/${p.total} · <b>${p.pct}%</b>`:`<b>${p.pct}%</b>`;
+  const vMod=fmtVerifyModel(p);
+  const vLine=vMod?`<div class="progmeta" style="margin-top:2px;font-size:11px;color:var(--muted)"><span>검증 모델: ${esc(vMod)}</span></div>`:'';
   return `<div class="prog" data-prog-live="card" data-el="${p.elapsed_sec}" data-rem="${p.est_remaining_sec}" data-over="${p.overrun?1:0}" data-ts="${p.server_ts}">
     <div class="progbar" role="progressbar" aria-valuenow="${p.pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${escA(p.phase_label||'진행률')}">
       <div class="progfill${p.overrun?' overrun':''}" style="width:${p.pct}%"></div>
     </div>
     <div class="progmeta"><span>${left}</span><span class="progeta">${fmtEtaShort(p.est_remaining_sec,p.overrun)}</span></div>
+    ${vLine}
   </div>`;
 }
 const SLOT_LABELS={primary:'핵심 로직 검토','primary-logic':'핵심 로직 검토',adversarial:'반례·엣지 검토','adversarial-security':'보안·반례 검토'};
@@ -4227,6 +4308,8 @@ function renderModalProgress(p){
       return `<div class="progslot"><span><b>${esc(slotKo(s.slot))}</b> · ${esc(label||'-')}</span><span>${stIcon} (${timeTxt})</span></div>`;
     }).join('')+'</div>';
   }
+  const vMod=fmtVerifyModel(p);
+  const vModelRow=vMod?`<div class="progbasis">검증 모델: <b>${esc(vMod)}</b></div>`:'';
   const curFile=p.current_file?`<div class="progbasis">현재 파일: <code>${esc(p.current_file)}</code></div>`:'';
   const etaTxt=p.overrun?'예상 시간 초과 (진행 중)':`약 ~${fmtDur(p.est_remaining_sec)} 남음`;
   return `<div class="lbl">진행 현황</div>
@@ -4236,7 +4319,7 @@ function renderModalProgress(p){
         <div class="progfill${p.overrun?' overrun':''}" style="width:${p.pct}%"></div>
       </div>
       <div class="progtime">경과 ${fmtDur(p.elapsed_sec)} · 예상 총 ~${fmtDur(p.est_total_sec)} · ${etaTxt}</div>
-      ${curFile}
+      ${vModelRow}${curFile}
       <div class="progbasis">추정 근거: ${esc(p.basis||'')}</div>
       ${slotHtml}
     </div>`;
@@ -4919,17 +5002,15 @@ function openModal(c,focus){
     bodyHtml+='</div>';
   }
 
-  // Unified GitHub links bar at bottom (no bottom action buttons — actions live on the card)
-  if(c.url){
-    bodyHtml+=`<div class="tlinks">
+  // Unified GitHub links bar fixed in modal footer (outside scroll area)
+  const detailFoot=c.url?`<div class="mfoot tfoot"><div class="tlinks">
       <a class="tlink" href="${escA(c.url)}" target="_blank">📄 PR 본문 ↗</a>
       <a class="tlink" href="${escA(c.url+'/files')}" target="_blank">📁 변경 파일 ↗</a>
       <a class="tlink" href="${escA(c.url+'/commits')}" target="_blank">📝 커밋 ↗</a>
-    </div>`;
-  }
+    </div></div>`:'';
 
   m.className='modal mflex modal-detail';
-  m.innerHTML=`${html}<div class="mbody">${bodyHtml}</div>`;
+  m.innerHTML=`${html}<div class="mbody">${bodyHtml}</div>${detailFoot}`;
   document.getElementById('ov').classList.add('show');
   window._OPEN_RELAX_CARD=c;
   window._OPEN_DIGEST_CARD=c;
@@ -5790,18 +5871,19 @@ function openFeedbackModal(f){
     <h3>${esc(f.title)||'(제목없음)'}</h3>
     <div class="mmeta"><span>${esc(f.repo)}</span><span>·</span><span>card #${f.card_id}</span></div>
   </div>`;
+  let fbBody='';
   if(af.length){
-    html+=`<div class="msec"><div class="lbl">에이전트 구조화 피드백 (${af.length}건)</div>`;
+    fbBody+=`<div class="msec"><div class="lbl">에이전트 구조화 피드백 (${af.length}건)</div>`;
     af.forEach(item=>{
       const isEx=item.verdict==='excessive';
-      html+=`<div class="finding" style="border-left-color:${isEx?'#fb7185':'#4ade80'}">
+      fbBody+=`<div class="finding" style="border-left-color:${isEx?'#fb7185':'#4ade80'}">
         <div class="meta"><span class="sevtag" style="${pill(isEx?'#fb7185':'#4ade80')}">${isEx?'⚠️ 과도':'✅ 효과적'}</span>
         <code>${esc(item.rule)}</code>${item.url?`<a href="${escA(item.url)}" target="_blank" style="margin-left:auto">답글 열기 ↗</a>`:''}</div>
         <div class="pre">${esc(item.reason||'(사유 없음)')}</div></div>`;
     });
-    html+='</div>';
+    fbBody+='</div>';
   }
-  html+=`<div class="msec"><div class="lbl">GitHub 반응 · 답글</div>
+  fbBody+=`<div class="msec"><div class="lbl">GitHub 반응 · 답글</div>
     <div class="msec-box"><div class="mchips">
       <span class="mchip">👍 ${f.up||0}</span><span class="mchip">👎 ${f.down||0}</span>
       <span class="mchip">😕 ${f.confused||0}</span><span class="mchip">💬 답글 ${f.replies||0}건</span>
@@ -5813,9 +5895,9 @@ function openFeedbackModal(f){
       :`<button class="go" onclick="fbAction(event,'ack',${f.id})">✓ 확인 완료</button>`);
   }
   fbBtns.push(`<button onclick="closeM()">닫기</button>`);
-  html+=`<div class="mfoot"><div class="mfoot-r">${fbBtns.join('')}</div></div>`;
-  m.className='modal';
-  m.innerHTML=html;document.getElementById('ov').classList.add('show');
+  m.className='modal mflex';
+  m.innerHTML=`${html}<div class="mbody">${fbBody}</div><div class="mfoot"><div class="mfoot-r">${fbBtns.join('')}</div></div>`;
+  document.getElementById('ov').classList.add('show');
 }
 // The board poll only refreshes cards. Diagnostic polling owns this modal session.
 const DIAG_STATUS={

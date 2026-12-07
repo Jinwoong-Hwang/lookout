@@ -196,6 +196,7 @@ def process(c, card):
         "started_at": t_ver_start, "item_started_at": t_ver_start,
         "done": 0, "total": len(pending),
         "engine": engine, "model": (opts or {}).get("model") or "",
+        "effort": (opts or {}).get("effort") or "",
         "item_durs": [],
     }, replace=True)
     try:

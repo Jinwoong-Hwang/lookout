@@ -341,8 +341,10 @@ def compute_card_progress(c, card, meta: dict, stats: dict, *, now_ts: float | N
         started_at = float(prog.get("started_at") or card["updated_at"] or now) if same_stage else float(card["updated_at"] or now)
         item_started_at = float(prog.get("item_started_at") or started_at) if same_stage else started_at
         live_durs = list(prog.get("item_durs") or []) if same_stage else []
-        v_eng = (prog.get("engine") or card["engine"] or "") if same_stage else (card["engine"] or "")
-        v_mod = (prog.get("model") or card["model"] or "") if same_stage else (card["model"] or "")
+        vm = meta.get("verify_model") if isinstance(meta.get("verify_model"), dict) else {}
+        v_eng = (prog.get("engine") or vm.get("engine") or card["engine"] or "") if same_stage else (vm.get("engine") or card["engine"] or "")
+        v_mod = (prog.get("model") or vm.get("model") or card["model"] or "") if same_stage else (vm.get("model") or card["model"] or "")
+        v_eff = (prog.get("effort") or vm.get("effort") or (card["effort"] if "effort" in card.keys() else "") or "") if same_stage else (vm.get("effort") or (card["effort"] if "effort" in card.keys() else "") or "")
 
         per_item, sample_n = _calibrate_verify(stats, v_eng, v_mod, live_durs)
         elapsed_total = max(0.0, now - started_at)
@@ -383,6 +385,7 @@ def compute_card_progress(c, card, meta: dict, stats: dict, *, now_ts: float | N
             "total": total,
             "engine": v_eng,
             "model": v_mod,
+            "effort": v_eff,
             "basis": basis,
             "slots": [],
             "server_ts": now,

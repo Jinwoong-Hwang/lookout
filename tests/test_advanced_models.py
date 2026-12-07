@@ -19,7 +19,7 @@ from src import (agy_runner, claude_runner, codex_runner, config, dashboard, db,
 
 CODEX_LIST = [
     {"slug": "gpt-6.2-sol", "efforts": ["low", "medium", "high", "xhigh"]},
-    {"slug": "gpt-6.2-astra", "efforts": ["medium", "high"]},
+    {"slug": "gpt-6.2-astra", "efforts": ["low", "medium", "high"]},
 ]
 AGY_LIST = [
     "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-xhigh", "gemini-4-neon-low",
@@ -305,24 +305,42 @@ class AdvancedValidationTest(unittest.TestCase):
             {"claude": {"enabled": True, "model": "", "effort": "high"}},
             {"claude": {"enabled": True, "model": "latest", "effort": "high"}},
             {"claude": {"enabled": True, "model": "--yolo", "effort": "high"}},
-            {"claude": {"enabled": True, "model": "claude-fable-5-2", "effort": "xhigh"}},
-            {"codex": {"enabled": True, "model": "gpt-6.2-astra", "effort": "low"}},
+            {"claude": {"enabled": True, "model": "claude-fable-5-2", "effort": "max"}},
             {"codex": {"enabled": True, "model": "gpt-6.2-astra", "effort": "ultra"}},
             {"codex": {"enabled": True, "model": "gpt-6.2-astra", "effort": "max"}},
             {"agy": {"enabled": True, "model": "gemini-4-carbon-high", "effort": "high"}},
-            {"agy": {"enabled": True, "model": "gemini-4-neon-xhigh", "effort": ""}},
+            {"agy": {"enabled": True, "model": "gemini-4-carbon-xhigh", "effort": ""}},
             {"agy": {"enabled": True, "model": "gemini-4-carbon-max", "effort": ""}},
-            {"agy": {"enabled": True, "model": "gemini-x", "effort": "xhigh"}},
+            {"agy": {"enabled": True, "model": "gemini-x", "effort": "max"}},
         ]
         for case in bad_cases:
             with self.subTest(case=case):
                 self.assertIsNone(engines.normalize_advanced_models(case, strict=True))
-        # gemini-4-carbon-low 는 고급 모델 설정에서 허용된다
-        carbon_low = engines.normalize_advanced_models(
-            {"agy": {"enabled": True, "model": "gemini-4-carbon-low", "effort": ""}}, strict=True
+        # claude xhigh · gpt-6.2-sol xhigh · gemini-4-neon-xhigh 는 고급 모델 설정에서 허용된다
+        adv_xhigh = engines.normalize_advanced_models({
+            "claude": {"enabled": True, "model": "claude-fable-5-2", "effort": "xhigh"},
+            "codex": {"enabled": True, "model": "gpt-6.2-sol", "effort": "xhigh"},
+            "agy": {"enabled": True, "model": "gemini-4-neon-xhigh", "effort": ""},
+        }, strict=True)
+        self.assertIsNotNone(adv_xhigh)
+        self.assertEqual(adv_xhigh["claude"], {"enabled": True, "model": "claude-fable-5-2", "effort": "xhigh"})
+        self.assertEqual(adv_xhigh["codex"], {"enabled": True, "model": "gpt-6.2-sol", "effort": "xhigh"})
+        self.assertEqual(adv_xhigh["agy"], {"enabled": True, "model": "gemini-4-neon-xhigh", "effort": ""})
+        opus_xhigh = engines.normalize_advanced_models(
+            {"claude": {"enabled": True, "model": "claude-opus-5-5", "effort": "xhigh"}}, strict=True
         )
-        self.assertIsNotNone(carbon_low)
-        self.assertEqual(carbon_low["agy"], {"enabled": True, "model": "gemini-4-carbon-low", "effort": ""})
+        self.assertIsNotNone(opus_xhigh)
+        self.assertEqual(opus_xhigh["claude"], {"enabled": True, "model": "claude-opus-5-5", "effort": "xhigh"})
+        # claude/codex 고급 모델의 low 와 agy gemini-4-carbon-low 는 허용된다
+        adv_low = engines.normalize_advanced_models({
+            "claude": {"enabled": True, "model": "claude-fable-5-2", "effort": "low"},
+            "codex": {"enabled": True, "model": "gpt-6.2-astra", "effort": "low"},
+            "agy": {"enabled": True, "model": "gemini-4-carbon-low", "effort": ""},
+        }, strict=True)
+        self.assertIsNotNone(adv_low)
+        self.assertEqual(adv_low["claude"], {"enabled": True, "model": "claude-fable-5-2", "effort": "low"})
+        self.assertEqual(adv_low["codex"], {"enabled": True, "model": "gpt-6.2-astra", "effort": "low"})
+        self.assertEqual(adv_low["agy"], {"enabled": True, "model": "gemini-4-carbon-low", "effort": ""})
         # 비엄격 읽기는 고친다
         loose = engines.normalize_advanced_models(
             {"claude": {"enabled": True, "model": "claude-fable-5-2", "effort": ""},
@@ -425,7 +443,7 @@ class DashboardAdvancedTest(_DbMixin, unittest.TestCase):
     def test_build_and_round_trip(self):
         got = dashboard.build_review_defaults()
         self.assertEqual(got["advanced"], engines.DEFAULT_ADVANCED_MODELS)
-        self.assertEqual(got["options"]["advanced_efforts"], ["medium", "high"])
+        self.assertEqual(got["options"]["advanced_efforts"], ["low", "medium", "high", "xhigh"])
         self.assertEqual(set(got["resolved_advanced"]), set(engines.ENGINES))
         data = {**BASE_DEFAULTS, "pool": _pool(COMBOS["claude_codex"]), "advanced": ADV_ON}
         self.assertTrue(dashboard.do_review_defaults(data))
@@ -444,7 +462,7 @@ class DashboardAdvancedTest(_DbMixin, unittest.TestCase):
         with db.connect() as c:
             before = (engines.review_defaults(c), engines.auto_pool(c), engines.advanced_models(c))
         bad = {**BASE_DEFAULTS, "engine": "claude", "pool": _pool(COMBOS["all_three"]),
-               "advanced": {**ADV_ON, "claude": {"enabled": True, "model": "claude-fable-5-2", "effort": "xhigh"}}}
+               "advanced": {**ADV_ON, "claude": {"enabled": True, "model": "claude-fable-5-2", "effort": "max"}}}
         self.assertFalse(dashboard.do_review_defaults(bad))
         bad_sol = {**BASE_DEFAULTS, "codex": {"model": "gpt-6.2-sol", "effort": "medium"},
                    "pool": _pool(COMBOS["all_three"]), "advanced": ADV_ON}
@@ -546,7 +564,7 @@ class M1SolEffortEverywhereTest(_DbMixin, unittest.TestCase):
 class M2ModelContractTest(_DbMixin, unittest.TestCase):
     def test_strict_save_applies_model_contract_from_any_picker(self):
         rejected = [
-            ("claude", "claude-fable-5-2", "xhigh"), ("claude", "claude-fable-5-2", "low"),
+            ("claude", "claude-fable-5-2", "max"),
             ("claude", "claude-opus-5-5", "low"), ("claude", "claude-opus-5-5", "max"),
             ("codex", "gpt-6.2-astra", "xhigh"), ("codex", "gpt-6.2-sol", "max"),
             ("agy", "gemini-4-carbon-xhigh", ""), ("agy", "gemini-4-carbon-ultra", ""),
@@ -556,9 +574,10 @@ class M2ModelContractTest(_DbMixin, unittest.TestCase):
             with self.subTest(eng=eng, model=model, eff=eff):
                 self.assertIsNone(engines.normalize_defaults(
                     {**BASE_DEFAULTS, eng: {"model": model, "effort": eff}}, strict=True))
-        for eng, model, eff in (("claude", "claude-opus-5-5", "xhigh"), ("claude", "claude-fable-5-2", "medium"),
-                                ("codex", "gpt-6.2-astra", "medium"), ("agy", "gemini-4-neon-xhigh", ""),
-                                ("agy", "gemini-4-carbon-medium", ""),
+        for eng, model, eff in (("claude", "claude-opus-5-5", "xhigh"), ("claude", "claude-fable-5-2", "low"),
+                                ("claude", "claude-fable-5-2", "medium"),
+                                ("codex", "gpt-6.2-astra", "low"), ("codex", "gpt-6.2-astra", "medium"),
+                                ("agy", "gemini-4-neon-xhigh", ""), ("agy", "gemini-4-carbon-medium", ""),
                                 # 목록 밖 사용자 지정 모델은 계약 밖 — 그대로 둔다
                                 ("claude", "claude-opus-5-5[1m]", "max"), ("codex", "gpt-a", "low"),
                                 ("agy", "gemini-x", "max")):
@@ -573,18 +592,18 @@ class M2ModelContractTest(_DbMixin, unittest.TestCase):
             with self.subTest(case=case):
                 self.assertIsNone(engines.normalize_advanced_models(case, strict=True))
 
-    def test_stored_fable_xhigh_never_runs_xhigh_in_deep_tier(self):
+    def test_stored_fable_max_never_runs_max_in_deep_tier(self):
         with db.connect() as c:
             self._configure(c, COMBOS["claude_only"], False)
             db.set_meta(c, db.REVIEW_DEFAULTS, json.dumps({
-                **BASE_DEFAULTS, "claude": {"model": "claude-fable-5-2", "effort": "xhigh"}}))
+                **BASE_DEFAULTS, "claude": {"model": "claude-fable-5-2", "effort": "max"}}))
             slot = engines.resolve_auto_slot(c, "claude", tier="deep_single")
         self.assertEqual((slot["model"], slot["effort"]), ("claude-fable-5-2", "high"))
         guidelines.resolve_slot_model(slot, explicit_engine="claude")
 
     def test_gate_rejects_contract_breaks_for_pinned_slots(self):
         for spec in ({"engine": "claude", "model": "claude-opus-5-5", "effort": "low"},
-                     {"engine": "claude", "model": "claude-fable-5-2", "effort": "xhigh"},
+                     {"engine": "claude", "model": "claude-fable-5-2", "effort": "max"},
                      {"engine": "agy", "model": "gemini-4-carbon-high", "effort": "max"},
                      {"engine": "codex", "model": "gpt-6.2-astra", "effort": "xhigh"}):
             with self.subTest(spec=spec), self.assertRaises(guidelines.ModelUnavailableError) as ctx:
@@ -1018,8 +1037,8 @@ class R4LegacyRunnerContractTest(_DbMixin, unittest.TestCase):
                 claude_runner.run("hi", model="claude-fable-5-2", effort="")
         for argv in cap.calls:
             self.assertEqual(argv[argv.index("--effort") + 1], "medium")
-        # 계약 밖 config 기본(xhigh)이면 허용 effort 로 명시한다
-        with mock.patch.object(claude_runner, "EFFORT", "xhigh"):
+        # 계약 밖 config 기본(max)이면 허용 effort 로 명시한다
+        with mock.patch.object(claude_runner, "EFFORT", "max"):
             cap = _ArgvCapture(out='{"result": "ok"}')
             with mock.patch.object(claude_runner.subprocess, "run", cap):
                 claude_runner.run("hi", model="claude-fable-5-2")
@@ -1249,7 +1268,7 @@ process.stdout.write(JSON.stringify(out));
         self.assertEqual(r.returncode, 0, r.stderr[:2000])
         out = json.loads(r.stdout)
         self.assertEqual(out["sol"], ["", "high", "xhigh"])
-        self.assertEqual(out["fable"], ["", "medium", "high"])
+        self.assertEqual(out["fable"], ["", "low", "medium", "high", "xhigh"])
         self.assertEqual(out["opus"], ["", "medium", "high", "xhigh"])
         self.assertIn("medium", out["unguarded"])
         self.assertEqual(out["rcsEffort"], "high")                       # S4: recap 도 Sol/medium 을 남기지 않는다
@@ -1262,8 +1281,66 @@ process.stdout.write(JSON.stringify(out));
         for bad in ("gemini-4-carbon-ultra", "gemini-4-carbon-xhigh",
                     "gemini-4-neon-low", "my-agy-low"):
             self.assertNotIn(bad, out["advAgy"])
-        for good in ("gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low", "gemini-4-neon-high", "my-agy"):
+        for good in ("gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low", "gemini-4-neon-high", "gemini-4-neon-xhigh", "my-agy"):
             self.assertIn(good, out["advAgy"])
+
+
+class ThreeAxisModelTest(_DbMixin, unittest.TestCase):
+    """3축(표준 · 심층 · 고급): 단일 선택과 Auto 3단 라우팅 검증."""
+
+    def test_three_axis_auto_routing_and_single_selection(self):
+        defaults_3 = {**BASE_DEFAULTS, "claude": {"model": "claude-opus-5-5", "effort": "medium"}}
+        deep_3 = {
+            "claude": {"enabled": True, "model": "claude-opus-5-5", "effort": "high"},
+            "codex": {"enabled": True, "model": "gpt-6.2-sol", "effort": "xhigh"},
+            "agy": {"enabled": True, "model": "gemini-4-neon-high", "effort": ""},
+        }
+        adv_3 = {
+            "claude": {"enabled": True, "model": "claude-fable-5-2", "effort": "low"},
+            "codex": {"enabled": True, "model": "gpt-6.2-astra", "effort": "medium"},
+            "agy": {"enabled": True, "model": "gemini-4-carbon-low", "effort": ""},
+        }
+        self.assertTrue(dashboard.do_review_defaults({
+            **defaults_3, "pool": _pool(COMBOS["claude_only"]), "deep": deep_3, "advanced": adv_3,
+        }))
+        built = dashboard.build_review_defaults()
+        self.assertEqual(built["resolved_deep"]["claude"], {"enabled": True, "model": "claude-opus-5-5", "effort": "high"})
+        self.assertEqual(built["resolved_advanced"]["claude"], {"enabled": True, "model": "claude-fable-5-2", "effort": "low"})
+
+        with db.connect() as c:
+            # 1. Auto 3단 라우팅: standard -> 표준(opus medium), deep_single -> 심층(opus high), audit/verify -> 고급(fable low)
+            std = engines.resolve_auto_slot(c, "claude", tier="standard")
+            deep_slot = engines.resolve_auto_slot(c, "claude", tier="deep_single")
+            audit_slot = engines.resolve_auto_slot(c, "claude", role="audit", use_advanced=True)
+            ver_slot = engines.resolve_auto_slot(c, "claude", stage="verify", use_advanced=True, has_blocking=False)
+            self.assertEqual((std["model"], std["effort"]), ("claude-opus-5-5", "medium"))
+            self.assertEqual((deep_slot["model"], deep_slot["effort"]), ("claude-opus-5-5", "high"))
+            self.assertEqual((audit_slot["model"], audit_slot["effort"]), ("claude-fable-5-2", "low"))
+            self.assertEqual((ver_slot["model"], ver_slot["effort"]), ("claude-fable-5-2", "low"))
+
+            # 2. 단일 모델 3축 선택(base / deep / advanced)
+            for tier_key, want in (("base", ("claude-opus-5-5", "medium")),
+                                   ("deep", ("claude-opus-5-5", "high")),
+                                   ("advanced", ("claude-fable-5-2", "low"))):
+                cid = db.upsert_card(c, f"three-{tier_key}", "review", "o/r", 1, status="intake",
+                                     head_sha="a" * 40, payload={"review_mode": "single", "single_model_tier": tier_key})
+                db.set_engine(c, cid, "claude")
+                card = c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+                stamped = engines.stamp(c, card)
+                self.assertEqual((stamped["model"], stamped["effort"]), want)
+
+    def test_disabled_deep_tier_fails_closed_in_stamp_and_dashboard(self):
+        with db.connect() as c:
+            self._configure(c, COMBOS["claude_only"], adv_on=False)
+            cid = db.upsert_card(c, "deep-off", "review", "o/r", 1, status="triage",
+                                 head_sha="a" * 40, payload={"review_mode": "single", "single_model_tier": "deep"})
+            db.set_engine(c, cid, "claude")
+            card = c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+            with self.assertRaises(guidelines.ModelUnavailableError):
+                engines.stamp(c, card)
+        with mock.patch.object(engines, "is_review_mode_ready", return_value=True), \
+                mock.patch.object(dashboard, "kick_tick"):
+            self.assertFalse(dashboard.do_action("start", cid, "claude", model_tier="deep"))
 
 
 if __name__ == "__main__":
