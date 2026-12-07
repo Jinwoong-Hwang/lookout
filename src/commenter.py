@@ -664,14 +664,15 @@ def render_doc_bundle(
     return "\n".join(blocks).rstrip()
 
 
-def _hybrid_circuit_breaker_banner(meta: dict, fresh_blocking_files: set[str] | None = None) -> str:
+def _hybrid_circuit_breaker_banner(meta: dict, fresh_blocking_files: set[str] | None = None,
+                                   *, gpolicy: dict | None = None) -> str:
     # S-2: intersect candidate circuit-breaker files with actually posted blocking files
     cb_files = meta.get("circuit_breaker_files") or []
     if fresh_blocking_files is not None:
         cb_files = [p for p in cb_files if p in fresh_blocking_files]
     if not cb_files:
         return ""
-    gpolicy = guidelines.load_policy()
+    gpolicy = gpolicy or guidelines.load_policy()
     msg = gpolicy["comment_intros"]["circuit_breaker"]
     files_md = ", ".join(f"`{p}`" for p in cb_files[:10])
     return f"> ⚠️ {msg}\n> - 반복 차단 파일: {files_md}\n{CIRCUIT_BREAKER_MARKER}"
@@ -685,7 +686,7 @@ def _details_section(summary: str, items: list[str]) -> str:
     return f"<details>\n<summary>{summary}</summary>\n\n{body}\n\n</details>"
 
 
-def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
+def _hybrid_large_notice(meta: dict, posted_bodies: list[str], *, gpolicy: dict | None = None) -> str:
     omitted = meta.get("omitted_code_files") or []
     omitted_td = meta.get("omitted_test_doc_files") or []
     first_look = meta.get("first_look_files") or []
@@ -723,7 +724,7 @@ def _hybrid_large_notice(meta: dict, posted_bodies: list[str]) -> str:
 
     if not (meta.get("partial_review") or meta.get("hybrid_tier") in ("large", "large_security")):
         return ""
-    gpolicy = guidelines.load_policy()
+    gpolicy = gpolicy or guidelines.load_policy()
     if omitted:
         detail_items = [f"- `{p}`" for p in omitted[:30]]
         if len(omitted) > 30:
@@ -845,6 +846,7 @@ def _hybrid_intro_line(
     lgtm_ready: bool,
     partial_review: bool,
     blockers: list | None = None,
+    intros: dict | None = None,
 ) -> str:
     who = _mention_prefix(target) if mention else ""
     sha_s = f"`{head_sha[:10]}` " if head_sha else ""
@@ -870,11 +872,26 @@ def _hybrid_intro_line(
             return f"{BOT_PREFIX}{who}{sha_s}기준으로 PR 규모 관련 안내를 남깁니다. (잔여 차단 조건 해소 전까지 승인을 보류합니다.)"
         return f"{BOT_PREFIX}{who}{sha_s}기준으로 머지를 막는 차단 결함은 확인되지 않았습니다. PR 규모 관련 안내만 남깁니다."
     all_reminding = force and all(db.is_my_post(f["comment_id"]) for f in fresh)
+    if intros is None and (has_blocking or lgtm_ready):
+        try:
+            intros = guidelines.load_policy()["comment_intros"]
+        except (guidelines.GuidelineError, OSError, KeyError):
+            # Posting may resume an older attempt after its policy becomes unavailable.
+            pass
     if all_reminding and has_blocking:
+        if intros:
+            return f"{BOT_PREFIX}{who}{sha_s}기준으로 {intros['reminder']}"
         return f"{BOT_PREFIX}{who}{sha_s}기준으로 이전 라운드의 미해결 차단 항목을 다시 확인해 주세요."
     if has_blocking:
+        if intros:
+            return f"{BOT_PREFIX}{who}{sha_s}기준으로 {intros['blocking']}"
         return f"{BOT_PREFIX}{who}{sha_s}기준으로 머지 전 확인·수정이 필요한 차단 항목을 정리했습니다."
     if lgtm_ready:
+        if intros:
+            message = intros["non_blocking_only"]
+            if not message.startswith("LGTM with comments"):
+                message = f"LGTM with comments — {message}"
+            return f"{BOT_PREFIX}{who}{sha_s}기준 {message}"
         return f"{BOT_PREFIX}{who}{sha_s}기준 LGTM with comments — 머지를 막는 차단 결함은 없고, 참고용 비차단 의견만 남깁니다."
     return f"{BOT_PREFIX}{who}{sha_s}기준으로 검토한 범위의 비차단 참고 사항을 남깁니다. (잔여 차단 조건 해소 전까지 승인을 보류합니다.)"
 
@@ -957,6 +974,7 @@ def render_hybrid_bundle(
     reviewer_login: str = "",
     blockers: list | None = None,
     stale_exception: bool = False,
+    gpolicy: dict | None = None,
 ) -> str:
     """Clean pio-aligned hybrid comment format: 🤖 prefix, SHA permalinks, compact non-blocking, 1-line unverified note."""
     blocking_rows = [f for f in findings if _is_blocking_row(f)]
@@ -969,6 +987,7 @@ def render_hybrid_bundle(
             mention=mention, force=force, has_blocking=has_blocking,
             lgtm_ready=lgtm_ready, partial_review=bool(meta.get("partial_review")),
             blockers=blockers,
+            intros=gpolicy["comment_intros"] if gpolicy else None,
         ),
         "",
     ]
@@ -1834,6 +1853,7 @@ def process(c, card):
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}
     hybrid = profiles.pipeline_of(card, policy) == "hybrid"
+    gpolicy = review_store.attempt_guidelines(c, card) if hybrid else None
     intro = meta.get("intro", "")
     force = bool(meta.get("force_post"))  # 미해결 리마인드 — 기존 댓글 있어도 다시 게시
     if hybrid and meta.get("draft_hold") and _draft_hold_gate(c, card, meta) != "release":
@@ -2008,7 +2028,7 @@ def process(c, card):
         meta.pop("owner_check_pending", None)
 
     # F5 + S5: large PR split notice emitted once per PR via dedicated marker
-    large_notice = _hybrid_large_notice(meta, posted_bodies) if hybrid else ""
+    large_notice = _hybrid_large_notice(meta, posted_bodies, gpolicy=gpolicy) if hybrid else ""
     doc_prior_open = db.open_my_blocking_findings(c, repo, pr) if is_doc else []
     doc_reminder_plan = (
         meta.get("doc_reminder_plan")
@@ -2095,7 +2115,7 @@ def process(c, card):
     fresh_blocking_files = {f["file"] for f in fresh_blocking_rows if f["file"]}
 
     cb_banner = (
-        _hybrid_circuit_breaker_banner(meta, fresh_blocking_files=fresh_blocking_files)
+        _hybrid_circuit_breaker_banner(meta, fresh_blocking_files=fresh_blocking_files, gpolicy=gpolicy)
         if (hybrid and has_blocking) else ""
     )
     subject = _review_subject(policy)
@@ -2120,6 +2140,7 @@ def process(c, card):
             reviewer_login=rev_login,
             blockers=canon + (["stale_head"] if stale_exception else []),
             stale_exception=stale_exception,
+            gpolicy=gpolicy,
         )
     elif is_doc:
         rev_login = my_login if not silent else ""
@@ -2441,6 +2462,7 @@ def publish_dryrun(c, card) -> bool:
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}
     hybrid = profiles.pipeline_of(card, policy) == "hybrid"
+    gpolicy = review_store.attempt_guidelines(c, card) if hybrid else None
     is_doc = (not hybrid) and policy.get("profile_type") == "doc"
     intro = meta.get("intro", "")
     pub_key = _publish_key(c, card["id"])
@@ -2546,7 +2568,10 @@ def publish_dryrun(c, card) -> bool:
     except Exception:  # noqa: BLE001
         my_login = ""
     already_large = any(LARGE_PR_NOTICE_MARKER in b for b in posted_bodies)
-    large_notice = "" if (not dry and already_large) else (_hybrid_large_notice(meta, posted_bodies) if hybrid else "")
+    large_notice = (
+        _hybrid_large_notice(meta, posted_bodies, gpolicy=gpolicy)
+        if hybrid and (dry or not already_large) else ""
+    )
     doc_prior_open = db.open_my_blocking_findings(c, repo, pr) if is_doc else []
     doc_reminder_ready = _valid_doc_reminder_ready(c, card, meta, doc_prior_open) if is_doc else None
     has_doc_reminder = bool(doc_reminder_ready and doc_prior_open)
@@ -2700,7 +2725,7 @@ def publish_dryrun(c, card) -> bool:
         fresh_blocking_files = {f["file"] for f in fresh_blocking_rows if f["file"]}
 
         cb_banner = (
-            _hybrid_circuit_breaker_banner(meta, fresh_blocking_files=fresh_blocking_files)
+            _hybrid_circuit_breaker_banner(meta, fresh_blocking_files=fresh_blocking_files, gpolicy=gpolicy)
             if (hybrid and has_blocking) else ""
         )
         subject = _review_subject(policy)
@@ -2720,6 +2745,7 @@ def publish_dryrun(c, card) -> bool:
                 reviewer_login=rev_login,
                 blockers=canon,
                 stale_exception=stale_exception,
+                gpolicy=gpolicy,
             )
         elif is_doc:
             targets = _resolve_mention_targets(repo, pr, meta, fetch=mention, pr_info=pr_info)

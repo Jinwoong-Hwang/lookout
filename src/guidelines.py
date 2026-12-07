@@ -13,6 +13,11 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Mapping
+try:
+    from re import _parser as regex_parser
+except ImportError:  # Python 3.10 compatibility
+    import sre_parse as regex_parser
 from typing import Callable
 
 from . import config, engines
@@ -24,6 +29,42 @@ REQUIRED_STAGES = ("verify", "closure", "merge")
 REQUIRED_COMMENT_INTROS = ("blocking", "non_blocking_only", "reminder", "large_pr_notice", "circuit_breaker")
 _PLACEHOLDER_RE = re.compile(r"\{([A-Z][A-Z0-9_]{1,40})\}")
 _OUTPUT_SCHEMA_FILE = "00-core/output-schema.md"
+_EXCLUDE_ALL_GLOBS = frozenset(("*", "**", "**/*", "*.*", "./**", "**/*.*"))
+_POLICY_LIMITS = {
+    "budgets": {
+        "max_prompt_chars": (20_000, 400_000),
+        "max_diff_chars": (4_000, 300_000),
+        "max_author_notes_chars": (1_000, 100_000),
+        "max_domain_guidelines": (1, 10),
+        "max_findings": (1, 20),
+        "max_nit_findings": (1, 10),
+    },
+    "large_pr": {"max_changed_lines": (50, 5_000), "max_changed_files": (5, 200)},
+}
+STAGE_TOKENS = {
+    "verify": {
+        "required": frozenset("REPO PR HEAD FILE PROBLEM DIFF".split()),
+        "allowed": frozenset(
+            ("REPO PR HEAD MERGE_BASE FILE LINE BLOCKING_LEVEL EVIDENCE_LEVEL "
+             "UNVERIFIED_ASSUMPTIONS EXIT_CRITERIA REGRESSION_RISK TITLE PROBLEM FIX DIFF "
+             "FILES PRIOR_FINDINGS AUTHOR_NOTES").split()
+        ),
+    },
+    "closure": {
+        "required": frozenset("REPO PR HEAD FILE PROBLEM DIFF REPLIES_JSON EXIT_CRITERIA".split()),
+        "allowed": frozenset(
+            "REPO PR TITLE AUTHOR HEAD MERGE_BASE FILE LINE STATUS PROBLEM EXIT_CRITERIA DIFF FILES REPLIES_JSON".split()
+        ),
+    },
+    "merge": {
+        "required": frozenset({"CANDIDATE_PAIRS"}),
+        "allowed": frozenset("REPO PR TITLE CANDIDATE_PAIRS".split()),
+    },
+    "review_lens": {
+        "required": frozenset({"PR_BODY", "CHANGED_FILES"}),
+        "allowed": frozenset("REPO PR TITLE AUTHOR RISK_SIGNALS PR_BODY CHANGED_FILES".split()),
+    },
+}
 
 
 class GuidelineError(ValueError):
@@ -66,29 +107,59 @@ def _resolve_safe_file(base_dir: str, rel_path: str) -> str:
     return full
 
 
-def _assert_portable_file(base_dir: str, rel_path: str, label: str) -> str:
+def _assert_portable_file(base_dir: str | Mapping, rel_path: str, label: str) -> str:
     """Validate that a portable guideline file exists, stays inside base_dir, and has 0 runtime tokens."""
-    full = _resolve_safe_file(base_dir, rel_path)
-    with open(full, encoding="utf-8") as f:
-        text = f.read()
+    text = _read_guideline(base_dir, rel_path)
     tokens = sorted(set(_PLACEHOLDER_RE.findall(text)))
     if tokens:
         raise GuidelineError(
             f"portable guideline {label} ({rel_path!r}) must not contain runtime placeholder(s): {tokens}"
         )
-    return full
+    return text
 
 
-def _compile_regex_list(items, label: str):
-    if not isinstance(items, list):
-        raise GuidelineError(f"{label} must be a list")
-    for idx, pat in enumerate(items):
-        if not isinstance(pat, str) or not pat:
-            raise GuidelineError(f"{label}[{idx}] must be a non-empty string")
-        try:
-            re.compile(pat)
-        except re.error as exc:
-            raise GuidelineError(f"invalid regex in {label}[{idx}] ({pat!r}): {exc}") from exc
+_REPEAT_OPS = tuple(
+    op
+    for op in (
+        getattr(regex_parser, "MAX_REPEAT", None),
+        getattr(regex_parser, "MIN_REPEAT", None),
+        getattr(regex_parser, "POSSESSIVE_REPEAT", None),
+    )
+    if op is not None
+)
+_ATOMIC_GROUP_OP = getattr(regex_parser, "ATOMIC_GROUP", None)
+
+
+def _nested_quantifiers(parsed, inside_repeat=False):
+    for op, arg in parsed:
+        if op in _REPEAT_OPS:
+            if inside_repeat or _nested_quantifiers(arg[-1], True):
+                return True
+        elif op == regex_parser.BRANCH:
+            if any(_nested_quantifiers(branch, inside_repeat) for branch in arg[1]):
+                return True
+        elif op == regex_parser.GROUPREF_EXISTS:
+            if any(_nested_quantifiers(branch, inside_repeat) for branch in arg[1:] if branch is not None):
+                return True
+        elif op in (regex_parser.SUBPATTERN, regex_parser.ASSERT, regex_parser.ASSERT_NOT):
+            if _nested_quantifiers(arg[-1], inside_repeat):
+                return True
+        elif _ATOMIC_GROUP_OP is not None and op == _ATOMIC_GROUP_OP and _nested_quantifiers(arg, inside_repeat):
+            return True
+    return False
+
+
+def _validate_regex(pat):
+    if not isinstance(pat, str) or not pat:
+        raise GuidelineError("must be a non-empty regex string")
+    if len(pat) > 500:
+        raise GuidelineError("regex must be at most 500 characters")
+    try:
+        if _nested_quantifiers(regex_parser.parse(pat)):
+            raise GuidelineError("nested regex quantifiers are prohibited")
+        re.compile(pat)
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise GuidelineError(f"invalid regex: {exc}") from exc
 
 
 def _validate_model_spec(spec: dict, label: str, *, allow_fallback: bool = True, engine_guidelines=None):
@@ -123,170 +194,176 @@ def _validate_model_spec(spec: dict, label: str, *, allow_fallback: bool = True,
                              engine_guidelines=engine_guidelines)
 
 
-def _validate_policy(data: dict, base_dir: str) -> dict:
-    if not isinstance(data, dict):
-        raise GuidelineError("policy.json root must be a JSON object")
-    if data.get("version") != SUPPORTED_POLICY_VERSION:
-        raise GuidelineError(
-            f"unsupported policy version: {data.get('version')!r} (expected {SUPPORTED_POLICY_VERSION})"
-        )
+def _validate_policy(data: dict, base_dir: str | Mapping, *, issues: list | None = None) -> dict:
+    def check(condition, field, message):
+        if condition:
+            return True
+        if issues is None:
+            raise GuidelineError(f"{field}: {message}")
+        issues.append({"severity": "error", "file": "policy.json", "field": field, "message": message})
+        return False
 
-    scope = data.get("profile_scope")
-    if not isinstance(scope, list) or not scope or not all(isinstance(x, str) and x for x in scope):
-        raise GuidelineError("profile_scope must be a non-empty list of strings")
+    def validate(field, fn, *args, **kwargs):
+        try:
+            fn(*args, **kwargs)
+        except (GuidelineError, OSError, UnicodeError) as exc:
+            check(False, field, str(exc))
 
-    budgets = data.get("budgets")
-    if not isinstance(budgets, dict):
-        raise GuidelineError("budgets must be an object")
-    for k in ("max_prompt_chars", "max_diff_chars", "max_author_notes_chars",
-              "max_domain_guidelines", "max_findings", "max_nit_findings"):
-        v = budgets.get(k)
-        if type(v) is not int or v <= 0:
-            raise GuidelineError(f"budgets.{k} must be a positive int: got {v!r}")
+    def mapping(value, field, *, nonempty=False):
+        return value if check(isinstance(value, dict) and (value or not nonempty),
+                              field, "must be a non-empty object" if nonempty else "must be an object") else {}
 
-    large_pr = data.get("large_pr")
-    if not isinstance(large_pr, dict):
-        raise GuidelineError("large_pr must be an object")
-    for k in ("max_changed_lines", "max_changed_files"):
-        if type(large_pr.get(k)) is not int or large_pr[k] <= 0:
-            raise GuidelineError(f"large_pr.{k} must be a positive int")
+    def strings(value, field, *, nonempty=False, unique=False):
+        if not check(isinstance(value, list) and (value or not nonempty)
+                     and all(isinstance(item, str) and item for item in value),
+                     field, "must be a list of non-empty strings"):
+            return []
+        if unique:
+            check(len(value) == len(set(value)), field, "must not contain duplicates")
+        return value
 
-    excl = data.get("exclude_globs")
-    if not isinstance(excl, list) or not all(isinstance(x, str) and x for x in excl):
-        raise GuidelineError("exclude_globs must be a list of non-empty strings")
+    def file(rel, field, *, portable=False):
+        if portable:
+            validate(field, _assert_portable_file, base_dir, rel, field)
+        else:
+            validate(field, _read_guideline, base_dir, rel)
 
-    sync_pat = data.get("sync_patterns")
-    if not isinstance(sync_pat, dict):
-        raise GuidelineError("sync_patterns must be an object")
-    _compile_regex_list(sync_pat.get("branch_regex"), "sync_patterns.branch_regex")
-    _compile_regex_list(sync_pat.get("title_regex"), "sync_patterns.title_regex")
+    def regexes(items, field):
+        if check(isinstance(items, list), field, "must be a list"):
+            for index, pattern in enumerate(items):
+                validate(f"{field}[{index}]", _validate_regex, pattern)
 
-    types_map = data.get("types")
-    if not isinstance(types_map, dict) or not types_map:
-        raise GuidelineError("types must be a non-empty object")
-    for tname, tcfg in types_map.items():
-        if not isinstance(tcfg, dict):
-            raise GuidelineError(f"types.{tname} must be an object")
-        _assert_portable_file(base_dir, tcfg.get("guideline"), f"types.{tname}.guideline")
-        for lk in ("path_globs", "title_prefix"):
-            if not isinstance(tcfg.get(lk), list) or not all(isinstance(x, str) and x for x in tcfg[lk]):
-                raise GuidelineError(f"types.{tname}.{lk} must be a list of non-empty strings")
-        _compile_regex_list(tcfg.get("added_line_regex"), f"types.{tname}.added_line_regex")
+    if not check(isinstance(data, dict), "policy.json", "root must be a JSON object"):
+        return data
+    check(type(data.get("version")) is int and data["version"] == SUPPORTED_POLICY_VERSION,
+          "version", f"expected {SUPPORTED_POLICY_VERSION}")
+    strings(data.get("profile_scope"), "profile_scope", nonempty=True)
+
+    for section, ranges in _POLICY_LIMITS.items():
+        limits = mapping(data.get(section), section)
+        for key, (low, high) in ranges.items():
+            value = limits.get(key)
+            check(type(value) is int and low <= value <= high, f"{section}.{key}",
+                  f"must be an integer in [{low}, {high}]")
+
+    excluded = strings(data.get("exclude_globs"), "exclude_globs")
+    for pattern in excluded:
+        check(pattern.lstrip("./") not in _EXCLUDE_ALL_GLOBS,
+              "exclude_globs", f"match-all pattern is prohibited: {pattern!r}")
+    if "coverage_exempt_globs" in data:
+        strings(data["coverage_exempt_globs"], "coverage_exempt_globs")
+
+    sync = mapping(data.get("sync_patterns"), "sync_patterns")
+    for key in ("branch_regex", "title_regex"):
+        regexes(sync.get(key), f"sync_patterns.{key}")
+
+    types = mapping(data.get("types"), "types", nonempty=True)
+    for name, value in types.items():
+        label = f"types.{name}"
+        if not check(isinstance(value, dict), label, "must be an object"):
+            continue
+        file(value.get("guideline"), f"{label}.guideline", portable=True)
+        for key in ("path_globs", "title_prefix"):
+            strings(value.get(key), f"{label}.{key}")
+        regexes(value.get("added_line_regex"), f"{label}.added_line_regex")
+        if "enabled" in value:
+            check(type(value["enabled"]) is bool, f"{label}.enabled", "must be a boolean")
+        if "trigger_summary" in value:
+            summary = value["trigger_summary"]
+            check(isinstance(summary, str) and bool(summary.strip()) and not _PLACEHOLDER_RE.search(summary),
+                  f"{label}.trigger_summary", "must be non-empty text without runtime placeholders")
 
     risks = data.get("risk_signals")
-    if not isinstance(risks, list):
-        raise GuidelineError("risk_signals must be a list")
-    seen_risk_ids = set()
-    for idx, sig in enumerate(risks):
-        if not isinstance(sig, dict):
-            raise GuidelineError(f"risk_signals[{idx}] must be an object")
-        sid = sig.get("id")
-        if not isinstance(sid, str) or not sid or sid in seen_risk_ids:
-            raise GuidelineError(f"risk_signals[{idx}].id must be a unique non-empty string: {sid!r}")
-        seen_risk_ids.add(sid)
-        if not isinstance(sig.get("path_globs"), list):
-            raise GuidelineError(f"risk_signals[{idx}].path_globs must be a list")
-        _compile_regex_list(sig.get("added_line_regex"), f"risk_signals[{idx}].added_line_regex")
+    if check(isinstance(risks, list), "risk_signals", "must be a list"):
+        seen = set()
+        for index, value in enumerate(risks):
+            label = f"risk_signals[{index}]"
+            if not check(isinstance(value, dict), label, "must be an object"):
+                continue
+            sid = value.get("id")
+            if check(isinstance(sid, str) and bool(sid) and sid not in seen, f"{label}.id",
+                     "must be a unique non-empty string"):
+                seen.add(sid)
+            strings(value.get("path_globs"), f"{label}.path_globs")
+            regexes(value.get("added_line_regex"), f"{label}.added_line_regex")
 
-    domain_priority = data.get("domain_priority")
-    if not isinstance(domain_priority, list) or len(domain_priority) != len(set(domain_priority)):
-        raise GuidelineError("domain_priority must be a list without duplicates")
-    if set(domain_priority) != set(types_map.keys()):
-        raise GuidelineError(
-            f"domain_priority must match types exactly: missing={sorted(set(types_map) - set(domain_priority))}, "
-            f"unknown={sorted(set(domain_priority) - set(types_map))}"
-        )
+    priority = strings(data.get("domain_priority"), "domain_priority", unique=True)
+    check(set(priority) == set(types), "domain_priority", "must match types exactly")
 
-    core = data.get("core_guidelines")
-    if not isinstance(core, list) or not core or len(core) != len(set(core)):
-        raise GuidelineError("core_guidelines must be a non-empty list without duplicates")
+    core = strings(data.get("core_guidelines"), "core_guidelines", nonempty=True, unique=True)
     for rel in core:
-        _resolve_safe_file(base_dir, rel)
-    if core.count(_OUTPUT_SCHEMA_FILE) != 1:
-        raise GuidelineError(f"core_guidelines must include {_OUTPUT_SCHEMA_FILE!r} exactly once")
+        file(rel, "core_guidelines")
+    check(core.count(_OUTPUT_SCHEMA_FILE) == 1, "core_guidelines", f"must include {_OUTPUT_SCHEMA_FILE!r} once")
 
-    eng_map = data.get("engine_guidelines")
-    if not isinstance(eng_map, dict) or not eng_map:
-        raise GuidelineError("engine_guidelines must be a non-empty object")
-    for eng, rel in eng_map.items():
-        if eng not in engines.ENGINES:
-            raise GuidelineError(f"unknown engine in engine_guidelines: {eng!r}")
-        _assert_portable_file(base_dir, rel, f"engine_guidelines.{eng}")
+    engines_map = mapping(data.get("engine_guidelines"), "engine_guidelines", nonempty=True)
+    for eng, rel in engines_map.items():
+        check(eng in engines.ENGINES, f"engine_guidelines.{eng}", "unknown engine")
+        file(rel, f"engine_guidelines.{eng}", portable=True)
 
-    portable = data.get("portable_bundles")
-    if not isinstance(portable, dict):
-        raise GuidelineError("portable_bundles must be an object")
-    sname = portable.get("skill_name")
-    if not isinstance(sname, str) or not sname.strip():
-        raise GuidelineError("portable_bundles.skill_name must be a non-empty string")
-    for role_key in ("reviewer", "author"):
-        rels = portable.get(role_key)
-        if not isinstance(rels, list) or not rels or len(rels) != len(set(rels)):
-            raise GuidelineError(f"portable_bundles.{role_key} must be a non-empty list without duplicates")
-        for idx, rel in enumerate(rels):
-            _assert_portable_file(base_dir, rel, f"portable_bundles.{role_key}[{idx}]")
-    shared_vc = portable.get("shared_verify_closure")
-    _assert_portable_file(base_dir, shared_vc, "portable_bundles.shared_verify_closure")
+    portable = mapping(data.get("portable_bundles"), "portable_bundles")
+    name = portable.get("skill_name")
+    check(isinstance(name, str) and bool(name.strip()), "portable_bundles.skill_name", "must be a non-empty string")
+    for role in ("reviewer", "author"):
+        field = f"portable_bundles.{role}"
+        for rel in strings(portable.get(role), field, nonempty=True, unique=True):
+            file(rel, field, portable=True)
+    file(portable.get("shared_verify_closure"), "portable_bundles.shared_verify_closure", portable=True)
 
-    stage_files = data.get("stage_guidelines")
-    if not isinstance(stage_files, dict):
-        raise GuidelineError("stage_guidelines must be an object")
-    for k in ("merge", "large_pr", "converge_output_schema", "verify", "closure"):
-        _resolve_safe_file(base_dir, stage_files.get(k))
-    _assert_portable_file(base_dir, stage_files["large_pr"], "stage_guidelines.large_pr")
+    stage_files = mapping(data.get("stage_guidelines"), "stage_guidelines")
+    for key in ("merge", "large_pr", "converge_output_schema", "verify", "closure"):
+        file(stage_files.get(key), f"stage_guidelines.{key}", portable=key == "large_pr")
+    stages = mapping(data.get("stages"), "stages")
+    for stage in REQUIRED_STAGES:
+        check(stage in stages, f"stages.{stage}", "missing required stage")
+    for stage, spec in stages.items():
+        field = f"stages.{stage}"
+        validate(field, _validate_model_spec, spec, field, engine_guidelines=engines_map)
 
-    stages = data.get("stages")
-    if not isinstance(stages, dict):
-        raise GuidelineError("stages must be an object")
-    for st in REQUIRED_STAGES:
-        if st not in stages:
-            raise GuidelineError(f"missing required stages.{st}")
-    for st, stage_spec in stages.items():
-        _validate_model_spec(stage_spec, f"stages.{st}", engine_guidelines=eng_map)
+    tiers = mapping(data.get("tiers"), "tiers")
+    for name in REQUIRED_TIERS:
+        field = f"tiers.{name}"
+        tier = mapping(tiers.get(name), field)
+        reviewers = tier.get("reviewers")
+        if check(isinstance(reviewers, list), f"{field}.reviewers", "must be a list"):
+            check(name == "sync" or bool(reviewers), f"{field}.reviewers", "must have at least one slot")
+            seen = set()
+            for index, slot in enumerate(reviewers):
+                slot_label = f"{field}.reviewers[{index}]"
+                if not check(isinstance(slot, dict), slot_label, "must be an object"):
+                    continue
+                sid = slot.get("slot")
+                if check(isinstance(sid, str) and bool(sid) and sid not in seen, f"{slot_label}.slot",
+                         "must be a unique non-empty string"):
+                    seen.add(sid)
+                validate(slot_label, _validate_model_spec, slot, slot_label, engine_guidelines=engines_map)
+        if name == "light":
+            allowed = strings(tier.get("allowed_types"), f"{field}.allowed_types")
+            check(set(allowed) <= set(types), f"{field}.allowed_types", "must refer to known types")
 
-    tiers = data.get("tiers")
-    if not isinstance(tiers, dict):
-        raise GuidelineError("tiers must be an object")
-    for tname in REQUIRED_TIERS:
-        if tname not in tiers:
-            raise GuidelineError(f"missing required tiers.{tname}")
-        tcfg = tiers[tname]
-        if not isinstance(tcfg, dict) or not isinstance(tcfg.get("reviewers"), list):
-            raise GuidelineError(f"tiers.{tname}.reviewers must be a list")
-        seen_slots = set()
-        for idx, rev in enumerate(tcfg["reviewers"]):
-            if not isinstance(rev, dict):
-                raise GuidelineError(f"tiers.{tname}.reviewers[{idx}] must be an object")
-            slot = rev.get("slot")
-            if not isinstance(slot, str) or not slot or slot in seen_slots:
-                raise GuidelineError(f"tiers.{tname}.reviewers[{idx}].slot must be unique non-empty string")
-            seen_slots.add(slot)
-            _validate_model_spec(rev, f"tiers.{tname}.reviewers[{idx}]", engine_guidelines=eng_map)
-
-    intros = data.get("comment_intros")
-    if not isinstance(intros, dict):
-        raise GuidelineError("comment_intros must be an object")
-    for k in REQUIRED_COMMENT_INTROS:
-        if not isinstance(intros.get(k), str) or not intros[k].strip():
-            raise GuidelineError(f"comment_intros.{k} must be a non-empty string")
-
+    intros = mapping(data.get("comment_intros"), "comment_intros")
+    for key in REQUIRED_COMMENT_INTROS:
+        value = intros.get(key)
+        check(isinstance(value, str) and bool(value.strip()), f"comment_intros.{key}", "must be a non-empty string")
     return data
 
 
 def load_policy(guidelines_dir: str = None) -> dict:
     """Load and strictly validate guidelines/policy.json."""
-    base_dir = guidelines_dir or default_guidelines_dir()
-    policy_path = os.path.join(base_dir, "policy.json")
+    if guidelines_dir is None:
+        from .guideline_store import default_store
+
+        return default_store().load_policy()
+    policy_path = os.path.join(guidelines_dir, "policy.json")
     if not os.path.isfile(policy_path):
         raise GuidelineError(f"policy.json not found at {policy_path}")
     try:
-        with open(policy_path, encoding="utf-8") as f:
+        with open(_resolve_safe_file(guidelines_dir, "policy.json"), encoding="utf-8") as f:
             data = json.load(f, object_pairs_hook=_reject_duplicate_keys)
     except GuidelineError:
         raise
     except (OSError, ValueError) as exc:
         raise GuidelineError(f"failed to read policy.json: {exc}") from exc
-    return _validate_policy(data, base_dir)
+    return _validate_policy(data, guidelines_dir)
 
 
 def referenced_files(policy: dict) -> list[str]:
@@ -306,17 +383,20 @@ def referenced_files(policy: dict) -> list[str]:
 
 def guidelines_hash(policy: dict, guidelines_dir: str = None) -> str:
     """Deterministic SHA-256 over canonical policy JSON and all referenced guideline files."""
-    base_dir = guidelines_dir or default_guidelines_dir()
+    source = _guideline_source(policy, guidelines_dir)
+    paths = sorted(source) if isinstance(source, Mapping) else referenced_files(policy)
     h = hashlib.sha256()
     h.update(b"policy.json\0")
     h.update(json.dumps(policy, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     h.update(b"\0")
-    for rel in referenced_files(policy):
-        full = _resolve_safe_file(base_dir, rel)
+    for rel in paths:
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
-        with open(full, "rb") as f:
-            h.update(f.read())
+        if isinstance(source, Mapping):
+            h.update(source[rel].encode("utf-8"))
+        else:
+            with open(_resolve_safe_file(source, rel), "rb") as f:
+                h.update(f.read())
         h.update(b"\0")
     return h.hexdigest()
 
@@ -340,7 +420,9 @@ def select_domain_guidelines(
         raise GuidelineError(f"unknown PR type(s): {unknown}")
 
     requested = set(pr_types)
-    ordered_types = [t for t in policy["domain_priority"] if t in requested]
+    ordered_types = [
+        t for t in policy["domain_priority"] if t in requested and policy["types"][t].get("enabled", True)
+    ]
     max_domains = policy["budgets"]["max_domain_guidelines"]
 
     selected_files: list[str] = []
@@ -576,10 +658,48 @@ def _render_text(text: str, tokens: dict) -> str:
     return _PLACEHOLDER_RE.sub(_sub, text)
 
 
-def _read_guideline(base_dir: str, rel_path: str) -> str:
-    full = _resolve_safe_file(base_dir, rel_path)
-    with open(full, encoding="utf-8") as f:
-        return f.read().strip()
+def _guideline_source(policy: dict, guidelines_dir: str | None):
+    if guidelines_dir is not None:
+        return guidelines_dir
+    files = getattr(policy, "guideline_files", None)
+    return files if files is not None else default_guidelines_dir()
+
+
+def _read_guideline(base_dir: str | Mapping, rel_path: str, *, raw=False) -> str:
+    if isinstance(base_dir, Mapping):
+        if not isinstance(rel_path, str) or rel_path not in base_dir:
+            raise GuidelineError(f"missing guideline file: {rel_path!r}")
+        body = base_dir[rel_path]
+    else:
+        full = _resolve_safe_file(base_dir, rel_path)
+        with open(full, encoding="utf-8", newline="") as f:
+            body = f.read()
+    return body if raw else body.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _stage_token_errors(stage: str, body: str) -> list[str]:
+    contract = STAGE_TOKENS[stage]
+    tokens = set(_PLACEHOLDER_RE.findall(body))
+    missing = sorted(contract["required"] - tokens)
+    unknown = sorted(tokens - contract["allowed"])
+    errors = []
+    if missing:
+        errors.append(f"missing required stage token(s): {missing}")
+    if unknown:
+        errors.append(f"unsupported stage token(s): {unknown}")
+    return errors
+
+
+def _render_stage(stage: str, body: str, tokens: dict) -> str:
+    errors = _stage_token_errors(stage, body)
+    if errors:
+        raise GuidelineError(f"{stage}: " + ", ".join(errors))
+    return _render_text(body, tokens)
+
+
+def review_lens_body(policy: dict, guidelines_dir: str | None = None, *, raw=False) -> str:
+    rel = (policy.get("stage_guidelines") or {}).get("review_lens") or "30-stages/review-lens.md"
+    return _read_guideline(_guideline_source(policy, guidelines_dir), rel, raw=raw)
 
 
 def assemble_review_prompt(
@@ -601,7 +721,7 @@ def assemble_review_prompt(
     and injects `{OPEN_BLOCKING}` so the 1-schema-per-stage invariant holds.
     Drops lowest-priority optional domain guidelines first if total budget is tight.
     """
-    base_dir = guidelines_dir or default_guidelines_dir()
+    base_dir = _guideline_source(policy, guidelines_dir)
     if engine not in policy["engine_guidelines"]:
         raise GuidelineError(f"engine {engine!r} has no configured engine guideline")
 
@@ -710,7 +830,7 @@ def assemble_review_prompt(
     return {
         "prompt": prompt,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-        "guidelines_hash": guidelines_hash(policy, base_dir),
+        "guidelines_hash": guidelines_hash(policy, guidelines_dir),
         "files_included": files_included,
         "domains_included": [rel for rel, _ in kept_domains],
         "domains_omitted_by_cap": omitted_by_cap,
@@ -731,11 +851,11 @@ def assemble_merge_prompt(
     guidelines_dir: str = None,
 ) -> dict:
     """Render the multi-slot candidate pair merge prompt (called only when overlap pairs exist)."""
-    base_dir = guidelines_dir or default_guidelines_dir()
+    base_dir = _guideline_source(policy, guidelines_dir)
     rel = policy["stage_guidelines"]["merge"]
     raw = _read_guideline(base_dir, rel)
-    prompt = _render_text(
-        raw,
+    prompt = _render_stage(
+        "merge", raw,
         {
             "REPO": repo,
             "PR": pr,
@@ -746,7 +866,7 @@ def assemble_merge_prompt(
     return {
         "prompt": prompt,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-        "guidelines_hash": guidelines_hash(policy, base_dir),
+        "guidelines_hash": guidelines_hash(policy, guidelines_dir),
         "files_included": [rel],
         "chars": len(prompt),
     }
@@ -759,16 +879,16 @@ def assemble_verify_prompt(
     guidelines_dir: str = None,
 ) -> dict:
     """Render the hybrid 3-way adversarial verify prompt composing portable core + stage adapter."""
-    base_dir = guidelines_dir or default_guidelines_dir()
+    base_dir = _guideline_source(policy, guidelines_dir)
     shared_rel = policy["portable_bundles"]["shared_verify_closure"]
     rel = policy["stage_guidelines"]["verify"]
     shared_body = _read_guideline(base_dir, shared_rel)
-    stage_body = _render_text(_read_guideline(base_dir, rel), tokens)
+    stage_body = _render_stage("verify", _read_guideline(base_dir, rel), tokens)
     prompt = f"{shared_body}\n\n---\n\n{stage_body}"
     return {
         "prompt": prompt,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-        "guidelines_hash": guidelines_hash(policy, base_dir),
+        "guidelines_hash": guidelines_hash(policy, guidelines_dir),
         "files_included": [shared_rel, rel],
         "chars": len(prompt),
     }
@@ -781,16 +901,16 @@ def assemble_closure_prompt(
     guidelines_dir: str = None,
 ) -> dict:
     """Render the hybrid bidirectional-contract closure prompt composing portable core + stage adapter."""
-    base_dir = guidelines_dir or default_guidelines_dir()
+    base_dir = _guideline_source(policy, guidelines_dir)
     shared_rel = policy["portable_bundles"]["shared_verify_closure"]
     rel = policy["stage_guidelines"]["closure"]
     shared_body = _read_guideline(base_dir, shared_rel)
-    stage_body = _render_text(_read_guideline(base_dir, rel), tokens)
+    stage_body = _render_stage("closure", _read_guideline(base_dir, rel), tokens)
     prompt = f"{shared_body}\n\n---\n\n{stage_body}"
     return {
         "prompt": prompt,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-        "guidelines_hash": guidelines_hash(policy, base_dir),
+        "guidelines_hash": guidelines_hash(policy, guidelines_dir),
         "files_included": [shared_rel, rel],
         "chars": len(prompt),
     }
@@ -803,13 +923,12 @@ def assemble_review_lens_prompt(
     guidelines_dir: str = None,
 ) -> dict:
     """Render the lightweight 1st-turn pre-review perspective brief (Review Lens) prompt."""
-    base_dir = guidelines_dir or default_guidelines_dir()
     rel = (policy.get("stage_guidelines") or {}).get("review_lens") or "30-stages/review-lens.md"
-    prompt = _render_text(_read_guideline(base_dir, rel), tokens)
+    prompt = _render_stage("review_lens", review_lens_body(policy, guidelines_dir), tokens)
     return {
         "prompt": prompt,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-        "guidelines_hash": guidelines_hash(policy, base_dir),
+        "guidelines_hash": guidelines_hash(policy, guidelines_dir),
         "files_included": [rel],
         "chars": len(prompt),
     }
@@ -852,14 +971,15 @@ def export_agent_bundle(
         if target not in policy["engine_guidelines"]:
             raise GuidelineError(f"unsupported export target: {target!r}")
 
-    base_dir = guidelines_dir or default_guidelines_dir()
-    ghash = guidelines_hash(policy, base_dir)
+    base_dir = _guideline_source(policy, guidelines_dir)
+    ghash = guidelines_hash(policy, guidelines_dir)
     portable = policy["portable_bundles"]
     eff_skill_name = (skill_name or "").strip() or (
         portable["skill_name"] if role == "both" else f"{portable['skill_name']}-{role}"
     )
 
     selected_rels: list[str] = []
+    trigger_summaries = {}
 
     def _add(rel: str):
         if rel not in selected_rels:
@@ -869,9 +989,11 @@ def export_agent_bundle(
         for rel in portable["reviewer"]:
             _add(rel)
         # Domain guidelines (only meaningful for reviewer/both)
+        all_domains = False
         if isinstance(domains, str):
             d_norm = domains.strip()
             if d_norm == "all":
+                all_domains = True
                 domain_types = list(policy["domain_priority"])
                 include_large = True
             elif d_norm in ("core-only", "none", ""):
@@ -889,7 +1011,12 @@ def export_agent_bundle(
             raise GuidelineError(f"unknown domain type(s) in export: {unknown}")
         ordered_domains = [t for t in policy["domain_priority"] if t in set(domain_types)]
         for t in ordered_domains:
-            _add(policy["types"][t]["guideline"])
+            domain = policy["types"][t]
+            if all_domains and not domain.get("enabled", True):
+                continue
+            _add(domain["guideline"])
+            if domain.get("trigger_summary"):
+                trigger_summaries[domain["guideline"]] = domain["trigger_summary"]
         if include_large:
             _add(policy["stage_guidelines"]["large_pr"])
 
@@ -903,14 +1030,22 @@ def export_agent_bundle(
     # Load and enforce zero-placeholder invariant on every exported file
     contents: list[tuple[str, str]] = []
     for rel in selected_rels:
-        _assert_portable_file(base_dir, rel, f"export:{rel}")
-        contents.append((rel, _read_guideline(base_dir, rel)))
+        contents.append((rel, _assert_portable_file(base_dir, rel, f"export:{rel}")))
 
     stamp = (
         f"<!-- Generated from lookout guidelines/ "
         f"(guidelines_hash: {ghash[:16]}, role: {role}, target: {target}) — "
         f"edit lookout/guidelines/ instead -->"
     )
+
+    overrides = getattr(policy, "override_files", ()) if guidelines_dir is None else ()
+    if overrides:
+        # Escape the comment terminator and line breaks in user-supplied file names.
+        names = ", ".join(overrides).replace("--", "&#45;&#45;").replace("\n", " ").replace("\r", " ")
+        stamp = (
+            f"<!-- Generated from lookout guidelines/ + custom/guidelines/ "
+            f"(guidelines_hash: {ghash[:16]}, role: {role}, target: {target}); overrides: {names} -->"
+        )
 
     written_files: list[str] = []
 
@@ -921,7 +1056,10 @@ def export_agent_bundle(
             "author": "PR 리뷰 대응 지침 (작성자용)",
         }[role]
         header = f"# {role_title}\n\n{stamp}\n"
-        body = header + "\n" + "\n\n---\n\n".join(text for _, text in contents) + "\n"
+        body = header + "\n" + "\n\n---\n\n".join(
+            f"적용 조건: {trigger_summaries[rel]}\n\n{text}" if rel in trigger_summaries else text
+            for rel, text in contents
+        ) + "\n"
         if out_path:
             parent = os.path.dirname(os.path.abspath(out_path))
             os.makedirs(parent, exist_ok=True)
@@ -979,7 +1117,7 @@ def export_agent_bundle(
     for rel, text in contents:
         fname = _flat_ref_name(rel)
         ref_files[fname] = f"{stamp}\n\n{text}\n"
-        trig = ref_triggers.get(rel) or rel
+        trig = trigger_summaries.get(rel) or ref_triggers.get(rel) or rel
         ref_lines.append(f"- `references/{fname}` — {trig}")
 
     usage_sections: list[str] = []

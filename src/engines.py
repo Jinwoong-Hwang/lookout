@@ -1191,11 +1191,15 @@ def resolve_auto_slot(
         effort = enforce_effort("claude", model, effort, engine_default_effort("claude"))
     elif engine == "codex":
         if not model or _is_codex_sol(model):
-            # gpt-6.2-sol(또는 모델 미지정 = codex 기본) 은 high 미만 금지. 미지원이면 Fail-Closed 로 둔다.
+            # gpt-6.2-sol(또는 모델 미지정 = codex 기본) 계약: medium/high/xhigh (low 금지).
+            # light/mid → medium, blocking → high, deep → high/xhigh 후 실효 계약(enforce_effort)으로 맞춘다.
             sol = model or CODEX_SOL_MODEL
-            allowed = model_efforts("codex", sol)
-            minimum = min(allowed, key=_EFFORT_ORDER.index) if allowed else CODEX_SOL_MIN_EFFORT
-            effort = effort if level == "deep" and effort == "xhigh" else minimum
+            if level in ("light", "mid"):
+                effort = "medium"
+            elif level == "blocking":
+                effort = "high"
+            else:
+                effort = effort if effort in ("high", "xhigh") else "high"
             effort = enforce_effort("codex", sol, effort)
         else:
             if level == "light":

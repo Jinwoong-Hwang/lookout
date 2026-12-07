@@ -78,7 +78,7 @@ class _DbMixin:
 class CombinationMatrixTest(_DbMixin, unittest.TestCase):
     def _assert_sol_never_low(self, slot):
         if slot["engine"] == "codex" and slot["model"] == "gpt-6.2-sol":
-            self.assertNotIn(slot["effort"], ("low", "medium"), slot)
+            self.assertNotIn(slot["effort"], ("low",), slot)
 
     def _assert_resolvable(self, slot):
         # 실제 실행 직전 검증(Fail-Closed 게이트)을 통과하는 스펙이어야 한다
@@ -153,11 +153,14 @@ class CombinationMatrixTest(_DbMixin, unittest.TestCase):
             self.assertEqual(R("claude", stage="verify", has_blocking=False)["effort"], "medium")
             self.assertEqual(R("claude", stage="closure")["effort"], "medium")
             self.assertEqual(R("claude", tier="deep_single")["effort"], "high")
-            # codex gpt-6.2-sol: 어떤 티어 · 단계에서도 high 미만 없음
-            for kw in ({"tier": "light"}, {"tier": "standard"}, {"tier": "deep_single"},
-                       {"tier": "multi_agent", "role": "audit"}, {"stage": "verify", "has_blocking": True},
-                       {"stage": "verify", "has_blocking": False}, {"stage": "closure"},
-                       {"stage": "merge"}, {"stage": "review_lens"}):
+            # codex gpt-6.2-sol: medium/high/xhigh (low 금지, 가벼운 단계 medium · 차단/심층 high/xhigh)
+            for kw in ({"tier": "light"}, {"tier": "standard"}, {"stage": "verify", "has_blocking": False},
+                       {"stage": "closure"}, {"stage": "merge"}, {"stage": "review_lens"}):
+                got = R("codex", **kw)
+                self.assertEqual(got["model"], "gpt-6.2-sol")
+                self.assertEqual(got["effort"], "medium", kw)
+            for kw in ({"tier": "deep_single"}, {"tier": "multi_agent", "role": "audit"},
+                       {"stage": "verify", "has_blocking": True}):
                 got = R("codex", **kw)
                 self.assertEqual(got["model"], "gpt-6.2-sol")
                 self.assertIn(got["effort"], ("high", "xhigh"), kw)
@@ -180,9 +183,9 @@ class CombinationMatrixTest(_DbMixin, unittest.TestCase):
                 self.assertEqual(engines.resolve_auto_slot(c, "claude", tier=tier)["effort"], "xhigh")
                 self.assertEqual(engines.resolve_auto_slot(c, "codex", tier=tier)["effort"], "xhigh")
                 self.assertEqual(engines.resolve_auto_slot(c, "agy", tier=tier)["model"], "gemini-4-neon-xhigh")
-            # 가벼운 단계는 여전히 내려간다(sol 은 high 까지만)
+            # 가벼운 단계는 여전히 medium으로 내려간다
             self.assertEqual(engines.resolve_auto_slot(c, "claude", tier="standard")["effort"], "medium")
-            self.assertEqual(engines.resolve_auto_slot(c, "codex", tier="standard")["effort"], "high")
+            self.assertEqual(engines.resolve_auto_slot(c, "codex", tier="standard")["effort"], "medium")
 
     def test_single_engine_pinned_two_slot_tier_runs_exactly_one_model(self):
         # 단일 엔진 선택은 2-slot 티어여도 고른 모델 1개만 쓴다 (고급 모델 감사 슬롯 자동 추가 없음)
@@ -266,30 +269,35 @@ class SolContractTest(_DbMixin, unittest.TestCase):
             if s.get("model") == "gpt-6.2-sol":
                 self.assertNotIn(s.get("effort"), ("low", "medium"), s)
 
-    def test_strict_save_rejects_sol_medium_and_low(self):
-        for eff in ("low", "medium"):
-            data = {**BASE_DEFAULTS, "codex": {"model": "gpt-6.2-sol", "effort": eff}}
-            self.assertIsNone(engines.normalize_defaults(data, strict=True))
-            # 읽기(비엄격)에서는 high 로 올린다
-            self.assertEqual(engines.normalize_defaults(data)["codex"]["effort"], "high")
-        self.assertIsNotNone(engines.normalize_defaults(
-            {**BASE_DEFAULTS, "codex": {"model": "gpt-6.2-sol", "effort": "xhigh"}}, strict=True))
+    def test_strict_save_rejects_sol_low_and_allows_medium(self):
+        data_low = {**BASE_DEFAULTS, "codex": {"model": "gpt-6.2-sol", "effort": "low"}}
+        self.assertIsNone(engines.normalize_defaults(data_low, strict=True))
+        # 읽기(비엄격)에서는 high 로 올린다
+        self.assertEqual(engines.normalize_defaults(data_low)["codex"]["effort"], "high")
+        for eff in ("medium", "high", "xhigh"):
+            self.assertIsNotNone(engines.normalize_defaults(
+                {**BASE_DEFAULTS, "codex": {"model": "gpt-6.2-sol", "effort": eff}}, strict=True))
         # 다른 codex 모델은 영향 없음
         self.assertIsNotNone(engines.normalize_defaults(
             {**BASE_DEFAULTS, "codex": {"model": "gpt-a", "effort": "medium"}}, strict=True))
 
-    def test_resolve_and_guideline_gate_never_run_sol_below_high(self):
-        # 빈 effort 는 config.toml 기본이 새어 들 수 있으므로 Sol 에는 high 를 명시한다
+    def test_resolve_and_guideline_gate_allow_sol_medium_and_reject_low(self):
+        # 빈 effort 는 config.toml 기본이 없으면 high 를 명시한다
         self.assertEqual(engines.resolve({"codex": {"model": "gpt-6.2-sol", "effort": ""}}, "codex")["effort"], "high")
         with mock.patch.object(engines, "codex_config_default", return_value={"model": "gpt-6.2-sol", "effort": "medium"}):
             self.assertEqual(engines.resolve({"codex": {"model": "", "effort": ""}}, "codex"),
+                             {"model": "gpt-6.2-sol", "effort": "medium"})
+        with mock.patch.object(engines, "codex_config_default", return_value={"model": "gpt-6.2-sol", "effort": "low"}):
+            self.assertEqual(engines.resolve({"codex": {"model": "", "effort": ""}}, "codex"),
                              {"model": "gpt-6.2-sol", "effort": "high"})
+        res_med = guidelines.resolve_slot_model({"engine": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
+        self.assertEqual(res_med["resolved"]["effort"], "medium")
         with self.assertRaises(guidelines.ModelUnavailableError) as ctx:
-            guidelines.resolve_slot_model({"engine": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
+            guidelines.resolve_slot_model({"engine": "codex", "model": "gpt-6.2-sol", "effort": "low"})
         self.assertIn("effort_forbidden_for_model", ctx.exception.reason)
-        # replay override 로 codex 로 바꿔도 claude 단계의 medium 을 sol 에 그대로 넘기지 않는다
+        # replay override 로 codex 로 바꿔도 verify 단계의 medium 은 Sol 계약 내이므로 유지된다
         res = guidelines.resolve_slot_model(self.policy["stages"]["verify"], explicit_engine="codex")
-        self.assertEqual(res["resolved"]["effort"], "high")
+        self.assertEqual(res["resolved"]["effort"], "medium")
 
 
 class AdvancedValidationTest(unittest.TestCase):
@@ -464,7 +472,7 @@ class DashboardAdvancedTest(_DbMixin, unittest.TestCase):
         bad = {**BASE_DEFAULTS, "engine": "claude", "pool": _pool(COMBOS["all_three"]),
                "advanced": {**ADV_ON, "claude": {"enabled": True, "model": "claude-fable-5-2", "effort": "max"}}}
         self.assertFalse(dashboard.do_review_defaults(bad))
-        bad_sol = {**BASE_DEFAULTS, "codex": {"model": "gpt-6.2-sol", "effort": "medium"},
+        bad_sol = {**BASE_DEFAULTS, "codex": {"model": "gpt-6.2-sol", "effort": "low"},
                    "pool": _pool(COMBOS["all_three"]), "advanced": ADV_ON}
         self.assertFalse(dashboard.do_review_defaults(bad_sol))
         with db.connect() as c:
@@ -509,27 +517,34 @@ class _ArgvCapture:
 
 
 class M1SolEffortEverywhereTest(_DbMixin, unittest.TestCase):
-    def test_empty_or_latest_model_with_toml_medium_resolves_high(self):
+    def test_empty_or_latest_model_with_toml_low_resolves_high_and_medium_stays_medium(self):
+        with mock.patch.dict(config.CFG, {"codex_model": "gpt-6.2-sol"}), \
+             mock.patch.object(engines, "codex_config_default", return_value={"model": "", "effort": "low"}), \
+             mock.patch.object(engines, "codex_models", return_value=[]):
+            for m in ("", "latest"):
+                self.assertEqual(engines.resolve({"codex": {"model": m, "effort": ""}}, "codex"),
+                                 {"model": "", "effort": "high"}, m)
         with mock.patch.dict(config.CFG, {"codex_model": "gpt-6.2-sol"}), \
              mock.patch.object(engines, "codex_config_default", return_value={"model": "", "effort": "medium"}), \
              mock.patch.object(engines, "codex_models", return_value=[]):
             for m in ("", "latest"):
                 self.assertEqual(engines.resolve({"codex": {"model": m, "effort": ""}}, "codex"),
-                                 {"model": "", "effort": "high"}, m)
-        # 목록이 effort 를 비워 둬도 max · ultra 는 Sol 계약 밖
+                                 {"model": "", "effort": "medium"}, m)
+        # 목록이 effort 를 비워 둬도 low · max · ultra 는 Sol 계약 밖, medium · xhigh 는 유지
         with mock.patch.object(engines, "codex_models", return_value=[{"slug": "gpt-6.2-sol", "efforts": []}]):
-            for eff in ("max", "ultra", "low", "medium"):
+            for eff in ("max", "ultra", "low"):
                 self.assertEqual(engines.resolve({"codex": {"model": "gpt-6.2-sol", "effort": eff}}, "codex")["effort"],
                                  "high", eff)
-            self.assertEqual(engines.resolve({"codex": {"model": "gpt-6.2-sol", "effort": "xhigh"}}, "codex")["effort"],
-                             "xhigh")
+            for eff in ("medium", "xhigh"):
+                self.assertEqual(engines.resolve({"codex": {"model": "gpt-6.2-sol", "effort": eff}}, "codex")["effort"],
+                                 eff, eff)
 
-    def test_codex_runner_argv_never_carries_sol_below_high(self):
+    def test_codex_runner_argv_enforces_sol_contract(self):
         cap = _ArgvCapture()
         with mock.patch.object(codex_runner.subprocess, "run", cap), \
              mock.patch.object(codex_runner, "MODEL", "gpt-6.2-sol"), \
-             mock.patch.object(engines, "codex_config_default", return_value={"model": "", "effort": "medium"}):
-            for eff, want in ((None, "high"), ("medium", "high"), ("max", "high"), ("ultra", "high"),
+             mock.patch.object(engines, "codex_config_default", return_value={"model": "", "effort": "low"}):
+            for eff, want in ((None, "high"), ("low", "high"), ("medium", "medium"), ("max", "high"), ("ultra", "high"),
                               ("xhigh", "xhigh")):
                 codex_runner.run("hi", cwd="/tmp", effort=eff)
                 argv = cap.calls[-1]
@@ -539,26 +554,30 @@ class M1SolEffortEverywhereTest(_DbMixin, unittest.TestCase):
             codex_runner.run("hi", cwd="/tmp", model="gpt-a", effort="low")
             self.assertIn('model_reasoning_effort="low"', cap.calls[-1])
 
-    def test_existing_card_stamp_sol_medium_runs_high(self):
+    def test_existing_card_stamp_sol_medium_and_low(self):
         with db.connect() as c:
             cid = db.upsert_card(c, "review:m1", "review", "o/r", 1, "verifying", "h")
             db.set_engine(c, cid, "codex")
             db.set_run_opts(c, cid, "gpt-6.2-sol", "medium")
             self.assertEqual(engines.run_opts(c, db.get_card(c, "review:m1")),
+                             {"model": "gpt-6.2-sol", "effort": "medium"})
+            db.set_run_opts(c, cid, "gpt-6.2-sol", "low")
+            self.assertEqual(engines.run_opts(c, db.get_card(c, "review:m1")),
                              {"model": "gpt-6.2-sol", "effort": "high"})
 
     def test_gate_rejects_sol_outside_contract_even_without_listed_efforts(self):
         listed = lambda: [{"slug": "gpt-6.2-sol", "efforts": []}]
-        for eff in ("low", "medium", "max", "ultra", ""):
+        for eff in ("low", "max", "ultra", ""):
             with self.subTest(eff=eff), mock.patch.object(
                     engines, "codex_config_default", return_value={"model": "", "effort": ""}):
                 with self.assertRaises(guidelines.ModelUnavailableError) as ctx:
                     guidelines.resolve_slot_model({"engine": "codex", "model": "gpt-6.2-sol", "effort": eff},
                                                   codex_models_fn=listed)
                 self.assertIn("effort_forbidden_for_model", ctx.exception.reason)
-        self.assertEqual(guidelines.resolve_slot_model(
-            {"engine": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"}, codex_models_fn=listed,
-        )["resolved"]["effort"], "xhigh")
+        for eff in ("medium", "xhigh"):
+            self.assertEqual(guidelines.resolve_slot_model(
+                {"engine": "codex", "model": "gpt-6.2-sol", "effort": eff}, codex_models_fn=listed,
+            )["resolved"]["effort"], eff)
 
 
 class M2ModelContractTest(_DbMixin, unittest.TestCase):
@@ -588,7 +607,7 @@ class M2ModelContractTest(_DbMixin, unittest.TestCase):
     def test_advanced_strict_rejects_carbon_ultra_and_contract_breaks(self):
         for case in ({"agy": {"enabled": True, "model": "gemini-4-carbon-ultra", "effort": ""}},
                      {"agy": {"enabled": True, "model": "gemini-4-carbon-xhigh", "effort": ""}},
-                     {"codex": {"enabled": True, "model": "gpt-6.2-sol", "effort": "medium"}}):
+                     {"codex": {"enabled": True, "model": "gpt-6.2-sol", "effort": "low"}}):
             with self.subTest(case=case):
                 self.assertIsNone(engines.normalize_advanced_models(case, strict=True))
 
@@ -889,9 +908,9 @@ class R1TomlQuoteTest(unittest.TestCase):
                 with self.subTest(text=text):
                     self.assertEqual(engines.codex_config_default(self._write(d, text)), want)
 
-    def test_codex_runner_runs_sol_high_for_single_quoted_toml_medium(self):
+    def test_codex_runner_runs_sol_high_for_single_quoted_toml_low(self):
         with tempfile.TemporaryDirectory() as d:
-            path = self._write(d, "model = 'gpt-6.2-sol'\nmodel_reasoning_effort = 'medium'\n")
+            path = self._write(d, "model = 'gpt-6.2-sol'\nmodel_reasoning_effort = 'low'\n")
             cap = _ArgvCapture()
             with mock.patch.object(engines, "CODEX_CONFIG", path), \
                  mock.patch.object(codex_runner, "MODEL", None), \
@@ -900,7 +919,7 @@ class R1TomlQuoteTest(unittest.TestCase):
                 codex_runner.run("hi", cwd="/tmp", effort="")
         for argv in cap.calls:
             self.assertIn('model_reasoning_effort="high"', argv)
-            self.assertFalse([a for a in argv if "medium" in a], argv)
+            self.assertFalse([a for a in argv if "low" in a], argv)
 
 
 class R2EffectiveModelGateTest(_DbMixin, unittest.TestCase):
@@ -1247,7 +1266,7 @@ out.solRecap=vals(rdEffortOpts('codex','gpt-6.2-sol',true));
 out.fable=vals(rdEffortOpts('claude','claude-fable-5-2',true));
 out.opus=vals(rdEffortOpts('claude','claude-opus-5-5',true));
 out.unguarded=vals(rdEffortOpts('codex','gpt-6.2-sol',false));
-RCS_DRAFT={codex:{model:'gpt-6.2-astra',effort:'medium'}};
+RCS_DRAFT={codex:{model:'gpt-6.2-astra',effort:'low'}};
 rcsTyped('codex','gpt-6.2-sol'); out.rcsEffort=RCS_DRAFT.codex.effort; out.rcsSel=els['rcseff-codex'].innerHTML;
 RD_DRAFT={agy:{model:'gemini-4-carbon-high',effort:''},advanced:{agy:{enabled:true,model:'gemini-4-carbon-high',effort:''}}};
 rdTyped('agy','my-agy'); out.baseCustom=els['rdeff-agy'].innerHTML;
@@ -1267,12 +1286,12 @@ process.stdout.write(JSON.stringify(out));
         r = subprocess.run([node, path], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr[:2000])
         out = json.loads(r.stdout)
-        self.assertEqual(out["sol"], ["", "high", "xhigh"])
+        self.assertEqual(out["sol"], ["", "medium", "high", "xhigh"])
         self.assertEqual(out["fable"], ["", "low", "medium", "high", "xhigh"])
         self.assertEqual(out["opus"], ["", "medium", "high", "xhigh"])
-        self.assertIn("medium", out["unguarded"])
-        self.assertEqual(out["rcsEffort"], "high")                       # S4: recap 도 Sol/medium 을 남기지 않는다
-        self.assertNotIn('value="medium"', out["rcsSel"])
+        self.assertIn("low", out["unguarded"])
+        self.assertEqual(out["rcsEffort"], "high")                       # S4: recap 도 Sol/low 를 남기지 않는다
+        self.assertNotIn('value="low"', out["rcsSel"])
         self.assertIn("onchange=", out["baseCustom"])                     # N1: 접미사 없는 직접 입력 → 활성
         self.assertIn("disabled", out["baseSuffix"])                       # N1: 접미사 모델 → 비활성
         self.assertIn("onchange=", out["advCustom"])

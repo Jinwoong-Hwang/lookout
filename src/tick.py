@@ -9,6 +9,7 @@ Run: python -m src.tick
 """
 import fcntl
 import glob
+import json
 import logging
 import os
 import sys
@@ -18,7 +19,7 @@ import traceback
 import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (approver, commenter, config, db, engines, feedback, ghclient, guidelines, health,
+from . import (approver, commenter, config, db, engines, feedback, ghclient, guideline_store, guidelines, health,
                handler, model_catalog, monitor, notify, poller, reviewer, router, verifier, worktree)
 
 CFG = config.CFG
@@ -527,17 +528,39 @@ def has_pending_slow_work() -> bool:
         return any(not _cooling(c, x) for x in cards)
 
 
+def _log_startup_warnings():
+    warnings = {}
+    catalog_warning = model_catalog.catalog_warning()
+    if catalog_warning:
+        warnings["catalog_warning"] = (model_catalog.catalog_source(), catalog_warning)
+    guideline_status = guideline_store.guidelines_status()
+    if guideline_status["guidelines_warning"]:
+        warnings["guidelines_warning"] = (guideline_status["guidelines_source"], guideline_status["guidelines_warning"])
+    if not warnings:
+        return
+    db.init()
+    with db.connect() as c, db.immediate_tx(c):
+        for event_type, (source, warning) in warnings.items():
+            last = c.execute(
+                "SELECT detail FROM events WHERE key='' AND type=? ORDER BY id DESC LIMIT 1",
+                (event_type,),
+            ).fetchone()
+            try:
+                previous = json.loads(last["detail"]) if last and last["detail"] else None
+            except ValueError:
+                previous = None
+            if isinstance(previous, dict) and (previous.get("source"), previous.get("warning")) == (source, warning):
+                continue
+            db.log_event(c, event_type, "", {"source": source, "warning": warning})
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     fast_stages_only = "--fast-stages" in args
     fast_only = "--fast" in args
     slow_only = "--slow" in args
 
-    catalog_warning = model_catalog.catalog_warning()
-    if catalog_warning:
-        db.init()
-        with db.connect() as c:
-            db.log_event(c, "catalog_warning", "", {"source": model_catalog.catalog_source(), "warning": catalog_warning})
+    _log_startup_warnings()
 
     if fast_stages_only:
         db.init()

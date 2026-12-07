@@ -1,6 +1,8 @@
 {
   "_comment": "Lookout PR Auto-Review config. ./setup.sh가 이 파일을 config.json으로 복사하고 webhook_secret을 발급합니다. allowlist/watch_authors만 본인 것으로 편집하세요.",
   "db_path": "db/kanban.sqlite",
+  "_custom_dir": "사용자 모델·지침 디렉터리. 저장소 안의 경로는 Git 무시 규칙에 넣어야 합니다.",
+  "custom_dir": "custom",
 
   "receiver_host": "127.0.0.1",
   "receiver_port": 8787,

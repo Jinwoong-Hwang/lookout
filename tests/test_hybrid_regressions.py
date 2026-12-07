@@ -2000,7 +2000,7 @@ class HybridRegressionsTest(unittest.TestCase):
             ["dev1"], [f_blk, f_nb],
             repo=repo, head_sha=h1, meta={}, mention=True, force=False, lgtm_ready=False,
         )
-        self.assertTrue(mixed.startswith("🤖 @dev1 `c06000fbc9` 기준으로 머지 전 확인·수정이 필요한 차단 항목을 정리했습니다."))
+        self.assertTrue(mixed.startswith("🤖 @dev1 `c06000fbc9` 기준으로 이번 변경에서 머지 전 확인·수정이 필요한 차단 항목을 정리했습니다."))
         self.assertIn(f"https://github.com/{repo}/blob/{h1}/apps/TalkWebView/src/components/chat/FailedMessages.tsx#L119-L123", mixed)
         self.assertNotIn("```", mixed)  # no raw fenced code block pasted into timeline
         self.assertIn("**종료 조건**:", mixed)
@@ -2017,7 +2017,7 @@ class HybridRegressionsTest(unittest.TestCase):
             ["dev1"], [f_rem],
             repo=repo, head_sha=h1, meta={}, mention=True, force=True, lgtm_ready=False,
         )
-        self.assertIn("이전 라운드의 미해결 차단 항목을 다시 확인해 주세요.", rem)
+        self.assertIn("이전 라운드에서 아직 해소되지 않은 차단 항목을 다시 확인해 주세요.", rem)
         self.assertIn("[이전 지적](https://github.com/zigbang/ceo-client/pull/740#issuecomment-12345)", rem)
         self.assertIn("**미해결 사유**:", rem)
         self.assertNotIn("**제안**:", rem)
@@ -3771,8 +3771,8 @@ class HybridRegressionsTest(unittest.TestCase):
         mine = [{"comment_id": "https://x#1"}]
         dry = [{"comment_id": "DRYRUN"}]
         kw2 = dict(mention=False, force=True, has_blocking=True, lgtm_ready=False, partial_review=False)
-        self.assertIn("이전 라운드의 미해결", commenter._hybrid_intro_line("dev", "d" * 40, mine, **kw2))
-        self.assertNotIn("이전 라운드의 미해결", commenter._hybrid_intro_line("dev", "d" * 40, dry, **kw2))
+        self.assertIn("이전 라운드에서 아직 해소되지 않은", commenter._hybrid_intro_line("dev", "d" * 40, mine, **kw2))
+        self.assertNotIn("이전 라운드에서 아직 해소되지 않은", commenter._hybrid_intro_line("dev", "d" * 40, dry, **kw2))
 
     def _guard_case(self, pr, *, info, compare=None, compare_exc=None, fresh_body=None,
                     fresh_file="src/a.ts", force=False, prior_my_post=False):

@@ -22,6 +22,7 @@ PR = 5416
 
 class DocProfileAndDryrunRereviewTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(ghclient, "_run", side_effect=ghclient.GhError("offline fixture")))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db_path = str(Path(self.tmp.name, "test.sqlite"))
@@ -399,6 +400,7 @@ class DocProfileAndDryrunRereviewTest(unittest.TestCase):
             card = c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
             with (patch.object(reviewer, "refresh_author_decisions"),
                   patch.object(ghclient, "my_login", return_value="bot-me"),
+                  patch.object(ghclient, "pr_view", return_value={"author": {"login": "dev"}, "assignees": []}),
                   patch.object(ghclient, "list_review_comments", return_value=[])):
                 commenter.process(c, card)
             r_mine = c.execute("SELECT status, comment_id FROM findings WHERE fp=?", (fp_mine,)).fetchone()
@@ -657,6 +659,7 @@ class DocProfileAndDryrunRereviewTest(unittest.TestCase):
             self.assertFalse(commenter.publish_dryrun(c, nc_mid))
             with (patch.object(reviewer, "refresh_author_decisions"),
                   patch.object(ghclient, "my_login", return_value="bot-me"),
+                  patch.object(ghclient, "pr_view", return_value=pr_info_new),
                   patch.object(ghclient, "list_review_comments", return_value=[]),
                   patch.object(ghclient, "pr_comment", side_effect=AssertionError("must stay DRYRUN"))):
                 commenter.process(c, nc_mid)

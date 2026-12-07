@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import re
 import tempfile
 import threading
@@ -23,6 +24,7 @@ from typing import Callable
 
 from . import config, db, engines, guidelines, keys, pr_classifier, prdiff, review_store, worktree
 
+LOG = logging.getLogger(__name__)
 VALID_BLOCKING_LEVELS = ("blocking", "non_blocking", "nit")
 VALID_EVIDENCE_LEVELS = ("code_verified", "static_inference", "runtime_unverified")
 VALID_CONVERGE_VERDICTS = ("still_valid", "fixed", "not_a_defect")
@@ -313,13 +315,14 @@ def prepare_review_lens(
     single_engine: str | None = None,
     single_engine_opts: dict | None = None,
     stage_cfg_override: dict | Callable[[], dict | None] | None = None,
+    stage_model_settings: dict | None = None,
 ) -> dict:
     """Generate or reuse cached 1st-turn pre-review perspective brief (Review Lens).
 
     Strict invariants:
       - Eligible tiers only (`deep_single`, `multi_agent`, `large`, `large_security`).
       - Skipped with 0 LLM calls if PR body is shorter than 40 chars.
-      - Cached on disk (`review-lens.json`) keyed by sha256(title + pr_body + sorted files).
+      - Cached on disk by prompt inputs, the lens template, and stage model settings.
       - Fail-safe: any LLM/schema/quota failure falls back cleanly to empty bullets (never fails the card).
       - Never alters tier, slot models, diff budget, or blocking rules.
     """
@@ -328,17 +331,6 @@ def prepare_review_lens(
         return {"status": "skipped", "llm_calls": 0, "bullets": []}
 
     sorted_files = sorted(str(p) for p in (changed_files or []) if p)
-    hash_src = json.dumps(
-        {"title": title or "", "body": body_clean[:6000], "files": sorted_files},
-        sort_keys=True, ensure_ascii=False,
-    )
-    input_hash = hashlib.sha256(hash_src.encode("utf-8")).hexdigest()
-
-    cached = review_store.load_review_lens(repo, pr_number, root=reviews_root)
-    if cached and cached.get("input_hash") == input_hash and isinstance(cached.get("bullets"), list):
-        # nit-10: recompute bullets from structured fields so policy updates (e.g. S-F) apply to cached lenses
-        return {**cached, "bullets": format_review_lens_bullets(cached), "status": "cached", "llm_calls": 0}
-
     stage_cfg = (policy.get("stages") or {}).get("review_lens")
     if not stage_cfg:
         return {"status": "skipped", "llm_calls": 0, "bullets": []}
@@ -352,15 +344,35 @@ def prepare_review_lens(
             "effort": opts_in.get("effort") or "",
         }
         explicit_stage_eng = single_engine
-    elif stage_cfg_override is not None:
-        resolved_override = stage_cfg_override() if callable(stage_cfg_override) else stage_cfg_override
-        if not resolved_override:
-            return {"status": "fallback", "error": "no registered/ready engine for review_lens", "llm_calls": 0, "bullets": []}
-        stage_cfg = dict(resolved_override)
-        explicit_stage_eng = stage_cfg.get("engine") or None
-
     runner = run_json_fn or engines.run_json
     try:
+        # Production auto mode supplies its settings separately so a cache hit
+        # does not consume a position in the stage engine rotation.
+        lazy_override = not single_engine and callable(stage_cfg_override) and stage_model_settings is not None
+        if not single_engine and stage_cfg_override is not None and not lazy_override:
+            stage_cfg = stage_cfg_override() if callable(stage_cfg_override) else stage_cfg_override
+            if not stage_cfg:
+                raise ValueError("no registered/ready engine for review_lens")
+            explicit_stage_eng = stage_cfg.get("engine") or None
+        lens_body = guidelines.review_lens_body(policy, guidelines_dir, raw=True)
+        body_hash = hashlib.sha256(lens_body.encode("utf-8")).hexdigest()
+        repo_policy = repo_policy or {}
+        hash_src = json.dumps({
+            "title": title or "", "author": author or "", "body": body_clean[:6000],
+            "files": sorted_files, "risk_signals": risk_signals or [],
+            "lens_body_hash": body_hash, "stage": stage_cfg, "auto_settings": stage_model_settings,
+            "allowed_engines": repo_policy.get("allowed_engines"),
+            "allowed_models": repo_policy.get("allowed_models"),
+        }, sort_keys=True, ensure_ascii=False, default=sorted)
+        input_hash = hashlib.sha256(hash_src.encode("utf-8")).hexdigest()
+        cached = review_store.load_review_lens(repo, pr_number, root=reviews_root)
+        if cached and cached.get("input_hash") == input_hash and isinstance(cached.get("bullets"), list):
+            return {**cached, "bullets": format_review_lens_bullets(cached), "status": "cached", "llm_calls": 0}
+        if lazy_override:
+            stage_cfg = stage_cfg_override()
+            if not stage_cfg:
+                raise ValueError("no registered/ready engine for review_lens")
+            explicit_stage_eng = stage_cfg.get("engine") or None
         res = guidelines.resolve_slot_model(
             stage_cfg,
             explicit_engine=explicit_stage_eng,
@@ -461,6 +473,12 @@ def plan_review(
         else prdiff.changed_files_by_hash(current_hashes, previous_file_hashes, legacy_hash_aliases)
     )
     exclude_globs = policy.get("exclude_globs") or []
+    classification_policy = policy
+    changed_paths = list(current_hashes)
+    if changed_paths and exclude_globs and not _count_non_excluded(changed_paths, exclude_globs):
+        LOG.warning("Ignoring exclude_globs for %s#%s because they exclude every changed file", repo, pr_number)
+        exclude_globs = []
+        classification_policy = {**policy, "exclude_globs": exclude_globs}
 
     eff_open_blocking_files = list(open_blocking_files or [])
     if not eff_open_blocking_files and open_blocking_findings:
@@ -469,7 +487,7 @@ def plan_review(
 
     # Pass 1: classify on full PR diff to obtain priority file order & risk signals
     meta = pr_classifier.classify_pr(
-        policy,
+        classification_policy,
         repo=repo,
         pr_number=pr_number,
         title=title,
@@ -802,6 +820,7 @@ def plan_review(
     plan = {
         "policy_version": policy["version"],
         "guidelines_hash": guidelines.guidelines_hash(policy, guidelines_dir),
+        "guidelines_source": getattr(policy, "guidelines_source", "builtin"),
         "repo": repo,
         "pr_number": int(pr_number),
         "head_sha": head_sha,

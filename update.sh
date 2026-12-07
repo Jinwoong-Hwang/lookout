@@ -39,8 +39,73 @@ if [ "${1:-}" = "--check" ]; then
   exit 0
 fi
 
+exclude_file=$(git rev-parse --git-path info/exclude)
+mkdir -p "$(dirname "$exclude_file")"
+for entry in /custom/ /.lookout-state/; do
+  grep -Fxq -- "$entry" "$exclude_file" 2>/dev/null || printf '\n%s\n' "$entry" >> "$exclude_file"
+done
+
 # 적용 전 변경 파일 목록 확보(앱/설치 스크립트 변경 감지용)
 CHANGED=$(git diff --name-only "HEAD..$UPSTREAM")
+
+GIT_ROOT=$(git rev-parse --show-toplevel)
+custom_path() {
+  python3 - "$GIT_ROOT" "$1" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+
+if os.path.isfile("config.json"):
+    with open("config.json", encoding="utf-8") as stream:
+        custom_dir = json.load(stream).get("custom_dir") or "custom"
+else:
+    custom_dir = "custom"
+root = Path(sys.argv[1]).resolve()
+lexical = Path(os.path.abspath(custom_dir))
+real = Path(os.path.realpath(custom_dir))
+if real == root:
+    sys.exit("custom_dir cannot be the repository root")
+if sys.argv[2] == "real":
+    if real.is_relative_to(root):
+        print(real.relative_to(root))
+else:
+    # Resolve ancestors only far enough to find the worktree, then preserve
+    # the first symlink Git sees (even when custom_dir names a child of it).
+    for ancestor in reversed(lexical.parents):
+        if ancestor.resolve() != root:
+            continue
+        path = root
+        for part in lexical.relative_to(ancestor).parts:
+            path /= part
+            if path.is_symlink():
+                break
+        print(path.relative_to(root))
+        break
+PY
+}
+CUSTOM_REL=$(custom_path real)
+CUSTOM_LINK_REL=$(custom_path lexical)
+if [ "$CUSTOM_LINK_REL" = "$CUSTOM_REL" ]; then
+  CUSTOM_LINK_REL=""
+fi
+
+private_paths=("custom" ".lookout-state")
+for rel in "$CUSTOM_REL" "$CUSTOM_LINK_REL"; do
+  if [ -n "$rel" ]; then
+    private_paths+=("$rel")
+  fi
+done
+
+# A pathspec only affects git add. An already indexed private file could still
+# enter the backup commit or be removed by reset, so stop before either action.
+private_index=$(git -C "$GIT_ROOT" --literal-pathspecs ls-files -- "${private_paths[@]}")
+private_head=$(git -C "$GIT_ROOT" --literal-pathspecs ls-tree -r --name-only HEAD -- "${private_paths[@]}")
+private_upstream=$(git -C "$GIT_ROOT" --literal-pathspecs ls-tree -r --name-only "$UPSTREAM" -- "${private_paths[@]}")
+if [ -n "$private_index$private_head$private_upstream" ]; then
+  echo "Git tracks private Lookout files. Move them out of Git before updating." >&2
+  exit 1
+fi
 
 # 로컬 수정(추적/미추적) 또는 push 안 된 커밋이 있으면 통째로 백업 브랜치에 남긴다.
 # 백업은 HEAD에서 분기하므로 로컬 커밋까지 그대로 따라가고, `git add -A`로 미추적
@@ -53,7 +118,19 @@ if [ -n "$(git status --porcelain)" ] || [ "$AHEAD" != "0" ]; then
   git status --short | sed 's/^/    /'
   [ "$AHEAD" = "0" ] || echo "    (+ push 안 된 커밋 ${AHEAD}개)"
   git checkout --quiet -b "$BACKUP"
-  git add -A
+  add_paths=(.)
+  for rel in "$CUSTOM_REL" "$CUSTOM_LINK_REL"; do
+    [ -n "$rel" ] || continue
+    ignore_path="$rel/"
+    if [ -L "$GIT_ROOT/$rel" ]; then
+      ignore_path="$rel"
+    fi
+    case "$ignore_path" in :*) ignore_path="./$ignore_path" ;; esac
+    if ! git -C "$GIT_ROOT" check-ignore -q -- "$ignore_path"; then
+      add_paths+=(":(top,exclude,literal)$rel")
+    fi
+  done
+  git add -A -- "${add_paths[@]}"
   # 커밋할 워킹트리 변경이 없어도(로컬 커밋만 앞선 경우) 백업 브랜치는 유효하다.
   git commit --quiet --no-verify -m "backup: ./update.sh 적용 직전 로컬 상태" >/dev/null 2>&1 || true
   git checkout --quiet "$BRANCH"
@@ -72,7 +149,7 @@ cur = json.load(open("config.json"),         object_pairs_hook=collections.Order
 added = []
 for k, v in ex.items():
     if k not in cur:
-        cur[k] = v if (k.startswith("_") or k.endswith("_bin")) else ("" if isinstance(v, str) else v)
+        cur[k] = v if (k.startswith("_") or k.endswith("_bin") or k == "custom_dir") else ("" if isinstance(v, str) else v)
         if not k.startswith("_"):
             added.append(k)
 if added:

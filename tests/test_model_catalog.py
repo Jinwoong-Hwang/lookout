@@ -51,7 +51,7 @@ class ModelCatalogTests(CatalogWorkspace):
             "effort_contracts": {"gpt-6.2-sol": ["xhigh"], "claude-local": ["high", "low", "high"]},
             "agy_family_contracts": {"gemini-4-neon-": ["xhigh"], "gemini-local-": ["low", "high"]},
         })
-        self.assertEqual(engines.BUILTIN_MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("high", "xhigh"))
+        self.assertEqual(engines.BUILTIN_MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("medium", "high", "xhigh"))
         self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("xhigh",))
         self.assertEqual(engines.model_efforts("claude", "claude-local"), ("low", "high"))
         self.assertEqual(engines.model_efforts("agy", "gemini-local-high"), ("low", "high"))
@@ -75,7 +75,7 @@ class ModelCatalogTests(CatalogWorkspace):
             {"extra_models": {"claude": "claude-local"}},
             {"effort_contracts": None}, {"agy_family_contracts": None},
             *({"effort_contracts": {"gpt-6.2-sol": value}} for value in
-              (None, [], ["medium"], ["high", "medium"], ["ultra"], "high")),
+              (None, [], ["low"], ["high", "low"], ["ultra"], "high")),
             *({"agy_family_contracts": {"gemini-4-neon-": value}} for value in
               (None, [], ["low"], ["xhigh", "low"])),
             *({"agy_family_contracts": {prefix: ["high"]}} for prefix in
@@ -146,7 +146,7 @@ print(json.dumps([model_catalog.catalog_source(), model_catalog.catalog_warning(
         self.assertTrue(warning)
         self.builtin.write_bytes(self.builtin.read_bytes() + b"\n")
         source, warning, contract = fresh_snapshot()
-        self.assertEqual((source, contract), ("builtin_fallback", ["high", "xhigh"]))
+        self.assertEqual((source, contract), ("builtin_fallback", ["medium", "high", "xhigh"]))
         self.assertTrue(warning)
 
     def test_malformed_override_and_corrupt_lkg_fall_back(self):
@@ -155,7 +155,7 @@ print(json.dumps([model_catalog.catalog_source(), model_catalog.catalog_warning(
         data["catalog"]["effort_contracts"]["gpt-6.2-sol"] = ["low"]
         self.lkg.write_text(json.dumps(data), encoding="utf-8")
         self.custom.write_text('{"version": 1, "version": 1}', encoding="utf-8")
-        self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("high", "xhigh"))
+        self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("medium", "high", "xhigh"))
         self.assertEqual(model_catalog.catalog_source(), "builtin_fallback")
         self.assertIn("duplicate", model_catalog.catalog_warning())
 
@@ -170,7 +170,7 @@ print(json.dumps([model_catalog.catalog_source(), model_catalog.catalog_warning(
         self.custom.write_text("{", encoding="utf-8")
         self.assertEqual(model_catalog.catalog_source(), "builtin_fallback")
         self.assertIsNotNone(model_catalog.catalog_warning())
-        self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("high", "xhigh"))
+        self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("medium", "high", "xhigh"))
 
     def test_reload_does_not_rewrite_an_identical_lkg(self):
         data = {"effort_contracts": {"gpt-6.2-sol": ["xhigh"]}}

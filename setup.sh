@@ -7,6 +7,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null || true)" = "true" ]; then
+  exclude_file=$(git rev-parse --git-path info/exclude)
+  mkdir -p "$(dirname "$exclude_file")"
+  touch "$exclude_file"
+  for entry in /custom/ /.lookout-state/; do
+    grep -Fxq -- "$entry" "$exclude_file" || printf '\n%s\n' "$entry" >> "$exclude_file"
+  done
+fi
+
 mkdir -p db worktrees repos logs
 
 if [ -f config.json ]; then

@@ -683,7 +683,7 @@ def refresh_author_decisions(c, card):
     opts = None
     file_hashes = None
     if hybrid:
-        gpolicy = guidelines.load_policy()
+        gpolicy = review_store.attempt_guidelines(c, card) or guidelines.load_policy()
         single_eng, single_opts = engines.single_engine_spec(c, card)
         if single_eng:
             # 단일 엔진 고정: 사용자가 고른 모델 1개(기본 또는 고급)로 closure 도 수행
@@ -736,7 +736,7 @@ def refresh_author_decisions(c, card):
             wt = worktree.make_worktree(card["repo"], card["pr_number"], card["head_sha"], engine)
         _run_closure(
             c, card, priors, diff, engine, wt, repo_policy, author, replies,
-            opts=opts, hybrid=hybrid, file_hashes=file_hashes,
+            opts=opts, hybrid=hybrid, file_hashes=file_hashes, gpolicy=gpolicy if hybrid else None,
         )
     finally:
         if wt:
@@ -746,7 +746,7 @@ def refresh_author_decisions(c, card):
 def _process_hybrid(c, card, repo_policy: dict):
     """v2.1 hybrid review pipeline (code profile only; deterministic planning + isolated slots)."""
     repo, pr, head = card["repo"], card["pr_number"], card["head_sha"]
-    gpolicy = guidelines.load_policy()
+    gpolicy = review_store.attempt_guidelines(c, card) or guidelines.load_policy()
     ghash = guidelines.guidelines_hash(gpolicy)
     meta = _payload(card)
 
@@ -759,10 +759,16 @@ def _process_hybrid(c, card, repo_policy: dict):
     reviewed_hashes = prev_state["reviewed_file_hashes"] if prev_state else {}
     waived_hashes = prev_state["waived_file_hashes"] if prev_state else {}
 
+    review_store.write_guidelines_snapshot(repo, pr, gpolicy)
     att = db.reserve_attempt(
         c, card["key"], card["id"], repo, pr, head,
         policy_version=gpolicy["version"], guidelines_hash=ghash,
     )
+    if att["guidelines_hash"] != ghash:
+        # Another worker may have reserved this attempt after the first lookup.
+        saved_policy = review_store.load_guidelines_snapshot(repo, pr, att["guidelines_hash"])
+        if saved_policy is not None:
+            gpolicy, ghash = saved_policy, att["guidelines_hash"]
     seq = att["seq"]
     roundtrip_count = db.record_roundtrip_if_due(
         c, repo, pr, card["key"], current_hashes, legacy_hash_aliases=legacy_hash_aliases)
@@ -849,6 +855,13 @@ def _process_hybrid(c, card, repo_policy: dict):
                     ))
                     if use_auto_pool else None
                 )
+                lens_model_settings = ({
+                    "pool": engines.auto_pool(c),
+                    "defaults": engines.review_defaults(c),
+                    "light": engines.light_models(c),
+                    "deep": engines.deep_models(c),
+                    "advanced": engines.advanced_models(c),
+                } if use_auto_pool else None)
                 t_lens = time.time()
                 progress.update_card_progress(c, card["id"], {
                     "phase": "lens", "phase_started_at": t_lens, "tier": pre_meta["tier"],
@@ -867,6 +880,7 @@ def _process_hybrid(c, card, repo_policy: dict):
                     single_engine=single_engine,
                     single_engine_opts=single_engine_opts,
                     stage_cfg_override=lens_override,
+                    stage_model_settings=lens_model_settings,
                 )
                 if review_lens.get("status") == "generated":
                     progress.record_stage_timing(c, card["key"], "lens", time.time() - t_lens, tier=pre_meta["tier"])

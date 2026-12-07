@@ -24,6 +24,7 @@ _MANUAL_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _SAFE_PART_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_GUIDELINES_HASH_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def reviews_root(root: str | None = None) -> str:
@@ -70,6 +71,48 @@ def _atomic_write_text(path: str, content: str):
 
 def _atomic_write_json(path: str, data):
     _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+
+
+def _guidelines_path(repo: str, pr: int, digest: str, root: str | None) -> str:
+    return os.path.join(pr_dir(repo, pr, root), f"guidelines-{digest[:16]}.json")
+
+
+def write_guidelines_snapshot(repo: str, pr: int, policy: dict, root: str | None = None) -> str:
+    from .guideline_store import snapshot_payload
+
+    data = snapshot_payload(policy)
+    path = _guidelines_path(repo, pr, data["guidelines_hash"], root)
+    try:
+        with open(path, encoding="utf-8") as stream:
+            existing = json.load(stream)
+    except (FileNotFoundError, ValueError):
+        existing = None
+    if isinstance(existing, dict) and existing.get("guidelines_hash") not in (None, data["guidelines_hash"]):
+        raise ValueError(f"guideline snapshot prefix collision at {path}")
+    if existing != data:
+        _atomic_write_json(path, data)
+    return path
+
+
+def load_guidelines_snapshot(repo: str, pr: int, digest: str, root: str | None = None) -> dict | None:
+    from .guideline_store import policy_from_snapshot
+
+    if not isinstance(digest, str) or not _GUIDELINES_HASH_RE.fullmatch(digest):
+        return None
+    try:
+        with open(_guidelines_path(repo, pr, digest, root), encoding="utf-8") as stream:
+            return policy_from_snapshot(json.load(stream), digest)
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def attempt_guidelines(c, card) -> dict | None:
+    attempt = c.execute(
+        "SELECT guidelines_hash FROM review_attempts WHERE attempt_id=?", (card["key"],),
+    ).fetchone()
+    if attempt is None:
+        return None
+    return load_guidelines_snapshot(card["repo"], card["pr_number"], attempt["guidelines_hash"])
 
 
 def write_meta(repo: str, pr: int, meta: dict, root: str | None = None) -> str:

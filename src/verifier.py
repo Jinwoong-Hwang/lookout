@@ -6,7 +6,8 @@ import json
 import re
 import time
 
-from . import db, doc_planner, engines, ghclient, guidelines, handler, ledger, prdiff, profiles, progress, prompt_tpl, worktree
+from . import (db, doc_planner, engines, ghclient, guidelines, handler, ledger, prdiff, profiles,
+               progress, prompt_tpl, review_store, worktree)
 
 # finding 하나만 재검증하므로 리뷰보다 적은 예산으로 충분
 VERIFY_DIFF_CHARS = 40000
@@ -120,7 +121,7 @@ def process(c, card):
         current = db.get_card(c, card["key"]) or card
         meta = json.loads(current["payload"] or "{}")
         merge_base = prdiff.merge_base_for_head(meta, head, current["base_sha"] or "HEAD")
-        gpolicy = guidelines.load_policy()
+        gpolicy = review_store.attempt_guidelines(c, card) or guidelines.load_policy()
         # 차단 후보가 하나라도 있으면 blocking verify(높은 effort), 비차단만이면 가벼운 verify
         has_blocking = any(
             ((f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking") == "blocking"
