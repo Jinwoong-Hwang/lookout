@@ -437,7 +437,6 @@ def plan_review(
     explicit_engine: str | None = None,
     single_engine: str | None = None,
     single_engine_opts: dict | None = None,
-    single_engine_audit: dict | None = None,
     auto_reviewers_fn: Callable[[str], list[dict]] | None = None,
     repo_policy: dict | None = None,
     force_full_scan: bool = False,
@@ -712,21 +711,14 @@ def plan_review(
         base_reviewers = list(tier_cfg.get("reviewers") or [])
         if single_engine:
             opts_in = single_engine_opts or {}
+            # 단일 엔진 고정은 티어와 무관하게 사용자가 고른 모델 1개(기본 또는 고급)로만 리뷰한다.
             target_reviewers = [{
                 "slot": "primary",
                 "engine": single_engine,
                 "model": opts_in.get("model") or "",
                 "effort": opts_in.get("effort") or "",
+                "require_verified_model": bool(opts_in.get("require_verified_model")),
             }]
-            # 단일 엔진 고정 + 고급 모델 켜짐: 2-slot 티어면 같은 엔진의 고급 모델로 엄격 감사 슬롯을 더한다
-            if single_engine_audit and len(base_reviewers) >= 2:
-                target_reviewers.append({
-                    "slot": base_reviewers[1]["slot"],
-                    "engine": single_engine,
-                    "model": single_engine_audit.get("model") or "",
-                    "effort": single_engine_audit.get("effort") or "",
-                    "require_verified_model": bool(single_engine_audit.get("require_verified_model")),
-                })
         elif auto_reviewers_fn is not None and not explicit_engine:
             target_reviewers = list(auto_reviewers_fn(tier) or [])
             # C1: never plan 0 reviewers for a non-sync active review tier

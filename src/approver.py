@@ -523,6 +523,21 @@ def _build_hybrid_approve_body(c, card) -> str:
             lines.append(f"- **[비차단] PR 규모 안내**: {clean_notice}\n{commenter.LARGE_PR_NOTICE_MARKER}")
     for f in deferred_nb:
         lines.append(commenter._hybrid_non_blocking_item(f, repo, head))
+    sig_meta = meta
+    sig_card = card
+    if not (sig_meta.get("hybrid_reviewer_models") or sig_meta.get("verify_model")):
+        try:
+            src_rev = gate_source_review(c, card)
+            if src_rev is not None:
+                sig_card = src_rev
+                src_m = json.loads(src_rev["payload"] or "{}") if src_rev["payload"] else {}
+                if isinstance(src_m, dict):
+                    sig_meta = src_m
+        except Exception:  # noqa: BLE001 - tolerate minimal test schemas
+            pass
+    sig_line = commenter.format_model_signature_line(sig_meta, sig_card)
+    if sig_line:
+        lines += ["", sig_line]
     return "\n".join(lines)
 
 

@@ -146,7 +146,7 @@ def _rereview_refused(c, source, source_card_id: int, reason: str, **extra):
     return None
 
 
-def create_rereview(c, source_card_id: int, engine: str):
+def create_rereview(c, source_card_id: int, engine: str, model_tier: str | None = None):
     """Atomically create one same-head review attempt for a terminal card."""
     source = c.execute("SELECT * FROM cards WHERE id=?", (source_card_id,)).fetchone()
     if not source:
@@ -217,6 +217,8 @@ def create_rereview(c, source_card_id: int, engine: str):
             "review_pipeline": config.CFG.get("review_pipeline", "legacy"),
             "review_mode": review_mode,
         }
+        if review_mode == "single" and model_tier in engines.SINGLE_MODEL_TIERS:
+            payload["single_model_tier"] = model_tier
         target_id = db.upsert_card(
             c, target_key, "review", source["repo"], source["pr_number"],
             status="intake", head_sha=source["head_sha"],
@@ -265,7 +267,7 @@ def create_rereview(c, source_card_id: int, engine: str):
         raise
 
 
-def create_coverage_drain(c, source_card_id, engine):
+def create_coverage_drain(c, source_card_id, engine, model_tier: str | None = None):
     """M-1 A-1 + nit-8: Atomically create one same-head coverage-drain attempt for a commented partial_review card."""
     source = c.execute("SELECT * FROM cards WHERE id=?", (source_card_id,)).fetchone()
     if not source or source["kind"] != "review" or source["status"] != "commented":
@@ -310,6 +312,8 @@ def create_coverage_drain(c, source_card_id, engine):
             "review_pipeline": "hybrid",
             "review_mode": review_mode,
         }
+        if review_mode == "single" and model_tier in engines.SINGLE_MODEL_TIERS:
+            payload["single_model_tier"] = model_tier
         target_id = db.upsert_card(
             c, target_key, "review", source["repo"], source["pr_number"],
             status="intake", head_sha=source["head_sha"],

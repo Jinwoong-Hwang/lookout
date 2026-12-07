@@ -214,6 +214,7 @@ AGY_FALLBACK_MODELS = (
     "gemini-4-neon-xhigh",
     "gemini-4-carbon-high",
     "gemini-4-carbon-medium",
+    "gemini-4-carbon-low",
 )
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
@@ -237,7 +238,7 @@ MODEL_EFFORT_CONTRACT = {
 # agy 는 모델 접미사가 effort 다 — 계열별로 허용 접미사를 정한다.
 AGY_FAMILY_CONTRACT = {
     "gemini-4-neon-": ("medium", "high", "xhigh"),
-    "gemini-4-carbon-": ("medium", "high"),
+    "gemini-4-carbon-": ("low", "medium", "high"),
 }
 AGY_ADVANCED_PREFIX = "gemini-4-carbon-"
 _DEFAULT_CODEX_MODELS_CACHE = os.path.expanduser("~/.codex/models_cache.json")
@@ -658,8 +659,9 @@ def normalize_advanced_models(data, strict: bool = False):
             fam = _agy_family(model)
             suffix = model.rsplit("-", 1)[-1] if (fam or model.endswith(_AGY_EFFORT_SUFFIXES)) else ""
             if fam or model.endswith(_AGY_EFFORT_SUFFIXES):
-                # 고급 모델은 medium/high 접미사만 — 계열 계약(carbon: medium/high)도 함께 지킨다
-                if suffix not in ADVANCED_EFFORTS or not effort_contract_ok("agy", model, ""):
+                # 고급 모델: carbon 계열은 low/medium/high 허용, 그 외 agy 접미사 모델은 medium/high 만 허용
+                allowed_adv_suffixes = ("low", "medium", "high") if model.startswith(AGY_ADVANCED_PREFIX) else ADVANCED_EFFORTS
+                if suffix not in allowed_adv_suffixes or not effort_contract_ok("agy", model, ""):
                     bad = True
                     model, effort = dflt["model"], dflt["effort"]
                 elif effort:
@@ -1103,14 +1105,47 @@ def contract_opts(engine: str, model: str, effort: str) -> dict:
     return {"model": model or "", "effort": eff}
 
 
+SINGLE_MODEL_TIERS = ("base", "advanced")
+
+
+def _card_meta(card) -> dict:
+    try:
+        meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+    except (ValueError, TypeError, KeyError, IndexError):
+        meta = {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def single_model_tier(meta: dict | None) -> str:
+    """단일 엔진 리뷰에서 사용자가 고른 모델 등급 — 'advanced' 가 아니면 모두 'base'."""
+    tier = (meta or {}).get("single_model_tier") if isinstance(meta, dict) else None
+    return "advanced" if tier == "advanced" else "base"
+
+
 def stamp(c, card) -> dict:
     """리뷰를 시작하는 순간의 기본값으로 이 카드의 모델 · effort 를 정해 찍는다.
-    같은 카드를 다시 리뷰하면(재시도 · 대기열 복귀) 그때의 기본값으로 다시 찍힌다."""
+    같은 카드를 다시 리뷰하면(재시도 · 대기열 복귀) 그때의 기본값으로 다시 찍힌다.
+
+    단일 엔진 + 'advanced' 등급을 고른 카드는 그 엔진의 고급 모델 1개로 찍는다
+    (고급 모델이 꺼져 있으면 Base 로 몰래 내리지 않고 ModelUnavailableError)."""
     engine = card["engine"] or "claude"
     if engine == AUTO_ENGINE:
         db.set_run_opts(c, card["id"], "", "")
         db.log_event(c, "review_engine", card["key"], {"engine": AUTO_ENGINE, "model": "", "effort": ""})
         return {"model": "", "effort": ""}
+    meta = _card_meta(card)
+    if meta.get("review_mode") == "single" and single_model_tier(meta) == "advanced":
+        if not (advanced_models(c).get(engine) or {}).get("enabled"):
+            from . import guidelines
+            raise guidelines.ModelUnavailableError(
+                f"advanced model for {engine} is disabled",
+                engine=engine, model="", effort="", reason="advanced_model_disabled",
+            )
+        slot = resolve_auto_slot(c, engine, use_advanced=True)
+        opts = {"model": slot.get("model") or "", "effort": slot.get("effort") or ""}
+        db.set_run_opts(c, card["id"], opts["model"], opts["effort"])
+        db.log_event(c, "review_engine", card["key"], {"engine": engine, "tier": "advanced", **opts})
+        return {**opts, "require_verified_model": True}
     opts = resolve(review_defaults(c), engine)
     db.set_run_opts(c, card["id"], opts["model"], opts["effort"])
     db.log_event(c, "review_engine", card["key"], {"engine": engine, **opts})
@@ -1124,7 +1159,14 @@ def run_opts(c, card) -> dict:
     if "model" in card.keys() and card["model"] is not None:
         # 계약 이전에 찍힌 값(예: Sol/medium)도 실행 직전에 계약으로 맞춘다
         return contract_opts(card["engine"] or "claude", card["model"], card["effort"] or "")
-    return resolve(review_defaults(c), card["engine"] or "claude")
+    meta = _card_meta(card)
+    engine = card["engine"] or "claude"
+    if (meta.get("review_mode") == "single" and single_model_tier(meta) == "advanced"
+            and engine in ENGINES and (advanced_models(c).get(engine) or {}).get("enabled")):
+        # 아직 찍히지 않은 고급 단일 카드 — 기본 모델로 몰래 내리지 않는다
+        slot = resolve_auto_slot(c, engine, use_advanced=True)
+        return {"model": slot.get("model") or "", "effort": slot.get("effort") or ""}
+    return resolve(review_defaults(c), engine)
 
 
 def single_engine_spec(c, card, meta: dict | None = None) -> tuple[str | None, dict | None]:
@@ -1137,7 +1179,10 @@ def single_engine_spec(c, card, meta: dict | None = None) -> tuple[str | None, d
             meta = {}
     eng = (card["engine"] or "").strip()
     if meta.get("review_mode") == "single" and eng in ENGINES:
-        return eng, run_opts(c, card)
+        opts = dict(run_opts(c, card))
+        if single_model_tier(meta) == "advanced":
+            opts["require_verified_model"] = True
+        return eng, opts
     return None, None
 
 

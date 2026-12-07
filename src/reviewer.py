@@ -586,20 +586,14 @@ def refresh_author_decisions(c, card):
     if hybrid:
         gpolicy = guidelines.load_policy()
         single_eng, single_opts = engines.single_engine_spec(c, card)
-        if single_eng and engines.advanced_models(c).get(single_eng, {}).get("enabled"):
-            # 단일 엔진 고정 + 고급 모델 켜짐: closure 도 고급 모델로 (Fail-Closed)
-            stage_cfg = {"slot": "closure", **engines.resolve_auto_slot(
-                c, single_eng, stage="closure", use_advanced=True,
-            )}
-            res_cl = guidelines.resolve_slot_model(
-                stage_cfg, explicit_engine=single_eng, repo_policy=repo_policy,
-            )
-        elif single_eng:
+        if single_eng:
+            # 단일 엔진 고정: 사용자가 고른 모델 1개(기본 또는 고급)로 closure 도 수행
             stage_cfg = {
                 "slot": "closure",
                 "engine": single_eng,
                 "model": (single_opts or {}).get("model") or "",
                 "effort": (single_opts or {}).get("effort") or "",
+                "require_verified_model": bool((single_opts or {}).get("require_verified_model")),
             }
             res_cl = guidelines.resolve_slot_model(
                 stage_cfg, explicit_engine=single_eng, repo_policy=repo_policy,
@@ -843,11 +837,6 @@ def _process_hybrid(c, card, repo_policy: dict):
         explicit_engine=explicit_engine,
         single_engine=single_engine,
         single_engine_opts=single_engine_opts,
-        single_engine_audit=(
-            engines.resolve_auto_slot(c, single_engine, role="audit", use_advanced=True)
-            if single_engine and engines.advanced_models(c).get(single_engine, {}).get("enabled")
-            else None
-        ),
         auto_reviewers_fn=(_pick_or_reuse_auto_reviewers if use_auto_pool else None),
         repo_policy=repo_policy,
         force_full_scan=force_full_scan,
@@ -902,6 +891,16 @@ def _process_hybrid(c, card, repo_policy: dict):
         for r in (plan.get("reviewers") or [])
         if (r.get("resolved") or {}).get("engine")
     ]
+    meta["hybrid_reviewer_models"] = [
+        {
+            "slot": r.get("slot") or "",
+            "engine": (r.get("resolved") or {}).get("engine") or "",
+            "model": (r.get("resolved") or {}).get("model") or "",
+            "effort": (r.get("resolved") or {}).get("effort") or "",
+        }
+        for r in (plan.get("reviewers") or [])
+        if (r.get("resolved") or {}).get("engine")
+    ]
     meta["partial_review"] = bool(plan["partial_review"])
     meta["omitted_code_files"] = list(plan.get("omitted_code_files") or [])
     meta["omitted_test_doc_files"] = list(plan.get("omitted_test_doc_files") or [])
@@ -925,19 +924,13 @@ def _process_hybrid(c, card, repo_policy: dict):
         ]
         if not filtered:
             return set()
-        if single_engine and engines.advanced_models(c).get(single_engine, {}).get("enabled"):
-            cl_stage_cfg = {"slot": "closure", **engines.resolve_auto_slot(
-                c, single_engine, stage="closure", use_advanced=True,
-            )}
-            res_cl = guidelines.resolve_slot_model(
-                cl_stage_cfg, explicit_engine=single_engine, repo_policy=repo_policy,
-            )
-        elif single_engine:
+        if single_engine:
             cl_stage_cfg = {
                 "slot": "closure",
                 "engine": single_engine,
                 "model": (single_engine_opts or {}).get("model") or "",
                 "effort": (single_engine_opts or {}).get("effort") or "",
+                "require_verified_model": bool((single_engine_opts or {}).get("require_verified_model")),
             }
             res_cl = guidelines.resolve_slot_model(
                 cl_stage_cfg, explicit_engine=single_engine, repo_policy=repo_policy,

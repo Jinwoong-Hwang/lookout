@@ -188,10 +188,54 @@ def _block(idx: int, f, numbered: bool) -> str:
     return "\n".join(parts)
 
 
+def _fmt_single_model(entry: dict) -> str:
+    eng = str(entry.get("engine") or "").strip()
+    mdl = str(entry.get("model") or "").strip()
+    eff = str(entry.get("effort") or "").strip()
+    if not eng and not mdl:
+        return ""
+    base = f"{eng}/{mdl}" if (eng and mdl) else (eng or mdl)
+    return f"{base} ({eff})" if eff else base
+
+
+def format_model_signature_line(meta: dict | None, card=None) -> str:
+    """Format a compact footer recording the exact agent/model/effort used for review quality evaluation."""
+    m = meta if isinstance(meta, dict) else {}
+    rev_parts: list[str] = []
+    for entry in (m.get("hybrid_reviewer_models") or []):
+        if isinstance(entry, dict):
+            s = _fmt_single_model(entry)
+            if s and s not in rev_parts:
+                rev_parts.append(s)
+    if not rev_parts and card is not None:
+        c_eng = str((card["engine"] if "engine" in card.keys() else "") or "").strip()
+        if c_eng and c_eng != "auto":
+            s = _fmt_single_model({
+                "engine": c_eng,
+                "model": (card["model"] if "model" in card.keys() else "") or "",
+                "effort": (card["effort"] if "effort" in card.keys() else "") or "",
+            })
+            if s:
+                rev_parts.append(s)
+    ver_s = ""
+    vm = m.get("verify_model")
+    if isinstance(vm, dict):
+        ver_s = _fmt_single_model(vm)
+    bits: list[str] = []
+    if rev_parts:
+        bits.append(f"리뷰 모델: {' · '.join(rev_parts)}")
+    if ver_s:
+        bits.append(f"검증: {ver_s}")
+    if not bits:
+        return ""
+    return f"<sub>{' | '.join(bits)}</sub>"
+
+
 def render_bundle(target, findings, mention: bool = True, intro: str = "",
                   subject: str = "코드", feedback_subject: str = "",
                   large_pr_notice: str = "",
-                  circuit_breaker_banner: str = "") -> str:
+                  circuit_breaker_banner: str = "",
+                  model_signature: str = "") -> str:
     numbered = len(findings) > 1  # 단일이면 번호 생략 (인트로가 이미 '한 가지')
     blocks = [BOT_PREFIX + _intro(target, len(findings), mention, intro, subject), ""]
     if circuit_breaker_banner:
@@ -205,6 +249,8 @@ def render_bundle(target, findings, mention: bool = True, intro: str = "",
         blocks.append("")
     if feedback_subject:
         blocks.append(_feedback_footer(feedback_subject))
+    if model_signature:
+        blocks.append(model_signature)
     return "\n".join(blocks).rstrip()
 
 
@@ -482,6 +528,7 @@ def render_doc_reminder(
     meta: dict | None = None,
     pending_decisions: int = 0,
     hard_ceiling_hit: bool = False,
+    model_signature: str = "",
 ) -> str:
     """M10 + S12: Short reminder comment when a new commit has 0 new findings but unresolved 🔴 remain."""
     who = _mention_prefix(target) if mention else ""
@@ -498,6 +545,8 @@ def render_doc_reminder(
         blocks += [top_blk, ""]
     blocks.append(_doc_scope_footer(meta))
     blocks.append(_DOC_REPLY_GUIDE)
+    if model_signature:
+        blocks.append(model_signature)
     blocks.append(_prior_open_sentinel(len(prior_open)))
     return "\n".join(blocks).rstrip()
 
@@ -518,6 +567,7 @@ def render_doc_bundle(
     prior_open: list | None = None,
     pending_decisions: int = 0,
     hard_ceiling_hit: bool = False,
+    model_signature: str = "",
 ) -> str:
     """Collapsible scannable format for `doc` profile reviews (purpose guide + optional top unresolved block + summary table + deduped per-item <details>)."""
     prior_list = list(prior_open or [])
@@ -526,6 +576,7 @@ def render_doc_bundle(
             target, prior_list,
             repo=repo, head_sha=head_sha, mention=mention, meta=meta,
             pending_decisions=pending_decisions, hard_ceiling_hit=hard_ceiling_hit,
+            model_signature=model_signature,
         )
     who = _mention_prefix(target) if mention else ""
     sha_s = f"`{head_sha[:10]}` " if head_sha else ""
@@ -604,6 +655,8 @@ def render_doc_bundle(
 
     blocks.append(_doc_scope_footer(meta))
     blocks.append(_DOC_REPLY_GUIDE)
+    if model_signature:
+        blocks.append(model_signature)
     if findings:
         blocks.append(_feedback_schema_marker(reviewer_login))
     if prior_list:
@@ -960,6 +1013,9 @@ def render_hybrid_bundle(
     else:
         limit_line = "정적 코드 검토 기준이며 테스트·실기기 실행은 미검증입니다."
     blocks.append(limit_line)
+    sig_line = format_model_signature_line(meta)
+    if sig_line:
+        blocks.append(sig_line)
     if hidden_large_marker:
         blocks.append(hidden_large_marker)
 
@@ -1989,7 +2045,7 @@ def process(c, card):
             body = render_doc_reminder(
                 targets, doc_prior_open,
                 repo=repo, head_sha=card["head_sha"] or "",
-                mention=mention, meta=meta,
+                mention=mention, meta=meta, model_signature=format_model_signature_line(meta, card),
                 pending_decisions=len(held), hard_ceiling_hit=hard_hit,
             )
         else:
@@ -1997,7 +2053,7 @@ def process(c, card):
                 targets, fresh,
                 repo=repo, head_sha=card["head_sha"] or "",
                 mention=mention, intro=intro,
-                meta=meta, reviewer_login=rev_login,
+                meta=meta, model_signature=format_model_signature_line(meta, card), reviewer_login=rev_login,
                 large_pr_notice=large_notice,
                 circuit_breaker_banner=cb_banner,
                 prior_open=prior_for_render,
@@ -2009,7 +2065,8 @@ def process(c, card):
                              subject=subject,
                              feedback_subject=_feedback_subject(policy, posted_bodies),
                              large_pr_notice=large_notice,
-                             circuit_breaker_banner=cb_banner)
+                             circuit_breaker_banner=cb_banner,
+                             model_signature=format_model_signature_line(meta, card))
     if hybrid and meta.get("hybrid_attempt_seq"):
         review_store.write_turn_text(repo, pr, int(meta["hybrid_attempt_seq"]), "comment-draft.md", body + "\n")
     fps = [f["fp"] for f in fresh]
@@ -2120,7 +2177,7 @@ def process(c, card):
                     body = render_doc_reminder(
                         targets, doc_prior_open,
                         repo=repo, head_sha=card["head_sha"] or "",
-                        mention=mention, meta=meta,
+                        mention=mention, meta=meta, model_signature=format_model_signature_line(meta, card),
                         pending_decisions=len(held), hard_ceiling_hit=hard_hit_now,
                     )
                 else:
@@ -2128,7 +2185,7 @@ def process(c, card):
                         targets, fresh,
                         repo=repo, head_sha=card["head_sha"] or "",
                         mention=mention, intro=intro,
-                        meta=meta, reviewer_login=my_login,
+                        meta=meta, model_signature=format_model_signature_line(meta, card), reviewer_login=my_login,
                         large_pr_notice=large_notice,
                         circuit_breaker_banner=cb_banner,
                         prior_open=prior_for_render,
@@ -2576,7 +2633,7 @@ def publish_dryrun(c, card) -> bool:
                 body = render_doc_reminder(
                     targets, doc_prior_open,
                     repo=repo, head_sha=card["head_sha"] or "",
-                    mention=mention, meta=meta,
+                    mention=mention, meta=meta, model_signature=format_model_signature_line(meta, card),
                     pending_decisions=held_n, hard_ceiling_hit=hard_hit,
                 )
             else:
@@ -2584,7 +2641,7 @@ def publish_dryrun(c, card) -> bool:
                     targets, fresh,
                     repo=repo, head_sha=card["head_sha"] or "",
                     mention=mention, intro=intro,
-                    meta=meta, reviewer_login=my_login,
+                    meta=meta, model_signature=format_model_signature_line(meta, card), reviewer_login=my_login,
                     large_pr_notice=large_notice,
                     circuit_breaker_banner=cb_banner,
                     prior_open=prior_for_render,
@@ -2597,7 +2654,8 @@ def publish_dryrun(c, card) -> bool:
                                  subject=subject,
                                  feedback_subject=_feedback_subject(policy, posted_bodies),
                                  large_pr_notice=large_notice,
-                                 circuit_breaker_banner=cb_banner)
+                                 circuit_breaker_banner=cb_banner,
+                             model_signature=format_model_signature_line(meta, card))
 
         try:
             out = ghclient.pr_comment(repo, pr, body + "\n" + _POST_NONCE_RE.format(nonce))

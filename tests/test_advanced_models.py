@@ -184,22 +184,77 @@ class CombinationMatrixTest(_DbMixin, unittest.TestCase):
             self.assertEqual(engines.resolve_auto_slot(c, "claude", tier="standard")["effort"], "medium")
             self.assertEqual(engines.resolve_auto_slot(c, "codex", tier="standard")["effort"], "high")
 
-    def test_single_engine_pinned_two_slot_tier_adds_advanced_audit(self):
+    def test_single_engine_pinned_two_slot_tier_runs_exactly_one_model(self):
+        # 단일 엔진 선택은 2-slot 티어여도 고른 모델 1개만 쓴다 (고급 모델 감사 슬롯 자동 추가 없음)
         from tests.test_handler import AUTH_DIFF
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        with mock.patch.dict(config.CFG, {"reviews_dir": os.path.join(tmp, "reviews")}):
-            plan, prompts = handler.plan_review(
-                self.policy, repo="o/r", pr_number=1, title="feat: auth", author="a",
-                base_ref="main", head_ref="feat/auth", head_sha="a" * 40, raw_diff=AUTH_DIFF,
-                single_engine="claude",
-                single_engine_opts={"model": "claude-opus-5-5", "effort": "high"},
-                single_engine_audit={"engine": "claude", "model": "claude-fable-5-2", "effort": "high"},
-            )
-        self.assertEqual(plan["tier"], "multi_agent")
-        self.assertEqual([r["resolved"]["model"] for r in plan["reviewers"]],
-                         ["claude-opus-5-5", "claude-fable-5-2"])
-        self.assertEqual(set(prompts), {"primary", "adversarial"})
+        for opts in ({"model": "claude-opus-5-5", "effort": "high"},
+                     {"model": "claude-fable-5-2", "effort": "high", "require_verified_model": True}):
+            with self.subTest(model=opts["model"]), \
+                    mock.patch.dict(config.CFG, {"reviews_dir": os.path.join(tmp, "reviews")}):
+                plan, prompts = handler.plan_review(
+                    self.policy, repo="o/r", pr_number=1, title="feat: auth", author="a",
+                    base_ref="main", head_ref="feat/auth", head_sha="a" * 40, raw_diff=AUTH_DIFF,
+                    single_engine="claude", single_engine_opts=opts,
+                )
+                self.assertEqual(plan["tier"], "multi_agent")
+                self.assertEqual([r["resolved"]["model"] for r in plan["reviewers"]], [opts["model"]])
+                self.assertEqual(set(prompts), {"primary"})
+                self.assertFalse(plan["slot_reduced"])
+
+    def _single_card(self, c, engine, tier):
+        cid = db.upsert_card(c, f"k-{engine}-{tier}", "review", "o/r", 1, status="intake", head_sha="a" * 40,
+                             payload={"review_mode": "single", "single_model_tier": tier})
+        db.set_engine(c, cid, engine)
+        return c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+
+    def test_single_engine_tier_stamps_base_or_advanced_and_stages_follow(self):
+        with db.connect() as c:
+            self._configure(c, {"claude": 3, "agy": 1}, adv_on=True)
+            base = self._single_card(c, "claude", "base")
+            self.assertEqual(engines.stamp(c, base)["model"], "claude-opus-5-5")
+            base = c.execute("SELECT * FROM cards WHERE id=?", (base["id"],)).fetchone()
+            eng, opts = engines.single_engine_spec(c, base)
+            self.assertEqual((eng, opts["model"]), ("claude", "claude-opus-5-5"))
+            self.assertNotIn("require_verified_model", opts)
+
+            adv = self._single_card(c, "agy", "advanced")
+            stamped = engines.stamp(c, adv)
+            self.assertEqual(stamped["model"], "gemini-4-carbon-high")
+            self.assertTrue(stamped["require_verified_model"])
+            adv = c.execute("SELECT * FROM cards WHERE id=?", (adv["id"],)).fetchone()
+            eng, opts = engines.single_engine_spec(c, adv)
+            self.assertEqual((eng, opts["model"]), ("agy", "gemini-4-carbon-high"))
+            self.assertTrue(opts["require_verified_model"])
+
+    def test_single_engine_advanced_tier_fails_closed_when_disabled(self):
+        with db.connect() as c:
+            self._configure(c, {"claude": 3}, adv_on=False)
+            card = self._single_card(c, "claude", "advanced")
+            with self.assertRaises(guidelines.ModelUnavailableError):
+                engines.stamp(c, card)
+
+    def test_dashboard_start_records_model_tier_and_blocks_disabled_advanced(self):
+        with db.connect() as c:
+            self._configure(c, {"claude": 3, "codex": 6}, adv_on=False)
+            self.assertIsNotNone(engines.save_advanced_models(c, {**engines.DEFAULT_ADVANCED_MODELS,
+                                                                  "codex": ADV_ON["codex"]}))
+            ids = {}
+            for name in ("a", "b", "c"):
+                ids[name] = db.upsert_card(c, f"start-{name}", "review", "o/r", 1, status="triage",
+                                           head_sha="a" * 40, payload={})
+        with mock.patch.object(engines, "is_review_mode_ready", return_value=True), \
+                mock.patch.object(dashboard, "kick_tick"):
+            self.assertFalse(dashboard.do_action("start", ids["a"], "claude", model_tier="advanced"))
+            self.assertTrue(dashboard.do_action("start", ids["b"], "codex", model_tier="advanced"))
+            self.assertTrue(dashboard.do_action("start", ids["c"], "claude"))
+        with db.connect() as c:
+            rows = {k: c.execute("SELECT status, payload FROM cards WHERE id=?", (v,)).fetchone()
+                    for k, v in ids.items()}
+        self.assertEqual(rows["a"]["status"], "triage")
+        self.assertEqual(json.loads(rows["b"]["payload"])["single_model_tier"], "advanced")
+        self.assertEqual(json.loads(rows["c"]["payload"])["single_model_tier"], "base")
 
 
 class SolContractTest(_DbMixin, unittest.TestCase):
@@ -256,13 +311,18 @@ class AdvancedValidationTest(unittest.TestCase):
             {"codex": {"enabled": True, "model": "gpt-6.2-astra", "effort": "max"}},
             {"agy": {"enabled": True, "model": "gemini-4-carbon-high", "effort": "high"}},
             {"agy": {"enabled": True, "model": "gemini-4-neon-xhigh", "effort": ""}},
-            {"agy": {"enabled": True, "model": "gemini-4-carbon-low", "effort": ""}},
             {"agy": {"enabled": True, "model": "gemini-4-carbon-max", "effort": ""}},
             {"agy": {"enabled": True, "model": "gemini-x", "effort": "xhigh"}},
         ]
         for case in bad_cases:
             with self.subTest(case=case):
                 self.assertIsNone(engines.normalize_advanced_models(case, strict=True))
+        # gemini-4-carbon-low 는 고급 모델 설정에서 허용된다
+        carbon_low = engines.normalize_advanced_models(
+            {"agy": {"enabled": True, "model": "gemini-4-carbon-low", "effort": ""}}, strict=True
+        )
+        self.assertIsNotNone(carbon_low)
+        self.assertEqual(carbon_low["agy"], {"enabled": True, "model": "gemini-4-carbon-low", "effort": ""})
         # 비엄격 읽기는 고친다
         loose = engines.normalize_advanced_models(
             {"claude": {"enabled": True, "model": "claude-fable-5-2", "effort": ""},
@@ -1198,11 +1258,11 @@ process.stdout.write(JSON.stringify(out));
         self.assertIn("disabled", out["baseSuffix"])                       # N1: 접미사 모델 → 비활성
         self.assertIn("onchange=", out["advCustom"])
         self.assertIn("disabled", out["advSuffix"])
-        # S-R2: 알려진 계열의 계약 밖 접미사(carbon-ultra · xhigh · low)는 고급 Agy 드롭다운에 없다
-        for bad in ("gemini-4-carbon-ultra", "gemini-4-carbon-xhigh", "gemini-4-carbon-low",
+        # S-R2: 알려진 계열의 계약 밖 접미사(carbon-ultra · xhigh, neon-low, my-agy-low)는 고급 Agy 드롭다운에 없다 (carbon-low 는 허용)
+        for bad in ("gemini-4-carbon-ultra", "gemini-4-carbon-xhigh",
                     "gemini-4-neon-low", "my-agy-low"):
             self.assertNotIn(bad, out["advAgy"])
-        for good in ("gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-neon-high", "my-agy"):
+        for good in ("gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low", "gemini-4-neon-high", "my-agy"):
             self.assertIn(good, out["advAgy"])
 
 

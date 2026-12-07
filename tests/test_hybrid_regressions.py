@@ -2390,15 +2390,20 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertIn("gemini-4-neon-medium", rd["options"]["agy"]["models"])
 
     def test_verifier_uses_advanced_model_with_role_effort_in_auto_and_single_modes(self):
-        """고급 모델이 켜지면 verify 는 Fable — 차단 후보면 high, 비차단만이면 medium (Auto · 단일 고정 모두)."""
+        """Auto: 고급 모델이 켜지면 verify 는 Fable — 차단 high / 비차단 medium.
+        단일 고정: 사용자가 고른 모델 1개(기본이면 Base, 고급이면 Fable)만 쓴다."""
         all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
         cases = (
-            ("auto", {}, "blocking", "high"),
-            ("auto", {}, "non_blocking", "medium"),
-            ("single", {"review_mode": "single"}, "blocking", "high"),
-            ("single", {"review_mode": "single"}, "non_blocking", "medium"),
+            ("auto", {}, "blocking", ("claude-fable-5-2", "high")),
+            ("auto", {}, "non_blocking", ("claude-fable-5-2", "medium")),
+            ("single", {"review_mode": "single"}, "blocking", None),
+            ("single", {"review_mode": "single", "single_model_tier": "base"}, "non_blocking", None),
+            ("single", {"review_mode": "single", "single_model_tier": "advanced"}, "blocking",
+             ("claude-fable-5-2", "high")),
+            ("single", {"review_mode": "single", "single_model_tier": "advanced"}, "non_blocking",
+             ("claude-fable-5-2", "high")),
         )
-        for i, (mode, extra, level, want_effort) in enumerate(cases):
+        for i, (mode, extra, level, want) in enumerate(cases):
             repo, pr, head = "zigbang/ceo-client", 960 + i, f"{i}" * 40
             calls = []
 
@@ -2406,7 +2411,7 @@ class HybridRegressionsTest(unittest.TestCase):
                 calls.append(kw)
                 return {"confirmed": False, "reason": "fp"}
 
-            with self.subTest(mode=mode, level=level), db.connect() as c, \
+            with self.subTest(mode=mode, extra=extra, level=level), db.connect() as c, \
                  mock.patch.object(engines, "availability", return_value=all_ready), \
                  mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
                  mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
@@ -2432,11 +2437,17 @@ class HybridRegressionsTest(unittest.TestCase):
                 card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
                 verifier.process(c, card)
             self.assertTrue(calls)
-            self.assertEqual((calls[0].get("engine"), calls[0].get("model"), calls[0].get("effort")),
-                             ("claude", "claude-fable-5-2", want_effort))
+            got = (calls[0].get("engine"), calls[0].get("model"), calls[0].get("effort"))
+            if want is None:
+                # 기본(Base) 단일 모델 — 고급 모델로 승격하지 않는다
+                self.assertEqual(got[0], "claude")
+                self.assertNotEqual(got[1], "claude-fable-5-2")
+            else:
+                self.assertEqual(got, ("claude", *want))
 
     def test_m5_single_engine_codex_sol_astra_merge_stays_on_codex(self):
-        """단일 Codex 고정 + 고급(Astra): 2-slot 의 병합도 Codex(고정 엔진 · Base Sol)로 — Claude/Opus 미호출."""
+        """단일 Codex(기본) 고정: 고급(Astra)이 켜져 있어도 2-slot 티어에서 Sol 1개만 리뷰 —
+        감사 슬롯·병합·Claude 호출 없음."""
         from tests.test_handler import AUTH_DIFF
         all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
         codex_list = [{"slug": "gpt-6.2-sol", "efforts": ["high", "xhigh"]},
@@ -2485,9 +2496,8 @@ class HybridRegressionsTest(unittest.TestCase):
         slot_calls = [k for k in calls if k.get("add_dir")]
         merge_calls = [k for k in calls if not k.get("add_dir")]
         self.assertEqual(sorted((k["model"], k["effort"]) for k in slot_calls),
-                         [("gpt-6.2-astra", "high"), ("gpt-6.2-sol", "high")])
-        self.assertEqual(len(merge_calls), 1, calls)
-        self.assertEqual((merge_calls[0]["engine"], merge_calls[0]["model"]), ("codex", "gpt-6.2-sol"))
+                         [("gpt-6.2-sol", "high")])
+        self.assertEqual(merge_calls, [], calls)
         self.assertNotIn("claude", {k.get("engine") for k in calls})
 
     def test_m4_verifier_keeps_empty_effort_for_agy_suffix_model(self):

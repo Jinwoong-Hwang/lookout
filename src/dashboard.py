@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (approver, comment_digest, commenter, config, db, diagnostic, engines, feedback, ghclient, health,
-               guidelines, handler, poller, pr_classifier, profiles, progress, recap, relax, relax_review, review_store, router, settings, tick, worktree)
+               guidelines, handler, keys, poller, pr_classifier, profiles, progress, recap, relax, relax_review, review_store, router, settings, tick, worktree)
 from .config import CFG
 
 
@@ -503,9 +503,9 @@ def kick_approve_async(card_id: int):
 _LAST_ACTION_REASON: dict[int, tuple[str, bool]] = {}
 
 
-def do_action_detail(action, card_id, engine=None) -> dict:
+def do_action_detail(action, card_id, engine=None, model_tier=None) -> dict:
     _LAST_ACTION_REASON.pop(card_id, None)
-    ok = do_action(action, card_id, engine)
+    ok = do_action(action, card_id, engine, model_tier=model_tier)
     out = {"ok": bool(ok)}
     held = _LAST_ACTION_REASON.pop(card_id, None)
     if held:
@@ -513,9 +513,41 @@ def do_action_detail(action, card_id, engine=None) -> dict:
     return out
 
 
-def do_action(action, card_id, engine=None):
+def _card_model_tier(c, card) -> str | None:
+    """이 카드(또는 approve 카드의 같은 head 리뷰 카드)가 쓴 단일 모델 등급. 없으면 None."""
+    rows = [card]
+    if card["kind"] != "review":
+        prior = c.execute(
+            """SELECT * FROM cards WHERE repo=? AND pr_number=? AND head_sha=? AND kind='review'
+               ORDER BY id DESC LIMIT 1""",
+            (card["repo"], card["pr_number"], card["head_sha"]),
+        ).fetchone()
+        rows = [prior] if prior else []
+    for r in rows:
+        meta = engines._card_meta(r)
+        if meta.get("review_mode") == "single" and meta.get("single_model_tier") in engines.SINGLE_MODEL_TIERS:
+            return engines.single_model_tier(meta)
+    return None
+
+
+def _resolve_model_tier(c, card, chosen_engine, model_tier) -> str | None:
+    """단일 엔진이면 'base'/'advanced', Auto 면 None. 고급 모델이 꺼진 엔진에 'advanced' 를 고르면 False."""
+    if chosen_engine not in engines.ENGINES:
+        return None
+    tier = model_tier if model_tier in engines.SINGLE_MODEL_TIERS else None
+    if tier is None:
+        inherited = _card_model_tier(c, card)
+        tier = inherited if (inherited and (card["engine"] or "") == chosen_engine) else "base"
+    if tier == "advanced" and not (engines.advanced_models(c).get(chosen_engine) or {}).get("enabled"):
+        return False
+    return tier
+
+
+def do_action(action, card_id, engine=None, model_tier=None):
     if engine not in engines.REVIEW_MODES:
         engine = None
+    if model_tier not in engines.SINGLE_MODEL_TIERS:
+        model_tier = None
     kick = False
     kick_mode = ""
     approve_card_id = None
@@ -529,16 +561,26 @@ def do_action(action, card_id, engine=None):
             if not engines.is_review_mode_ready(chosen_engine, c=c):  # 미등록/미로그인 엔진 차단 (C1 + H3)
                 db.log_event(c, "operator_start_blocked", card["key"], {"engine": chosen_engine})
                 return False
+            tier = _resolve_model_tier(c, card, chosen_engine, model_tier or "base")
+            if tier is False:
+                db.log_event(c, "operator_start_blocked", card["key"],
+                             {"engine": chosen_engine, "reason": "advanced_model_disabled"})
+                return False
             review_mode = "auto" if chosen_engine == engines.AUTO_ENGINE else "single"
             meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
             meta["review_mode"] = review_mode
+            if tier:
+                meta["single_model_tier"] = tier
+            else:
+                meta.pop("single_model_tier", None)
             meta.pop("pinned_auto_slots", None)  # N4: fresh manual start re-picks via SWRR
             c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
                       (json.dumps(meta, ensure_ascii=False), db.now(), card["id"]))
             db.set_engine(c, card["id"], chosen_engine)
             db.set_status(c, card["id"], "intake")
             db.log_event(c, "operator_start", card["key"],
-                         {"engine": chosen_engine, "review_mode": review_mode})
+                         {"engine": chosen_engine, "review_mode": review_mode,
+                          **({"model_tier": tier} if tier else {})})
             kick = True
         elif action == "ignore":
             db.set_status(c, card["id"], "archived")
@@ -583,13 +625,47 @@ def do_action(action, card_id, engine=None):
                 db.log_event(c, "operator_rereview_blocked", card["key"],
                              {"engine": chosen_engine})
                 return False
-            if not router.create_rereview(c, card["id"], chosen_engine):
+            tier = _resolve_model_tier(c, card, chosen_engine, model_tier)
+            if tier is False:
+                db.log_event(c, "operator_rereview_blocked", card["key"],
+                             {"engine": chosen_engine, "reason": "advanced_model_disabled"})
+                return False
+            if not router.create_rereview(c, card["id"], chosen_engine, model_tier=tier):
                 return False
             kick = True
         elif action == "stop" and card["status"] in ACTIVE_REVIEW:
-            db.set_status(c, card["id"], "archived")  # terminal → 워커가 되살리지 않음
-            db.log_event(c, "review_stopped", card["key"], {"from": card["status"]})
-            stop_target = (card["repo"], card["pr_number"])
+            prev_status = card["status"]
+            if prev_status == "intake":
+                db.set_status(c, card["id"], "triage")
+                db.log_event(c, "review_stopped", card["key"], {
+                    "from": prev_status, "triage_card_id": int(card["id"]),
+                })
+            else:
+                db.set_status(c, card["id"], "archived")  # terminal → 워커가 되살리지 않음
+                c.execute(
+                    "UPDATE findings SET status='superseded', updated_at=? WHERE card_id=? AND status='pending_verify'",
+                    (db.now(), card["id"]),
+                )
+                try:
+                    p_obj = json.loads(card["payload"] or "{}") if card["payload"] else {}
+                    if not isinstance(p_obj, dict):
+                        p_obj = {}
+                except ValueError:
+                    p_obj = {}
+                p_obj["source"] = "review-stopped"
+                new_key = keys.rereview_key(
+                    card["repo"], int(card["pr_number"]), card["head_sha"] or "", int(card["id"])
+                )
+                triage_id = db.upsert_card(
+                    c, new_key, "review", card["repo"], int(card["pr_number"]), status="triage",
+                    head_sha=card["head_sha"], base_sha=card["base_sha"], payload=p_obj,
+                )
+                if card["engine"]:
+                    db.set_engine(c, triage_id, card["engine"])
+                db.log_event(c, "review_stopped", card["key"], {
+                    "from": prev_status, "triage_card_id": int(triage_id),
+                })
+                stop_target = (card["repo"], card["pr_number"])
         elif action == "override_partial_review" and card["kind"] == "review" and card["status"] == "commented":
             # M-1 + m5: verify status inside BEGIN IMMEDIATE so concurrent drain cannot race with override
             try:
@@ -641,7 +717,12 @@ def do_action(action, card_id, engine=None):
             if not engines.is_review_mode_ready(chosen_engine, c=c):
                 db.log_event(c, "operator_drain_blocked", card["key"], {"engine": chosen_engine})
                 return False
-            if not router.create_coverage_drain(c, card["id"], chosen_engine):
+            tier = _resolve_model_tier(c, card, chosen_engine, model_tier)
+            if tier is False:
+                db.log_event(c, "operator_drain_blocked", card["key"],
+                             {"engine": chosen_engine, "reason": "advanced_model_disabled"})
+                return False
+            if not router.create_coverage_drain(c, card["id"], chosen_engine, model_tier=tier):
                 return False
             kick = True
         elif action == "override_sync_human_check" and card["kind"] == "review" and card["status"] == "commented":
@@ -2127,6 +2208,16 @@ background:transparent;border:none;border-radius:6px;opacity:.45;margin:-1px -3p
 .cd-group.ev-needs{border-left-color:#38bdf8}
 .cd-gtags{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
 .cd-gtitle{font-size:13.5px;font-weight:750;color:var(--ink);margin-bottom:6px;line-height:1.45}
+details.cd-group>summary.cd-gsum{list-style:none;cursor:pointer;user-select:none;position:relative;padding-right:22px}
+details.cd-group>summary.cd-gsum::-webkit-details-marker{display:none}
+details.cd-group>summary.cd-gsum::after{content:'▾';position:absolute;right:0;top:0;color:var(--muted);font-size:12px;transition:transform .15s}
+details.cd-group[open]>summary.cd-gsum::after{transform:rotate(180deg)}
+details.cd-group:not([open])>summary.cd-gsum .cd-gtitle{margin-bottom:0}
+.cd-gbody{padding-top:4px;border-top:1px dashed var(--line);margin-top:2px}
+.cd-gbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 8px;font-size:11.5px;font-weight:700;color:var(--muted)}
+.modal.mflex .mfoot.tfoot{display:block}
+.modal.mflex .mfoot.tfoot[hidden]{display:none}
+.mfoot.tfoot .tlinks{margin-top:0}
 .cd-row{font-size:12.5px;color:var(--ink);line-height:1.55;margin-top:4px}
 .cd-row .cd-k{font-weight:700;color:var(--muted);margin-right:4px}
 .cd-evnote{font-size:11.5px;color:var(--muted);margin-top:6px;line-height:1.45}
@@ -3119,13 +3210,14 @@ function rdAdvEfforts(e,model){const base=(RD.options&&RD.options.advanced_effor
   return allow?base.filter(x=>allow.includes(x)):base;}
 function rdAdvAgyOk(m){
   // 알려진 계열(neon · carbon)은 접미사 정규식과 무관하게 계열 계약부터 본다(carbon-ultra 같은 값 제외)
+  if(m&&m.startsWith('gemini-4-carbon-'))return /-(low|medium|high)$/.test(m)&&rdAgyOk(m);
   if(rdAgyFamily(m))return /-(medium|high)$/.test(m)&&rdAgyOk(m);
   return !RD_AGY_SUFFIX.test(m)||/-(medium|high)$/.test(m);}
 function rdAdvModelOpts(e,cur){
   let list;
   if(e==='claude')list=['claude-fable-5-2',...RD.options.claude.models];
   else if(e==='codex')list=['gpt-6.2-astra',...RD.options.codex.models.map(m=>m.slug)];
-  else list=['gemini-4-carbon-high','gemini-4-carbon-medium',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
+  else list=['gemini-4-carbon-high','gemini-4-carbon-medium','gemini-4-carbon-low',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
   const opts=[...new Set(list)].map(m=>[m,m]);
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(e==='codex'?' (목록에 없음)':'')]);
   return e==='codex'?opts:[...opts,['__custom','직접 입력…']];}
@@ -3286,7 +3378,7 @@ function closeSplitMenu(){
   if(m){m.classList.remove('show');m.innerHTML='';}
   SPLIT_OPEN_ID=null;
 }
-function pickSplit(e,id,eng){e.stopPropagation();closeSplitMenu();act(e,'start',id,eng);}
+function pickSplit(e,id,eng,tier){e.stopPropagation();closeSplitMenu();act(e,'start',id,eng,tier);}
 function toggleSplit(e,id){
   e.stopPropagation();
   const m=ensureSplitMenu();
@@ -3297,11 +3389,16 @@ function toggleSplit(e,id){
   const ready=['claude','codex','agy'].filter(x=>engRegistered(x)&&engReady(x));
   const sub=eng=>{const o=RD&&RD.resolved&&RD.resolved[eng];
     return o?[o.model||`${eng} 기본`,o.effort].filter(Boolean).join(' · '):`${eng} 단일`;};
+  const advSub=eng=>{const o=RD&&RD.resolved_advanced&&RD.resolved_advanced[eng];
+    return o&&o.enabled?[o.model,o.effort].filter(Boolean).join(' · '):'';};
   m.innerHTML=`<button class="sm-item" onclick="pickSplit(event,${id},'auto')">
       <span class="sm-name">⚡ Auto</span><span class="sm-sub">${esc(autoSub)}</span></button>
     <div class="sm-sep"></div>`
-    +ready.map(eng=>`<button class="sm-item" onclick="pickSplit(event,${id},'${eng}')">
-      <span class="sm-name">${ENG_NAME[eng]}</span><span class="sm-sub">${esc(sub(eng))}</span></button>`).join('');
+    +ready.map(eng=>{const a=advSub(eng);
+      return `<button class="sm-item" title="단일 모델 1개로만 리뷰·검증·closure 를 수행합니다" onclick="pickSplit(event,${id},'${eng}','base')">
+      <span class="sm-name">${ENG_NAME[eng]} · 기본</span><span class="sm-sub">${esc(sub(eng))}</span></button>`
+      +(a?`<button class="sm-item" title="고급 모델 1개로만 리뷰·검증·closure 를 수행합니다" onclick="pickSplit(event,${id},'${eng}','advanced')">
+      <span class="sm-name">${ENG_NAME[eng]} · 고급</span><span class="sm-sub">${esc(a)}</span></button>`:'');}).join('');
   m.classList.add('show');
   const rect=e.currentTarget.closest('.splitbtn').getBoundingClientRect();
   const mw=m.offsetWidth||230,mh=m.offsetHeight||160;
@@ -3323,7 +3420,7 @@ function reviewButtons(id,ap){
     :'Auto (하이브리드) — PR 티어별 최적 모델 자동 선택';
   return `<div class="rev"><div class="splitbtn">
     <button class="split-main" title="${escA(autoTip)}" onclick="act(event,'start',${id},'auto')">⚡ Auto 리뷰</button>
-    <button class="split-toggle" title="단일 모델 직접 선택 (Claude · Codex · Agy)" onclick="toggleSplit(event,${id})">▾</button>
+    <button class="split-toggle" title="단일 모델 직접 선택 (Claude · Codex · Agy / 기본 또는 고급)" onclick="toggleSplit(event,${id})">▾</button>
   </div></div>`;
 }
 async function loadMentions(){
@@ -4377,16 +4474,34 @@ function renderTriageBriefBody(c,b){
     }
   }
 
-  // 5. Deep-dive GitHub links bar (PR / Files / Commits count link / Compare)
+  // 5. Deep-dive GitHub links bar → 모달 하단 고정 영역(renderTriageLinks)으로 분리
+  return h;
+}
+function renderTriageLinks(c,b){
+  const ov=(b&&b.overview)||null;
+  const lk=(b&&b.links)||{
+    pr_url:c.url||'',
+    files_url:c.url?c.url+'/files':'',
+    commits_url:c.url?c.url+'/commits':'',
+    compare_url:'',
+  };
   const linkBtns=[];
   if(lk.pr_url)linkBtns.push(`<a class="tlink" href="${escA(lk.pr_url)}" target="_blank">📄 PR 본문 ↗</a>`);
   if(lk.files_url)linkBtns.push(`<a class="tlink" href="${escA(lk.files_url)}" target="_blank">📁 변경 파일${ov&&ov.files_count?` (${ov.files_count})`:''} ↗</a>`);
   if(lk.commits_url)linkBtns.push(`<a class="tlink" href="${escA(lk.commits_url)}" target="_blank">📝 커밋${ov&&ov.commits_count?` (${ov.commits_count})`:''} ↗</a>`);
   if(lk.compare_url)linkBtns.push(`<a class="tlink pri" href="${escA(lk.compare_url)}" target="_blank">🔀 이전 회차 비교 ↗</a>`);
-  if(linkBtns.length){
-    h+=`<div class="tlinks">${linkBtns.join('')}<button type="button" class="tlink-ref" title="GitHub 정보 새로고침" onclick="loadTriageBrief(${c.id},true)">↻ 갱신</button></div>`;
+  if(!linkBtns.length)return '';
+  return `<div class="tlinks">${linkBtns.join('')}<button type="button" class="tlink-ref" title="GitHub 정보 새로고침" onclick="loadTriageBrief(${c.id},true)">↻ 갱신</button></div>`;
+}
+function paintTriageBrief(c,b){
+  const box=document.getElementById('triageBriefBody');
+  if(box&&box.dataset.cardId===String(c.id))box.innerHTML=renderTriageBriefBody(c,b);
+  const foot=document.getElementById('triageLinksFoot');
+  if(foot&&foot.dataset.cardId===String(c.id)){
+    const links=renderTriageLinks(c,b);
+    foot.innerHTML=links;
+    foot.hidden=!links;
   }
-  return h;
 }
 function toggleFocusBox(btn){
   const sec=btn.closest('.msec');
@@ -4400,17 +4515,16 @@ async function loadTriageBrief(cardId,force){
   const key=cardId+':'+(c.head||'');
   const box=document.getElementById('triageBriefBody');
   if(!force&&TRIAGE_BRIEF_CACHE[key]){
-    if(box&&box.dataset.cardId===String(cardId))box.innerHTML=renderTriageBriefBody(c,TRIAGE_BRIEF_CACHE[key]);
+    paintTriageBrief(c,TRIAGE_BRIEF_CACHE[key]);
     return;
   }
-  if(force&&box&&box.dataset.cardId===String(cardId))box.innerHTML=renderTriageBriefBody(c,null);
+  if(force)paintTriageBrief(c,null);
   try{
     const r=await fetch(`/api/triage-brief?card_id=${encodeURIComponent(cardId)}${force?'&refresh=1':''}`);
     if(!r.ok)return;
     const b=await r.json();
     if(!b.gh_error)TRIAGE_BRIEF_CACHE[key]=b;
-    const curBox=document.getElementById('triageBriefBody');
-    if(curBox&&curBox.dataset.cardId===String(cardId))curBox.innerHTML=renderTriageBriefBody(c,b);
+    paintTriageBrief(c,b);
   }catch(_){}
 }
 function stripHtmlComments(s){
@@ -4541,7 +4655,8 @@ function openModal(c,focus){
       body+=renderDigestHostHtml(c);
     }
     m.className='modal mflex';
-    m.innerHTML=`${html}<div class="mbody">${body}</div>`;
+    const footLinks=renderTriageLinks(c,cached);
+    m.innerHTML=`${html}<div class="mbody">${body}</div><div class="mfoot tfoot" id="triageLinksFoot" data-card-id="${c.id}"${footLinks?'':' hidden'}>${footLinks}</div>`;
     document.getElementById('ov').classList.add('show');
     window._OPEN_RELAX_CARD=c;
     window._OPEN_DIGEST_CARD=c;
@@ -4927,6 +5042,10 @@ function renderDigestPanel(card,data){
     weak:['⚠️ 근거 미약·추정','#fbbf24','ev-weak'],
   };
   if(groups.length){
+    // 접힘 UI — 제목·태그만 보이고, 펼치면 핵심 문제·해소 조건·근거·원문을 본다.
+    // 재렌더(갱신·폴링) 때 사용자가 펼친 항목은 제목 기준으로 유지한다.
+    const openKeys=new Set([...body.querySelectorAll('details.cd-group[open]')].map(el=>el.dataset.gkey));
+    out+=`<div class="cd-gbar"><span>핵심 쟁점 ${groups.length}건</span><button type="button" class="tfocus-btn" onclick="toggleDigestGroups(this)">모두 펼치기 ▾</button></div>`;
     groups.forEach(g=>{
       const em=evMeta[g.evidence_strength]||evMeta.needs_verification;
       const tags=[
@@ -4957,14 +5076,17 @@ function renderDigestPanel(card,data){
           :`<span class="cd-src" title="${escA(tip)}">${esc(lbl)}</span>`;
       }).join('');
 
-      out+=`<div class="cd-group ${em[2]}">
-        <div class="cd-gtags">${tags.join('')}</div>
-        <div class="cd-gtitle">${esc(g.plain_title||'')}</div>
+      const gkey=String(g.plain_title||'')+'|'+String(g.category||'');
+      out+=`<details class="cd-group ${em[2]}" data-gkey="${escA(gkey)}"${openKeys.has(gkey)?' open':''}>
+        <summary class="cd-gsum"><div class="cd-gtags">${tags.join('')}</div>
+        <div class="cd-gtitle">${esc(g.plain_title||'')}</div></summary>
+        <div class="cd-gbody">
         ${g.plain_problem?`<div class="cd-row"><span class="cd-k">핵심 문제:</span>${esc(g.plain_problem)}</div>`:''}
         ${g.plain_done_criteria?`<div class="cd-row"><span class="cd-k">해소 조건:</span>${esc(g.plain_done_criteria)}</div>`:''}
         ${g.evidence_note?`<div class="cd-evnote">근거 메모: ${esc(g.evidence_note)}</div>`:''}
         ${srcs?`<div class="cd-srcs">${srcs}</div>`:''}
-      </div>`;
+        </div>
+      </details>`;
     });
   }else{
     out+=`<div style="font-size:12.5px;color:var(--good);font-weight:600;padding:4px 0">현재 남아 있는 핵심 차단 지적이 없습니다.</div>`;
@@ -4995,6 +5117,23 @@ function renderDigestPanel(card,data){
     out+=`<details class="tmore"><summary>제외된 코멘트 보기 (${excluded.length}건 · LGTM · 이전 라운드 · 해결됨)</summary><div class="cd-exlist">${exRows}</div></details>`;
   }
   body.innerHTML=out;
+  syncDigestGroupToggle(body);
+}
+function syncDigestGroupToggle(body){
+  const btn=body&&body.querySelector('.cd-gbar .tfocus-btn');
+  if(!btn)return;
+  const all=[...body.querySelectorAll('details.cd-group')];
+  const allOpen=all.length&&all.every(el=>el.open);
+  btn.textContent=allOpen?'모두 접기 ▴':'모두 펼치기 ▾';
+  all.forEach(el=>{if(!el.dataset.tgl){el.dataset.tgl='1';el.addEventListener('toggle',()=>syncDigestGroupToggle(body));}});
+}
+function toggleDigestGroups(btn){
+  const body=btn.closest('#digestPanelBody');
+  if(!body)return;
+  const all=[...body.querySelectorAll('details.cd-group')];
+  const open=!all.every(el=>el.open);
+  all.forEach(el=>{el.open=open;});
+  syncDigestGroupToggle(body);
 }
 async function startDigestForOpenCard(force){
   const card=window._OPEN_DIGEST_CARD;
@@ -5919,10 +6058,10 @@ async function diagnosticAction(d,action,data){
 function closeM(){clearDigestTimer();clearRelaxReviewTimer();window._OPEN_DIGEST_CARD=null;window._OPEN_DIGEST_ID=null;window._OPEN_RELAX_CARD=null;closeDiag();closeSplitMenu();document.getElementById('ov').classList.remove('show')}
 document.getElementById('ov').onclick=e=>{if(e.target.id==='ov')closeM()};
 const ACT_MSG={start:'대기열에 등록됨 — 곧 리뷰를 시작합니다 ⏳',rereview:'재 리뷰 대기열에 등록됨 — 곧 분석을 시작합니다 🔄',unblock:'승인 요청 확인 중 ✅',ignore:'목록에서 제외됨',stop:'리뷰 중단됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 대기열 등록 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
-async function act(e,action,id,engine){e.stopPropagation();
+async function act(e,action,id,engine,tier){e.stopPropagation();
   showToast(ACT_MSG[action]||'처리됨', action!=='ignore');
   let j={};
-  try{const body=engine?{action,card_id:id,engine}:{action,card_id:id};const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(body)});j=await r.json();}catch(err){}
+  try{const body=engine?{action,card_id:id,engine}:{action,card_id:id};if(engine&&tier)body.model_tier=tier;const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(body)});j=await r.json();}catch(err){}
   if(action==='unblock'&&j&&j.ok===false)
     showToast(j.reason?'승인 보류 — '+esc(j.reason)+(j.review_restored?' · 리뷰 카드로 돌아갔습니다':' · 승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다'):'승인할 수 없습니다 — 게이트 상태를 확인하세요',false);
   if(['start','rereview','drain_coverage','override_partial_review','override_sync_human_check'].includes(action)&&j&&j.ok===false)
@@ -6270,7 +6409,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/action":
             self._send(200, json.dumps(do_action_detail(
-                data.get("action"), int(data.get("card_id", 0)), data.get("engine")), ensure_ascii=False))
+                data.get("action"), int(data.get("card_id", 0)), data.get("engine"),
+                model_tier=data.get("model_tier")), ensure_ascii=False))
             return
         elif self.path == "/api/finding-action":
             self._send(200, json.dumps(_finding_action_from_post(data)))

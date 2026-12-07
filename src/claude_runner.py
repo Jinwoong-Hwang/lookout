@@ -55,8 +55,21 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
                           **({"input": prompt, "env": config.diagnostic_subprocess_env("claude")}
                              if input_only else {"env": config.subprocess_env()}))
     if proc.returncode != 0:
-        # 실패 사유는 stderr 맨 끝에 찍히므로 앞이 아니라 뒤를 남긴다
-        raise ClaudeError(f"claude failed (rc={proc.returncode}): {proc.stderr.strip()[-500:]}")
+        # 실패 사유는 stderr 맨 끝에 찍히며, --output-format json 에서는 stdout JSON 의 result/error 로만
+        # 내려오는 경우도 있어 stderr 가 비면 stdout 에서 원인을 회수한다.
+        err_detail = proc.stderr.strip()[-500:]
+        if not err_detail and proc.stdout:
+            try:
+                env = json.loads(proc.stdout)
+                if isinstance(env, dict):
+                    err_detail = str(
+                        env.get("result") or env.get("error") or env.get("subtype") or ""
+                    ).strip()[:500]
+            except json.JSONDecodeError:
+                pass
+            if not err_detail:
+                err_detail = proc.stdout.strip()[-500:]
+        raise ClaudeError(f"claude failed (rc={proc.returncode}): {err_detail}")
     try:
         env = json.loads(proc.stdout)
         return env.get("result", proc.stdout)

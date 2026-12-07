@@ -127,20 +127,14 @@ def process(c, card):
             for f in pending
         )
         single_eng, single_opts = engines.single_engine_spec(c, card)
-        if single_eng and engines.advanced_models(c).get(single_eng, {}).get("enabled"):
-            # 단일 엔진 고정이어도 고급 모델이 켜져 있으면 독립 검증은 고급 모델로 (Fail-Closed)
-            v_cfg = {"slot": "verify", **engines.resolve_auto_slot(
-                c, single_eng, stage="verify", use_advanced=True, has_blocking=has_blocking,
-            )}
-            res_v = guidelines.resolve_slot_model(
-                v_cfg, explicit_engine=single_eng, repo_policy=policy,
-            )
-        elif single_eng:
+        if single_eng:
+            # 단일 엔진 고정: 사용자가 고른 모델 1개(기본 또는 고급)로 검증한다
             v_cfg = {
                 "slot": "verify",
                 "engine": single_eng,
                 "model": (single_opts or {}).get("model") or "",
                 "effort": (single_opts or {}).get("effort") or "",
+                "require_verified_model": bool((single_opts or {}).get("require_verified_model")),
             }
             res_v = guidelines.resolve_slot_model(
                 v_cfg, explicit_engine=single_eng, repo_policy=policy,
@@ -185,6 +179,15 @@ def process(c, card):
             opts = engines.stamp(c, card)
         else:
             opts = engines.run_opts(c, card)  # 리뷰를 시작할 때 찍힌 모델 · effort
+    meta["verify_model"] = {
+        "engine": engine,
+        "model": (opts or {}).get("model") or "",
+        "effort": (opts or {}).get("effort") or "",
+    }
+    c.execute(
+        "UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+        (json.dumps(meta, ensure_ascii=False), db.now(), card["id"]),
+    )
     wt = None
     t_ver_start = time.time()
     item_durs: list[float] = []

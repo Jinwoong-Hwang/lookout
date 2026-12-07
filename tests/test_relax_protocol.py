@@ -9,7 +9,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from src import (
     approver,
@@ -1564,6 +1564,87 @@ class RelaxProtocolPhase1Test(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2)
+
+    def test_stop_review_returns_card_to_triage_list(self):
+        # 1. intake -> directly returns to triage
+        cid_in, _ = self._seed_review_card(head=HEAD1, status="intake")
+        with patch.object(dashboard.worktree, "kill_review_process", return_value=None):
+            self.assertTrue(dashboard.do_action("stop", cid_in))
+        self.assertEqual(
+            self.c.execute("SELECT status FROM cards WHERE id=?", (cid_in,)).fetchone()["status"],
+            "triage",
+        )
+
+        # 2. reviewing -> archives running card (blocking dying worker), supersedes pending_verify, creates fresh triage card
+        cid_rev, _ = self._seed_review_card(head=HEAD2, status="reviewing")
+        orphan_fid, _ = self._seed_finding(cid_rev, head=HEAD2, file="src/y.py", rule="r-stop", status="pending_verify", comment_id="")
+        with patch.object(dashboard.worktree, "kill_review_process", return_value=None):
+            self.assertTrue(dashboard.do_action("stop", cid_rev))
+        self.assertEqual(
+            self.c.execute("SELECT status FROM cards WHERE id=?", (cid_rev,)).fetchone()["status"],
+            "archived",
+        )
+        self.assertEqual(
+            self.c.execute("SELECT status FROM findings WHERE id=?", (orphan_fid,)).fetchone()["status"],
+            "superseded",
+        )
+        triage_cards = self.c.execute(
+            "SELECT id, head_sha, status FROM cards WHERE repo=? AND pr_number=? AND kind='review' AND status='triage' AND head_sha=?",
+            (REPO, PR, HEAD2),
+        ).fetchall()
+        self.assertEqual(len(triage_cards), 1)
+        self.assertNotEqual(triage_cards[0]["id"], cid_rev)
+
+    def test_claude_runner_recovers_stdout_error_and_comment_model_signature(self):
+        from src import claude_runner
+        # 1. claude_runner recovers error detail from stdout JSON when stderr is empty on rc=1
+        fake_proc = MagicMock(
+            returncode=1,
+            stderr="",
+            stdout=json.dumps({"is_error": True, "result": "You've hit your limit · resets 3pm"}),
+        )
+        with patch.object(claude_runner.subprocess, "run", return_value=fake_proc):
+            with self.assertRaises(claude_runner.ClaudeError) as ctx:
+                claude_runner.run("hi", cwd="/tmp", model="claude-fable-5-2", effort="medium", input_only=True)
+        self.assertIn("You've hit your limit", str(ctx.exception))
+
+        # 2. Hybrid review comment & approval body include agent/model/effort signature footer
+        meta = {
+            "hybrid_reviewer_models": [
+                {"slot": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                {"slot": "adversarial", "engine": "claude", "model": "claude-fable-5-2", "effort": "medium"},
+            ],
+            "verify_model": {"engine": "agy", "model": "gemini-4-carbon-low", "effort": ""},
+        }
+        sig = commenter.format_model_signature_line(meta)
+        self.assertEqual(
+            sig,
+            "<sub>리뷰 모델: codex/gpt-6.2-sol (high) · claude/claude-fable-5-2 (medium) | 검증: agy/gemini-4-carbon-low</sub>",
+        )
+        self.assertEqual(commenter.format_model_signature_line({}), "")
+        rendered = commenter.render_hybrid_bundle(
+            [AUTHOR_LOGIN], [], repo=REPO, head_sha=HEAD1, meta=meta, mention=True,
+        )
+        self.assertIn(sig, rendered)
+
+    def test_doc_and_legacy_comments_carry_model_signature_from_card(self):
+        # doc/legacy 경로는 hybrid_reviewer_models 가 없으므로 카드의 engine/model/effort 로 서명을 만든다
+        card = {"engine": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+        meta = {"verify_model": {"engine": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
+        sig = commenter.format_model_signature_line(meta, card)
+        self.assertEqual(sig, "<sub>리뷰 모델: codex/gpt-6.2-sol (high) | 검증: codex/gpt-6.2-sol (high)</sub>")
+        doc_body = commenter.render_doc_bundle([AUTHOR_LOGIN], [], repo=DOC_REPO, head_sha=HEAD1,
+                                               meta=meta, model_signature=sig)
+        self.assertIn(sig, doc_body)
+        prior = [{"fp": "fp1", "title": "t", "file": "a.md", "line": "1", "body": "{}",
+                  "blocking_level": "blocking", "severity": "high", "status": "posted", "comment_id": "1"}]
+        reminder = commenter.render_doc_reminder([AUTHOR_LOGIN], prior, repo=DOC_REPO, head_sha=HEAD1,
+                                                 meta=meta, model_signature=sig)
+        self.assertIn(sig, reminder)
+        self.assertLess(reminder.index(sig), reminder.index("hermes:prior-open"))
+        legacy = commenter.render_bundle([AUTHOR_LOGIN], [], model_signature=sig)
+        self.assertIn(sig, legacy)
+        self.assertNotIn("<sub>", commenter.render_bundle([AUTHOR_LOGIN], []))
 
 
 if __name__ == "__main__":
