@@ -344,6 +344,9 @@ def _validate_policy(data: dict, base_dir: str | Mapping, *, issues: list | None
     for key in REQUIRED_COMMENT_INTROS:
         value = intros.get(key)
         check(isinstance(value, str) and bool(value.strip()), f"comment_intros.{key}", "must be a non-empty string")
+    if "non_blocking_held" in intros:
+        val_held = intros.get("non_blocking_held")
+        check(isinstance(val_held, str) and bool(val_held.strip()), "comment_intros.non_blocking_held", "must be a non-empty string")
     return data
 
 

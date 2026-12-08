@@ -2390,12 +2390,12 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertIn("gemini-4-neon-medium", rd["options"]["agy"]["models"])
 
     def test_verifier_uses_advanced_model_with_role_effort_in_auto_and_single_modes(self):
-        """Auto: 고급 모델이 켜지면 verify 는 Fable — 차단 high / 비차단 medium.
+        """Auto: 고급 모델이 켜지면 blocking verify 는 고급 모델(high), non_blocking verify 는 기본 모델(medium).
         단일 고정: 사용자가 고른 모델 1개(기본이면 Base, 고급이면 Fable)만 쓴다."""
         all_ready = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
         cases = (
             ("auto", {}, "blocking", ("claude-fable-5-2", "high")),
-            ("auto", {}, "non_blocking", ("claude-fable-5-2", "medium")),
+            ("auto", {}, "non_blocking", ("base", "medium")),
             ("single", {"review_mode": "single"}, "blocking", None),
             ("single", {"review_mode": "single", "single_model_tier": "base"}, "non_blocking", None),
             ("single", {"review_mode": "single", "single_model_tier": "advanced"}, "blocking",
@@ -2442,6 +2442,11 @@ class HybridRegressionsTest(unittest.TestCase):
                 # 기본(Base) 단일 모델 — 고급 모델로 승격하지 않는다
                 self.assertEqual(got[0], "claude")
                 self.assertNotEqual(got[1], "claude-fable-5-2")
+            elif want[0] == "base":
+                # Auto 비차단 verify — 기본 모델 + 지정 effort 사용 (고급 모델 미사용)
+                self.assertEqual(got[0], "claude")
+                self.assertNotEqual(got[1], "claude-fable-5-2")
+                self.assertEqual(got[2], want[1])
             else:
                 self.assertEqual(got, ("claude", *want))
 
@@ -4964,6 +4969,79 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertFalse(r["review_restored"])
         m_kick.assert_not_called()
         self.assertEqual(approver.hold_notice(False), "승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다")
+
+    def test_non_blocking_held_comment_includes_foreign_blocker_link_and_clarifies_optional(self):
+        repo, pr, h = "zigbang/zigbang-client", 2051, "a" * 40
+        foreign_url = f"https://github.com/{repo}/pull/{pr}#issuecomment-7507482468"
+        config.CFG["dry_run_comments"] = False
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, pr, h)
+            f_foreign = self._add_finding(
+                c, card, "foreign-blocker", status="unresolved", comment_id="exists",
+                level="blocking", file="src/useNotificationSettings.ts",
+                title="화면 최초 진입 시 알림 그룹 조회가 진행 중인 동의 저장을 기다리지 않습니다",
+            )
+            self._add_finding(
+                c, card, "nb-tip", status="confirmed", comment_id=None,
+                level="non_blocking", file="src/consent.ts",
+                title="저장 후 계정 재조회에 실패하면 안내가 다시 기기 날짜를 표시합니다",
+            )
+            foreign_com = {
+                "id": 7507482468,
+                "login": "other_reviewer",
+                "html_url": foreign_url,
+                "body": f"타 리뷰어 차단 지적\n<!-- hermes:fp={f_foreign['fp']} -->",
+            }
+            posted_bodies = []
+            pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "pr-author"}}
+            with mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[foreign_com]), \
+                 mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
+                 mock.patch.object(ghclient, "pr_comment",
+                                   side_effect=lambda _r, _p, body, **kw: posted_bodies.append(body) or f"https://github.com/{repo}/pull/{pr}#issuecomment-999"):
+                commenter.process(c, card)
+            self.assertEqual(len(posted_bodies), 1)
+            body = posted_bodies[0]
+            self.assertIn("머지 전 수정이 필수는 아닌 비차단 참고 사항", body)
+            self.assertIn("> ⏸ **승인 보류 사유**:", body)
+            self.assertIn(f"[화면 최초 진입 시 알림 그룹 조회가 진행 중인 동의 저장을 기다리지 않습니다]({foreign_url})", body)
+            self.assertIn("(`other_reviewer` 리뷰)", body)
+            self.assertNotIn("@other_reviewer", body)
+
+        # Fallback when foreign comment URL is unavailable + custom policy non_blocking_held override
+        nb_row = {
+            "fp": f"{repo}#{pr}:src/consent.ts:nb-tip",
+            "title": "비차단 안내",
+            "file": "src/consent.ts",
+            "line": "10",
+            "severity": "medium",
+            "blocking_level": "non_blocking",
+            "body": json.dumps({"problem": "참고 설명"}, ensure_ascii=False),
+        }
+        custom_policy = {
+            "comment_intros": {
+                **guidelines.load_policy()["comment_intros"],
+                "non_blocking_held": "커스텀 비차단 보류 안내입니다.",
+            },
+        }
+        rendered = commenter.render_hybrid_bundle(
+            ["pr-author"], [nb_row],
+            repo=repo, head_sha=h, meta={}, mention=True, lgtm_ready=False,
+            blockers=["foreign_blocking_open"],
+            gpolicy=custom_policy,
+            hold_blocker_refs=[{
+                "kind": "foreign",
+                "title": "타 리뷰어 차단 항목",
+                "url": "",
+                "reviewer": "",
+                "file": "src/useNotificationSettings.ts",
+                "line": "173-196",
+            }],
+        )
+        self.assertIn("커스텀 비차단 보류 안내입니다.", rendered)
+        self.assertIn("타 리뷰어 차단 항목", rendered)
+        self.assertIn("useNotificationSettings.ts:173-196", rendered)
+        self.assertIn("타 리뷰어 리뷰", rendered)
 
 if __name__ == "__main__":
     unittest.main()

@@ -872,7 +872,7 @@ def _hybrid_intro_line(
             return f"{BOT_PREFIX}{who}{sha_s}기준으로 PR 규모 관련 안내를 남깁니다. (잔여 차단 조건 해소 전까지 승인을 보류합니다.)"
         return f"{BOT_PREFIX}{who}{sha_s}기준으로 머지를 막는 차단 결함은 확인되지 않았습니다. PR 규모 관련 안내만 남깁니다."
     all_reminding = force and all(db.is_my_post(f["comment_id"]) for f in fresh)
-    if intros is None and (has_blocking or lgtm_ready):
+    if intros is None and (has_blocking or lgtm_ready or fresh):
         try:
             intros = guidelines.load_policy()["comment_intros"]
         except (guidelines.GuidelineError, OSError, KeyError):
@@ -893,7 +893,124 @@ def _hybrid_intro_line(
                 message = f"LGTM with comments — {message}"
             return f"{BOT_PREFIX}{who}{sha_s}기준 {message}"
         return f"{BOT_PREFIX}{who}{sha_s}기준 LGTM with comments — 머지를 막는 차단 결함은 없고, 참고용 비차단 의견만 남깁니다."
-    return f"{BOT_PREFIX}{who}{sha_s}기준으로 검토한 범위의 비차단 참고 사항을 남깁니다. (잔여 차단 조건 해소 전까지 승인을 보류합니다.)"
+    held_msg = (
+        (intros.get("non_blocking_held") if isinstance(intros, dict) else None)
+        or "검토한 범위에서 신규 차단 결함은 없으며, 아래 항목은 머지 전 수정이 필수는 아닌 비차단 참고 사항입니다."
+    )
+    if blockers is None:
+        return f"{BOT_PREFIX}{who}{sha_s}기준으로 {held_msg} (잔여 차단 조건 해소 전까지 승인을 보류합니다.)"
+    return f"{BOT_PREFIX}{who}{sha_s}기준으로 {held_msg}"
+
+
+def _collect_hold_blocker_refs(
+    c,
+    repo: str,
+    pr: int,
+    existing: list,
+    my_login: str,
+    blockers: list,
+) -> list[dict]:
+    """Collect clickable GitHub links for open foreign/own blocking findings causing approval hold."""
+    refs: list[dict] = []
+    blk_set = set(blockers or [])
+    if "foreign_blocking_open" in blk_set:
+        for f in db.open_foreign_blocking_findings(c, repo, pr):
+            matched_com, _own = _find_marker_owner_comment(f["fp"], existing, my_login)
+            url = ""
+            reviewer = ""
+            if matched_com is not None:
+                cand_url = _comment_url_for(repo, pr, matched_com)
+                if cand_url.startswith("https://"):
+                    url = cand_url
+                reviewer = str(matched_com.get("login") or "").strip()
+            refs.append({
+                "kind": "foreign",
+                "title": (f["title"] or "").strip() or "타 리뷰어 차단 지적",
+                "url": url,
+                "reviewer": reviewer,
+                "file": f["file"] or "",
+                "line": f["line"] or "",
+            })
+    if "open_blocking" in blk_set:
+        for f in db.open_my_blocking_findings(c, repo, pr):
+            cid = str(f["comment_id"] or "").strip()
+            refs.append({
+                "kind": "mine",
+                "title": (f["title"] or "").strip() or "이전 차단 지적",
+                "url": cid if cid.startswith("https://") else "",
+                "reviewer": "",
+                "file": f["file"] or "",
+                "line": f["line"] or "",
+            })
+    return refs
+
+
+def _render_hold_blocker_notice(
+    blockers: list | None,
+    hold_blocker_refs: list[dict] | None,
+    repo: str,
+    head_sha: str,
+    *,
+    has_non_blocking: bool,
+) -> str:
+    """Render a clear blockquote explaining why approval is held (with links to foreign/prior blockers)."""
+    refs = list(hold_blocker_refs or [])
+    blks = list(blockers or [])
+    if not refs and not blks:
+        return ""
+    if has_non_blocking:
+        foreign_only = (
+            blks == ["foreign_blocking_open"]
+            or (not blks and refs and all(r.get("kind") == "foreign" for r in refs))
+        )
+        if foreign_only:
+            head_line = (
+                "> ⏸ **승인 보류 사유**: 아래 비차단 항목은 수정 필수가 아니며, "
+                "타 리뷰어의 미해결 차단 지적이 해소될 때까지 승인을 보류합니다."
+            )
+        else:
+            reasons = ", ".join(db.BLOCKER_LABELS.get(b, b) for b in blks)
+            if reasons:
+                head_line = (
+                    f"> ⏸ **승인 보류 사유**: 아래 비차단 항목은 수정 필수가 아니며, "
+                    f"잔여 차단 조건({reasons}) 해소 전까지 승인을 보류합니다."
+                )
+            else:
+                head_line = (
+                    "> ⏸ **승인 보류 사유**: 아래 비차단 항목은 수정 필수가 아니며, "
+                    "잔여 차단 조건 해소 전까지 승인을 보류합니다."
+                )
+    else:
+        if not refs:
+            return ""
+        head_line = "> ⏸ **미해결 차단 지적**:"
+
+    lines = [head_line]
+    for ref in refs:
+        title = str(ref.get("title") or "").strip() or (
+            "타 리뷰어 차단 지적" if ref.get("kind") == "foreign" else "이전 차단 지적"
+        )
+        url = str(ref.get("url") or "").strip()
+        reviewer = str(ref.get("reviewer") or "").strip()
+        kind = ref.get("kind")
+        if kind == "foreign":
+            who_tag = f"`{reviewer}` 리뷰" if reviewer else "타 리뷰어 리뷰"
+            if url.startswith("https://"):
+                lines.append(f"> - [{title}]({url}) ({who_tag})")
+            elif ref.get("file"):
+                loc = _github_loc_link(repo, head_sha, ref["file"], ref.get("line") or "")
+                lines.append(f"> - {title} ({loc} · {who_tag})")
+            else:
+                lines.append(f"> - {title} ({who_tag})")
+        else:
+            if url.startswith("https://"):
+                lines.append(f"> - [{title}]({url}) (이전 차단 지적)")
+            elif ref.get("file"):
+                loc = _github_loc_link(repo, head_sha, ref["file"], ref.get("line") or "")
+                lines.append(f"> - {title} ({loc} · 이전 차단 지적)")
+            else:
+                lines.append(f"> - {title} (이전 차단 지적)")
+    return "\n".join(lines)
 
 
 def _hybrid_blocking_item(
@@ -975,6 +1092,7 @@ def render_hybrid_bundle(
     blockers: list | None = None,
     stale_exception: bool = False,
     gpolicy: dict | None = None,
+    hold_blocker_refs: list[dict] | None = None,
 ) -> str:
     """Clean pio-aligned hybrid comment format: 🤖 prefix, SHA permalinks, compact non-blocking, 1-line unverified note."""
     blocking_rows = [f for f in findings if _is_blocking_row(f)]
@@ -991,6 +1109,12 @@ def render_hybrid_bundle(
         ),
         "",
     ]
+    if not has_blocking and not lgtm_ready:
+        hold_notice = _render_hold_blocker_notice(
+            blockers, hold_blocker_refs, repo, head_sha, has_non_blocking=bool(non_blocking_rows),
+        )
+        if hold_notice:
+            blocks += [hold_notice, ""]
     if circuit_breaker_banner:
         blocks += [circuit_breaker_banner, ""]
     # Option B: when findings exist, omit the top large-PR/coverage block so authors focus on findings;
@@ -2130,6 +2254,11 @@ def process(c, card):
         canon = db.lgtm_blockers(c, card)
         lgtm_ready = (not has_blocking) and (not stale_exception) and (not canon)
         rev_login = my_login if (has_blocking and not silent) else ""
+        blockers_list = canon + (["stale_head"] if stale_exception else [])
+        hold_refs = (
+            _collect_hold_blocker_refs(c, repo, pr, existing, my_login, blockers_list)
+            if (not has_blocking and not lgtm_ready) else []
+        )
         body = render_hybrid_bundle(
             targets, fresh,
             repo=repo, head_sha=card["head_sha"] or "", meta=meta,
@@ -2138,9 +2267,10 @@ def process(c, card):
             large_pr_notice=large_notice,
             circuit_breaker_banner=cb_banner,
             reviewer_login=rev_login,
-            blockers=canon + (["stale_head"] if stale_exception else []),
+            blockers=blockers_list,
             stale_exception=stale_exception,
             gpolicy=gpolicy,
+            hold_blocker_refs=hold_refs,
         )
     elif is_doc:
         rev_login = my_login if not silent else ""
@@ -2735,6 +2865,10 @@ def publish_dryrun(c, card) -> bool:
             canon = db.lgtm_blockers(c, card)
             lgtm_ready = (not has_blocking) and (not canon)
             rev_login = my_login if has_blocking else ""
+            hold_refs = (
+                _collect_hold_blocker_refs(c, repo, pr, existing, my_login, canon)
+                if (not has_blocking and not lgtm_ready) else []
+            )
             body = render_hybrid_bundle(
                 targets, fresh,
                 repo=repo, head_sha=card["head_sha"] or "", meta=meta,
@@ -2746,6 +2880,7 @@ def publish_dryrun(c, card) -> bool:
                 blockers=canon,
                 stale_exception=stale_exception,
                 gpolicy=gpolicy,
+                hold_blocker_refs=hold_refs,
             )
         elif is_doc:
             targets = _resolve_mention_targets(repo, pr, meta, fetch=mention, pr_info=pr_info)

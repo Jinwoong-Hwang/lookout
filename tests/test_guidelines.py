@@ -414,6 +414,23 @@ class GuidelinesTest(unittest.TestCase):
         legacy_card_policy = {"prompt_set": {"review": "review.md"}}
         self.assertEqual(profiles.prompt_name(legacy_card_policy, "review", "claude"), "review.claude.md")
 
+    def test_relax_review_and_core_guidelines_enforce_scope_and_non_speculative_blocking(self):
+        gdir = guidelines.default_guidelines_dir()
+        with open(os.path.join(gdir, "30-stages", "relax-review.md"), encoding="utf-8") as f:
+            relax_md = f.read()
+        with open(os.path.join(gdir, "00-core", "scope-and-blocking.md"), encoding="utf-8") as f:
+            scope_md = f.read()
+        with open(os.path.join(gdir, "00-core", "verification-and-closure.md"), encoding="utf-8") as f:
+            verify_md = f.read()
+        self.assertIn("PR 범위 포함 여부", relax_md)
+        self.assertIn("작성자 관점", relax_md)
+        self.assertIn("과도한 엣지케이스", relax_md)
+        self.assertIn("명확한 머지 차단 사유", relax_md)
+        self.assertIn("명시되지 않은 기능·비기능 요구사항", scope_md)
+        self.assertIn("과도한 엣지케이스", scope_md)
+        self.assertIn("명시되지 않은 기능·비기능 요구사항", verify_md)
+        self.assertIn("과도한 엣지케이스", verify_md)
+
 
 if __name__ == "__main__":
     unittest.main()
