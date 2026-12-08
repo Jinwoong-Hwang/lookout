@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -24,6 +25,20 @@ MODELS = {"models": [
 TOML = 'model = "gpt-b"\nmodel_reasoning_effort = "high"\n\n[profiles.x]\nmodel = "nope"\n'
 CFG = {"default_review_engine": "codex", "claude_model": "claude-opus-5",
        "claude_effort": "xhigh", "codex_model": None, "agy_model": None, "agy_effort": None}
+# `agy models` · `agy -p /model --output-format json` 이 실제로 내는 모양(1.5.23)
+AGY_MODELS_OUT = ("gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+                  "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n"
+                  "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n"
+                  "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n")
+AGY_MODEL_OUT = json.dumps({"conversation_id": "", "status": "SUCCESS", "command": {"name": "model", "data": {
+    "id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)", "effort": "high", "is_default": False}}})
+HYDROGEN = {"slug": "gemini-4-hydrogen", "efforts": ["low", "medium", "high", "xhigh"]}
+AGY_DEFAULT = {"model": "gemini-4-hydrogen", "effort": "high"}
+
+
+def _agy_cat(at=None, models=(HYDROGEN,), default=AGY_DEFAULT):
+    return {"at": time.time() if at is None else at, "models": [dict(m) for m in models],
+            "default": dict(default)}
 
 
 def _mem():
@@ -169,6 +184,164 @@ class ResolveTest(CodexFilesMixin, unittest.TestCase):
         self.assertEqual(self._codex("latest"), {"model": "", "effort": ""})
 
 
+class AgyListTest(unittest.TestCase):
+    """agy 는 모델을 「계열 + effort」로 고른다 — 목록을 계열로 묶고, 넘길 값을 agy 가 받아들이는 모양으로 푼다."""
+
+    def test_models_are_grouped_into_families_with_their_efforts(self):
+        self.assertEqual(engines.parse_agy_models(AGY_MODELS_OUT), [HYDROGEN])
+
+    def test_odd_lines_are_kept_whole_or_skipped(self):
+        out = engines.parse_agy_models(
+            "Fetching available models...\n"         # 탭 없는 줄(스피너)
+            "claude-opus-5-5\tClaude Opus 5.5\n"     # effort 변형이 아닌 모델
+            "foo-max\tFoo Max\n"                     # 이름만 effort 로 끝나고 라벨은 아니다
+            "--yolo\tX (High)\n"                     # CLI 플래그로 읽힐 이름
+            "\tLabel only\n")
+        self.assertEqual(out, [{"slug": "claude-opus-5-5", "efforts": []},
+                               {"slug": "foo-max", "efforts": []}])
+
+    def test_default_is_the_family_and_effort_agy_uses_without_flags(self):
+        self.assertEqual(engines.parse_agy_default(AGY_MODEL_OUT), AGY_DEFAULT)
+        for bad in ("", "not json", '{"status":"ERROR"}', '{"command":"x"}',
+                    json.dumps({"command": {"data": {"id": "-x", "effort": "high"}}})):
+            with self.subTest(bad=bad):
+                self.assertEqual(engines.parse_agy_default(bad), {"model": "", "effort": ""})
+
+    def _agy(self, model, effort="", cat=None):
+        return engines.resolve({"agy": {"model": model, "effort": effort}}, "agy",
+                               agy=_agy_cat() if cat is None else cat)
+
+    def test_empty_model_is_what_agy_would_pick(self):
+        self.assertEqual(self._agy(""), AGY_DEFAULT)
+        self.assertEqual(self._agy("", "low"), {"model": "gemini-4-hydrogen", "effort": "low"})
+        # 기본 계열에 없는 effort 를 넘기면 agy 가 실패한다 — 빼고 기본 effort 로
+        self.assertEqual(self._agy("", "max"), AGY_DEFAULT)
+
+    def test_effort_the_family_does_not_have_is_dropped(self):
+        self.assertEqual(self._agy("gemini-4-hydrogen", "max"), {"model": "gemini-4-hydrogen", "effort": ""})
+        self.assertEqual(self._agy("gemini-4-hydrogen", "xhigh"),
+                         {"model": "gemini-4-hydrogen", "effort": "xhigh"})
+
+    def test_typed_name_with_effort_is_split_so_efforts_do_not_conflict(self):
+        # agy: --model gemini-4-hydrogen-high --effort low 는 "conflicts" 로 실패한다
+        self.assertEqual(self._agy("gemini-4-hydrogen-high"), AGY_DEFAULT)
+        self.assertEqual(self._agy("gemini-4-hydrogen-high", "low"),
+                         {"model": "gemini-4-hydrogen", "effort": "low"})
+
+    def test_ultra_list_orchestrator_and_claude_families(self):
+        # Ultra 구독의 `agy models`(1.5.23) 일부 — Orchestrator 는 effort 변형이 없고 이름 끝 '-neon' 은 effort 가 아니다
+        models = engines.parse_agy_models(
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
+            "claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n"
+            "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n"
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n")
+        self.assertEqual(models, [{"slug": "gemini-pro-orchestrator-neon", "efforts": []},
+                                  {"slug": "gemini-pro-orchestrator", "efforts": []},
+                                  {"slug": "claude-opus-5-5", "efforts": ["low", "medium", "high"]}])
+        cat = _agy_cat(models=models)
+        # agy: --effort is not supported for model "gemini-pro-orchestrator" — 빼야 돈다
+        self.assertEqual(self._agy("gemini-pro-orchestrator", "high", cat=cat),
+                         {"model": "gemini-pro-orchestrator", "effort": ""})
+        # agy: claude-opus-5-5 has no "xhigh" effort
+        self.assertEqual(self._agy("claude-opus-5-5", "xhigh", cat=cat), {"model": "claude-opus-5-5", "effort": ""})
+        self.assertEqual(self._agy("claude-opus-5-5-high", cat=cat), {"model": "claude-opus-5-5", "effort": "high"})
+
+    def test_unlisted_model_and_no_list_are_passed_as_is(self):
+        self.assertEqual(self._agy("my-custom", "max"), {"model": "my-custom", "effort": "max"})
+        self.assertEqual(self._agy("", "high", cat=engines._no_agy_catalog()), {"model": "", "effort": "high"})
+
+
+class AgyCatalogTest(unittest.TestCase):
+    """목록 · 기본값은 DB meta 에 받아 두고, 리뷰 · 요약은 막 돌기 전에 오래됐으면 새로 받는다."""
+
+    def setUp(self):
+        self.c = _mem()
+        p = mock.patch.object(engines, "fetch_agy_catalog", return_value=_agy_cat())
+        self.fetch = p.start()
+        self.addCleanup(p.stop)
+
+    def _store(self, cat):
+        db.set_meta(self.c, db.AGY_CATALOG, json.dumps(cat))
+
+    def test_nothing_stored_reads_as_empty_without_asking_agy(self):
+        self.assertEqual(engines.agy_catalog(self.c), engines._no_agy_catalog())
+        self.fetch.assert_not_called()
+
+    def test_fresh_asks_agy_only_when_stale_and_saves(self):
+        got = engines.agy_catalog(self.c, fresh=True)
+        self.assertEqual((got["models"], got["default"]), ([HYDROGEN], AGY_DEFAULT))
+        engines.agy_catalog(self.c, fresh=True)        # 방금 받았다 — 다시 묻지 않는다
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertEqual(engines.agy_catalog(self.c)["models"], [HYDROGEN])
+
+    def test_stale_default_is_not_pinned_when_agy_cannot_answer(self):
+        self._store(_agy_cat(at=time.time() - engines.AGY_CATALOG_TTL - 1,
+                             default={"model": "gemini-old", "effort": "high"}))
+        self.fetch.return_value = None
+        cat = engines.agy_catalog(self.c, fresh=True)
+        self.assertEqual(engines.resolve({"agy": {"model": "", "effort": ""}}, "agy", agy=cat),
+                         {"model": "", "effort": ""})   # --model 없이 agy 가 고른다
+        self.assertEqual(engines.agy_catalog(self.c)["default"]["model"], "gemini-old")  # 화면용으로는 남는다
+
+    def test_stored_names_are_filtered_again(self):
+        self._store({"at": time.time(), "models": [{"slug": "--yolo", "efforts": ["high"]}, HYDROGEN,
+                                                   {"slug": "x", "efforts": ["ultra", "low"]}],
+                     "default": {"model": "-c", "effort": "turbo"}})
+        cat = engines.agy_catalog(self.c)
+        self.assertEqual(cat["models"], [HYDROGEN, {"slug": "x", "efforts": ["low"]}])
+        self.assertEqual(cat["default"], {"model": "", "effort": ""})
+
+    def test_stamp_pins_the_current_agy_default(self):
+        engines.save_review_defaults(self.c, {"engine": "agy", "agy": {"model": "", "effort": ""}})
+        cid = db.upsert_card(self.c, "review:9", "review", "o/r", 9, "intake", "h")
+        db.set_engine(self.c, cid, "agy")
+        self.assertEqual(engines.stamp(self.c, db.get_card(self.c, "review:9")), AGY_DEFAULT)
+        card = db.get_card(self.c, "review:9")
+        self.assertEqual((card["model"], card["effort"]), ("gemini-4-hydrogen", "high"))
+
+
+class AgyBackgroundRefreshTest(unittest.TestCase):
+    """대시보드는 5초마다 묻는데 agy 는 몇 초 걸린다 — 뒤에서 받고, 받는 동안은 있던 것을 보인다."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for p in (mock.patch.dict(config.CFG, {**CFG, "db_path": os.path.join(tmp, "t.sqlite")}),
+                  mock.patch.object(engines, "fetch_agy_catalog", return_value=_agy_cat()),
+                  mock.patch.object(engines, "is_ready", return_value=True),
+                  mock.patch.dict(engines._AGY_BG, {"tried": 0.0})):
+            p.start()
+            self.addCleanup(p.stop)
+        db.init()
+
+    def _wait(self):
+        for _ in range(250):
+            if not engines._AGY_BG["lock"].locked():
+                return
+            time.sleep(0.02)
+        self.fail("agy 목록을 받는 스레드가 끝나지 않았다")
+
+    def test_stale_list_is_refreshed_once_in_the_background(self):
+        self.assertTrue(engines.refresh_agy_catalog_soon(engines.agy_catalog()))
+        self._wait()
+        self.assertEqual(engines.agy_catalog()["models"], [HYDROGEN])
+        self.assertFalse(engines.refresh_agy_catalog_soon(engines.agy_catalog()))   # 새것이다
+        self.assertEqual(engines.fetch_agy_catalog.call_count, 1)
+
+    def test_failed_fetch_waits_before_asking_again(self):
+        engines.fetch_agy_catalog.return_value = None
+        self.assertTrue(engines.refresh_agy_catalog_soon(engines.agy_catalog()))
+        self._wait()
+        self.assertFalse(engines.refresh_agy_catalog_soon(engines.agy_catalog()))
+        self.assertEqual(engines.agy_catalog(), engines._no_agy_catalog())
+
+    def test_engine_that_is_not_ready_is_not_asked(self):
+        engines.is_ready.return_value = False
+        self.assertFalse(engines.refresh_agy_catalog_soon(engines.agy_catalog()))
+        engines.fetch_agy_catalog.assert_not_called()
+
+
 class StampTest(CodexFilesMixin, unittest.TestCase):
     def setUp(self):
         self.use_codex_files()
@@ -291,10 +464,23 @@ class DashboardApiTest(CodexFilesMixin, unittest.TestCase):
         self.use_codex_files()
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        p = mock.patch.dict(config.CFG, {**CFG, "db_path": os.path.join(tmp, "t.sqlite")})
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (mock.patch.dict(config.CFG, {**CFG, "db_path": os.path.join(tmp, "t.sqlite")}),
+                  mock.patch.object(engines, "refresh_agy_catalog_soon", return_value=False)):
+            p.start()
+            self.addCleanup(p.stop)
         db.init()
+
+    def test_agy_shows_its_listed_families_and_what_the_default_is(self):
+        got = dashboard.build_review_defaults()
+        self.assertEqual(got["options"]["agy"]["models"], [])      # 아직 못 받았다 — agy 기본만
+        self.assertEqual(got["resolved"]["agy"], {"model": "", "effort": ""})
+        with db.connect() as c:
+            db.set_meta(c, db.AGY_CATALOG, json.dumps(_agy_cat()))
+        got = dashboard.build_review_defaults()
+        self.assertEqual(got["options"]["agy"]["models"], [HYDROGEN])
+        self.assertEqual(got["options"]["agy"]["config"], AGY_DEFAULT)
+        self.assertEqual(got["resolved"]["agy"], AGY_DEFAULT)
+        engines.refresh_agy_catalog_soon.assert_called()
 
     def test_get_shows_saved_resolved_and_choices(self):
         got = dashboard.build_review_defaults()

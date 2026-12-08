@@ -87,7 +87,9 @@ poller(5분) ─ PR ──→ SQLite kanban → tick(flock, 5분) ─┬ reviewe
 Lookout.app(메뉴바+창) ─────────────────────────────────┘ approver(사람 unblock 시 approve)
 ```
 - 엔진: Claude / Codex / Agy(Google Antigravity CLI) — 대시보드 상단 **🤖 자동 리뷰** 에서 기본 엔진과 엔진별 모델·effort 를 고릅니다.
-  Codex 는 `최신(목록 1순위)` · `codex 기본(~/.codex/config.toml)` · 모델 지정, Claude 는 목록 또는 직접 입력, Agy 는 `agy 기본` 또는 직접 입력.
+  Codex 는 `최신(목록 1순위)` · `codex 기본(~/.codex/config.toml)` · 모델 지정, Claude 는 목록 또는 직접 입력, Agy 는 `agy 기본` · `agy models` 목록 · 직접 입력.
+  Agy 목록은 effort 를 뗀 모델 계열(예: `gemini-4-hydrogen`)로 묶고, effort 칸에는 그 계열이 가진 effort 만 나옵니다. `agy 기본` 옆 괄호는 모델을 안 주면 agy 가 쓰는 계열 · effort 입니다.
+  목록과 기본값은 agy 에 물어(토큰은 쓰지 않음) 10분 동안 재사용합니다 — 대시보드는 뒤에서 받고, 리뷰 · 세션 요약은 시작할 때 오래됐으면 새로 받습니다(못 받으면 `--model` 없이 agy 기본으로 돕니다).
   다음에 시작하는 리뷰부터 적용되고, 리뷰를 시작할 때 쓴 모델·effort 가 카드에 찍혀 그 카드의 검증까지 같은 값으로 돕니다.
   Triage 카드는 누른 리뷰 버튼의 엔진을 씁니다
 - tick은 프로세스 flock 하나로 직렬화되고, 리뷰는 `max_concurrent_reviews`까지 병렬

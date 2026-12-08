@@ -292,16 +292,20 @@ def build_review_defaults():
     """⚙ 자동 리뷰 기본값 — 저장된 값, 그게 지금 실제로 무엇으로 풀리는지, 고를 수 있는 목록."""
     with db.connect() as c:
         d = engines.review_defaults(c)
+        agy = engines.agy_catalog(c)
+    engines.refresh_agy_catalog_soon(agy)   # 오래됐으면 뒤에서 — 새 목록은 다음 폴링에 나온다
     codex_listed = engines.codex_models()
     return {**d,
-            "resolved": {e: engines.resolve(d, e) for e in engines.ENGINES},
+            "resolved": {e: engines.resolve(d, e, agy=agy) for e in engines.ENGINES},
             "options": {
                 "claude": {"models": list(engines.CLAUDE_MODELS),
                            "efforts": list(engines.CLAUDE_EFFORTS)},
                 "codex": {"models": codex_listed,
                           "efforts": list(engines.CODEX_EFFORTS),
                           "config": engines.codex_config_default()},
-                "agy": {"models": [], "efforts": list(engines.AGY_EFFORTS)},
+                # agy: `agy models` 를 계열로 묶은 것, config = 모델을 안 주면 agy 가 쓰는 계열 · effort
+                "agy": {"models": agy["models"], "efforts": list(engines.AGY_EFFORTS),
+                        "config": agy["default"]},
             }}
 
 
@@ -982,11 +986,13 @@ function renderRdBtn(){const b=document.getElementById('rdBtn');if(!b||!RD||!RD.
   b.innerHTML=`🤖 자동 리뷰 <b>${esc(rdLabel(e,RD.resolved[e]))}</b>${ok?'':' <span class="warn">⚠</span>'}`;
   b.title=ok?'자동 리뷰 기본값 — 엔진 · 모델 · effort'
     :`${ENG_NAME[e]||e} 를 지금 쓸 수 없습니다(${engReason(e)}) — 준비된 다른 엔진으로 리뷰합니다`;}
-// 고른 codex 모델이 지원하는 effort — 'latest' 는 목록 1순위, '' 는 config.toml 모델
-function rdCodexEfforts(model){const o=RD.options.codex;
+// 고른 모델이 지원하는 effort(codex · agy) — 'latest' 는 목록 1순위, '' 는 그 CLI 기본(codex config.toml · agy 기본)
+function rdEfforts(e,model){const o=RD.options[e];
+  if(e!=='codex'&&e!=='agy')return o.efforts;
   let slug=model==='latest'?((o.models[0]||{}).slug||''):model;
-  if(!slug)slug=o.config.model||'';
+  if(!slug)slug=(o.config||{}).model||'';
   const m=o.models.find(x=>x.slug===slug);
+  if(e==='agy'&&m)return m.efforts;   // agy 목록의 모델은 가진 effort 만 — 없으면(Orchestrator) --effort 를 거부한다
   return m&&m.efforts.length?m.efforts:o.efforts;}
 function rdModelOpts(e,cur){
   if(e==='codex'){const o=RD.options.codex;const first=(o.models[0]||{}).slug;
@@ -995,14 +1001,22 @@ function rdModelOpts(e,cur){
       ...o.models.map(m=>[m.slug,m.slug])];
     if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+' (목록에 없음)']);
     return opts;}
-  // claude 는 목록에서, agy 는 목록이 없어 기본(빈 값) 아니면 직접 입력
-  const opts=e==='agy'?[['','agy 기본']]:RD.options[e].models.map(m=>[m,m]);
+  // agy 는 `agy models` 를 계열로 묶은 목록 — 기본(빈 값)에 지금 agy 가 쓰는 계열 · effort 를 보인다
+  if(e==='agy'){const o=RD.options.agy,b=o.config||{};
+    const now=[b.model,b.effort].filter(Boolean).join(' · ');
+    const opts=[['','agy 기본'+(now?` (${now})`:'')],...o.models.map(m=>[m.slug,m.slug])];
+    if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(o.models.length?' (목록에 없음)':'')]);
+    return [...opts,['__custom','직접 입력…']];}
+  // claude 는 목록에서 아니면 직접 입력
+  const opts=RD.options[e].models.map(m=>[m,m]);
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur]);
   return [...opts,['__custom','직접 입력…']];}
+// 빈 effort 가 무엇으로 도는지 — codex 는 config.toml, agy 는 모델도 비워 뒀을 때만 agy 기본 effort 를 안다
 function rdEffortOpts(e,model){
-  const list=e==='codex'?rdCodexEfforts(model):RD.options[e].efforts;
-  const base=e==='codex'?RD.options.codex.config.effort:'';
-  return [['',e==='codex'?('기본'+(base?` (${base})`:'')):'모델 기본'],...list.map(x=>[x,x])];}
+  const list=rdEfforts(e,model),cfg=(RD.options[e]||{}).config||{};
+  if(!list.length)return [['','없음 — 이 모델은 effort 를 고르지 않습니다']];
+  const base=e==='codex'||(e==='agy'&&!model)?cfg.effort||'':'';
+  return [['',base?`기본 (${base})`:(e==='codex'?'기본':'모델 기본')],...list.map(x=>[x,x])];}
 function rdSaved(){return {engine:RD.engine,claude:RD.claude,codex:RD.codex,agy:RD.agy};}
 function rdDirty(){return JSON.stringify(RD_DRAFT)!==JSON.stringify(rdSaved());}
 function openReviewDefaults(){
@@ -1043,8 +1057,8 @@ function rdSet(path,v){const d=RD_DRAFT;
   const [e,k]=path.split('.');
   if(k==='model'&&v==='__custom')RD_CUSTOM[e]=true;   // 지금 값을 채운 입력 칸을 편다
   else{if(k==='model')RD_CUSTOM[e]=false;d[e][k]=v;}
-  if(e==='codex'&&k==='model'&&d.codex.effort&&!rdCodexEfforts(d.codex.model).includes(d.codex.effort))
-    d.codex.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
+  if((e==='codex'||e==='agy')&&k==='model'&&d[e].effort&&!rdEfforts(e,d[e].model).includes(d[e].effort))
+    d[e].effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
   renderRd();}
 // 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 저장 버튼 · 안내 줄만 고친다
 function rdTyped(e,v){RD_DRAFT[e].model=v.trim();
@@ -1251,8 +1265,8 @@ function rcsSet(path,v){const d=RCS_DRAFT;
   const [e,k]=path.split('.');
   if(k==='model'&&v==='__custom')RCS_CUSTOM[e]=true;   // 지금 값을 채운 입력 칸을 편다
   else{if(k==='model')RCS_CUSTOM[e]=false;d[e][k]=v;}
-  if(e==='codex'&&k==='model'&&d.codex.effort&&!rdCodexEfforts(d.codex.model).includes(d.codex.effort))
-    d.codex.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
+  if((e==='codex'||e==='agy')&&k==='model'&&d[e].effort&&!rdEfforts(e,d[e].model).includes(d[e].effort))
+    d[e].effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
   renderRcs();}
 // 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 저장 버튼만 고친다
 function rcsTyped(e,v){RCS_DRAFT[e].model=v.trim();const b=document.getElementById('rcsSave');if(b)b.disabled=!rcsDirty();}
