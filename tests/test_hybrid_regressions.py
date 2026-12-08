@@ -165,7 +165,7 @@ class HybridRegressionsTest(unittest.TestCase):
                               [json.dumps([reply]) for reply in replies])
         for prompt in prompts:
             target = next(p for p in targets if f"- file: {p}:8" in prompt)
-            diff = prompt.split("## Current diff\n```diff\n", 1)[1].split("\n```", 1)[0]
+            diff = prompt.split("## 현재 Diff\n```diff\n", 1)[1].split("\n```", 1)[0]
             self.assertEqual(diff, diffs[target])
 
     # ── M1 + S12 + S13 ────────────────────────────────────────────────────────

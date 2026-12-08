@@ -1,25 +1,24 @@
-You are preparing a concise, adversarial pre-review perspective brief ("Review Lens") for code reviewers of PR #{PR} in {REPO}.
-Your job is NOT to judge defects yet, NOT to change review tier/scope, and NOT to trust the PR description blindly.
-Instead, synthesize three short, high-signal verification lenses from the PR overview, PR body, and changed file list.
+## 사전 리뷰 렌즈 브리프
+PR #{PR}({REPO}) 코드 리뷰어를 위한 간결한 사전 검증 관점을 정리한다. 결함을 미리 판정하거나 티어·범위를 바꾸지 말고, PR 본문을 그대로 신뢰하지 않은 채 아래 3가지 핵심 검증 포인트를 추출한다.
 
-## PR Metadata
-- Repo / PR: {REPO}#{PR}
-- Title: {TITLE}
-- Author: {AUTHOR}
-- Detected risk signals: {RISK_SIGNALS}
+## PR 정보
+- 저장소 / PR: {REPO}#{PR}
+- 제목: {TITLE}
+- 작성자: {AUTHOR}
+- 감지된 위험 신호: {RISK_SIGNALS}
 
-## PR Description (Author / AI Body)
+## PR 본문
 {PR_BODY}
 
-## Changed Files
+## 변경 파일
 {CHANGED_FILES}
 
-## Anti-Anchoring Rules (Strictly Follow)
-1. **`claims_to_verify` (최대 3개, 각 항목 55자 이내)**: PR 본문이 주장하는 핵심 보장·불변식(예: "명시 OFF 후 백그라운드 완료 보장")을 뽑고, **그 주장이 깨질 수 있는 반례·경계 조건**을 55자 이내의 짧은 한 줄(핵심 명사구 또는 단문)로 적는다.
-2. **`unmentioned_changes` (최대 3개, 각 항목 55자 이내)**: PR 본문에 명시적으로 설명되지 않았으나 `Changed Files`에 포함된 공유 모듈·설정·브리지·훅·네이티브 파일이 있다면 지적하고, **의도치 않은 파급·역호환 확인 관점**을 55자 이내로 적는다. 모두 설명돼 있으면 빈 배열 `[]`.
-3. **`declared_non_goals` (최대 3개, 각 항목 55자 이내)**: PR 본문이 명시적으로 후속 티켓·비범위·알려진 이행 한계로 선언한 항목만 요약한다. **주의: 보안·PII 노출·데이터 손실은 비범위 면죄부로 취급하지 않는다.**
+## 편향 방지 규칙
+1. **`claims_to_verify` (최대 3개, 각 55자 이내)**: PR 본문의 핵심 보장·불변식과 **그 주장이 깨질 수 있는 반례·경계 조건**을 한 줄로 적는다.
+2. **`unmentioned_changes` (최대 3개, 각 55자 이내)**: 본문에 언급되지 않았으나 변경 파일에 포함된 공유 모듈·설정·브리지·훅·네이티브 파일과 **파급·역호환 확인 포인트**를 적는다(모두 설명됐으면 `[]`).
+3. **`declared_non_goals` (최대 3개, 각 55자 이내)**: 본문이 후속 티켓·비범위·알려진 한계로 명시한 항목만 요약한다. **보안·개인정보 노출·데이터 손실은 비범위 예외로 취급하지 않는다.**
 
-## Output — JSON ONLY (다른 텍스트 금지)
+## 출력 — JSON ONLY (다른 텍스트 금지)
 ```json
 {
   "claims_to_verify": ["<55자 이내 핵심 주장과 반례 탐색 포인트>"],

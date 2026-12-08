@@ -260,7 +260,7 @@ class GuidelinesTest(unittest.TestCase):
         verify_order = (
             "Merge base: base-123", "## 변경 파일 (전체 목록)", "## 이미 지적된 것 (원장)",
             "## 작성자가 쓴 글 (PR 본문 · 회신)", "## 검증 대상 Finding", "## 대상 파일 Diff",
-            "## Output — JSON ONLY",
+            "## 출력 — JSON ONLY",
         )
         positions = [v["prompt"].index(marker) for marker in verify_order]
         self.assertEqual(positions, sorted(positions))
@@ -279,8 +279,8 @@ class GuidelinesTest(unittest.TestCase):
         self.assertIn("`git show <merge-base>:<path>`", cl["prompt"])
         self.assertEqual(guidelines._PLACEHOLDER_RE.findall(cl["prompt"]), [])
         closure_order = (
-            "Merge base: base-123", "## 변경 파일 (전체 목록)", "## Backend-verified PR author",
-            "## Previously-raised finding", "## Current diff", "## Output — JSON ONLY",
+            "Merge base: base-123", "## 변경 파일 (전체 목록)", "## 백엔드 검증된 작성자 · 담당자 회신",
+            "## 기존 지적 항목", "## 현재 Diff", "## 출력 — JSON ONLY",
         )
         positions = [cl["prompt"].index(marker) for marker in closure_order]
         self.assertEqual(positions, sorted(positions))
