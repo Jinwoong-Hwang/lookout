@@ -20,8 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (approver, comment_digest, commenter, config, db, diagnostic, engines, feedback, ghclient, health,
-               guideline_store, guidelines, handler, keys, model_catalog, poller, pr_classifier, profiles, progress, recap, relax,
-               relax_infer, relax_review, review_store, router, settings, tick, worktree)
+               guideline_api, guideline_store, guidelines, handler, keys, model_catalog, poller, pr_classifier, profiles,
+               progress, recap, relax, relax_infer, relax_review, review_store, router, settings, tick, worktree)
 from .config import CFG
 
 
@@ -989,7 +989,10 @@ def build_review_defaults():
                 "light_defaults": engines.DEFAULT_LIGHT_MODELS,
                 "deep_defaults": engines.DEFAULT_DEEP_MODELS,
                 "advanced_defaults": engines.DEFAULT_ADVANCED_MODELS,
-                "codex_sol_forbidden_efforts": sorted(engines.CODEX_SOL_FORBIDDEN_EFFORTS),
+                "codex_sol_forbidden_efforts": sorted(
+                    set(engines.CODEX_EFFORTS)
+                    - set(engines.MODEL_EFFORT_CONTRACT.get(engines.CODEX_SOL_MODEL, ()))
+                ) if engines.CODEX_SOL_MODEL in engines.MODEL_EFFORT_CONTRACT else sorted(engines.CODEX_SOL_FORBIDDEN_EFFORTS),
                 "effort_contract": {m: list(v) for m, v in engines.MODEL_EFFORT_CONTRACT.items()},
                 "agy_family_contract": {p: list(v) for p, v in engines.AGY_FAMILY_CONTRACT.items()},
             }}
@@ -2657,7 +2660,7 @@ a.ehead:hover .etitle{color:var(--accent)}
   #diagMessage{margin:0;font-size:12.5px;color:var(--warn);white-space:pre-wrap;flex:1 1 200px}
   #diagMessage:empty{display:none}
   @media (max-width:600px){.diag-sep{display:none}.diag-bar .diag-actions{margin-left:0;width:100%}.diag-sec-left{width:100%}.diag-runs{flex-wrap:wrap}#diagState{margin-left:0;white-space:normal}}
-</style></head><body>
+</style><link rel="stylesheet" href="/static/guidelines.css?v=__UI_VERSION__"></head><body>
 <header>
 <div class="hdr-left">
   <h1>👁 Lookout</h1>
@@ -2672,6 +2675,7 @@ a.ehead:hover .etitle{color:var(--accent)}
   </button>
 </div>
 <div class="hdr-right">
+  <button id="glBtn" class="hdr-btn" onclick="openGuidelinesModal()" title="리뷰 지침 · 관점 편집 및 테스트">📝 지침</button>
   <button id="rdBtn" class="hdr-btn rdbtn" onclick="openReviewDefaults()" title="자동 리뷰 기본값 — 엔진 · 모델 · effort">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9L12 3z"/><path d="M19 3v3m1.5-1.5h-3"/></svg>
     <span id="rdBtnTxt">자동 리뷰</span>
@@ -3461,12 +3465,15 @@ function renderRd(){
   m.className='modal mflex rdmodal';
   m.innerHTML=`<div class="mhead"><div class="mhead-simple"><h3>🤖 자동 리뷰 · 에이전트 설정</h3><button type="button" class="mclose" title="닫기 (ESC)" onclick="closeM()">✕</button></div></div>
     <div class="mbody">
+    ${typeof renderConfigWarningsHtml==='function'?renderConfigWarningsHtml(RD):''}
     <div class="rdlead"><b>표준</b>(일상) · <b>심층</b>(고위험 1차) · <b>고급</b>(엄격 감사·검증, Fail-Closed) · <b>경량</b>(보조·요약)을 설정합니다. <b>Auto</b>는 비율대로 배정하며 쿼터 소진 엔진은 자동 우회합니다.</div>
     ${rdAutoCard()}
     ${RD_ENGINES.map(rdCard).join('')}
+    ${typeof renderModelCatalogMount==='function'?renderModelCatalogMount():''}
     </div>
     <div class="mfoot rdfoot"><span class="rdhint">저장하면 다음에 시작하는 리뷰부터 적용됩니다. 이미 돌고 있는 리뷰는 시작할 때의 모델로 끝납니다.</span>
-      <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rdSave"${rdDirty()?'':' disabled'} onclick="saveRd(event)">저장</button></span></div>`;}
+      <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rdSave"${rdDirty()?'':' disabled'} onclick="saveRd(event)">저장</button></span></div>`;
+  if(typeof initModelCatalogPanel==='function')initModelCatalogPanel();}
 function rdSet(path,v){const d=RD_DRAFT;
   if(path==='engine'){d.engine=v;renderRd();return;}
   const [e,k]=path.split('.');
@@ -6372,7 +6379,7 @@ async function diagnosticAction(d,action,data){
     }
   }
 }
-function closeM(){clearDigestTimer();clearRelaxReviewTimer();window._OPEN_DIGEST_CARD=null;window._OPEN_DIGEST_ID=null;window._OPEN_RELAX_CARD=null;closeDiag();closeSplitMenu();document.getElementById('ov').classList.remove('show')}
+function closeM(){clearDigestTimer();clearRelaxReviewTimer();if(typeof closeGuidelinesModal==='function')closeGuidelinesModal();window._OPEN_DIGEST_CARD=null;window._OPEN_DIGEST_ID=null;window._OPEN_RELAX_CARD=null;closeDiag();closeSplitMenu();document.getElementById('ov').classList.remove('show')}
 document.getElementById('ov').onclick=e=>{if(e.target.id==='ov')closeM()};
 const ACT_MSG={start:'대기열에 등록됨 — 곧 리뷰를 시작합니다 ⏳',rereview:'재 리뷰 대기열에 등록됨 — 곧 분석을 시작합니다 🔄',unblock:'승인 요청 확인 중 ✅',ignore:'목록에서 제외됨',stop:'리뷰 중단됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 대기열 등록 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
 async function act(e,action,id,engine,tier){e.stopPropagation();
@@ -6468,10 +6475,22 @@ function openFromHash(){const m=location.hash.match(/^#recap(?:\/(\d{4}-\d{2}-\d
 openFromHash();addEventListener('hashchange',openFromHash);
 restartLoadTimer(CURRENT_UI_SEC);
 load();setInterval(tickProgressUI,1000);
-</script></body></html>"""
+</script><script src="/static/guidelines.js?v=__UI_VERSION__"></script></body></html>"""
 # 화면 코드(HTML/JS) 버전 — 모든 응답 헤더에 싣는다. 열려 있던 창은 5초 폴링 때 자기 버전과 비교해
 # 다르면 스스로 새로 고친다. update.sh 가 데몬을 다시 띄워도 창은 옛 화면을 그대로 쓰고 있었다.
-UI_VERSION = hashlib.sha1(HTML.encode()).hexdigest()[:12]
+def _compute_ui_version() -> str:
+    h = hashlib.sha1(HTML.encode())
+    for url_path in sorted(guideline_api.STATIC_FILES):
+        asset = guideline_api.read_static_asset(url_path)
+        if asset is not None:
+            h.update(b"\x00")
+            h.update(url_path.encode())
+            h.update(b"\x00")
+            h.update(asset[0])
+    return h.hexdigest()[:12]
+
+
+UI_VERSION = _compute_ui_version()
 
 
 _DIAGNOSTIC_ACTIONS = {
@@ -6533,7 +6552,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("X-Lookout-UI", UI_VERSION)
-        if ctype.startswith("text/html"):
+        if ctype.startswith("text/html") or ctype.startswith("text/css") or ctype.startswith("application/javascript"):
             self.send_header("Cache-Control", "no-store")   # 새로 고칠 때 옛 화면이 캐시에서 나오지 않게
         try:
             self.end_headers()
@@ -6701,6 +6720,28 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(build_settings(), ensure_ascii=False))
         elif path == "/api/recap":
             self._send(200, json.dumps(build_recap(), ensure_ascii=False))
+        elif path.startswith("/static/"):
+            asset = guideline_api.read_static_asset(path)
+            if asset is None:
+                self._send(404, "{}")
+            else:
+                self._send(200, asset[0], asset[1])
+        elif path in ("/api/model-catalog", "/api/guidelines", "/api/guidelines/file", "/api/guidelines/test"):
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            if path == "/api/model-catalog":
+                self._send(200, json.dumps(guideline_api.get_model_catalog(), ensure_ascii=False))
+            elif path == "/api/guidelines":
+                self._send(200, json.dumps(guideline_api.get_guidelines_overview(), ensure_ascii=False))
+            elif path == "/api/guidelines/file":
+                code, payload = guideline_api.get_guideline_file((params.get("path") or [""])[0])
+                self._send(code, json.dumps(payload, ensure_ascii=False))
+            else:
+                run_id = (params.get("run_id") or [None])[0]
+                code, payload = guideline_api.get_guideline_test(run_id)
+                self._send(code, json.dumps(payload, ensure_ascii=False))
         else:
             self._send(404, "{}")
 
@@ -6721,8 +6762,42 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/relax/review-start", "/api/relax/review-cancel"):
             self._do_relax_review_post("start" if self.path.endswith("start") else "cancel")
             return
-        n = int(self.headers.get("Content-Length", 0))
-        data = json.loads(self.rfile.read(n) or "{}")
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except (ValueError, TypeError):
+            self._send(400, '{"ok":false,"error":"invalid_content_length"}')
+            return
+        if n < 0:
+            self._send(400, '{"ok":false,"error":"invalid_content_length"}')
+            return
+        if n > guideline_api.MAX_POST_BYTES:
+            self._send(413, '{"ok":false,"error":"payload_too_large"}')
+            return
+        try:
+            data = json.loads(self.rfile.read(n) or "{}")
+        except ValueError:
+            self._send(400, '{"ok":false,"error":"invalid_json"}')
+            return
+        if self.path == "/api/model-catalog":
+            code, payload = guideline_api.post_model_catalog(data)
+            self._send(code, json.dumps(payload, ensure_ascii=False))
+            return
+        if self.path == "/api/guidelines/file":
+            code, payload = guideline_api.post_guideline_file(data)
+            self._send(code, json.dumps(payload, ensure_ascii=False))
+            return
+        if self.path == "/api/guidelines/preview":
+            code, payload = guideline_api.post_guideline_preview(data)
+            self._send(code, json.dumps(payload, ensure_ascii=False))
+            return
+        if self.path == "/api/guidelines/test/start":
+            code, payload = guideline_api.post_guideline_test_start(data)
+            self._send(code, json.dumps(payload, ensure_ascii=False))
+            return
+        if self.path == "/api/guidelines/test/cancel":
+            code, payload = guideline_api.post_guideline_test_cancel(data)
+            self._send(code, json.dumps(payload, ensure_ascii=False))
+            return
         if self.path == "/api/refresh":
             self._send(200, json.dumps(refresh_poll(data.get("scope", "review"))))
             return
