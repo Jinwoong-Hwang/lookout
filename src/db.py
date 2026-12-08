@@ -251,6 +251,7 @@ def _migrate_auto_review_from_config(c):
 
 
 REVIEW_DEFAULTS = "review_defaults"
+AGY_CATALOG = "agy_catalog"   # agy 에 물어 둔 모델 목록 · 기본값(engines.agy_catalog) — 설정이 아니라 캐시
 
 
 def review_defaults_from_config(cfg=None) -> dict:

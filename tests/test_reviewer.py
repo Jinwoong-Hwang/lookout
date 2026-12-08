@@ -2,14 +2,19 @@ import json
 import pathlib
 import sqlite3
 import unittest
+from unittest import mock
 
-from src import commenter, config, db, ghclient, prompt_tpl, reviewer, verifier, worktree
+from src import commenter, config, db, engines, ghclient, prompt_tpl, reviewer, verifier, worktree
 
 prompts_dir = pathlib.Path(config.path("prompts"))
 
 
 class ReviewerClosureTest(unittest.TestCase):
     def setUp(self):
+        # agy 카드는 리뷰를 시작할 때 agy 에 모델 목록을 묻는다 — 테스트에서는 묻지 않는다
+        p = mock.patch.object(engines, "fetch_agy_catalog", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
         self.c = sqlite3.connect(":memory:")
         self.c.row_factory = sqlite3.Row
         self.c.executescript(db.SCHEMA)

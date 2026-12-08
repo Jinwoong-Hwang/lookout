@@ -15,6 +15,7 @@ Prompts are sent over stdin as NDJSON (`--input-format stream-json`) so large
 import json
 import os
 import subprocess
+import tempfile
 
 from . import config
 
@@ -374,3 +375,26 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
         detail = " | ".join(parts)[-500:] if parts else _clean_stderr(proc.stdout)
         raise AgyError(f"agy failed (rc={proc.returncode}): {detail}")
     return _extract_result(proc.stdout, proc.stderr)
+
+
+QUERY_TIMEOUT = 30
+
+
+def query(*args: str, timeout: int = QUERY_TIMEOUT) -> str:
+    """토큰을 쓰지 않는 agy 조회(`agy models` · `agy -p /model`)의 stdout. 실패하면 빈 문자열.
+
+    대화를 만들지 않는 명령만 넘긴다. 리뷰와 같은 최소 환경변수로, 아무 레포도 아닌 임시
+    디렉토리에서 돌린다(레포 설정이 기본 모델을 바꾸지 않게)."""
+    try:
+        proc = subprocess.run(
+            [AGY, *args],
+            cwd=tempfile.gettempdir(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_subprocess_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
