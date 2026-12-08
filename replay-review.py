@@ -134,6 +134,10 @@ def main():
                     help="명시적 비교 base ref/SHA (--local-repo 또는 특정 base 지정 시)")
     ap.add_argument("--title", default="",
                     help="PR 제목 (--local-repo 오프라인 모드용)")
+    ap.add_argument("--override-dir", default="",
+                    help="명시적 커스텀 지침 디렉터리 오버라이드 (hybrid 파이프라인)")
+    ap.add_argument("--no-custom", action="store_true",
+                    help="커스텀 지침을 무시하고 내장 guidelines/만으로 실행")
     ap.add_argument("--second-pass", action="store_true",
                     help="새 커밋이 온 상황을 흉내내 한 번 더 돌린다")
     args = ap.parse_args()
@@ -166,7 +170,18 @@ def main():
     config.CFG["notify_enabled"] = False
     config.CFG["count_dryrun_roundtrip"] = bool(args.count_dryrun_roundtrip)
 
-    from src import approver, commenter, db, ghclient, notify, prdiff, prompt_tpl, reviewer, verifier, worktree  # noqa: E402
+    from src import (  # noqa: E402
+        approver, commenter, db, ghclient, guideline_store, guideline_test,
+        notify, prdiff, prompt_tpl, reviewer, verifier, worktree,
+    )
+    from pathlib import Path  # noqa: E402
+
+    orig_default_store = guideline_store.default_store
+    if args.no_custom or args.override_dir:
+        builtin_dir = Path(os.path.realpath(config.path("guidelines")))
+        ov_dir = None if args.no_custom else Path(os.path.realpath(os.path.expanduser(args.override_dir)))
+        custom_store = guideline_store.GuidelineStore(builtin_dir, ov_dir, lkg_path=None)
+        guideline_store.default_store = lambda: custom_store
 
     saw = watch_prompts(prompt_tpl)
 
@@ -201,6 +216,9 @@ def main():
 
     local_repo = os.path.abspath(args.local_repo) if args.local_repo else ""
     replay_ctx = {"head_sha": "", "base_ref": args.base or ""}
+    local_lock_cm = guideline_test.acquire_local_repo_lock(local_repo) if local_repo else None
+    if local_lock_cm is not None:
+        local_lock_cm.__enter__()
 
     try:
         if local_repo:
@@ -392,11 +410,15 @@ def main():
         worktree.changed_files_between = orig_changed_files_between
         worktree.changed_hunks_between = orig_changed_hunks_between
         notify.send = orig_notify_send
+        guideline_store.default_store = orig_default_store
         if orig_prompt_render is not None:
             prompt_tpl.render = orig_prompt_render
+            if hasattr(prompt_tpl, "_orig_render"):
+                delattr(prompt_tpl, "_orig_render")
         if local_repo and os.path.isdir(local_repo):
             subprocess.run(["git", "-C", local_repo, "worktree", "prune"], capture_output=True)
-            delattr(prompt_tpl, "_orig_render")
+        if local_lock_cm is not None:
+            local_lock_cm.__exit__(None, None, None)
 
 
 def watch_prompts(prompt_tpl):

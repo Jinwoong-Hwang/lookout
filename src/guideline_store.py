@@ -508,6 +508,83 @@ class GuidelineStore:
             review_store._atomic_write_text(str(path), content)
             self._cache = None
 
+    def delete_file(self, rel: str) -> bool:
+        """Remove a single override/custom file under custom/guidelines/ (restoring builtin)."""
+        if self.override_dir is None or self._isolation_warning:
+            raise GuidelineError(self._isolation_warning or "no guideline override directory configured")
+        if not isinstance(rel, str) or not _allowed_path(rel):
+            raise GuidelineError(f"file is outside the override allowlist: {rel!r}")
+        with self._lock, self._write_lock():
+            path = _safe_path(self.override_dir, rel)
+            if not path.exists() and not path.is_symlink():
+                return False
+            path.unlink()
+            parent = path.parent
+            root_real = Path(os.path.realpath(self.override_dir))
+            while parent != self.override_dir and Path(os.path.realpath(parent)) != root_real:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+            self._cache = None
+            if self.lkg_path is not None:
+                current, problems = _inventory(self.override_dir, override=True)
+                if not current and not problems:
+                    self._lkg_path().unlink(missing_ok=True)
+            return True
+
+    def list_files(self) -> list[dict]:
+        """Return sorted inventory of all visible builtin/override/custom guideline files."""
+        policy = self.load_policy()
+        rels = set(policy.guideline_files)
+        if self.override_dir is not None and not self._isolation_warning:
+            inv, _ = _inventory(self.override_dir, override=True)
+            rels.update(inv)
+        rels.add(OVERRIDE_POLICY)
+        out = []
+        for rel in sorted(rels):
+            if not _allowed_path(rel):
+                continue
+            if rel == OVERRIDE_POLICY:
+                exists_ov = bool(
+                    self.override_dir is not None
+                    and not self._isolation_warning
+                    and (self.override_dir / OVERRIDE_POLICY).is_file()
+                )
+                src = "override" if exists_ov else "builtin"
+            else:
+                src = self.source(rel) or "builtin"
+            out.append({"path": rel, "source": src})
+        return out
+
+
+def init_custom_dir(custom_dir: Path | str | None = None) -> dict:
+    """Create HERMES_HOME/custom/guidelines/ structure without overwriting existing user files."""
+    home = Path(os.path.realpath(config.HERMES_HOME))
+    if custom_dir is None:
+        custom_setting = config.CFG.get("custom_dir") or "custom"
+        if not isinstance(custom_setting, str) or "\x00" in custom_setting:
+            raise GuidelineError("custom_dir must be a valid path string.")
+        root = Path(os.path.realpath(config.path(custom_setting)))
+    else:
+        root = Path(os.path.realpath(os.path.expanduser(str(custom_dir))))
+    warning = _git_isolation_warning(home, root, config.resolve_bin("git"))
+    if warning:
+        raise GuidelineError(warning)
+    gdir = root / "guidelines"
+    created: list[str] = []
+    for sub in ("", "00-core", "10-domains", "20-engines", "30-stages"):
+        target = gdir / sub if sub else gdir
+        if not target.exists():
+            target.mkdir(parents=True, exist_ok=True)
+            created.append(str(target))
+    ov_path = gdir / OVERRIDE_POLICY
+    if not ov_path.exists():
+        review_store._atomic_write_text(str(ov_path), "{}\n")
+        created.append(str(ov_path))
+    return {"custom_dir": str(root), "guidelines_dir": str(gdir), "created": created}
+
 
 @functools.lru_cache(maxsize=1)
 def _default_store(home, custom_dir, builtin_dir, git):
