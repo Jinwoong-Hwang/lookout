@@ -19,7 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (approver, comment_digest, commenter, config, db, diagnostic, engines, feedback, ghclient, health,
+from . import (approver, comment_digest, commenter, config, db, diagnostic, engines, feedback, finding_review, ghclient, health,
                guideline_api, guideline_store, guidelines, handler, keys, model_catalog, poller, pr_classifier, profiles,
                progress, recap, relax, relax_infer, relax_review, review_store, router, settings, tick, worktree)
 from .config import CFG
@@ -1264,8 +1264,62 @@ def fetch_comment_body(repo: str, url: str) -> dict:
     return {"ok": bool(body), "body": body}
 
 
-def _clean_pr_body(raw: str) -> tuple[str, str, bool]:
-    """Strip HTML comments and noise from PR body; return (excerpt, full_clean, truncated)."""
+_PR_HEADING_RE = re.compile(r"^#{1,4}\s+(.+?)\s*$")
+_PR_STACK_QUOTE_RE = re.compile(
+    r"(?:스택|stack)\s*(\d+\s*/\s*\d+)", re.IGNORECASE,
+)
+_PR_STACK_REF_RE = re.compile(r"(?:앞|이전|선행|base|prev(?:ious)?)\s*(?:PR\s*)?#(\d+)", re.IGNORECASE)
+_PR_RELEASE_DATE_RE = re.compile(
+    r"(\d{1,2}/\d{1,2}|\d{4}-\d{2}-\d{2})\s*([^,.\n|()]{0,18}?(?:배포|릴리즈|프리즈|freeze|release))",
+    re.IGNORECASE,
+)
+_PR_BOILERPLATE_HEADING_RE = re.compile(
+    r"배포\s*일정|리뷰\s*처리\s*방침|체크리스트|checklist|merge\s*policy|code\s*freeze|"
+    r"리뷰어\s*안내|스택\s*구성|pr\s*스택|stack\s*plan",
+    re.IGNORECASE,
+)
+_PR_PURPOSE_HEADING_RE = re.compile(
+    r"요약|개요|목적|배경|변경\s*(?:내용|사항|요약)|핵심\s*변경|작업\s*내용|"
+    r"summary|overview|what|why|background|changes|motivation|tl;?dr",
+    re.IGNORECASE,
+)
+_PR_EMPTY_CHECK_RE = re.compile(r"^[-*]\s*\[[ xX]\]\s*$")
+_PR_HR_RE = re.compile(r"^(?:---+|\*\*\*+|___+)$")
+_PR_STACK_NOISE_LINE_RE = re.compile(
+    r"^>\s*(?:\*{0,2}(?:스택|stack)\s*\d+\s*/\s*\d+|베이스\s*브랜치|base\s*branch|앞\s*PR|선행\s*PR|이\s*PR은\s*#)",
+    re.IGNORECASE,
+)
+
+_RISK_SIGNAL_META: dict[str, tuple[str, str]] = {
+    "auth_token_boundary": ("🔐 인증·토큰·세션 경계", "high"),
+    "env_secret_ci": ("🔑 환경변수·시크릿·CI 파이프라인", "high"),
+    "unsafe_html_redirect": ("⚠️ HTML 삽입·리다이렉트 보안", "high"),
+    "payment_permission": ("💳 결제·권한 분기", "high"),
+}
+_SHARED_MODULE_PATH_RE = re.compile(
+    r"(?:^|/)(?:shared|common|core|hooks|store|stores|navigation|bridge|api|services)/|"
+    r"(?:^|/)(?:package\.json|tsconfig[^/]*\.json|\.github/workflows/|[^/]*pipeline[^/]*\.ya?ml)$",
+    re.IGNORECASE,
+)
+_CONFIG_EXTS = (".json", ".yml", ".yaml", ".toml", ".gradle", ".podspec", ".plist", ".ini", ".cfg")
+
+
+def _risk_signal_label(sig_id: str) -> tuple[str, str]:
+    meta = _RISK_SIGNAL_META.get(sig_id)
+    if meta:
+        return meta
+    return (f"⚠️ {sig_id}", "warn")
+
+
+def _short_file_name(path: str) -> str:
+    parts = [p for p in str(path or "").strip().split("/") if p]
+    if len(parts) >= 2:
+        return "/".join(parts[-2:])
+    return parts[0] if parts else ""
+
+
+def _parse_pr_body(raw: str) -> dict:
+    """Strip HTML comments and boilerplate from PR body; extract concise purpose excerpt + meta chips."""
     text = _HTML_COMMENT_RE.sub("", raw or "")
     lines = [ln.rstrip() for ln in text.splitlines()]
     cleaned_lines: list[str] = []
@@ -1280,34 +1334,383 @@ def _clean_pr_body(raw: str) -> tuple[str, str, bool]:
         cleaned_lines.pop()
     full_text = "\n".join(cleaned_lines)[:3000]
     if not full_text:
-        return "", "", False
-    # Build generous excerpt: up to 8 meaningful lines / 650 chars, stopping before a GFM pipe table if we already have prose
-    non_empty = [ln for ln in cleaned_lines if ln]
-    ex_lines: list[str] = []
-    for ln in non_empty:
-        if ln.startswith("|") and ex_lines:
-            break
-        ex_lines.append(ln)
-        if len(ex_lines) >= 8:
-            break
+        return {"excerpt": "", "full": "", "truncated": False, "meta_chips": []}
+
+    meta_chips: list[str] = []
+
+    def _add_chip(chip: str) -> None:
+        c = chip.strip()
+        if c and c not in meta_chips and len(meta_chips) < 3:
+            meta_chips.append(c)
+
+    # Scan for stack / release metadata across full body
+    m_stack = _PR_STACK_QUOTE_RE.search(full_text)
+    if m_stack:
+        stack_num = re.sub(r"\s+", "", m_stack.group(1))
+        m_ref = _PR_STACK_REF_RE.search(full_text)
+        _add_chip(f"📚 스택 {stack_num} · 앞 #{m_ref.group(1)}" if m_ref else f"📚 스택 {stack_num}")
+    m_rel = _PR_RELEASE_DATE_RE.search(full_text)
+    if m_rel:
+        rel_txt = re.sub(r"\s+", " ", f"{m_rel.group(1)} {m_rel.group(2)}").strip()
+        _add_chip(f"📅 {rel_txt[:28]}")
+
+    # Split into heading sections
+    sections: list[tuple[str, str, list[str]]] = []  # (kind, heading_line, body_lines)
+    cur_kind = "normal"
+    cur_heading = ""
+    cur_lines: list[str] = []
+
+    def _flush() -> None:
+        if cur_heading or cur_lines:
+            sections.append((cur_kind, cur_heading, list(cur_lines)))
+
+    for ln in cleaned_lines:
+        if not ln:
+            continue
+        hm = _PR_HEADING_RE.match(ln)
+        if hm:
+            _flush()
+            htext = hm.group(1).strip()
+            if _PR_BOILERPLATE_HEADING_RE.search(htext):
+                cur_kind = "boilerplate"
+                if not any(ch.startswith("📅") for ch in meta_chips) and re.search(r"배포|방침|freeze", htext, re.IGNORECASE):
+                    _add_chip("📅 배포 일정·리뷰 방침 포함")
+            elif _PR_PURPOSE_HEADING_RE.search(htext):
+                cur_kind = "purpose"
+            else:
+                cur_kind = "normal"
+            cur_heading = ln
+            cur_lines = []
+            continue
+        cur_lines.append(ln)
+    _flush()
+
+    def _filter_prose(raw_lines: list[str], *, drop_leading_quotes: bool) -> list[str]:
+        out: list[str] = []
+        started = False
+        for ln in raw_lines:
+            if _PR_HR_RE.match(ln) or _PR_EMPTY_CHECK_RE.match(ln):
+                continue
+            if _PR_STACK_NOISE_LINE_RE.match(ln):
+                continue
+            if drop_leading_quotes and not started and ln.startswith(">"):
+                continue
+            started = True
+            out.append(ln)
+        return out
+
+    def _collect_excerpt(chosen: list[tuple[str, str, list[str]]], *, drop_leading_quotes: bool) -> list[str]:
+        picked: list[str] = []
+        for _k, hline, blines in chosen:
+            prose = _filter_prose(blines, drop_leading_quotes=drop_leading_quotes)
+            if not prose:
+                continue
+            if hline and not picked and len(chosen) > 1:
+                picked.append(hline)
+            for ln in prose:
+                if ln.startswith("|") and picked:
+                    return picked
+                picked.append(ln)
+                if len(picked) >= 6:
+                    return picked
+        return picked
+
+    purpose_secs = [s for s in sections if s[0] == "purpose"]
+    normal_secs = [s for s in sections if s[0] == "normal"]
+
+    ex_lines = _collect_excerpt(purpose_secs, drop_leading_quotes=False)
+    if not ex_lines:
+        ex_lines = _collect_excerpt(normal_secs, drop_leading_quotes=True)
+    if not ex_lines:
+        # Fallback: entire body was boilerplate/quotes -> take first 6 cleaned lines
+        non_empty = [ln for ln in cleaned_lines if ln and not _PR_HR_RE.match(ln)]
+        for ln in non_empty:
+            if ln.startswith("|") and ex_lines:
+                break
+            ex_lines.append(ln)
+            if len(ex_lines) >= 6:
+                break
+
+    all_non_empty = [ln for ln in cleaned_lines if ln]
     excerpt = "\n".join(ex_lines)
-    truncated = len(ex_lines) < len(non_empty) or len(excerpt) > 650
-    if len(excerpt) > 650:
-        excerpt = excerpt[:647].rstrip() + "…"
-    return excerpt, full_text, truncated
+    truncated = len(ex_lines) < len(all_non_empty) or len(excerpt) > 450
+    if len(excerpt) > 450:
+        excerpt = excerpt[:447].rstrip() + "…"
+    return {
+        "excerpt": excerpt,
+        "full": full_text,
+        "truncated": truncated,
+        "meta_chips": meta_chips,
+    }
+
+
+def _clean_pr_body(raw: str) -> tuple[str, str, bool]:
+    """Strip HTML comments and noise from PR body; return (excerpt, full_clean, truncated)."""
+    parsed = _parse_pr_body(raw)
+    return parsed["excerpt"], parsed["full"], parsed["truncated"]
+
+
+def _common_dir_prefix(dir_lists: list[list[str]]) -> list[str]:
+    if len(dir_lists) < 2:
+        return []
+    prefix = list(dir_lists[0])
+    for d in dir_lists[1:]:
+        i = 0
+        lim = min(len(prefix), len(d))
+        while i < lim and prefix[i] == d[i]:
+            i += 1
+        prefix = prefix[:i]
+        if not prefix:
+            break
+    return prefix
+
+
+def _meaningful_area_label(rel_dirs: list[str], *, empty_label: str = "(root)") -> str:
+    if not rel_dirs:
+        return empty_label
+    # Drop boilerplate wrapper segments ('src', 'lib') when other meaningful dirs exist
+    filtered = [seg for seg in rel_dirs if seg not in ("src", "lib")]
+    use = filtered or rel_dirs
+    return "/".join(use[:2])
+
+
+def _smart_areas_from_files(files: list[dict], limit: int = 5) -> tuple[str, list[dict]]:
+    """Group changed files into readable feature areas, stripping shared monorepo prefixes."""
+    paths: list[str] = []
+    for f in files or []:
+        p = str((f.get("path") if isinstance(f, dict) else f) or "").strip()
+        if p:
+            paths.append(p)
+    if not paths:
+        return "", []
+
+    dir_lists = [p.split("/")[:-1] for p in paths]
+    common = _common_dir_prefix(dir_lists)
+
+    # Try grouping relative to strict common prefix
+    areas_prefix = ""
+    counts: dict[str, int] = {}
+    if common:
+        rel_counts: dict[str, int] = {}
+        for d in dir_lists:
+            rel = d[len(common):]
+            lbl = _meaningful_area_label(rel, empty_label="(base)")
+            rel_counts[lbl] = rel_counts.get(lbl, 0) + 1
+        if len(rel_counts) >= 2:
+            areas_prefix = "/".join(common)
+            counts = rel_counts
+
+    if not counts:
+        # Check if 1 dominant 2-segment bucket holds >= 70% of files (e.g. 37 monorepo files + 1 package.json)
+        top2_groups: dict[str, list[list[str]]] = {}
+        for d in dir_lists:
+            key = "/".join(d[:2]) if len(d) >= 2 else (d[0] if d else "(root)")
+            top2_groups.setdefault(key, []).append(d)
+        dom_key, dom_dirs = max(top2_groups.items(), key=lambda kv: len(kv[1]))
+        refined = False
+        if len(dom_dirs) >= 4 and len(dom_dirs) / len(dir_lists) >= 0.70 and dom_key != "(root)":
+            dom_common = _common_dir_prefix(dom_dirs)
+            if len(dom_common) >= 2:
+                sub_counts: dict[str, int] = {}
+                for d in dom_dirs:
+                    rel = d[len(dom_common):]
+                    lbl = _meaningful_area_label(rel, empty_label="(base)")
+                    sub_counts[lbl] = sub_counts.get(lbl, 0) + 1
+                if len(sub_counts) >= 2:
+                    areas_prefix = "/".join(dom_common)
+                    counts = dict(sub_counts)
+                    for k, ds in top2_groups.items():
+                        if k == dom_key:
+                            continue
+                        out_lbl = k if k == "(root)" else f"/{k}"
+                        counts[out_lbl] = counts.get(out_lbl, 0) + len(ds)
+                    refined = True
+        if not refined:
+            for d in dir_lists:
+                lbl = _meaningful_area_label(d, empty_label="(root)") if len(d) >= 3 else (
+                    "/".join(d) if d else "(root)"
+                )
+                counts[lbl] = counts.get(lbl, 0) + 1
+
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return areas_prefix, [{"area": a, "count": n} for a, n in ranked]
 
 
 def _top_areas_from_files(files: list[dict], limit: int = 4) -> list[dict]:
-    counts: dict[str, int] = {}
+    return _smart_areas_from_files(files, limit=limit)[1]
+
+
+def _change_profile_from_files(files: list[dict], policy: dict) -> dict:
+    """Compute 0-LLM code/test/doc-config counts, hotspot files, and shared/core module hits."""
+    exclude_globs = list(policy.get("exclude_globs") or [])
+    types_cfg = policy.get("types") or {}
+    test_globs = list((types_cfg.get("test_only") or {}).get("path_globs") or [])
+    text_globs = list((types_cfg.get("text_only") or {}).get("path_globs") or [])
+
+    code_count = code_add = code_del = 0
+    test_count = test_lines = 0
+    doc_config_count = doc_config_lines = 0
+    hotspots_raw: list[dict] = []
+    shared_files: list[str] = []
+    total_non_excluded_lines = 0
+
     for f in files or []:
-        p = str((f.get("path") if isinstance(f, dict) else f) or "").strip()
-        if not p:
+        if isinstance(f, dict):
+            path = str(f.get("path") or "").strip()
+            add = int(f.get("additions") or 0)
+            dl = int(f.get("deletions") or 0)
+        else:
+            path = str(f or "").strip()
+            add = dl = 0
+        if not path or pr_classifier._matches_any_glob(path, exclude_globs):
             continue
-        parts = p.split("/")
-        area = "/".join(parts[:2]) if len(parts) >= 3 else (parts[0] if len(parts) >= 2 else "(root)")
-        counts[area] = counts.get(area, 0) + 1
-    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
-    return [{"area": a, "count": n} for a, n in ranked]
+        delta = add + dl
+        total_non_excluded_lines += delta
+        lower_p = path.lower()
+        is_test = pr_classifier._matches_any_glob(path, test_globs)
+        is_text = pr_classifier._matches_any_glob(path, text_globs)
+        is_config = lower_p.endswith(_CONFIG_EXTS)
+
+        if is_test:
+            test_count += 1
+            test_lines += delta
+        elif is_text or is_config:
+            doc_config_count += 1
+            doc_config_lines += delta
+        else:
+            code_count += 1
+            code_add += add
+            code_del += dl
+
+        if not is_test and _SHARED_MODULE_PATH_RE.search(path):
+            shared_files.append(path)
+
+        if delta > 0:
+            hotspots_raw.append({
+                "path": path,
+                "name": _short_file_name(path),
+                "additions": add,
+                "deletions": dl,
+                "lines": delta,
+            })
+
+    hotspots_raw.sort(key=lambda x: (-x["lines"], x["path"]))
+    hotspots = []
+    denom = max(total_non_excluded_lines, 1)
+    for h in hotspots_raw[:3]:
+        hotspots.append({**h, "share": round(h["lines"] / denom, 2)})
+
+    return {
+        "code_count": code_count,
+        "code_additions": code_add,
+        "code_deletions": code_del,
+        "code_lines": code_add + code_del,
+        "test_count": test_count,
+        "test_lines": test_lines,
+        "doc_config_count": doc_config_count,
+        "doc_config_lines": doc_config_lines,
+        "hotspots": hotspots,
+        "shared_files": shared_files,
+    }
+
+
+def _build_structural_signals(
+    *,
+    files_list: list[dict],
+    policy: dict,
+    risk_signals: list[str],
+    saved_risk_files: list[str],
+    file_profile: dict,
+    files_count: int,
+) -> list[dict]:
+    """Build fact-based 0-LLM structural risk signals with Korean labels and file evidence."""
+    signals: list[dict] = []
+    file_paths = [
+        str((f.get("path") if isinstance(f, dict) else f) or "").strip()
+        for f in (files_list or [])
+    ]
+    file_paths = [p for p in file_paths if p]
+    sig_cfg_by_id = {
+        s.get("id"): s for s in (policy.get("risk_signals") or []) if isinstance(s, dict) and s.get("id")
+    }
+
+    # 1. Policy risk signals (with Korean label + matched file names)
+    for sid in risk_signals or []:
+        lbl, sev = _risk_signal_label(sid)
+        scfg = sig_cfg_by_id.get(sid) or {}
+        sglobs = scfg.get("path_globs") or []
+        matched = [p for p in file_paths if sglobs and pr_classifier._matches_any_glob(p, sglobs)]
+        if not matched and saved_risk_files:
+            matched = (
+                [p for p in saved_risk_files if sglobs and pr_classifier._matches_any_glob(p, sglobs)]
+                or list(saved_risk_files)
+            )
+        if matched:
+            short = [_short_file_name(p) for p in matched[:3]]
+            detail = ", ".join(short) + (f" 외 {len(matched) - 3}개" if len(matched) > 3 else "")
+        else:
+            detail = "diff 패턴 감지"
+        signals.append({
+            "kind": f"risk:{sid}",
+            "level": sev,
+            "label": lbl,
+            "detail": detail,
+            "files": matched[:5],
+        })
+
+    # 2. Missing tests for substantial production code changes
+    code_count = int(file_profile.get("code_count") or 0)
+    code_lines = int(file_profile.get("code_lines") or 0)
+    code_add = int(file_profile.get("code_additions") or 0)
+    code_del = int(file_profile.get("code_deletions") or 0)
+    test_count = int(file_profile.get("test_count") or 0)
+    if test_count == 0 and (code_lines >= 80 or code_count >= 4):
+        signals.append({
+            "kind": "no_tests",
+            "level": "warn",
+            "label": "⚠️ 테스트 변경 없음",
+            "detail": f"프로덕션 코드 {code_count}파일 (+{code_add}/-{code_del}) 변경 대비 테스트 0개",
+            "files": [],
+        })
+
+    # 3. Shared / core / infra module impact
+    shared_files = list(file_profile.get("shared_files") or [])
+    if shared_files:
+        short_s = [_short_file_name(p) for p in shared_files[:3]]
+        detail = ", ".join(short_s) + (f" 외 {len(shared_files) - 3}개" if len(shared_files) > 3 else "")
+        signals.append({
+            "kind": "shared_module",
+            "level": "warn",
+            "label": f"🌐 공용·기반 모듈 수정 ({len(shared_files)}개)",
+            "detail": detail,
+            "files": shared_files[:5],
+        })
+
+    # 4. Single-file change concentration (hotspot)
+    hotspots = file_profile.get("hotspots") or []
+    if files_count >= 3 and hotspots:
+        top = hotspots[0]
+        if int(top.get("lines") or 0) >= 100 and float(top.get("share") or 0) >= 0.45:
+            pct = int(round(float(top["share"]) * 100))
+            signals.append({
+                "kind": "hotspot",
+                "level": "info",
+                "label": "🔥 변경 집중 파일",
+                "detail": f"{top['name']} (+{top['additions']}/-{top['deletions']}, 전체의 {pct}%)",
+                "files": [top["path"]],
+            })
+
+    # 5. Large scope / partial review pressure
+    if files_count >= 20 or code_lines >= 1000:
+        signals.append({
+            "kind": "large_scope",
+            "level": "warn",
+            "label": "📦 대형 변경 (부분 검토 가능)",
+            "detail": f"코드 {code_count}파일 ({code_lines}줄) — 핵심 변경 파일 우선 확인 권장",
+            "files": [],
+        })
+
+    return signals
 
 
 def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | None:
@@ -1400,6 +1803,16 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
     deletions = int(brief_raw.get("deletions") if brief_raw.get("deletions") is not None else (ap.get("deletions") or 0))
     changed_lines = additions + deletions
     risk_signals = list(ap.get("risk_signals") or [])
+    saved_risk_files: list[str] = []
+    try:
+        saved_meta = review_store.load_meta(repo, pr)
+        if isinstance(saved_meta, dict) and (saved_meta.get("head_sha") == head or not risk_signals):
+            for rs in (saved_meta.get("risk_signals") or []):
+                if rs and rs not in risk_signals:
+                    risk_signals.append(rs)
+            saved_risk_files = [str(p) for p in (saved_meta.get("risk_files") or []) if p]
+    except Exception:  # noqa: BLE001
+        pass
 
     # Commits from pr_brief (most recent first)
     raw_commits = brief_raw.get("commits") if isinstance(brief_raw.get("commits"), list) else []
@@ -1419,17 +1832,40 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
         commits.append({"sha": oid, "title": headline[:140], "author": c_author})
     commits_count = len(raw_commits)
 
-    excerpt, full_body, body_truncated = _clean_pr_body(brief_raw.get("body") or "")
+    parsed_body = _parse_pr_body(brief_raw.get("body") or "")
+    excerpt = parsed_body["excerpt"]
+    full_body = parsed_body["full"]
+    body_truncated = parsed_body["truncated"]
+    meta_chips = parsed_body["meta_chips"]
 
-    # Reuse cached review_lens bullets if available (0 LLM calls!)
+    areas_prefix, top_areas = _smart_areas_from_files(files_list, limit=5)
+    file_profile = _change_profile_from_files(files_list, gpolicy)
+    structural_signals = _build_structural_signals(
+        files_list=files_list,
+        policy=gpolicy,
+        risk_signals=risk_signals,
+        saved_risk_files=saved_risk_files,
+        file_profile=file_profile,
+        files_count=files_count,
+    )
+
+    # Reuse cached review_lens bullets, pr_summary & declared_non_goals if available (0 LLM calls!)
     focus_points: list[str] = []
+    pr_summary = ""
+    declared_non_goals: list[str] = []
     lens_cached = False
     try:
         cached_lens = review_store.load_review_lens(repo, pr)
-        if cached_lens:
+        if isinstance(cached_lens, dict):
+            pr_summary = str(cached_lens.get("pr_summary") or "").strip()
+            declared_non_goals = [
+                str(x).strip() for x in (cached_lens.get("declared_non_goals") or [])[:3] if str(x or "").strip()
+            ]
             bullets = handler.format_review_lens_bullets(cached_lens)
             if bullets:
                 focus_points.extend(bullets[:6])
+                lens_cached = True
+            elif pr_summary or declared_non_goals:
                 lens_cached = True
     except Exception:  # noqa: BLE001
         pass
@@ -1445,7 +1881,11 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
                 roundtrip_count=int(pr_st.get("roundtrip_count") or 0),
                 open_blocking_count=open_blocking_total,
             )
-            focus_points = list(cls_meta.get("focus_points") or [])[:5]
+            # Filter out items already surfaced cleanly in structural_signals / hotspots
+            focus_points = [
+                pt for pt in (cls_meta.get("focus_points") or [])
+                if not str(pt).startswith(("우선 검토 파일:", "고위험 신호 감지:"))
+            ][:5]
         except Exception:  # noqa: BLE001
             pass
 
@@ -1498,7 +1938,8 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
     if files_count >= 30 or changed_lines >= 800:
         hc_reasons.append(f"대형 변경 ({files_count}파일, +{additions}/-{deletions})")
     if risk_signals:
-        hc_reasons.append(f"민감 경로 감지 ({', '.join(risk_signals)})")
+        risk_ko = [_risk_signal_label(s)[0].split(" ", 1)[-1] for s in risk_signals]
+        hc_reasons.append(f"민감 경로 감지 ({', '.join(risk_ko)})")
     if open_blocking_total:
         hc_reasons.append(f"이전 회차 미해결 차단 {open_blocking_total}건")
     if turns >= 3 or int(pr_st.get("roundtrip_count") or 0) >= 2:
@@ -1530,6 +1971,8 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
             "est_basis": dur["basis"],
         },
         "overview": {
+            "pr_summary": pr_summary,
+            "meta_chips": meta_chips,
             "body_excerpt": excerpt,
             "body_full": full_body,
             "body_truncated": body_truncated,
@@ -1538,9 +1981,20 @@ def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | N
             "files_count": files_count,
             "additions": additions,
             "deletions": deletions,
-            "top_areas": _top_areas_from_files(files_list),
+            "areas_prefix": areas_prefix,
+            "top_areas": top_areas,
+            "file_profile": {
+                "code_count": file_profile["code_count"],
+                "code_lines": file_profile["code_lines"],
+                "test_count": file_profile["test_count"],
+                "test_lines": file_profile["test_lines"],
+                "doc_config_count": file_profile["doc_config_count"],
+                "hotspots": file_profile["hotspots"],
+            },
             "risk_signals": risk_signals,
+            "structural_signals": structural_signals,
             "focus_points": focus_points,
+            "declared_non_goals": declared_non_goals,
             "lens_cached": lens_cached,
         },
         "followup": followup,
@@ -2456,6 +2910,32 @@ button.btn-withdraw:hover{background:rgba(251,113,133,.20);border-color:var(--ba
 .tmore{margin-top:8px}
 .tmore summary{cursor:pointer;font-size:11.5px;font-weight:650;color:var(--accent);user-select:none}
 .tmore .md-full{margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
+.tpurpose-sum{font-size:13px;line-height:1.58;font-weight:600;color:var(--ink);padding:8px 10px;border-radius:8px;background:var(--panel);border-left:3px solid var(--accent)}
+.tmeta-chips{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-top:8px}
+.tmeta-chip{font-size:11px;padding:2px 7px;border-radius:6px;background:var(--panel);border:1px solid var(--line);color:var(--muted);font-weight:600;white-space:nowrap}
+.tsig-list{display:flex;flex-direction:column;gap:6px;margin-bottom:9px}
+.tsig-list:last-child{margin-bottom:0}
+.tsig{border-left:3px solid var(--line2);padding:5px 9px;background:var(--panel);border-radius:0 7px 7px 0;font-size:12px;line-height:1.45}
+.tsig.high{border-left-color:var(--bad);background:rgba(251,113,133,.07)}
+.tsig.warn{border-left-color:var(--warn);background:rgba(251,191,36,.07)}
+.tsig.info{border-left-color:var(--accent);background:var(--panel)}
+.tsig-lbl{font-weight:700;color:var(--ink)}
+.tsig-det{color:var(--muted);font-size:11.5px;margin-top:1px;word-break:break-word}
+.tfocus-tag{display:inline-block;font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:5px;margin-right:5px;background:var(--panel);border:1px solid var(--line);color:var(--accent);vertical-align:baseline}
+.tnongoals{margin-top:9px;padding:7px 9px;border-radius:7px;background:var(--panel);border:1px dashed var(--line);font-size:11.5px;color:var(--muted);line-height:1.48}
+.tnongoals-h{font-weight:700;color:var(--ink);margin-bottom:4px;font-size:11.5px}
+.tnongoals ul{margin:0;padding-left:15px}
+.tnongoals li{margin:2px 0}
+.tbrief-fold{margin-top:12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);overflow:hidden}
+.tbrief-fold>summary{cursor:pointer;padding:9px 13px;font-size:12px;font-weight:700;color:var(--ink);display:flex;align-items:center;gap:8px;list-style:none;user-select:none;min-width:0}
+.tbrief-fold>summary::-webkit-details-marker{display:none}
+.tbrief-fold>summary::before{content:'▸';color:var(--muted);font-size:11px;transition:transform .15s ease;flex-shrink:0}
+.tbrief-fold[open]>summary::before{transform:rotate(90deg)}
+.tbrief-fold>summary .tfold-title{flex-shrink:0;white-space:nowrap}
+.tbrief-fold>summary .tfold-sub{font-weight:500;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 0;min-width:0}
+.tbrief-fold>summary .tfold-badge{font-size:11px;padding:1px 7px;border-radius:999px;background:var(--panel);border:1px solid var(--line);color:var(--muted);white-space:nowrap;margin-left:auto;flex-shrink:0;max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.tbrief-fold-body{padding:0 12px 12px;border-top:1px solid var(--line)}
+.tbrief-fold-body .trow{margin-top:10px}
 .tblk-item{border-left:3px solid var(--bad);padding:5px 9px;background:var(--panel);border-radius:0 7px 7px 0;font-size:12px;line-height:1.45}
 .tblk-item .tblk-loc{font-size:11px;color:var(--muted);margin-top:2px}
 .tlinks{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:14px}
@@ -4601,7 +5081,67 @@ function renderMiniMd(raw){
   while(detailsDepth>0){out+='</details>';detailsDepth--;}
   return out;
 }
+function renderTriageOverviewRow(c,ov){
+  if(!ov)return '';
+  const hasPrSum=Boolean(ov.pr_summary&&String(ov.pr_summary).trim());
+  let bodyHtml='';
+  if(hasPrSum){
+    bodyHtml=`<div class="tpurpose-sum">${esc(ov.pr_summary)}</div>`;
+    if(ov.body_excerpt){
+      bodyHtml+=`<details class="tmore"><summary>원본 PR 본문 발췌 보기</summary><div class="md-full tbody">${renderMiniMd(ov.body_excerpt)}</div></details>`;
+    }
+  }else if(ov.body_excerpt){
+    bodyHtml=`<div class="tbody">${renderMiniMd(ov.body_excerpt)}</div>`;
+  }else{
+    bodyHtml=`<div class="tbody muted">PR 본문 설명이 비어 있습니다. 아래 링크에서 커밋·변경 파일을 확인하세요.</div>`;
+  }
+
+  const metaChips=(ov.meta_chips||[]).length
+    ?`<div class="tmeta-chips">${ov.meta_chips.map(ch=>`<span class="tmeta-chip">${esc(ch)}</span>`).join('')}</div>`:'';
+
+  const sigList=Array.isArray(ov.structural_signals)?ov.structural_signals:[];
+  const sigHtml=sigList.length
+    ?`<div class="tsig-list">${sigList.map(sg=>{
+        const lv=sg.level==='high'?'high':(sg.level==='warn'?'warn':'info');
+        return `<div class="tsig ${lv}"><div class="tsig-lbl">${esc(sg.label||'')}</div>${sg.detail?`<div class="tsig-det">${esc(sg.detail)}</div>`:''}</div>`;
+      }).join('')}</div>`:'';
+
+  const focusList=(ov.focus_points)||[];
+  const nonGoals=Array.isArray(ov.declared_non_goals)?ov.declared_non_goals:[];
+  const focusTitle=ov.lens_cached?'🎯 리뷰 관점 · 위험 신호 (렌즈 재사용)':'🎯 리뷰 관점 · 위험 신호';
+  const focusChars=focusList.slice(0,3).reduce((acc,p)=>acc+(p||'').length,0);
+  const focusNeedsToggle=focusList.length>3||focusChars>180;
+  const focusToggleBtn=focusNeedsToggle
+    ?`<button type="button" class="tfocus-btn" onclick="toggleFocusBox(this)">전체 펼치기 ▾</button>`:'';
+  const fmtFocusItem=(p)=>{
+    const m=String(p||'').match(/^\\[([^\\]]+)\\]\\s*(.+)$/);
+    if(m)return `<span class="tfocus-tag">${esc(m[1])}</span>${esc(m[2])}`;
+    return esc(p);
+  };
+  const focusUl=focusList.length
+    ?`<ul class="tlist">${focusList.map((p,idx)=>`<li${idx>=3?' class="tfocus-extra"':''}><span>•</span><span class="tfocus-txt">${fmtFocusItem(p)}</span></li>`).join('')}</ul>`:'';
+  const nonGoalsHtml=nonGoals.length
+    ?`<div class="tnongoals"><div class="tnongoals-h">📌 작성자 명시 비범위 (참고)</div><ul>${nonGoals.map(ng=>`<li>${esc(ng)}</li>`).join('')}</ul></div>`:'';
+  const focusInner=(sigHtml||focusUl||nonGoalsHtml)
+    ?`${sigHtml}${focusUl}${nonGoalsHtml}`
+    :`<div class="tbody muted">특이 위험 신호 없음 — 일반 품질·회귀 중심으로 검토합니다.</div>`;
+
+  return `<div class="trow">
+    <div class="msec" style="margin-top:0"><div class="lbl">📋 PR 목적</div><div class="msec-box">${bodyHtml}${metaChips}</div></div>
+    <div class="msec" style="margin-top:0"><div class="lbl">${focusTitle}${focusToggleBtn}</div><div class="msec-box tfocus-box${focusNeedsToggle?'':' open'}">${focusInner}</div></div>
+  </div>`;
+}
 function renderTriageBriefBody(c,b){
+  const isPreReview=(c.status==='triage'||c.status==='intake');
+  const ov=(b&&b.overview)||null;
+  if(!isPreReview){
+    if(!b)return `<div class="tloading"><span class="spin"></span>PR 목적 · 변경 영역 · 위험 신호를 불러오는 중입니다…</div>`;
+    let out='';
+    if(b.gh_error){
+      out+=`<div class="msec" style="margin-top:8px"><div class="msec-box err" style="font-size:12px">⚠️ GitHub 메타데이터 조회 일부 실패 — 로컬 정보 기준으로 표시합니다 (${esc(b.gh_error)})</div></div>`;
+    }
+    return out+renderTriageOverviewRow(c,ov);
+  }
   const ap=c.auto_preview||{};
   const fc=(b&&b.forecast)||{
     tier:ap.tier||'-',
@@ -4610,7 +5150,6 @@ function renderTriageBriefBody(c,b){
     est_label:b?'':'계산 중…',
     est_basis:'',
   };
-  const ov=(b&&b.overview)||null;
   const hc=(b&&b.human_check)||null;
   const fu=(b&&b.followup)||null;
   const lk=(b&&b.links)||{
@@ -4655,29 +5194,8 @@ function renderTriageBriefBody(c,b){
       h+=`<div class="msec"><div class="msec-box err" style="font-size:12px">⚠️ GitHub 메타데이터 조회 일부 실패 — 로컬 정보 기준으로 표시합니다 (${esc(b.gh_error)})</div></div>`;
     }
 
-    // 3. PR Purpose (Markdown->HTML viewer, no inline expand since GitHub link exists) & Concise Review Perspective
-    const bodyHtml=ov&&ov.body_excerpt
-      ?`<div class="tbody">${renderMiniMd(ov.body_excerpt)}</div>`
-      :`<div class="tbody muted">PR 본문 설명이 비어 있습니다. 아래 링크에서 커밋·변경 파일을 확인하세요.</div>`;
-    const areasHtml=(ov&&ov.top_areas&&ov.top_areas.length)
-      ?`<div class="mchips" style="margin-top:9px">${ov.top_areas.map(a=>`<span class="mchip" style="font-size:11px;padding:2px 8px">📁 ${esc(a.area)} <b>${a.count}</b></span>`).join('')}</div>`:'';
-
-    const focusList=(ov&&ov.focus_points)||[];
-    const focusTitle=ov&&ov.lens_cached?'🎯 리뷰 관점 (1회차 렌즈 재사용)':'🎯 리뷰 관점 · 위험 신호';
-    const focusChars=focusList.slice(0,3).reduce((acc,p)=>acc+(p||'').length,0);
-    const focusNeedsToggle=focusList.length>3||focusChars>160;
-    const focusToggleBtn=focusNeedsToggle
-      ?`<button type="button" class="tfocus-btn" onclick="toggleFocusBox(this)">전체 펼치기 ▾</button>`:'';
-    const focusInner=focusList.length
-      ?`<ul class="tlist">${focusList.map((p,idx)=>`<li${idx>=3?' class="tfocus-extra"':''}><span>•</span><span class="tfocus-txt">${esc(p)}</span></li>`).join('')}</ul>`
-      :`<div class="tbody muted">특이 위험 신호 없음 — 일반 품질·회귀 중심으로 검토합니다.</div>`;
-
-    h+=`<div class="trow">
-      <div class="msec" style="margin-top:0"><div class="lbl">📋 PR 목적 · 변경 영역</div><div class="msec-box">${bodyHtml}${areasHtml}</div></div>
-      <div class="msec" style="margin-top:0"><div class="lbl">${focusTitle}${focusToggleBtn}</div><div class="msec-box tfocus-box${focusNeedsToggle?'':' open'}">${focusInner}</div></div>
-    </div>`;
-
-    // 4. Follow-up delta since previous review turn (2nd+ turn ONLY — summary + open blocking, no commit log list)
+    const overviewRow=renderTriageOverviewRow(c,ov);
+    let followupHtml='';
     if(fu){
       const deltaMeta=fu.head_changed
         ?(fu.delta_commits_count
@@ -4698,7 +5216,7 @@ function renderTriageBriefBody(c,b){
         [c.closure.unresolved,'⚠️','미해결','#fb7185'],
         [c.closure.pending,'👀','확인 대기','#a78bfa'],
       ].filter(([n])=>n>0):[];
-      h+=`<div class="msec"><div class="lbl">🔄 이전 회차(${fu.turns}회차) 이후 변경 흐름</div>
+      followupHtml=`<div class="msec"><div class="lbl">🔄 이전 회차(${fu.turns}회차) 이후 변경 흐름</div>
         <div class="msec-box">
           <div style="font-size:12.5px;color:var(--ink)">${deltaMeta}</div>
           ${obList.length?`<div style="margin-top:10px;display:flex;flex-direction:column;gap:5px">
@@ -4707,6 +5225,24 @@ function renderTriageBriefBody(c,b){
           </div>`:''}
           ${clItems.length?`<div class="mchips" style="margin-top:9px">${clItems.map(([n,ic,lb,col])=>`<span class="mchip" style="${pill(col)};font-size:11.5px;padding:2px 8px">${ic} ${lb} ${n}</span>`).join('')}</div>`:''}
         </div></div>`;
+    }
+
+    // State-dependent layout: 2nd+ turn triage prioritizes follow-up delta & collapses PR brief into 1-line fold
+    const isFollowup=Boolean(fu&&(fu.turns>0||(fu.open_blocking&&fu.open_blocking.length)));
+    if(isFollowup){
+      h+=followupHtml;
+      const rawLines=((ov&&(ov.pr_summary||ov.body_excerpt))||'').split(/\\r?\\n/).map(s=>s.trim()).filter(Boolean);
+      const pickedLine=rawLines.find(s=>!/^#+\\s/.test(s))||rawLines[0]||'';
+      const firstLine=pickedLine.replace(/^#+\\s*/,'').replace(/^[-*>]\\s*/,'').replace(/(\\*\\*|__|`|~~)/g,'').trim();
+      const sigCnt=(ov&&ov.structural_signals)?ov.structural_signals.length:0;
+      const badgeTxt=sigCnt?`신호 ${sigCnt}`:'';
+      h+=`<details class="tbrief-fold">
+        <summary><span class="tfold-title">📋 PR 목적 · 위험 신호</span>${firstLine?`<span class="tfold-sub" title="${escA(firstLine)}">${esc(firstLine.slice(0,90))}</span>`:''}${badgeTxt?`<span class="tfold-badge">${esc(badgeTxt)}</span>`:''}</summary>
+        <div class="tbrief-fold-body">${overviewRow}</div>
+      </details>`;
+    }else{
+      h+=overviewRow;
+      h+=followupHtml;
     }
   }
 
@@ -5070,6 +5606,11 @@ function openModal(c,focus){
   // M6: Fixed digest placement above 리뷰 코멘트 (or above 게시된 댓글 when findings==0)
   const digestEligibleCard=['commented','approve_blocked','done'].includes(c.status);
   if(digestEligibleCard){
+    const postCached=TRIAGE_BRIEF_CACHE[c.id+':'+(c.head||'')]||null;
+    bodyHtml+=`<details class="tbrief-fold" id="postReviewBriefFold" data-card-id="${c.id}" ontoggle="if(this.open)loadTriageBrief(${c.id},false)">
+      <summary><span class="tfold-title">📋 PR 목적 · 위험 신호 보기</span><span class="tfold-sub">펼쳐서 PR 요약·구조적 위험 신호 확인</span></summary>
+      <div id="triageBriefBody" data-card-id="${c.id}" class="tbrief-fold-body">${postCached?renderTriageBriefBody(c,postCached):'<div class="tloading"><span class="spin"></span>불러오는 중…</div>'}</div>
+    </details>`;
     bodyHtml+=renderDigestHostHtml(c);
   }
 
@@ -5112,13 +5653,14 @@ function openModal(c,focus){
         <div class="tbody">${renderMiniMd(f.problem||'')}</div>
         ${f.fix?`<div class="lbl2">제안</div><div class="tbody">${renderMiniMd(f.fix)}</div>`:''}
         ${gk==='them'?(openBlk(f)
-          ?`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 지적을 이미 올려 중복 게시는 생략했습니다. 그 스레드가 해소되거나 운영자가 로컬에서 수용·해제하기 전까지 이 인스턴스의 승인을 막습니다.</div>${actionable?`<div class="btns"><button class="btn-withdraw foreign-dismiss" ${fadAttrs(f,c,'operator_dismiss',true)}>로컬 차단 해제(수용)</button></div>`:''}`
+          ?`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 지적을 이미 올려 중복 게시는 생략했습니다. 그 스레드가 해소되거나 운영자가 로컬에서 수용·해제하기 전까지 이 인스턴스의 승인을 막습니다.</div><div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="1"></div><div class="btns">${['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" title="이 차단 항목이 실제로 머지를 막아야 하는지 PR diff·스레드와 대조해 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔍 차단 여부 재검토</button>`:''}${actionable?`<button type="button" class="rlx-btn btn-withdraw foreign-dismiss" ${fadAttrs(f,c,'operator_dismiss',true)}>로컬 차단 해제(수용)</button>`:''}</div>`
           :`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 의견을 이미 올렸습니다. 중복 게시를 피하려고 묶음에서 뺐습니다.</div>`):''}
+        ${gk==='ours'&&openBlk(f)?`<div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="0"></div>`:''}
         ${gk==='gate'?`<div class="lbl2">작성자 답변</div><div class="tbody">${renderMiniMd(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">추후 반영 참조</div><div class="tbody">${renderMiniMd(f.decision_follow_up||'참조 없음')}</div>`:''}${actionable?`<div class="btns"><button class="go" ${fadAttrs(f,c,'accept_author_decision',false)}>답변 수용</button></div>`:''}`:''}
         ${(f.status==='deferred'||f.status==='dismissed')&&f.decision_evidence?`<div class="lbl2">${['operator override',LOCAL_ACCEPT_EV].includes(f.decision_evidence)?'처리 이력':'작성자 결정 근거'}</div><div class="tbody">${renderMiniMd(f.decision_evidence==='operator override'?'운영자가 직접 의견을 철회했습니다.':f.decision_evidence===LOCAL_ACCEPT_EV?'운영자가 다른 리뷰어의 차단 지적을 로컬에서 수용·해제했습니다(코드 수정 확인 아님).':f.decision_evidence)}</div>`:''}
         ${f.latest_disposition?renderFindingDispositionBadge(f.latest_disposition):''}
         ${gk==='ours'
-          ?`<div class="finding-direct-actions">${actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}${actionable&&['posted','confirmed','unresolved'].includes(f.status)?`<div class="btns"><button class="btn-withdraw" ${fadAttrs(f,c,'operator_dismiss',false)}>의견 철회</button></div>`:''}</div>`
+          ?`<div class="finding-direct-actions">${actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}${(openBlk(f)&&['commented','approve_blocked'].includes(c.status))||(actionable&&['posted','confirmed','unresolved'].includes(f.status))?`<div class="btns">${openBlk(f)&&['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" title="이 차단 항목이 실제로 머지를 막아야 하는지 PR diff·스레드와 대조해 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔍 차단 여부 재검토</button>`:''}${actionable&&['posted','confirmed','unresolved'].includes(f.status)?`<button type="button" class="rlx-btn btn-withdraw" ${fadAttrs(f,c,'operator_dismiss',false)}>의견 철회</button>`:''}</div>`:''}</div>`
           :`${gk==='gate'&&actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}`}
       </div>`;
     };
@@ -5438,9 +5980,12 @@ async function loadRelaxPanel(card,doSync){
     window._RELAX_POLL_ERRS=0;
     window._OPEN_RELAX_DATA=j;
     renderRelaxPanel(card,j);
+    renderFindingReviews(j);
     const wasRunning=Boolean(window._RELAX_HAD_RUNNING);
+    const frMap=(j.finding_reviews&&typeof j.finding_reviews==='object')?j.finding_reviews:{};
     const hasRunning=(Array.isArray(j.requests)&&j.requests.some(x=>x.latest_review&&x.latest_review.status==='running'))
-      ||(Array.isArray(j.inferred_sources)&&j.inferred_sources.some(x=>x.infer_state==='queued'||x.infer_state==='running'));
+      ||(Array.isArray(j.inferred_sources)&&j.inferred_sources.some(x=>x.infer_state==='queued'||x.infer_state==='running'))
+      ||Object.values(frMap).some(rv=>rv&&rv.status==='running');
     window._RELAX_HAD_RUNNING=hasRunning;
     if(hasRunning){
       window._RELAX_REVIEW_TIMER=setTimeout(()=>{
@@ -6189,6 +6734,138 @@ async function promoteAndReviewRelax(reqId){
 async function cancelRelaxReview(reviewId){
   try{
     const r=await fetch('/api/relax/review-cancel',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+      body:JSON.stringify({review_id:reviewId})});
+    const j=await r.json();
+    if(!j.ok){showToast('중단 실패: '+esc(j.error||j.reason||'unknown'),false);return;}
+    if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+  }catch(e){showToast('중단 요청 중 오류가 발생했습니다',false);}
+}
+const FINDING_REVIEW_ERR_KO={
+  finding_not_found:'대상 지적을 찾을 수 없습니다',
+  finding_not_open:'이미 처리되었거나 열린 상태가 아닌 지적입니다',
+  finding_not_blocking:'차단 항목이 아니어서 재검토 대상이 아닙니다',
+  pr_not_open:'열린 PR이 아니어서 검토할 수 없습니다',
+  remote_unavailable:'GitHub PR 정보를 불러오지 못했습니다',
+  head_unavailable:'PR 최신 커밋 정보를 확인할 수 없습니다',
+  model_unavailable:'사용 가능한 검토 모델이 없습니다',
+  review_active:'이미 차단 여부 재검토가 진행 중입니다',
+  review_limit:'동시 차단 재검토 한도에 도달했습니다 (잠시 후 다시 시도하세요)',
+  launch_failed:'검토 워커 실행에 실패했습니다',
+};
+function renderFindingReviewHtml(fid,rv,isForeign){
+  if(!rv)return '';
+  if(rv.status==='running'){
+    const p=rv.progress||{label:'차단 항목 재검토 중',pct:20,elapsed_sec:0};
+    const pct=Math.max(8,Math.min(95,Number(p.pct||20)));
+    const sec=Number(p.elapsed_sec||0);
+    const mins=Math.floor(sec/60),secs=String(sec%60).padStart(2,'0');
+    const meta=[rv.model||rv.engine,rv.effort].filter(Boolean).join(' · ');
+    return `<div class="rlx-ai-box v-needs" style="margin-top:8px">
+      <div class="rlx-ai-head">
+        <span><span class="spin"></span><b>${esc(p.label||'차단 항목 재검토 중')}</b></span>
+        <span style="display:inline-flex;align-items:center;gap:8px"><span style="font-size:11.5px;color:var(--muted)">${mins}:${secs}${meta?' · '+esc(meta):''}</span><button type="button" class="rlx-btn" onclick="cancelFindingReview(${Number(rv.id)})">중단</button></span>
+      </div>
+      <div class="progbar" style="height:5px;margin-top:4px"><div class="progfill" style="width:${pct}%"></div></div>
+    </div>`;
+  }
+  if(rv.status==='failed'){
+    return `<div class="rlx-ai-box v-decline" style="margin-top:8px">
+      <div class="rlx-ai-head"><b style="color:var(--bad)">차단 여부 AI 재검토 실패</b><span style="font-size:11.5px;color:var(--muted)">${esc(rv.error||'unknown')}</span></div>
+    </div>`;
+  }
+  if(rv.status==='ready'&&rv.result){
+    const res=rv.result;
+    const bv=res.blocking_verdict||rv.verdict||'needs_check';
+    const vMeta={
+      keep_blocking:['v-decline','#fb7185','🚫','차단 유지 필요'],
+      downgrade_non_blocking:['v-accept','#fbbf24','🟡','비차단·해제 권장'],
+      false_positive:['v-accept','#34d399','✅','오탐·해제 권장'],
+      needs_check:['v-needs','#fbbf24','❓','추가 확인 필요'],
+    }[bv]||['v-needs','#fbbf24','⚠️',res.verdict_label||rv.verdict_label||'검토 완료'];
+    const defSt=res.defect_status||rv.defect_status||'';
+    const defCol=defSt==='confirmed'?'#fb7185':(defSt==='refuted'?'#34d399':'#9fabbe');
+    const defLbl=res.defect_status_label||rv.defect_status_label||'';
+    const defPill=defLbl?` <span class="stag" style="${pill(defCol)}">${esc(defLbl)}</span>`:'';
+    const scSt=res.in_pr_scope||rv.in_pr_scope||'';
+    const scCol=scSt==='in_scope'?'#fb7185':(scSt==='out_of_scope'?'#4ade80':'#9fabbe');
+    const scLbl=res.in_pr_scope_label||rv.in_pr_scope_label||'';
+    const scPill=scLbl?` <span class="stag" style="${pill(scCol)}">${esc(scLbl)}</span>`:'';
+    const meta=[rv.model||rv.engine,rv.effort].filter(Boolean).join(' · ');
+    const isStale=Boolean(rv.stale);
+    const staleWarn=isStale?`<div class="rlx-ai-risks" style="margin-bottom:6px">⚠️ PR 커밋이 변경되어 오래된 재검토 결과입니다 — 다시 재검토하세요</div>`:'';
+    let recCol='#fbbf24',recTxt='⚠️ 권장: 아래 근거와 핵심 질문을 확인한 뒤 차단 유지/해제를 결정하세요';
+    if(bv==='keep_blocking'){
+      recCol='#fb7185';
+      recTxt=isForeign
+        ?'🛑 권장: 차단 유지 — 실제 머지 차단 사유가 확인됨 (타 리뷰어 스레드 해결 대기)'
+        :'🛑 권장: 차단 유지 — 실제 머지 차단 사유가 확인됨 (수정 필요)';
+    }else if(bv==='downgrade_non_blocking'||bv==='false_positive'){
+      recCol='#34d399';
+      recTxt=isForeign
+        ?'✅ 권장: 로컬 차단 해제(수용) 검토 — 머지 차단이 불필요하거나 지적 전제가 반증됨'
+        :'✅ 권장: 의견 철회(또는 비차단 전환) 검토 — 머지 차단이 불필요하거나 지적 전제가 반증됨';
+    }
+    const recHtml=isStale?'':`<div class="rlx-ai-rec" style="margin:6px 0 4px;padding:5px 9px;border-radius:6px;background:rgba(255,255,255,.04);border-left:3px solid ${recCol};font-size:12px;font-weight:650">${esc(recTxt)}</div>`;
+    const ratHtml=res.blocking_rationale?`<div style="margin:4px 0 6px;font-size:12px;color:var(--ink)"><b>판단 사유:</b> ${esc(res.blocking_rationale)}</div>`:'';
+    const stMap={supported:['✓ 근거 확인','#4ade80'],partial:['△ 부분 확인','#fbbf24'],refuted:['✕ 전제 반박','#34d399'],unverified:['? 미확인','#9fabbe']};
+    const checks=Array.isArray(res.checks)?res.checks:[];
+    const checkHtml=checks.length?`<ul class="rlx-ai-checks">${checks.map(ch=>{
+      const sm=stMap[ch.status]||stMap.unverified;
+      return `<li style="display:block;padding:4px 0"><div><span class="stag" style="${pill(sm[1])}">${sm[0]}</span> <b>검토 항목:</b> ${esc(ch.claim)}</div>${ch.evidence?`<div style="margin-top:3px;color:var(--muted)"><b>근거:</b> ${esc(ch.evidence)}</div>`:''}</li>`;
+    }).join('')}</ul>`:'';
+    const qHtml=res.decision_question?`<div class="disp-q-box"><b>❓ 판정을 바꿀 질문:</b> ${esc(res.decision_question)}${res.verification_method?`<div style="margin-top:3px;font-size:11.5px;color:var(--muted)"><b>확인 방법:</b> ${esc(res.verification_method)}</div>`:''}</div>`:'';
+    const risks=Array.isArray(res.residual_risks)?res.residual_risks:[];
+    const riskHtml=risks.length?`<div class="rlx-ai-risks"><b>해제 시 잔여 확인 사항:</b> ${risks.map(x=>esc(x)).join(' · ')}</div>`:'';
+    const files=Array.isArray(res.scoped_files)?res.scoped_files:[];
+    const scopeTxt=(files.length?`검토 파일 ${files.length}개`:'관련 diff 없음')+(res.author_reply_count?` · 작성자 회신 ${Number(res.author_reply_count)}건 참조`:'');
+    return `<div class="rlx-ai-box ${vMeta[0]}" style="margin-top:8px">
+      ${staleWarn}
+      <div class="rlx-ai-head">
+        <span><span class="stag" style="${pill(vMeta[1])}">${vMeta[2]} ${esc(vMeta[3])}</span>${defPill}${scPill} <b style="margin-left:4px">${esc(res.summary||'')}</b></span>
+        ${meta?`<span style="font-size:11px;color:var(--muted)">${esc(meta)}</span>`:''}
+      </div>
+      ${recHtml}${ratHtml}${qHtml}${checkHtml}${riskHtml}
+      <div class="rlx-ai-foot"><span>${esc(scopeTxt)}</span></div>
+    </div>`;
+  }
+  return '';
+}
+function renderFindingReviews(data){
+  const map=(data&&data.finding_reviews&&typeof data.finding_reviews==='object')?data.finding_reviews:{};
+  document.querySelectorAll('.frv-slot[data-finding-review-id]').forEach(slot=>{
+    const fid=String(slot.dataset.findingReviewId||'');
+    const isForeign=slot.dataset.findingForeign==='1';
+    const rv=map[fid]||null;
+    slot.innerHTML=renderFindingReviewHtml(Number(fid),rv,isForeign);
+    const btn=document.querySelector(`[data-frv-btn="${fid}"]`);
+    if(btn){
+      const running=Boolean(rv&&rv.status==='running');
+      const ready=Boolean(rv&&rv.status==='ready');
+      btn.disabled=running;
+      btn.textContent=running?'재검토 중…':(ready?'🔄 차단 여부 재검토':'🔍 차단 여부 재검토');
+    }
+  });
+}
+async function startFindingReview(findingId){
+  try{
+    const r=await fetch('/api/finding-review/start',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+      body:JSON.stringify({finding_id:findingId})});
+    const j=await r.json();
+    if(!j.ok){
+      const code=String(j.error||j.reason||'unknown');
+      const ko=FINDING_REVIEW_ERR_KO[code];
+      showToast('재검토 시작 실패: '+(ko?`${ko} (${esc(code)})`:esc(code)),false);
+      return;
+    }
+    window._RELAX_HAD_RUNNING=true;
+    window._RELAX_POLL_ERRS=0;
+    showToast('차단 항목의 실제 차단 필요 여부 재검토를 시작했습니다 (읽기 전용)',false);
+    if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+  }catch(e){showToast('재검토 요청 중 오류가 발생했습니다',false);}
+}
+async function cancelFindingReview(reviewId){
+  try{
+    const r=await fetch('/api/finding-review/cancel',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
       body:JSON.stringify({review_id:reviewId})});
     const j=await r.json();
     if(!j.ok){showToast('중단 실패: '+esc(j.error||j.reason||'unknown'),false);return;}
@@ -7052,6 +7729,7 @@ class Handler(BaseHTTPRequestHandler):
             with db.connect() as c:
                 relax_review.recover_orphans(c)
                 relax_infer.recover_orphans(c)
+                finding_review.recover_orphans(c)
                 card_ok, _why = relax.resolve_commented_card(c, repo_q, pr_q)
                 latest_card = c.execute(
                     "SELECT head_sha FROM cards WHERE repo=? AND pr_number=? AND kind='review' ORDER BY id DESC LIMIT 1",
@@ -7065,12 +7743,24 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 for r_item in reqs:
                     r_item["latest_review"] = rv_map.get(int(r_item["id"]))
+                open_blk_fids = [
+                    int(row["id"])
+                    for row in c.execute(
+                        """SELECT id FROM findings
+                           WHERE repo=? AND pr_number=?
+                             AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending')
+                             AND (blocking_level IS NULL OR blocking_level='' OR blocking_level='blocking')""",
+                        (repo_q, pr_q),
+                    ).fetchall()
+                ]
+                fr_map = finding_review.latest_reviews_by_finding_ids(c, open_blk_fids, current_head=cur_head)
                 payload = {
                     "ok": True,
                     "summary": relax.pr_relax_summary(c, repo_q, pr_q),
                     "requests": reqs,
                     "inferred_sources": relax_infer.list_sources(c, repo_q, pr_q),
                     "can_decide_finding": card_ok is not None,
+                    "finding_reviews": {str(k): v for k, v in fr_map.items()},
                 }
             self._send(200, json.dumps(payload, ensure_ascii=False))
         elif path == "/api/relax/template":
@@ -7191,6 +7881,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path in ("/api/relax/review-start", "/api/relax/review-cancel"):
             self._do_relax_review_post("start" if self.path.endswith("start") else "cancel")
+            return
+        if self.path in ("/api/finding-review/start", "/api/finding-review/cancel"):
+            self._do_finding_review_post("start" if self.path.endswith("start") else "cancel")
             return
         try:
             n = int(self.headers.get("Content-Length", 0))
@@ -7551,6 +8244,38 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(result.pop("http_status", 200), json.dumps(result, ensure_ascii=False))
 
+    def _do_finding_review_post(self, action):
+        """Bounded JSON body, strict type validation, and DB busy handling for blocking finding review APIs."""
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if not 0 < size <= 20000:
+                raise ValueError("invalid body size")
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                raise ValueError("expected JSON object")
+            if action == "start":
+                fid = _diagnostic_id(payload.get("finding_id"))
+                raw_eng = payload.get("engine")
+                if raw_eng is not None and not isinstance(raw_eng, str):
+                    raise ValueError("invalid engine type")
+                eng = (raw_eng or "").strip()
+                if eng and eng not in engines.ENGINES:
+                    raise ValueError("invalid engine")
+                kwargs = {"finding_id": fid, "engine": eng}
+            else:
+                kwargs = {"review_id": _diagnostic_id(payload.get("review_id"))}
+        except (UnicodeDecodeError, ValueError):
+            self._send(400, '{"ok":false,"error":"invalid_request"}')
+            return
+        fn = finding_review.start_finding_review if action == "start" else finding_review.cancel_finding_review
+        try:
+            with db.connect() as c:
+                result = fn(c, **kwargs)
+        except sqlite3.OperationalError:
+            self._send(503, '{"ok":false,"error":"database_locked"}')
+            return
+        self._send(result.pop("http_status", 200), json.dumps(result, ensure_ascii=False))
+
     def _do_digest_post(self, action):
         try:
             size = int(self.headers.get("Content-Length", 0))
@@ -7585,6 +8310,7 @@ def _fast_sync_once():
             diagnostic.recover_orphans(c)
             comment_digest.recover_orphans(c)
             relax_review.recover_orphans(c)
+            finding_review.recover_orphans(c)
         if tick.has_pending_slow_work() and not tick.is_slow_busy():
             kick_tick("slow")
     except Exception:  # noqa: BLE001
@@ -7613,6 +8339,7 @@ def main():
         diagnostic.recover_orphans(c)
         comment_digest.recover_orphans(c)
         relax_review.recover_orphans(c)
+        finding_review.recover_orphans(c)
     _start_fast_sync_loop()
     server = ThreadingHTTPServer((DASHBOARD_HOST, PORT), Handler)
     print(f"[dashboard] http://{DASHBOARD_HOST}:{PORT}")

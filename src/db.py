@@ -368,6 +368,31 @@ CREATE INDEX IF NOT EXISTS idx_relax_review_req ON pr_relax_reviews(request_id, 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_relax_review_active ON pr_relax_reviews(request_id)
   WHERE status = 'running';
 
+CREATE TABLE IF NOT EXISTS pr_finding_reviews (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  finding_id    INTEGER NOT NULL,
+  repo          TEXT NOT NULL,
+  pr_number     INTEGER NOT NULL,
+  head_sha      TEXT NOT NULL,
+  status        TEXT NOT NULL,
+  engine        TEXT NOT NULL DEFAULT '',
+  model         TEXT,
+  effort        TEXT,
+  runner_pid    INTEGER,
+  run_token     TEXT,
+  lease_until   REAL,
+  progress_json TEXT,
+  verdict       TEXT,
+  result_json   TEXT,
+  error         TEXT,
+  created_at    REAL NOT NULL,
+  updated_at    REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_finding_review_fid ON pr_finding_reviews(finding_id, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_review_active ON pr_finding_reviews(finding_id)
+  WHERE status = 'running';
+
 CREATE TABLE IF NOT EXISTS pr_finding_dispositions (
   id                   INTEGER PRIMARY KEY AUTOINCREMENT,
   finding_id           INTEGER NOT NULL,

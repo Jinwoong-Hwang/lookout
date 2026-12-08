@@ -121,6 +121,18 @@ def write_meta(repo: str, pr: int, meta: dict, root: str | None = None) -> str:
     return path
 
 
+def load_meta(repo: str, pr: int, root: str | None = None) -> dict | None:
+    path = os.path.join(pr_dir(repo, pr, root), "meta.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def _extract_manual_notes(context_path: str) -> str:
     if not os.path.isfile(context_path):
         return "\n(여기에 수동 메모를 적으면 메타 재수집 시 그대로 보존됩니다.)\n"
@@ -174,8 +186,14 @@ def write_context(
     notes_excerpt = (author_notes or "").strip()[:2000] or "(없음)"
 
     lens_section = ""
-    if isinstance(review_lens, dict) and (review_lens.get("bullets") or review_lens.get("declared_non_goals")):
-        lens_lines = [f"- {b}" for b in (review_lens.get("bullets") or [])]
+    if isinstance(review_lens, dict) and (
+        review_lens.get("pr_summary") or review_lens.get("bullets") or review_lens.get("declared_non_goals")
+    ):
+        lens_lines = []
+        pr_sum = str(review_lens.get("pr_summary") or "").strip()
+        if pr_sum:
+            lens_lines.append(f"- [PR 핵심 요약] {pr_sum}")
+        lens_lines.extend(f"- {b}" for b in (review_lens.get("bullets") or []))
         for ng in (review_lens.get("declared_non_goals") or []):
             lens_lines.append(f"- [참고·본문 선언 비범위(리뷰어 초점 미주입)] {ng}")
         lens_section = "## 사전 리뷰 관점 (Review Lens)\n" + "\n".join(lens_lines) + "\n\n"

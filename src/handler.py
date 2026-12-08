@@ -286,10 +286,15 @@ def format_review_lens_bullets(lens: dict | None) -> list[str]:
     if not isinstance(lens, dict):
         return []
     out: list[str] = []
-    for item in (lens.get("claims_to_verify") or [])[:4]:
-        s = str(item or "").strip()
-        if s:
-            out.append(f"[주장 역검증] {s}")
+    risks = [str(x or "").strip() for x in (lens.get("risks_to_check") or [])[:4] if str(x or "").strip()]
+    if risks:
+        for s in risks:
+            out.append(f"[위험 확인] {s}")
+    else:
+        for item in (lens.get("claims_to_verify") or [])[:4]:
+            s = str(item or "").strip()
+            if s:
+                out.append(f"[주장 역검증] {s}")
     for item in (lens.get("unmentioned_changes") or [])[:4]:
         s = str(item or "").strip()
         if s:
@@ -411,6 +416,8 @@ def prepare_review_lens(
         lens = {
             "input_hash": input_hash,
             "model": f"{eng}/{opts['model'] or ''}/{opts['effort'] or ''}",
+            "pr_summary": str(raw.get("pr_summary") or "").strip()[:240],
+            "risks_to_check": [str(x).strip()[:220] for x in (raw.get("risks_to_check") or [])[:4] if str(x or "").strip()],
             "claims_to_verify": [str(x).strip()[:220] for x in (raw.get("claims_to_verify") or [])[:4] if str(x or "").strip()],
             "unmentioned_changes": [str(x).strip()[:220] for x in (raw.get("unmentioned_changes") or [])[:4] if str(x or "").strip()],
             "declared_non_goals": [str(x).strip()[:220] for x in (raw.get("declared_non_goals") or [])[:3] if str(x or "").strip()],
