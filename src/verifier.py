@@ -2,16 +2,31 @@
 
 Only verifier-confirmed findings advance to commenting.
 """
+import concurrent.futures
 import json
 import re
+import threading
 import time
 
-from . import (db, doc_planner, engines, ghclient, guidelines, handler, ledger, prdiff, profiles,
+from . import (config, db, doc_planner, engines, ghclient, guidelines, handler, ledger, prdiff, profiles,
                progress, prompt_tpl, review_store, worktree)
 
 # finding 하나만 재검증하므로 리뷰보다 적은 예산으로 충분
 VERIFY_DIFF_CHARS = 40000
 VERIFY_TARGET_DIFF_CHARS = 12000
+DEFAULT_VERIFY_CONCURRENCY = 3
+
+
+def _verify_concurrency(total: int) -> int:
+    try:
+        cfg_val = int(config.CFG.get("verify_concurrency") or DEFAULT_VERIFY_CONCURRENCY)
+    except (TypeError, ValueError):
+        cfg_val = DEFAULT_VERIFY_CONCURRENCY
+    return min(max(1, total), max(1, cfg_val))
+
+
+def _finding_level(f) -> str:
+    return ((f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking")
 
 VALID_DEMOTE_CATEGORIES = frozenset({
     "platform_runtime_assumption",
@@ -86,6 +101,80 @@ def _finish_legacy_card(c, card, policy: dict, meta: dict, audit_invalid) -> Non
     db.set_status_if_active(c, card["id"], terminal)
 
 
+def _apply_verify_result(
+    c, card, item: dict, verdict: dict, item_elapsed: float,
+    *, hybrid: bool, done_count: int, total: int, item_durs: list[float],
+) -> None:
+    """Persist one verifier verdict on the main thread (SQLite-safe)."""
+    f = item["finding"]
+    detail = item["detail"]
+    item_engine = item["engine"]
+    item_opts = item["opts"]
+    status = "confirmed" if verdict.get("confirmed") else "rejected"
+    db.set_finding_status(c, f["id"], status)
+    demoted = False
+    veto_rule = ""
+    if hybrid and status == "confirmed":
+        updated_detail = dict(detail)
+        if verdict.get("drop_regression_risk") is True:
+            updated_detail["regression_risk"] = ""
+        refuted_callers = handler.normalize_refuted_callers(verdict.get("refuted_callers"))
+        if refuted_callers:
+            updated_detail["refuted_callers"] = refuted_callers
+        cur_bl = item["blocking_level"]
+        if cur_bl == "blocking" and str(verdict.get("demote_to") or "").strip().lower() == "non_blocking":
+            vetoed, veto_rule = _evaluate_r6b_demote_veto(verdict)
+            demote_cat = str(verdict.get("demote_category") or "").strip().lower()
+            harm_cls = str(verdict.get("harm_class") or "").strip().lower()
+            demote_ev = str(verdict.get("demote_evidence") or "").strip()
+            demote_rsn = str(verdict.get("demote_reason") or verdict.get("reason") or "").strip()
+            if vetoed:
+                db.log_event(c, "finding_verifier_demote_vetoed", card["key"], {
+                    "fp": f["fp"], "veto_rule": veto_rule,
+                    "demote_category": demote_cat, "harm_class": harm_cls,
+                    "demote_evidence": demote_ev, "demote_reason": demote_rsn,
+                })
+            else:
+                # S-3: persist demote provenance in finding body so commenter can display it
+                updated_detail["blocking_level"] = "non_blocking"
+                updated_detail["demoted_from"] = "blocking"
+                updated_detail["demote_category"] = demote_cat
+                if harm_cls in VALID_HARM_CLASSES:
+                    updated_detail["harm_class"] = harm_cls
+                if demote_ev:
+                    updated_detail["demote_evidence"] = demote_ev
+                updated_detail["demote_reason"] = demote_rsn
+                c.execute(
+                    "UPDATE findings SET blocking_level='non_blocking', body=?, updated_at=? WHERE id=?",
+                    (json.dumps(updated_detail, ensure_ascii=False), db.now(), f["id"]),
+                )
+                demoted = True
+                db.log_event(c, "finding_verifier_demoted", card["key"], {
+                    "fp": f["fp"], "from": "blocking", "to": "non_blocking",
+                    "rule": "R6b_verifier_demoted",
+                    "demote_category": demote_cat, "harm_class": harm_cls,
+                    "demote_evidence": demote_ev, "demote_reason": demote_rsn,
+                })
+        if not demoted and updated_detail != detail:
+            c.execute(
+                "UPDATE findings SET body=?, updated_at=? WHERE id=?",
+                (json.dumps(updated_detail, ensure_ascii=False), db.now(), f["id"]),
+            )
+    db.log_event(c, "finding_verified", card["key"],
+                 {"fp": f["fp"], "confirmed": verdict.get("confirmed"),
+                  "demoted": demoted, "veto_rule": veto_rule,
+                  "reason": verdict.get("reason")})
+    item_durs.append(round(item_elapsed, 2))
+    progress.record_stage_timing(
+        c, card["key"], "verify", item_elapsed,
+        engine=item_engine, model=(item_opts or {}).get("model") or "",
+    )
+    progress.update_card_progress(c, card["id"], {
+        "done": done_count, "total": total,
+        "item_started_at": time.time(), "item_durs": item_durs[-20:],
+    })
+
+
 def process(c, card):
     repo, pr, head = card["repo"], card["pr_number"], card["head_sha"]
     policy = profiles.policy_from_card(card)
@@ -114,6 +203,8 @@ def process(c, card):
         db.merge_payload(c, card["id"], {"verify_replies_digest": ghclient.replies_digest(replies)})
     prior_findings, author_notes = ledger.build(c, repo, pr, replies)
     conversation = ghclient.pr_conversation(repo, pr) if is_doc else ""
+    blocking_spec = None
+    non_blocking_spec = None
     if hybrid:
         shared_manifest = prdiff.file_manifest(raw_diff)
         renamed = prdiff.rename_sources(raw_diff)
@@ -122,11 +213,9 @@ def process(c, card):
         meta = json.loads(current["payload"] or "{}")
         merge_base = prdiff.merge_base_for_head(meta, head, current["base_sha"] or "HEAD")
         gpolicy = review_store.attempt_guidelines(c, card) or guidelines.load_policy()
-        # 차단 후보가 하나라도 있으면 blocking verify(높은 effort), 비차단만이면 가벼운 verify
-        has_blocking = any(
-            ((f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking") == "blocking"
-            for f in pending
-        )
+        # blocking은 advanced(high), non_blocking/nit은 표준(base) 모델로 분리해 검증한다
+        has_blocking = any(_finding_level(f) == "blocking" for f in pending)
+        has_non_blocking = any(_finding_level(f) != "blocking" for f in pending)
         single_eng, single_opts = engines.single_engine_spec(c, card)
         if single_eng:
             # 단일 엔진 고정: 사용자가 고른 모델 1개(기본 또는 고급)로 검증한다
@@ -140,28 +229,59 @@ def process(c, card):
             res_v = guidelines.resolve_slot_model(
                 v_cfg, explicit_engine=single_eng, repo_policy=policy,
             )
+            engine = res_v["resolved"]["engine"]
+            opts = engines.runner_opts(engine, res_v["resolved"]["model"], res_v["resolved"]["effort"])
+            blocking_spec = non_blocking_spec = (engine, opts)
         elif engines.is_auto_pool_configured(c) or (card["engine"] or "") == engines.AUTO_ENGINE:
             try:
                 v_meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
             except ValueError:
                 v_meta = {}
             rev_engs = set(v_meta.get("hybrid_reviewer_engines") or []) if isinstance(v_meta, dict) else set()
-            auto_v = engines.auto_stage_slot(
-                c, "verify", prefer_exclude=rev_engs, commit_state=True, repo_policy=policy,
-                has_blocking=has_blocking, policy=gpolicy,
-            )
-            if not auto_v:
-                raise guidelines.ModelUnavailableError(
-                    "no registered and ready engine available for verify stage",
-                    engine="auto", model="", effort="", reason="no_registered_ready_engine",
+            if has_blocking:
+                auto_b = engines.auto_stage_slot(
+                    c, "verify", prefer_exclude=rev_engs, commit_state=True, repo_policy=policy,
+                    has_blocking=True, policy=gpolicy,
                 )
-            res_v = guidelines.resolve_slot_model(
-                auto_v, explicit_engine=auto_v["engine"], repo_policy=policy,
-            )
+                if not auto_b:
+                    raise guidelines.ModelUnavailableError(
+                        "no registered and ready engine available for verify stage",
+                        engine="auto", model="", effort="", reason="no_registered_ready_engine",
+                    )
+                res_b = guidelines.resolve_slot_model(
+                    auto_b, explicit_engine=auto_b["engine"], repo_policy=policy,
+                )
+                b_eng = res_b["resolved"]["engine"]
+                b_opts = engines.runner_opts(b_eng, res_b["resolved"]["model"], res_b["resolved"]["effort"])
+                blocking_spec = (b_eng, b_opts)
+            if has_non_blocking:
+                try:
+                    auto_nb = engines.auto_stage_slot(
+                        c, "verify", prefer_exclude=rev_engs, commit_state=(not has_blocking),
+                        repo_policy=policy, has_blocking=False, model_axis="base", policy=gpolicy,
+                    )
+                    if not auto_nb:
+                        raise guidelines.ModelUnavailableError(
+                            "no registered and ready engine available for verify stage",
+                            engine="auto", model="", effort="", reason="no_registered_ready_engine",
+                        )
+                    res_nb = guidelines.resolve_slot_model(
+                        auto_nb, explicit_engine=auto_nb["engine"], repo_policy=policy,
+                    )
+                    nb_eng = res_nb["resolved"]["engine"]
+                    nb_opts = engines.runner_opts(nb_eng, res_nb["resolved"]["model"], res_nb["resolved"]["effort"])
+                    non_blocking_spec = (nb_eng, nb_opts)
+                except guidelines.ModelUnavailableError:
+                    if blocking_spec is not None:
+                        non_blocking_spec = blocking_spec
+                    else:
+                        raise
+            engine, opts = blocking_spec if has_blocking else non_blocking_spec
         else:
             res_v = guidelines.resolve_slot_model(gpolicy["stages"]["verify"], repo_policy=policy)
-        engine = res_v["resolved"]["engine"]
-        opts = engines.runner_opts(engine, res_v["resolved"]["model"], res_v["resolved"]["effort"])
+            engine = res_v["resolved"]["engine"]
+            opts = engines.runner_opts(engine, res_v["resolved"]["model"], res_v["resolved"]["effort"])
+            blocking_spec = non_blocking_spec = (engine, opts)
     else:
         engine = card["engine"] or "claude"
         if engine == engines.AUTO_ENGINE:
@@ -180,11 +300,21 @@ def process(c, card):
             opts = engines.stamp(c, card)
         else:
             opts = engines.run_opts(c, card)  # 리뷰를 시작할 때 찍힌 모델 · effort
+        blocking_spec = non_blocking_spec = (engine, opts)
     meta["verify_model"] = {
         "engine": engine,
         "model": (opts or {}).get("model") or "",
         "effort": (opts or {}).get("effort") or "",
     }
+    if non_blocking_spec and blocking_spec and non_blocking_spec != blocking_spec:
+        nb_eng, nb_opts = non_blocking_spec
+        meta["verify_non_blocking_model"] = {
+            "engine": nb_eng,
+            "model": (nb_opts or {}).get("model") or "",
+            "effort": (nb_opts or {}).get("effort") or "",
+        }
+    else:
+        meta.pop("verify_non_blocking_model", None)
     c.execute(
         "UPDATE cards SET payload=?, updated_at=? WHERE id=?",
         (json.dumps(meta, ensure_ascii=False), db.now(), card["id"]),
@@ -205,13 +335,16 @@ def process(c, card):
             wt = worktree.make_worktree(repo, pr, head, engine, attempt_id=card["key"], slot="verify")
         else:
             wt = worktree.make_worktree(repo, pr, head, engine)
-        for idx, f in enumerate(pending):
-            t_item = time.time()
-            progress.update_card_progress(c, card["id"], {
-                "done": idx, "total": len(pending),
-                "item_started_at": t_item, "current_file": f["file"] or "",
-            })
+
+        # blocking 항목을 먼저 배치하고, 모든 프롬프트·모델 스펙을 메인 스레드에서 사전 준비한다
+        ordered_pending = (
+            [f for f in pending if _finding_level(f) == "blocking"]
+            + [f for f in pending if _finding_level(f) != "blocking"]
+        ) if hybrid else list(pending)
+        work_items: list[dict] = []
+        for f in ordered_pending:
             detail = json.loads(f["body"]) if f["body"] else {}
+            cur_bl = _finding_level(f)
             if hybrid:
                 target_file = f["file"] or ""
                 old_path = renamed.get(target_file, "")
@@ -223,7 +356,6 @@ def process(c, card):
                 if truncated:
                     db.log_event(c, "diff_truncated", card["key"],
                                  {"fp": f["fp"], "file": target_file, "budget": VERIFY_TARGET_DIFF_CHARS})
-                cur_bl = (f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking"
                 v_prompt = guidelines.assemble_verify_prompt(
                     gpolicy,
                     tokens={
@@ -247,6 +379,11 @@ def process(c, card):
                     },
                 )
                 prompt = v_prompt["prompt"]
+                item_engine, item_opts = (
+                    (blocking_spec or (engine, opts))
+                    if cur_bl == "blocking"
+                    else (non_blocking_spec or (engine, opts))
+                )
             else:
                 # Keep legacy's preferred file (and doc related files) even when exceeding the full-diff budget.
                 prefer_files = [f["file"]]
@@ -279,92 +416,102 @@ def process(c, card):
                     REQUIRED_DECISION=detail.get("required_decision", ""),
                     DOC_CONTEXT=doc_ctx,
                 )
-            if hybrid:
-                # F3 + S6 + S10 + v2.2 R6b: hybrid propagates verifier exceptions/timeouts/non-bool confirmed
-                # and supports 3-way verdict (confirmed / demote_to=non_blocking / rejected; never upgrades).
+                item_engine, item_opts = engine, opts
+            work_items.append({
+                "finding": f, "detail": detail, "blocking_level": cur_bl,
+                "prompt": prompt, "engine": item_engine, "opts": item_opts,
+            })
+
+        max_workers = _verify_concurrency(len(work_items)) if hybrid else 1
+        if not hybrid or max_workers <= 1:
+            for idx, item in enumerate(work_items):
+                t_item = time.time()
+                progress.update_card_progress(c, card["id"], {
+                    "done": idx, "total": len(work_items),
+                    "item_started_at": t_item, "current_file": item["finding"]["file"] or "",
+                })
+                if hybrid:
+                    try:
+                        with engines.llm_call_slot():
+                            verdict = engines.run_json(
+                                item["prompt"], engine=item["engine"], cwd=wt, add_dir=wt, **item["opts"],
+                            )
+                        if not isinstance(verdict, dict) or not isinstance(verdict.get("confirmed"), bool):
+                            raise ValueError(f"verifier returned non-boolean confirmed for {item['finding']['fp']}: {verdict!r}")
+                    except engines.StageEngineError:
+                        raise
+                    except Exception as exc:
+                        raise engines.StageEngineError(
+                            f"verify ({item['engine']}) failed: {exc}",
+                            engine=item["engine"],
+                            stage="verify",
+                            cause=exc,
+                        ) from exc
+                else:
+                    try:
+                        verdict = engines.run_json(
+                            item["prompt"], engine=item["engine"], cwd=wt, add_dir=wt, **item["opts"],
+                        )
+                    except Exception:  # noqa: BLE001 - engine failure -> treat as unverified
+                        verdict = {"confirmed": False, "reason": "verify failed"}
+                _apply_verify_result(
+                    c, card, item, verdict, max(0.1, time.time() - t_item),
+                    hybrid=hybrid, done_count=idx + 1, total=len(work_items), item_durs=item_durs,
+                )
+        else:
+            cancel_ev = threading.Event()
+
+            def _run_one(item: dict):
+                if cancel_ev.is_set():
+                    return ("cancelled", None, 0.0)
                 try:
                     with engines.llm_call_slot():
-                        verdict = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+                        if cancel_ev.is_set():
+                            return ("cancelled", None, 0.0)
+                        t0 = time.time()
+                        verdict = engines.run_json(
+                            item["prompt"], engine=item["engine"], cwd=wt, add_dir=wt, **item["opts"],
+                        )
                     if not isinstance(verdict, dict) or not isinstance(verdict.get("confirmed"), bool):
-                        raise ValueError(f"verifier returned non-boolean confirmed for {f['fp']}: {verdict!r}")
+                        raise ValueError(f"verifier returned non-boolean confirmed for {item['finding']['fp']}: {verdict!r}")
+                    return ("ok", verdict, max(0.1, time.time() - t0))
                 except engines.StageEngineError:
                     raise
                 except Exception as exc:
                     raise engines.StageEngineError(
-                        f"verify ({engine}) failed: {exc}",
-                        engine=engine,
+                        f"verify ({item['engine']}) failed: {exc}",
+                        engine=item["engine"],
                         stage="verify",
                         cause=exc,
                     ) from exc
-            else:
-                try:
-                    verdict = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
-                except Exception:  # noqa: BLE001 - engine failure -> treat as unverified
-                    verdict = {"confirmed": False, "reason": "verify failed"}
-            status = "confirmed" if verdict.get("confirmed") else "rejected"
-            db.set_finding_status(c, f["id"], status)
-            demoted = False
-            veto_rule = ""
-            if hybrid and status == "confirmed":
-                updated_detail = dict(detail)
-                if verdict.get("drop_regression_risk") is True:
-                    updated_detail["regression_risk"] = ""
-                refuted_callers = handler.normalize_refuted_callers(verdict.get("refuted_callers"))
-                if refuted_callers:
-                    updated_detail["refuted_callers"] = refuted_callers
-                cur_bl = (f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking"
-                if cur_bl == "blocking" and str(verdict.get("demote_to") or "").strip().lower() == "non_blocking":
-                    vetoed, veto_rule = _evaluate_r6b_demote_veto(verdict)
-                    demote_cat = str(verdict.get("demote_category") or "").strip().lower()
-                    harm_cls = str(verdict.get("harm_class") or "").strip().lower()
-                    demote_ev = str(verdict.get("demote_evidence") or "").strip()
-                    demote_rsn = str(verdict.get("demote_reason") or verdict.get("reason") or "").strip()
-                    if vetoed:
-                        db.log_event(c, "finding_verifier_demote_vetoed", card["key"], {
-                            "fp": f["fp"], "veto_rule": veto_rule,
-                            "demote_category": demote_cat, "harm_class": harm_cls,
-                            "demote_evidence": demote_ev, "demote_reason": demote_rsn,
-                        })
-                    else:
-                        # S-3: persist demote provenance in finding body so commenter can display it
-                        updated_detail["blocking_level"] = "non_blocking"
-                        updated_detail["demoted_from"] = "blocking"
-                        updated_detail["demote_category"] = demote_cat
-                        if harm_cls in VALID_HARM_CLASSES:
-                            updated_detail["harm_class"] = harm_cls
-                        if demote_ev:
-                            updated_detail["demote_evidence"] = demote_ev
-                        updated_detail["demote_reason"] = demote_rsn
-                        c.execute(
-                            "UPDATE findings SET blocking_level='non_blocking', body=?, updated_at=? WHERE id=?",
-                            (json.dumps(updated_detail, ensure_ascii=False), db.now(), f["id"]),
-                        )
-                        demoted = True
-                        db.log_event(c, "finding_verifier_demoted", card["key"], {
-                            "fp": f["fp"], "from": "blocking", "to": "non_blocking",
-                            "rule": "R6b_verifier_demoted",
-                            "demote_category": demote_cat, "harm_class": harm_cls,
-                            "demote_evidence": demote_ev, "demote_reason": demote_rsn,
-                        })
-                if not demoted and updated_detail != detail:
-                    c.execute(
-                        "UPDATE findings SET body=?, updated_at=? WHERE id=?",
-                        (json.dumps(updated_detail, ensure_ascii=False), db.now(), f["id"]),
+
+            done_count = 0
+            first_error = None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                fut_map = {pool.submit(_run_one, item): item for item in work_items}
+                for fut in concurrent.futures.as_completed(fut_map):
+                    item = fut_map[fut]
+                    if fut.cancelled():
+                        continue
+                    try:
+                        state, verdict, elapsed = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        cancel_ev.set()
+                        for other in fut_map:
+                            if other is not fut:
+                                other.cancel()
+                        if first_error is None:
+                            first_error = exc
+                        continue
+                    if state != "ok":
+                        continue
+                    done_count += 1
+                    _apply_verify_result(
+                        c, card, item, verdict, elapsed,
+                        hybrid=True, done_count=done_count, total=len(work_items), item_durs=item_durs,
                     )
-            db.log_event(c, "finding_verified", card["key"],
-                         {"fp": f["fp"], "confirmed": verdict.get("confirmed"),
-                          "demoted": demoted, "veto_rule": veto_rule,
-                          "reason": verdict.get("reason")})
-            item_elapsed = max(0.1, time.time() - t_item)
-            item_durs.append(round(item_elapsed, 2))
-            progress.record_stage_timing(
-                c, card["key"], "verify", item_elapsed,
-                engine=engine, model=(opts or {}).get("model") or "",
-            )
-            progress.update_card_progress(c, card["id"], {
-                "done": idx + 1, "total": len(pending),
-                "item_started_at": time.time(), "item_durs": item_durs[-20:],
-            })
+            if first_error is not None:
+                raise first_error
     finally:
         if wt:
             worktree.remove_worktree(repo, wt)

@@ -670,10 +670,42 @@ def plan_review(
         has_prod_files=has_prod_files,
     )
 
-    # Pass 2: if coverage omits >=1 file on a non-sync, non-converge PR, re-evaluate tier (F5 + S-A).
-    # Keep converge_deep intact on multi_agent so out-of-scope pending files do not disable 2-slot
-    # convergence while partial_review=True still protects LGTM.
-    if omitted_code_files and not converge_deep and meta["tier"] not in ("sync", "large", "large_security"):
+    # Pass 2: follow-up incremental turns re-evaluate tier against scoped_diff (D5), while
+    # preserving sync, converge_deep, force_full_scan, and partial-review omitted_code_files safety.
+    can_scope_tier = (
+        (is_followup_turn or drain_mode or relax_converge_applied)
+        and not force_full_scan
+        and not converge_deep
+        and meta["tier"] != "sync"
+        and bool((scoped_diff or "").strip())
+    )
+    if can_scope_tier:
+        scoped_meta = pr_classifier.classify_pr(
+            classification_policy,
+            repo=repo,
+            pr_number=pr_number,
+            title=title,
+            author=author,
+            base_ref=base_ref,
+            head_ref=head_ref,
+            head_sha=head_sha,
+            raw_diff=scoped_diff,
+            approval_state=approval_state,
+            roundtrip_count=0,
+            open_blocking_count=0,
+            packed_omitted_code_files=len(omitted_code_files),
+        )
+        if scoped_meta["tier"] != "sync":
+            meta = {
+                **meta,
+                "tier": scoped_meta["tier"],
+                "tier_reason": f"scoped:{scoped_meta['tier_reason']}",
+                "scoped_tier_applied": True,
+            }
+    elif omitted_code_files and not converge_deep and meta["tier"] not in ("sync", "large", "large_security"):
+        # Pass 2 (1st-turn / full-scan): if coverage omits >=1 file on a non-sync, non-converge PR,
+        # re-evaluate tier (F5 + S-A). Keep converge_deep intact on multi_agent so out-of-scope
+        # pending files do not disable 2-slot convergence while partial_review=True still protects LGTM.
         meta = pr_classifier.classify_pr(
             policy,
             repo=repo,

@@ -138,12 +138,11 @@
         "**/shared/**",
         "**/core/**",
         "**/bridge/**",
-        "**/tsconfig*.json",
-        "**/package.json"
+        "**/tsconfig*.json"
       ],
       "title_prefix": ["refactor:", "arch:"],
       "added_line_regex": [
-        "\\b(?:export\\s+interface|export\\s+type|declare\\s+module)\\b"
+        "\\bdeclare\\s+module\\b"
       ]
     },
     "domain_spec": {
@@ -156,9 +155,7 @@
         "**/payment/**"
       ],
       "title_prefix": ["spec:", "policy:"],
-      "added_line_regex": [
-        "\\b(?:PH-\\d+|PRD|AC-\\d+)\\b"
-      ]
+      "added_line_regex": []
     }
   },
   "risk_signals": [
@@ -175,12 +172,12 @@
     {
       "id": "unsafe_html_redirect",
       "path_globs": [],
-      "added_line_regex": ["\\b(?:dangerouslySetInnerHTML|innerHTML|window\\.location|redirectUrl|eval\\()\\b"]
+      "added_line_regex": ["\\b(?:dangerouslySetInnerHTML|innerHTML|redirectUrl)\\b|\\beval\\s*\\(|\\bwindow\\.location(?:\\.href)?\\s*=(?!=)|\\bwindow\\.location\\.(?:assign|replace)\\s*\\("]
     },
     {
       "id": "payment_permission",
       "path_globs": ["**/payment/**", "**/billing/**", "**/permission/**"],
-      "added_line_regex": ["\\b(?:approve|charge|refund|permission|isAdmin|allowlist)\\b"]
+      "added_line_regex": ["\\b(?:charge|refund|isAdmin|allowlist|requirePermission|hasPermission|checkAuthPermission|canApprove|approvePayment|approveOrder)\\b"]
     }
   ],
   "domain_priority": [
@@ -237,18 +234,18 @@
       "effort": "medium"
     },
     "closure": {
-      "model_axis": "advanced",
+      "model_axis": "deep",
       "role": "primary",
       "engine": "claude",
       "model": "claude-opus-5-5",
       "effort": "medium"
     },
     "merge": {
-      "model_axis": "base",
+      "model_axis": "light",
       "role": "primary",
       "engine": "claude",
-      "model": "claude-opus-5-5",
-      "effort": "medium"
+      "model": "claude-sonnet-5-5",
+      "effort": "low"
     }
   },
   "tiers": {
@@ -261,7 +258,7 @@
       "priority": 2,
       "mode": "partial_review",
       "reviewers": [
-        {"slot": "primary-logic", "model_axis": "deep", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"slot": "primary-logic", "model_axis": "base", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
         {"slot": "adversarial-security", "model_axis": "advanced", "role": "audit", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
       ]
     },
@@ -276,7 +273,7 @@
       "priority": 4,
       "mode": "multi_slot",
       "reviewers": [
-        {"slot": "primary", "model_axis": "deep", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"slot": "primary", "model_axis": "base", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
         {"slot": "adversarial", "model_axis": "advanced", "role": "audit", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
       ]
     },
@@ -309,6 +306,7 @@
   "comment_intros": {
     "blocking": "이번 변경에서 머지 전 확인·수정이 필요한 차단 항목을 정리했습니다.",
     "non_blocking_only": "LGTM with comments — 머지를 막는 차단 결함은 없고, 참고용 비차단 의견만 남깁니다.",
+    "non_blocking_held": "검토한 범위에서 신규 차단 결함은 없으며, 아래 항목은 머지 전 수정이 필수는 아닌 비차단 참고 사항입니다.",
     "reminder": "이전 라운드에서 아직 해소되지 않은 차단 항목을 다시 확인해 주세요.",
     "large_pr_notice": "변경 규모가 커서 핵심 파일 우선으로 부분 검토했습니다. 변경 파일이 많으면 일부 파일이 자동 리뷰 대상에서 제외될 수 있으니, 가능하면 기능 단위로 분할하거나 미검토 파일 범위를 직접 확인해 주세요.",
     "circuit_breaker": "반복 수정 구간(Circuit Breaker): 같은 파일에서 여러 커밋에 걸쳐 차단이 반복되고 있습니다. 같은 함수를 호출하는 다른 경로와 기존 불변식을 함께 보지 않고 한 곳에만 조건을 추가하면 인접 경로에 회귀가 생길 수 있습니다. 영향 호출자·제외 범위·종료 조건을 먼저 확인하고, 미입증 전제라면 반증 가드나 증명 요청으로 답해 주세요."

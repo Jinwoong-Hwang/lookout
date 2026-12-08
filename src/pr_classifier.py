@@ -140,14 +140,30 @@ def classify_pr(
     changed_lines = additions + deletions
     changed_files_count = len(included_entries)
 
+    coverage_exempt_globs = policy.get("coverage_exempt_globs") or []
+    types_cfg = policy["types"]
+    text_globs = (types_cfg.get("text_only") or {}).get("path_globs") or []
+    test_globs = (types_cfg.get("test_only") or {}).get("path_globs") or []
+
+    def _is_non_prod(path: str) -> bool:
+        return (
+            _matches_any_glob(path, coverage_exempt_globs)
+            or _matches_any_glob(path, test_globs)
+            or _matches_any_glob(path, text_globs)
+        )
+
+    prod_entries = [e for e in included_entries if not _is_non_prod(e[0])]
+    prod_changed_lines = sum(e[2] + e[3] for e in prod_entries)
+    prod_changed_files_count = len(prod_entries)
+
     large_cfg = policy["large_pr"]
     is_large_pr = (
-        changed_lines > large_cfg["max_changed_lines"]
-        or changed_files_count > large_cfg["max_changed_files"]
+        prod_changed_lines > large_cfg["max_changed_lines"]
+        or prod_changed_files_count > large_cfg["max_changed_files"]
     )
     is_sync, sync_reason = _is_sync_pr(policy, title=title or "", head_ref=head_ref or "", base_ref=base_ref or "")
 
-    # Match risk signals per file
+    # Match risk signals on production files only so mock tokens/keywords in tests do not escalate tiers
     matched_risk_signals: list[str] = []
     risk_files: set[str] = set()
     for sig in policy.get("risk_signals") or []:
@@ -155,40 +171,49 @@ def classify_pr(
         sig_globs = sig.get("path_globs") or []
         sig_regex = sig.get("added_line_regex") or []
         hit = False
-        for path, _chunk, _a, _d, added_lines in included_entries:
+        for path, _chunk, _a, _d, added_lines in prod_entries:
             if _matches_any_glob(path, sig_globs) or _matches_any_regex(added_lines, sig_regex):
                 risk_files.add(path)
                 hit = True
         if hit and sid not in matched_risk_signals:
             matched_risk_signals.append(sid)
 
-    types_cfg = policy["types"]
-    text_globs = (types_cfg.get("text_only") or {}).get("path_globs") or []
-    test_globs = (types_cfg.get("test_only") or {}).get("path_globs") or []
-
     matched_types: list[str] = []
-    # Pure text_only / test_only require ALL non-excluded files to stay within those globs
-    if included_entries and all(_matches_any_glob(p, text_globs) for p, *_ in included_entries):
+    # Pure text_only / test_only require ALL non-excluded files to stay within those globs;
+    # when all files are trivial (text/test), skip code-domain matching so tests don't collide with ui/logic/spec.
+    all_text = bool(included_entries) and all(_matches_any_glob(p, text_globs) for p, *_ in included_entries)
+    all_test = bool(included_entries) and all(_matches_any_glob(p, test_globs) for p, *_ in included_entries)
+    all_trivial = bool(included_entries) and all(
+        _matches_any_glob(p, text_globs) or _matches_any_glob(p, test_globs)
+        for p, *_ in included_entries
+    )
+    if all_text:
         matched_types.append("text_only")
-    if included_entries and all(_matches_any_glob(p, test_globs) for p, *_ in included_entries):
+    if all_test:
         matched_types.append("test_only")
+    if all_trivial and not (all_text or all_test):
+        if any(_matches_any_glob(p, test_globs) for p, *_ in included_entries):
+            matched_types.append("test_only")
+        if any(_matches_any_glob(p, text_globs) for p, *_ in included_entries):
+            matched_types.append("text_only")
 
     lower_title = (title or "").strip().lower()
-    for tname, tcfg in types_cfg.items():
-        if tname in ("text_only", "test_only"):
-            continue
-        t_globs = tcfg.get("path_globs") or []
-        t_prefixes = [p.lower() for p in (tcfg.get("title_prefix") or [])]
-        t_regex = tcfg.get("added_line_regex") or []
+    if not all_trivial:
+        for tname, tcfg in types_cfg.items():
+            if tname in ("text_only", "test_only"):
+                continue
+            t_globs = tcfg.get("path_globs") or []
+            t_prefixes = [p.lower() for p in (tcfg.get("title_prefix") or [])]
+            t_regex = tcfg.get("added_line_regex") or []
 
-        hit = any(lower_title.startswith(pref) for pref in t_prefixes)
-        if not hit:
-            for path, _chunk, _a, _d, added_lines in included_entries:
-                if _matches_any_glob(path, t_globs) or _matches_any_regex(added_lines, t_regex):
-                    hit = True
-                    break
-        if hit and tname not in matched_types:
-            matched_types.append(tname)
+            hit = any(lower_title.startswith(pref) for pref in t_prefixes)
+            if not hit:
+                for path, _chunk, _a, _d, added_lines in prod_entries:
+                    if _matches_any_glob(path, t_globs) or _matches_any_regex(added_lines, t_regex):
+                        hit = True
+                        break
+            if hit and tname not in matched_types:
+                matched_types.append(tname)
 
     # Order matched types strictly by domain_priority
     priority_index = {t: i for i, t in enumerate(policy["domain_priority"])}
@@ -222,12 +247,16 @@ def classify_pr(
     light_max_files = int(light_cfg.get("max_changed_files", 20))
 
     has_partial_pressure = is_large_pr or (packed_omitted_code_files > 0)
+    is_deep_structure = (
+        "structure_refactor" in matched_types
+        and (prod_changed_lines >= 150 or prod_changed_files_count >= 5)
+    )
     if is_sync:
         tier, tier_reason = "sync", f"sync_pattern({sync_reason})"
     elif has_partial_pressure and matched_risk_signals:
         tier, tier_reason = "large_security", f"large_or_omitted+risk({','.join(matched_risk_signals)})"
     elif has_partial_pressure:
-        tier, tier_reason = "large", f"large_or_omitted(lines={changed_lines},files={changed_files_count},omitted={packed_omitted_code_files})"
+        tier, tier_reason = "large", f"large_or_omitted(prod_lines={prod_changed_lines},prod_files={prod_changed_files_count},omitted={packed_omitted_code_files})"
     elif matched_risk_signals or converge_eligible:
         reasons = []
         if matched_risk_signals:
@@ -235,8 +264,11 @@ def classify_pr(
         if converge_eligible:
             reasons.append(f"converge_deep(rt={roundtrip_count},open_blocking={open_blocking_count})")
         tier, tier_reason = "multi_agent", "+".join(reasons)
-    elif ("structure_refactor" in matched_types or "domain_spec" in matched_types or changed_lines >= 300):
-        tier, tier_reason = "deep_single", f"deep(types={matched_types},lines={changed_lines})"
+    elif ("domain_spec" in matched_types or is_deep_structure or prod_changed_lines >= 300):
+        tier, tier_reason = (
+            "deep_single",
+            f"deep(types={matched_types},prod_lines={prod_changed_lines},prod_files={prod_changed_files_count})",
+        )
     elif (
         matched_types
         and set(matched_types) <= light_allowed
@@ -286,6 +318,8 @@ def classify_pr(
         "deletions": deletions,
         "changed_lines": changed_lines,
         "changed_files_count": changed_files_count,
+        "prod_changed_lines": prod_changed_lines,
+        "prod_changed_files_count": prod_changed_files_count,
         "changed_files": changed_files,
         "excluded_files": excluded_files,
         "is_large_pr": is_large_pr,
@@ -371,6 +405,7 @@ def preview_auto_plan(
         bits.append(f"리스크: {', '.join(meta['risk_signals'])}")
     return {
         "tier": tier,
+        "tier_reason": meta["tier_reason"],
         "short_label": short_label,
         "models": models,
         "slots": len(reviewers),

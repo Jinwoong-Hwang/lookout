@@ -371,7 +371,7 @@ EFFORTS = {"claude": CLAUDE_EFFORTS, "codex": CODEX_EFFORTS, "agy": AGY_EFFORTS}
 # 고급 모델(엄격 감사 · 독립 검증)은 low/medium/high/xhigh 를 허용한다 (모델별 계약으로 최종 제한).
 ADVANCED_EFFORTS = ("low", "medium", "high", "xhigh")
 _EFFORT_ORDER = CODEX_EFFORTS
-# codex 기본 모델 gpt-6.2-sol 은 high 이상만 쓴다 (사용자 확정 계약).
+# codex 기본 모델 gpt-6.2-sol 은 low/medium/high/xhigh 를 허용한다 (max/ultra 제외).
 CODEX_SOL_MODEL = _ENGINE_MODELS["codex"]["sol_model"]
 CODEX_SOL_MIN_EFFORT = min(BUILTIN_MODEL_EFFORT_CONTRACT[CODEX_SOL_MODEL], key=_EFFORT_ORDER.index)
 CODEX_SOL_FORBIDDEN_EFFORTS = frozenset(_EFFORT_ORDER[:_EFFORT_ORDER.index(CODEX_SOL_MIN_EFFORT)])
@@ -1027,6 +1027,10 @@ def _load_rr_state(c, key: str) -> dict:
     return state if isinstance(state, dict) else {}
 
 
+def _deep_enabled_set(c) -> set[str]:
+    return {e for e, v in deep_models(c).items() if (v or {}).get("enabled")}
+
+
 def _advanced_enabled_set(c) -> set[str]:
     return {e for e, v in advanced_models(c).items() if (v or {}).get("enabled")}
 
@@ -1097,7 +1101,6 @@ def resolve_auto_slot(
 ) -> dict:
     """Resolve a policy model axis or infer the axis for a legacy caller."""
     blocking_verify = stage == "verify" and has_blocking
-    mid_stage = stage == "closure" or (stage == "verify" and not has_blocking)
     audit = role == "audit"
     if model_axis:
         if model_axis == "standard":
@@ -1105,7 +1108,7 @@ def resolve_auto_slot(
         if model_axis not in ("light", "base", "deep", "advanced"):
             raise ValueError(f"unknown model axis: {model_axis!r}")
         want_adv = model_axis == "advanced"
-        want_deep = model_axis == "deep" or (want_adv and audit)
+        want_deep = model_axis in ("deep", "advanced")
         is_light = model_axis == "light"
         if model_axis == "base":
             level = "mid"
@@ -1113,45 +1116,38 @@ def resolve_auto_slot(
             level = "light"
         elif want_adv and blocking_verify and not audit:
             level = "blocking"
-        elif want_adv and mid_stage and not audit:
-            level = "mid"
         else:
             level = "deep"
     else:
-        want_adv = use_advanced
-        want_deep = (use_deep or audit or
-                     (not stage and tier in ("deep_single", "multi_agent", "large", "large_security")))
-        is_light = tier == "light" or stage in ("review_lens", "relax_infer", "comment_digest")
+        want_adv = bool(use_advanced)
+        want_deep = bool(
+            use_deep or want_adv or audit or stage == "closure"
+            or (not stage and tier in ("deep_single", "large"))
+        )
+        is_light = (
+            (not want_adv and not want_deep)
+            and (tier == "light" or stage in ("review_lens", "merge", "relax_infer", "comment_digest"))
+        )
         if audit:
             level = "deep"
         elif is_light:
             level = "light"
         elif blocking_verify:
             level = "blocking"
-        elif tier == "standard" or stage == "merge" or mid_stage:
-            level = "mid"
-        else:
+        elif want_deep:
             level = "deep"
+        else:
+            level = "mid"
 
     adv = (advanced_models(c).get(engine) or {}) if want_adv else {}
     if adv.get("enabled"):
         model = adv.get("model") or DEFAULT_ADVANCED_MODELS[engine]["model"]
-        if mid_stage and not audit:
-            adv_effort = "low" if adv.get("effort") == "low" else "medium"
-        else:
-            adv_effort = _clamp_advanced_effort(adv.get("effort") or "high")
+        adv_effort = _clamp_advanced_effort(adv.get("effort") or "high")
         if engine in ("claude", "codex"):
             # 고급 모델 자체의 계약도 지킨다(예: 고급 칸에 Sol 을 넣었으면 medium 대신 high).
             # require_verified_model: 확인된 모델 목록에서 찾지 못하면 게이트가 보류한다(사용자 지정 ID 포함)
             return {"engine": engine, "model": model, "effort": enforce_effort(engine, model, adv_effort),
                     "require_verified_model": True}
-        # agy: 모델 접미사가 effort 를 정한다. 가벼운 단계면 같은 Carbon 의 -medium 으로만 내린다
-        # (확인된 목록에 있을 때만 — 프리셋은 근거가 아니다).
-        carbon_medium = _AGY_LEVEL_MODELS["carbon_medium"]
-        if mid_stage and not audit and model == _AGY_LEVEL_MODELS["carbon_high"]:
-            if (effort_contract_ok("agy", carbon_medium, "") and
-                    carbon_medium in ((agy_models_fn or agy_models_verified)() or [])):
-                model = carbon_medium
         effort = "" if is_agy_suffix_model(model) else adv_effort
         return {"engine": engine, "model": model, "effort": effort, "require_verified_model": True}
 
@@ -1191,7 +1187,7 @@ def resolve_auto_slot(
         effort = enforce_effort("claude", model, effort, engine_default_effort("claude"))
     elif engine == "codex":
         if not model or _is_codex_sol(model):
-            # gpt-6.2-sol(또는 모델 미지정 = codex 기본) 계약: medium/high/xhigh (low 금지).
+            # gpt-6.2-sol(또는 모델 미지정 = codex 기본) 계약: low/medium/high/xhigh (max/ultra 제외).
             # light/mid → medium, blocking → high, deep → high/xhigh 후 실효 계약(enforce_effort)으로 맞춘다.
             sol = model or CODEX_SOL_MODEL
             if level in ("light", "mid"):
@@ -1363,8 +1359,18 @@ def auto_stage_slot(
     spec = ((policy or {}).get("stages") or {}).get(stage) or {}
     axis = model_axis or spec.get("model_axis") or ""
     role = spec.get("role") or ""
-    want_adv = axis == "advanced" if axis else stage in ("verify", "closure")
-    prefer = _advanced_enabled_set(c) if want_adv else None
+    if axis:
+        want_adv = axis == "advanced"
+        want_deep = axis == "deep"
+    else:
+        want_adv = stage == "verify" and has_blocking
+        want_deep = stage == "closure"
+    if want_adv:
+        prefer = _advanced_enabled_set(c) or _deep_enabled_set(c) or None
+    elif want_deep:
+        prefer = _deep_enabled_set(c) or None
+    else:
+        prefer = None
     kw = dict(commit_state=commit_state, availability_fn=availability_fn, repo_policy=repo_policy,
               state_key=db.AUTO_STAGE_RR_STATE, prefer_engines=prefer)
     eng = pick_auto_engine(c, exclude=prefer_exclude, **kw)
@@ -1373,7 +1379,8 @@ def auto_stage_slot(
     if not eng:
         return None
     slot = resolve_auto_slot(
-        c, eng, stage=stage, role=role, model_axis=axis, use_advanced=want_adv, has_blocking=has_blocking,
+        c, eng, stage=stage, role=role, model_axis=axis,
+        use_advanced=want_adv, use_deep=want_deep, has_blocking=has_blocking,
         codex_models_fn=codex_models_fn, agy_models_fn=agy_models_fn,
     )
     return {"slot": stage, **slot}

@@ -28,9 +28,9 @@
     }
   },
   "effort_contracts": {
-    "gpt-6.2-sol": ["medium", "high", "xhigh"],
+    "gpt-6.2-sol": ["low", "medium", "high", "xhigh"],
     "gpt-6.2-astra": ["low", "medium", "high"],
-    "claude-opus-5-5": ["medium", "high", "xhigh"],
+    "claude-opus-5-5": ["low", "medium", "high", "xhigh"],
     "claude-fable-5-2": ["low", "medium", "high", "xhigh"]
   },
   "agy_family_contracts": {

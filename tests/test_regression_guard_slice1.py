@@ -397,14 +397,20 @@ class RegressionGuardPipelineTest(unittest.TestCase):
             regression_risk="Possibly breaks a guarded caller.",
         ))
         legacy = self._stored(card, "legacy-anchor", status="pending_verify", head=HEAD, body=finding())
-        with mock.patch.object(engines, "run_json", side_effect=[
-            {"confirmed": True, "drop_regression_risk": True,
-             "refuted_callers": [" src/guarded.ts:28 "]},
-            {"confirmed": True},
-        ]) as verify:
+        def _verify_side_effect(prompt, *args, **kwargs):
+            if "Possibly breaks a guarded caller." in prompt:
+                return {
+                    "confirmed": True,
+                    "drop_regression_risk": True,
+                    "refuted_callers": [" src/guarded.ts:28 "],
+                }
+            return {"confirmed": True}
+
+        with mock.patch.object(engines, "run_json", side_effect=_verify_side_effect) as verify:
             verifier.process(self.c, card)
-        self.assertIn("- regression_risk: Possibly breaks a guarded caller.", verify.call_args_list[0].args[0])
-        self.assertIn("- regression_risk: (없음)", verify.call_args_list[1].args[0])
+        prompts = [call.args[0] for call in verify.call_args_list]
+        self.assertTrue(any("- regression_risk: Possibly breaks a guarded caller." in p for p in prompts))
+        self.assertTrue(any("- regression_risk: (없음)" in p for p in prompts))
         after = self.c.execute("SELECT * FROM findings WHERE id=?", (row["id"],)).fetchone()
         self.assertEqual((after["status"], after["blocking_level"]), ("confirmed", "blocking"))
         detail = json.loads(after["body"])

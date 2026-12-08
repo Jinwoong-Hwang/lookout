@@ -310,7 +310,7 @@ def _resolve_engine_slot(c, card, repo: str, requested_engine: str = "") -> tupl
         candidates = ordered
 
     for eng in candidates:
-        spec = engines.resolve_auto_slot(c, eng, role="audit", use_advanced=False)
+        spec = engines.resolve_auto_slot(c, eng, model_axis="deep")
         if not spec:
             continue
         model = engines.effective_model(eng, spec.get("model") or "")
@@ -345,9 +345,14 @@ def start_relax_review(c, *, request_id: int, engine: str = "") -> dict:
 
     repo, pr = req["repo"], int(req["pr_number"])
     card = c.execute(
-        "SELECT * FROM cards WHERE repo=? AND pr_number=? AND kind='review' ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM cards WHERE repo=? AND pr_number=? AND kind='review' AND status != 'archived' ORDER BY id DESC LIMIT 1",
         (repo, pr),
     ).fetchone()
+    if card is None:
+        card = c.execute(
+            "SELECT * FROM cards WHERE repo=? AND pr_number=? AND kind='review' ORDER BY id DESC LIMIT 1",
+            (repo, pr),
+        ).fetchone()
     try:
         remote = ghclient.pr_view(repo, pr, timeout=15)
     except (ghclient.GhError, OSError, ValueError, subprocess.TimeoutExpired):
@@ -452,7 +457,7 @@ def _extract_finding_detail(raw_body: str | None) -> str:
         if isinstance(obj, dict):
             parts = []
             for k in (
-                "problem", "evidence", "exit_criteria", "unverified_assumptions",
+                "problem", "evidence", "exit_criteria", "evidence_level", "unverified_assumptions",
                 "fix", "regression_risk", "summary", "impact", "suggestion",
                 "done_criteria", "reason",
             ):
@@ -673,6 +678,8 @@ def collect_scoped_context(c, req, head_sha: str) -> dict:
     ctx = {
         "repo": repo,
         "pr_number": pr,
+        "pr_title": str(observed.get("title") or "")[:300],
+        "pr_body": str(observed.get("body") or "")[:2000],
         "head_sha": head_sha,
         "base_sha": base_sha,
         "diff_source": diff_source,

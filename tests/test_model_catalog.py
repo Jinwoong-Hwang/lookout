@@ -51,7 +51,7 @@ class ModelCatalogTests(CatalogWorkspace):
             "effort_contracts": {"gpt-6.2-sol": ["xhigh"], "claude-local": ["high", "low", "high"]},
             "agy_family_contracts": {"gemini-4-neon-": ["xhigh"], "gemini-local-": ["low", "high"]},
         })
-        self.assertEqual(engines.BUILTIN_MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("medium", "high", "xhigh"))
+        self.assertEqual(engines.BUILTIN_MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("low", "medium", "high", "xhigh"))
         self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("xhigh",))
         self.assertEqual(engines.model_efforts("claude", "claude-local"), ("low", "high"))
         self.assertEqual(engines.model_efforts("agy", "gemini-local-high"), ("low", "high"))
@@ -75,7 +75,7 @@ class ModelCatalogTests(CatalogWorkspace):
             {"extra_models": {"claude": "claude-local"}},
             {"effort_contracts": None}, {"agy_family_contracts": None},
             *({"effort_contracts": {"gpt-6.2-sol": value}} for value in
-              (None, [], ["low"], ["high", "low"], ["ultra"], "high")),
+              (None, [], ["max"], ["high", "max"], ["ultra"], "high")),
             *({"agy_family_contracts": {"gemini-4-neon-": value}} for value in
               (None, [], ["low"], ["xhigh", "low"])),
             *({"agy_family_contracts": {prefix: ["high"]}} for prefix in
@@ -140,22 +140,22 @@ print(json.dumps([model_catalog.catalog_source(), model_catalog.catalog_warning(
                                           cwd=Path(model_catalog.__file__).resolve().parents[1], text=True)
             return json.loads(out)
 
-        self.custom.write_text('{"effort_contracts": {"gpt-6.2-sol": ["low"]}}', encoding="utf-8")
+        self.custom.write_text('{"effort_contracts": {"gpt-6.2-sol": ["ultra"]}}', encoding="utf-8")
         source, warning, contract = fresh_snapshot()
         self.assertEqual((source, contract), ("lkg", ["xhigh"]))
         self.assertTrue(warning)
         self.builtin.write_bytes(self.builtin.read_bytes() + b"\n")
         source, warning, contract = fresh_snapshot()
-        self.assertEqual((source, contract), ("builtin_fallback", ["medium", "high", "xhigh"]))
+        self.assertEqual((source, contract), ("builtin_fallback", ["low", "medium", "high", "xhigh"]))
         self.assertTrue(warning)
 
     def test_malformed_override_and_corrupt_lkg_fall_back(self):
         model_catalog.save_custom_catalog({"effort_contracts": {"gpt-6.2-sol": ["xhigh"]}})
         data = json.loads(self.lkg.read_bytes())
-        data["catalog"]["effort_contracts"]["gpt-6.2-sol"] = ["low"]
+        data["catalog"]["effort_contracts"]["gpt-6.2-sol"] = ["ultra"]
         self.lkg.write_text(json.dumps(data), encoding="utf-8")
         self.custom.write_text('{"version": 1, "version": 1}', encoding="utf-8")
-        self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("medium", "high", "xhigh"))
+        self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("low", "medium", "high", "xhigh"))
         self.assertEqual(model_catalog.catalog_source(), "builtin_fallback")
         self.assertIn("duplicate", model_catalog.catalog_warning())
 
@@ -170,7 +170,7 @@ print(json.dumps([model_catalog.catalog_source(), model_catalog.catalog_warning(
         self.custom.write_text("{", encoding="utf-8")
         self.assertEqual(model_catalog.catalog_source(), "builtin_fallback")
         self.assertIsNotNone(model_catalog.catalog_warning())
-        self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("medium", "high", "xhigh"))
+        self.assertEqual(engines.MODEL_EFFORT_CONTRACT["gpt-6.2-sol"], ("low", "medium", "high", "xhigh"))
 
     def test_reload_does_not_rewrite_an_identical_lkg(self):
         data = {"effort_contracts": {"gpt-6.2-sol": ["xhigh"]}}
@@ -275,16 +275,32 @@ class ModelAxisTests(CatalogWorkspace):
                                              engines.auto_reviewers_for_tier(c, legacy_policy, tier, **opts))
                         if stage in self.policy["stages"] and tier == "sync" and role == "primary":
                             opts = {"commit_state": False, "availability_fn": lambda: ready, "has_blocking": blocking}
-                            self.assertEqual(engines.auto_stage_slot(c, stage, policy=self.policy, **opts),
-                                             engines.auto_stage_slot(c, stage, **opts))
+                            if stage == "verify" and not blocking:
+                                # Non-blocking verify explicitly passes model_axis="base" (verifier.py D2)
+                                self.assertEqual(
+                                    engines.auto_stage_slot(c, stage, policy=self.policy, model_axis="base", **opts),
+                                    engines.auto_stage_slot(c, stage, **opts),
+                                )
+                            else:
+                                self.assertEqual(
+                                    engines.auto_stage_slot(c, stage, policy=self.policy, **opts),
+                                    engines.auto_stage_slot(c, stage, **opts),
+                                )
                         if role == "audit":
                             # Audit uses the same axis and effort even when a caller also supplies a stage.
                             axis = "advanced"
                             legacy = {"role": "audit", "use_advanced": True}
                         elif stage in self.policy["stages"]:
-                            axis = self.policy["stages"][stage]["model_axis"]
-                            legacy = {"stage": stage, "use_advanced": stage in ("verify", "closure"),
-                                      "has_blocking": blocking}
+                            if stage == "verify" and not blocking:
+                                axis = "base"
+                            else:
+                                axis = self.policy["stages"][stage]["model_axis"]
+                            legacy = {
+                                "stage": stage,
+                                "use_advanced": (stage == "verify" and blocking),
+                                "use_deep": (stage == "closure"),
+                                "has_blocking": blocking,
+                            }
                         elif stage:
                             axis, legacy = "light", {"stage": stage}
                         elif self.policy["tiers"][tier]["reviewers"]:
