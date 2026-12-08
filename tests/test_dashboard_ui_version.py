@@ -47,6 +47,9 @@ class UiVersionTest(unittest.TestCase):
 
     def test_board_and_html_expose_hybrid_tier_reason_and_axis_labels(self):
         self.assertIn("TIER_AXIS_LABEL", dashboard.HTML)
+        self.assertIn("TIER_LABEL_KO", dashboard.HTML)
+        self.assertIn("RISK_SIGNAL_KO", dashboard.HTML)
+        self.assertIn("formatTierLabelJS", dashboard.HTML)
         self.assertIn("formatTierReasonJS", dashboard.HTML)
         self.assertIn("hybrid_tier_reason", dashboard.HTML)
         with db.connect() as c:

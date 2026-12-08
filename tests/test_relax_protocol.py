@@ -1465,10 +1465,10 @@ class RelaxProtocolPhase1Test(unittest.TestCase):
         fid1, _ = self._seed_finding(cid, head=HEAD1, file="src/auth.py", rule="token-leak", status="posted")
         fid2, _ = self._seed_finding(cid, head=HEAD1, file="src/cache.py", rule="stale-key", status="posted")
 
-        # Validation failures
+        # Validation failures (accept_defer allows optional issue/due, still requires reason)
         self.assertEqual(
-            relax.record_finding_disposition(self.c, finding_id=fid1, disposition="accept_defer", reason="이관")["error"],
-            "follow_up_required",
+            relax.record_finding_disposition(self.c, finding_id=fid1, disposition="accept_defer")["error"],
+            "reason_required",
         )
         self.assertEqual(
             relax.record_finding_disposition(self.c, finding_id=fid1, disposition="request_evidence")["error"],

@@ -43,6 +43,10 @@ MAX_DIFF_CHARS = relax_review.MAX_DIFF_CHARS
 MAX_AUTHOR_REPLIES = 5
 MAX_REPLY_EXCERPT = 1200
 MAX_ORIGIN_EXCERPT = 1800
+MAX_REFERENCED_COMMITS = 2
+MAX_REFERENCED_COMMIT_CHARS = 4500
+MAX_REFERENCED_TOTAL_CHARS = 8000
+_CITED_SHA_RE = re.compile(r"(?<![0-9a-fA-F#])([0-9a-f]{7,40})(?![0-9a-fA-F])")
 
 VALID_BLOCKING_VERDICTS = frozenset({
     "keep_blocking",
@@ -62,6 +66,13 @@ SCOPE_LABELS = {
     "out_of_scope": "PR 범위 밖",
     "unclear": "범위 미확정",
 }
+VALID_REPRO_STATUSES = frozenset({"not_reproducible", "edge_only", "reproducible", "unclear"})
+REPRO_STATUS_LABELS = {
+    "not_reproducible": "코드 흐름상 재현 불가",
+    "edge_only": "기본 흐름 정상·예외만 성립",
+    "reproducible": "코드 흐름상 재현됨",
+    "unclear": "흐름 단정 불가",
+}
 _OPEN_FINDING_STATUSES = frozenset({
     "posted", "confirmed", "unresolved", "dismiss_pending", "defer_pending",
 })
@@ -79,10 +90,10 @@ _SAFE_ERROR_CODES = frozenset({
 _WORKER_CMD_RE = re.compile(r"(?:^|\s)(?:-m\s+src\.finding_review|src/finding_review\.py)(?:\s|$)")
 
 _PHASE_META = {
-    "starting": ("차단 항목 재검토 시작 중", 12),
-    "collecting": ("대상 지적·diff·스레드 수집 중", 32),
-    "analyzing": ("차단 필요성·PR 범위·근거 대조 중", 55),
-    "validating": ("검토 결과 검증 중", 90),
+    "starting": ("작성자 맥락·코드 흐름 검증 시작 중", 12),
+    "collecting": ("작성자 답변·지적·관련 diff 수집 중", 32),
+    "analyzing": ("작성자 맥락 기준 동작 원인·코드 흐름 재현 검증 중", 55),
+    "validating": ("검증 근거·결론 정리 중", 90),
 }
 
 _ENSURE_TABLE_SQL = """
@@ -258,6 +269,7 @@ def serialize_review(row, *, current_head: str = "") -> dict | None:
     verdict = row["verdict"] or (parsed.get("blocking_verdict") if isinstance(parsed, dict) else "") or ""
     defect_st = (parsed.get("defect_status") if isinstance(parsed, dict) else "") or ""
     in_scope = (parsed.get("in_pr_scope") if isinstance(parsed, dict) else "") or ""
+    repro_st = (parsed.get("repro_in_code_flow") if isinstance(parsed, dict) else "") or ""
     return {
         "id": int(row["id"]),
         "finding_id": int(row["finding_id"]),
@@ -270,6 +282,8 @@ def serialize_review(row, *, current_head: str = "") -> dict | None:
         "effort": row["effort"] or "",
         "verdict": verdict,
         "verdict_label": BLOCKING_VERDICT_LABELS.get(verdict, ""),
+        "repro_in_code_flow": repro_st,
+        "repro_status_label": REPRO_STATUS_LABELS.get(repro_st, ""),
         "defect_status": defect_st,
         "defect_status_label": relax_review.DEFECT_STATUS_LABELS.get(defect_st, ""),
         "in_pr_scope": in_scope,
@@ -422,6 +436,122 @@ def cancel_finding_review(c, *, review_id: int) -> dict:
     return {"ok": True, "review": serialize_review(_get(c, review_id))}
 
 
+def _extract_cited_commits(texts: list[str], *, exclude_shas: set[str] | None = None) -> list[str]:
+    """Extract up to MAX_REFERENCED_COMMITS distinct git commit SHAs cited in author replies."""
+    excl = {str(s or "").strip().casefold() for s in (exclude_shas or set()) if len(str(s or "").strip()) >= 7}
+    found: list[str] = []
+    for txt in texts:
+        if not txt:
+            continue
+        for m in _CITED_SHA_RE.finditer(str(txt)):
+            cand = m.group(1)
+            if not (any(ch.isdigit() for ch in cand) and any("a" <= ch <= "f" for ch in cand)):
+                continue
+            if any(ex.startswith(cand) or cand.startswith(ex) for ex in excl):
+                continue
+            replaced = False
+            duplicate = False
+            for idx, existing in enumerate(found):
+                if existing.startswith(cand):
+                    duplicate = True
+                    break
+                if cand.startswith(existing):
+                    found[idx] = cand
+                    replaced = True
+                    break
+            if duplicate or replaced:
+                continue
+            found.append(cand)
+            if len(found) >= MAX_REFERENCED_COMMITS:
+                return found
+    return found
+
+
+def _scoped_file_stems(scoped_files: set[str]) -> set[str]:
+    stems: set[str] = set()
+    for p in scoped_files:
+        bn = os.path.basename(p or "").casefold()
+        if not bn:
+            continue
+        stem = bn.split(".", 1)[0]
+        if len(stem) >= 6:
+            stems.add(stem)
+    return stems
+
+
+def _fetch_readonly_commit_context(
+    repo: str,
+    sha: str,
+    scoped_files: set[str],
+    *,
+    max_chars: int = MAX_REFERENCED_COMMIT_CHARS,
+) -> dict | None:
+    """Strictly read-only GitHub API lookup of an author-cited commit (e.g., on a stacked PR)."""
+    if not repo or not sha or max_chars <= 200:
+        return None
+    try:
+        res = ghclient._run(["api", f"repos/{repo}/commits/{sha}"], check=False, timeout=12)
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return None
+        data = json.loads(res.stdout)
+    except Exception:  # noqa: BLE001 - fail-safe read-only enrichment
+        return None
+    if not isinstance(data, dict) or not data.get("sha"):
+        return None
+
+    full_sha = str(data.get("sha") or sha).strip()
+    commit_obj = data.get("commit") if isinstance(data.get("commit"), dict) else {}
+    author_obj = data.get("author") if isinstance(data.get("author"), dict) else {}
+    c_author = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+    raw_files = [f for f in (data.get("files") or []) if isinstance(f, dict) and f.get("filename")]
+
+    stems = _scoped_file_stems(scoped_files)
+
+    def _file_priority(item: dict) -> tuple[int, str]:
+        fn = str(item.get("filename") or "")
+        norm = relax._normalize_path(fn)
+        if norm in scoped_files:
+            return (0, fn)
+        bn_cf = os.path.basename(fn).casefold()
+        if any(st in bn_cf for st in stems):
+            return (1, fn)
+        return (2, fn)
+
+    ranked = sorted(raw_files, key=_file_priority)
+    has_scoped_hit = any(_file_priority(item)[0] <= 1 for item in ranked)
+    budget = max_chars
+    patches: list[dict] = []
+    for item in ranked:
+        prio = _file_priority(item)[0]
+        if prio == 2 and has_scoped_hit and budget < 800:
+            continue
+        raw_patch = str(item.get("patch") or "")
+        if not raw_patch or budget <= 150:
+            continue
+        cap = min(budget, 1200) if prio == 2 else budget
+        clipped = raw_patch[:cap]
+        patches.append({
+            "file": str(item.get("filename") or ""),
+            "status": str(item.get("status") or ""),
+            "additions": int(item.get("additions") or 0),
+            "deletions": int(item.get("deletions") or 0),
+            "patch": clipped,
+            "truncated": len(raw_patch) > len(clipped),
+        })
+        budget -= len(clipped)
+
+    return {
+        "sha": full_sha[:12],
+        "requested_ref": sha,
+        "author": str(author_obj.get("login") or c_author.get("name") or "").strip(),
+        "date": str(c_author.get("date") or "").strip(),
+        "message": str(commit_obj.get("message") or "").strip()[:300],
+        "changed_files": [str(f.get("filename") or "") for f in ranked[:15]],
+        "total_files": len(raw_files),
+        "file_patches": patches,
+    }
+
+
 def collect_finding_context(c, finding, head_sha: str) -> dict:
     """Strictly read-only, head-pinned context collection for a single blocking finding."""
     repo, pr = finding["repo"], int(finding["pr_number"])
@@ -456,22 +586,79 @@ def collect_finding_context(c, finding, head_sha: str) -> dict:
         if isinstance(f, dict) and f.get("path")
     ]
     detail = relax_review._extract_finding_detail(finding["body"])
+    fkeys = set(finding.keys()) if hasattr(finding, "keys") else set()
+    decision_kind = str(finding["decision_kind"] or "").strip() if "decision_kind" in fkeys else ""
+    decision_evidence = str(finding["decision_evidence"] or "").strip() if "decision_evidence" in fkeys else ""
+    decision_follow_up = str(finding["decision_follow_up"] or "").strip() if "decision_follow_up" in fkeys else ""
 
-    # Scoped files: finding's own file + up to 2 other changed files explicitly mentioned in finding detail
+    # Load linked relax_sources replies & latest disposition for this finding (fail-safe)
+    linked_source_replies: list[dict] = []
+    latest_disp: dict | None = None
+    try:
+        src_rows = c.execute(
+            """SELECT author_login, remote_created_at, body, result_json
+               FROM relax_sources
+               WHERE repo=? AND pr_number=? AND status='active' AND result_json IS NOT NULL
+               ORDER BY id DESC LIMIT 20""",
+            (repo, pr),
+        ).fetchall()
+        fid_int = int(finding["id"])
+        for sr in src_rows:
+            try:
+                rj = json.loads(sr["result_json"] or "{}")
+            except ValueError:
+                continue
+            per_ref = rj.get("per_ref") if isinstance(rj, dict) else None
+            if not isinstance(per_ref, dict):
+                continue
+            if any(isinstance(v, dict) and v.get("finding_id") == fid_int for v in per_ref.values()):
+                sbody = str(sr["body"] or "").strip()
+                if sbody:
+                    linked_source_replies.append({
+                        "author": str(sr["author_login"] or "").strip(),
+                        "created_at": str(sr["remote_created_at"] or "").strip(),
+                        "body": sbody,
+                    })
+    except sqlite3.OperationalError:
+        linked_source_replies = []
+    try:
+        drow = c.execute(
+            """SELECT disposition, defect_status, reason, decision_question,
+                      verification_method, follow_up_ref, follow_up_due
+               FROM pr_finding_dispositions
+               WHERE finding_id=? ORDER BY id DESC LIMIT 1""",
+            (int(finding["id"]),),
+        ).fetchone()
+        if drow is not None:
+            latest_disp = {
+                "disposition": str(drow["disposition"] or ""),
+                "defect_status": str(drow["defect_status"] or ""),
+                "reason": str(drow["reason"] or "")[:400],
+                "decision_question": str(drow["decision_question"] or "")[:240],
+                "verification_method": str(drow["verification_method"] or "")[:240],
+                "follow_up_ref": str(drow["follow_up_ref"] or "")[:200],
+                "follow_up_due": str(drow["follow_up_due"] or "")[:80],
+            }
+    except sqlite3.OperationalError:
+        latest_disp = None
+
+    # Scoped files: finding's own file + up to 3 other changed files mentioned in finding detail or author replies
     scoped_files_set: set[str] = set()
     if finding["file"]:
         scoped_files_set.add(relax._normalize_path(finding["file"]))
-    detail_lower = json.dumps(detail, ensure_ascii=False).casefold()
+    mention_parts = [json.dumps(detail, ensure_ascii=False), decision_evidence, decision_follow_up]
+    mention_parts.extend(sr["body"] for sr in linked_source_replies)
+    mention_haystack = "\n".join(mention_parts).casefold()
     extra_mentioned = 0
     for path in changed_files:
         norm = relax._normalize_path(path)
         if norm in scoped_files_set:
             continue
         bn = os.path.basename(path).casefold()
-        if path.casefold() in detail_lower or (len(bn) >= 6 and bn in detail_lower):
+        if path.casefold() in mention_haystack or (len(bn) >= 6 and bn in mention_haystack):
             scoped_files_set.add(norm)
             extra_mentioned += 1
-            if extra_mentioned >= 2:
+            if extra_mentioned >= 3:
                 break
 
     raw_diff, diff_source = relax_review._fetch_readonly_diff(repo, pr, base_sha, head_sha)
@@ -499,9 +686,18 @@ def collect_finding_context(c, finding, head_sha: str) -> dict:
     except Exception:  # noqa: BLE001
         my_login = ""
     try:
-        all_cms = ghclient.list_review_comments(repo, pr) or []
+        raw_cms = ghclient.issue_comments(repo, pr) or []
     except Exception:  # noqa: BLE001
-        all_cms = []
+        try:
+            raw_cms = ghclient.list_review_comments(repo, pr) or []
+        except Exception:  # noqa: BLE001
+            raw_cms = []
+    all_cms: list[dict] = []
+    for cm in raw_cms:
+        if not isinstance(cm, dict):
+            continue
+        login = str(cm.get("login") or cm.get("user") or "").strip()
+        all_cms.append({**cm, "login": login})
 
     matched_com, _own = commenter._find_marker_owner_comment(finding["fp"], all_cms, my_login)
     origin_ts = ""
@@ -513,32 +709,84 @@ def collect_finding_context(c, finding, head_sha: str) -> dict:
             "body": str(matched_com.get("body") or "")[:MAX_ORIGIN_EXCERPT],
         }
 
-    if pr_author:
-        pr_author_cf = pr_author.casefold()
+    m_cid = re.search(r"issuecomment-(\d+)", str(finding["comment_id"] or ""))
+    origin_cid_token = f"issuecomment-{m_cid.group(1)}" if m_cid else ""
+    my_mention_token = f"@{my_login.strip().casefold()}" if my_login and my_login.strip() else ""
+
+    if pr_author or decision_evidence or linked_source_replies:
+        pr_author_cf = (pr_author or "").casefold()
         target_bn = os.path.basename(finding["file"] or "").casefold()
         rule_slug = (finding["fp"] or "").rsplit(":", 1)[-1].casefold()
-        scored_replies: list[tuple[int, str, dict]] = []
-        for cm in all_cms:
-            if not isinstance(cm, dict):
-                continue
-            login = str(cm.get("login") or cm.get("user") or "").strip()
-            if login.casefold() != pr_author_cf:
-                continue
-            body = str(cm.get("body") or "").strip()
-            if not body:
-                continue
-            ts = str(cm.get("created_at") or "")
-            body_cf = body.casefold()
-            score = 0
+        scored_replies: list[tuple[int, str, int, dict]] = []
+        seen_bodies: set[str] = set()
+        seq_counter = 0
+
+        def _consider_author_reply(login: str, body: str, ts: str, *, base_score: int = 0) -> None:
+            nonlocal seq_counter
+            b = body.strip()
+            if not b or b in seen_bodies:
+                return
+            seen_bodies.add(b)
+            seq_counter += 1
+            b_cf = b.casefold()
+            score = base_score
             if origin_ts and ts and ts >= origin_ts:
                 score += 2
-            if target_bn and len(target_bn) >= 5 and target_bn in body_cf:
+            if my_mention_token and my_mention_token in b_cf:
                 score += 3
-            if rule_slug and len(rule_slug) >= 5 and rule_slug in body_cf:
+            if origin_cid_token and origin_cid_token in b_cf:
                 score += 4
-            scored_replies.append((score, ts, {"author": login, "created_at": ts, "body": body[:MAX_REPLY_EXCERPT]}))
-        scored_replies.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        author_replies = [item for _sc, _ts, item in scored_replies[:MAX_AUTHOR_REPLIES]]
+            if target_bn and len(target_bn) >= 5 and target_bn in b_cf:
+                score += 3
+            if rule_slug and len(rule_slug) >= 5 and rule_slug in b_cf:
+                score += 4
+            scored_replies.append((score, ts, seq_counter, {"author": login or "author", "created_at": ts, "body": b[:MAX_REPLY_EXCERPT]}))
+
+        for sr in linked_source_replies:
+            _consider_author_reply(sr["author"] or pr_author, sr["body"], sr["created_at"], base_score=12)
+        if decision_evidence:
+            _consider_author_reply(pr_author, decision_evidence, "", base_score=10)
+        if pr_author_cf:
+            for rv in (observed.get("reviews") or []):
+                if not isinstance(rv, dict):
+                    continue
+                r_auth = rv.get("author")
+                r_login = (
+                    str(r_auth.get("login") or "") if isinstance(r_auth, dict) else str(r_auth or "")
+                ).strip()
+                if r_login.casefold() != pr_author_cf:
+                    continue
+                _consider_author_reply(r_login, str(rv.get("body") or ""), str(rv.get("submittedAt") or ""), base_score=1)
+            for cm in all_cms:
+                login = str(cm.get("login") or "").strip()
+                if login.casefold() != pr_author_cf:
+                    continue
+                _consider_author_reply(login, str(cm.get("body") or ""), str(cm.get("created_at") or ""))
+        scored_replies.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        author_replies = [item for _sc, _ts, _seq, item in scored_replies[:MAX_AUTHOR_REPLIES]]
+
+    # Strictly read-only lookup of author-cited commits (e.g., fix committed in a stacked child PR)
+    referenced_commits: list[dict] = []
+    cited_texts = [str(r.get("body") or "") for r in author_replies]
+    if decision_evidence:
+        cited_texts.append(decision_evidence)
+    if decision_follow_up:
+        cited_texts.append(decision_follow_up)
+    cited_shas = _extract_cited_commits(cited_texts, exclude_shas={head_sha, base_sha})
+    ref_budget = MAX_REFERENCED_TOTAL_CHARS
+    for c_sha in cited_shas:
+        if ref_budget <= 300:
+            break
+        rc = _fetch_readonly_commit_context(
+            repo,
+            c_sha,
+            scoped_files_set,
+            max_chars=min(MAX_REFERENCED_COMMIT_CHARS, ref_budget),
+        )
+        if rc is not None:
+            referenced_commits.append(rc)
+            used = sum(len(str(fp.get("patch") or "")) for fp in rc.get("file_patches") or [])
+            ref_budget -= max(300, used)
 
     # Re-verify head did not move during collection
     observed2 = ghclient.pr_view(repo, pr, timeout=15)
@@ -547,6 +795,27 @@ def collect_finding_context(c, finding, head_sha: str) -> dict:
     if observed2.get("headRefOid") != head_sha:
         raise ValueError("head_changed")
 
+    finding_ctx = {
+        "id": int(finding["id"]),
+        "fp": finding["fp"],
+        "file": finding["file"] or "",
+        "line": finding["line"] or "",
+        "severity": finding["severity"] or "",
+        "confidence": finding["confidence"] or "",
+        "blocking_level": finding["blocking_level"] or "blocking",
+        "status": finding["status"] or "",
+        "is_foreign": (finding["comment_id"] or "") == "exists",
+        "title": finding["title"] or "",
+        "detail": detail,
+    }
+    if decision_evidence or decision_follow_up:
+        finding_ctx["author_decision_reply"] = {
+            "kind": decision_kind,
+            "body": decision_evidence[:MAX_REPLY_EXCERPT],
+            "follow_up": decision_follow_up[:400],
+        }
+    if latest_disp:
+        finding_ctx["latest_disposition"] = latest_disp
     ctx = {
         "repo": repo,
         "pr_number": pr,
@@ -557,21 +826,10 @@ def collect_finding_context(c, finding, head_sha: str) -> dict:
         "base_sha": base_sha,
         "diff_source": diff_source,
         "changed_files": changed_files,
-        "finding": {
-            "id": int(finding["id"]),
-            "fp": finding["fp"],
-            "file": finding["file"] or "",
-            "line": finding["line"] or "",
-            "severity": finding["severity"] or "",
-            "confidence": finding["confidence"] or "",
-            "blocking_level": finding["blocking_level"] or "blocking",
-            "status": finding["status"] or "",
-            "is_foreign": (finding["comment_id"] or "") == "exists",
-            "title": finding["title"] or "",
-            "detail": detail,
-        },
+        "finding": finding_ctx,
         "origin_comment": origin_comment,
         "author_replies": author_replies,
+        "referenced_commits": referenced_commits,
         "scoped_files": [d["file"] for d in diff_slices],
         "diff_slices": diff_slices,
     }
@@ -610,12 +868,26 @@ def validate_finding_review_result(raw_llm: dict, ctx: dict) -> dict:
     if in_scope not in VALID_SCOPES:
         in_scope = "unclear"
 
+    repro_st = str(raw_llm.get("repro_in_code_flow") or "").strip().casefold()
+    if repro_st not in VALID_REPRO_STATUSES:
+        if verdict == "false_positive":
+            repro_st = "not_reproducible"
+        elif verdict == "downgrade_non_blocking":
+            repro_st = "edge_only"
+        elif verdict == "keep_blocking":
+            repro_st = "reproducible"
+        else:
+            repro_st = "unclear"
+
     summary = comment_digest._sanitize_output_text(
         relax_review._strip_relax_tokens(str(raw_llm.get("summary") or "")), 160
     )
     if not summary:
-        summary = "차단 항목과 PR diff·스레드를 대조했습니다. 세부 항목을 확인하세요."
+        summary = "작성자 맥락과 PR diff·코드 흐름을 대조했습니다. 세부 항목을 확인하세요."
 
+    author_context_analysis = comment_digest._sanitize_output_text(
+        relax_review._strip_relax_tokens(str(raw_llm.get("author_context_analysis") or "")), 240
+    )
     rationale = comment_digest._sanitize_output_text(
         relax_review._strip_relax_tokens(str(raw_llm.get("blocking_rationale") or "")), 240
     )
@@ -664,18 +936,23 @@ def validate_finding_review_result(raw_llm: dict, ctx: dict) -> dict:
     if verdict in ("downgrade_non_blocking", "false_positive") and not checks_out:
         verdict = "needs_check"
         evidence_downgraded = True
+        if repro_st == "not_reproducible":
+            repro_st = "unclear"
         if not decision_question:
-            decision_question = "제공된 diff와 스레드만으로 차단 해제 근거가 충분한지 직접 확인이 필요합니다."
+            decision_question = "제공된 diff와 스레드만으로 동작 원인과 재현 여부를 단정할 수 없어 직접 확인이 필요합니다."
 
     return {
         "blocking_verdict": verdict,
         "verdict_label": BLOCKING_VERDICT_LABELS[verdict],
+        "repro_in_code_flow": repro_st,
+        "repro_status_label": REPRO_STATUS_LABELS[repro_st],
         "defect_status": defect_status,
         "defect_status_label": relax_review.DEFECT_STATUS_LABELS[defect_status],
         "in_pr_scope": in_scope,
         "in_pr_scope_label": SCOPE_LABELS[in_scope],
         "evidence_downgraded": evidence_downgraded,
         "summary": summary,
+        "author_context_analysis": author_context_analysis,
         "blocking_rationale": rationale,
         "decision_question": decision_question if verdict == "needs_check" else "",
         "verification_method": verification_method if verdict == "needs_check" else "",
@@ -688,6 +965,12 @@ def validate_finding_review_result(raw_llm: dict, ctx: dict) -> dict:
         "is_foreign": bool((ctx.get("finding") or {}).get("is_foreign")),
         "has_origin_comment": bool(ctx.get("origin_comment")),
         "author_reply_count": len(ctx.get("author_replies") or []),
+        "referenced_commit_count": len(ctx.get("referenced_commits") or []),
+        "referenced_commit_shas": [
+            str(rc.get("sha") or "")[:10]
+            for rc in (ctx.get("referenced_commits") or [])
+            if isinstance(rc, dict) and rc.get("sha")
+        ],
     }
 
 

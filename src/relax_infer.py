@@ -2340,16 +2340,11 @@ def decide(
                 return {"ok": False, "reason": "finding_state", "id": int(r["id"]), "stale": True}
             item = {"row": r, "d": d, "finding": f}
             if r["requested_action"] == "defer":
-                # F13: 공통 accept_defer 검증 — 참조가 없으면 운영자 메모로 보완(승인 설계), 기한은 필수.
                 note = str(d.get("note") or "").strip()[:500]
                 fu_ref = str(d.get("follow_up_ref") or "").strip()[:240] or _extract_follow_up(r["quote"] or "")
-                if not fu_ref:
-                    if not note:
-                        return {"ok": False, "reason": "follow_up_or_memo_required", "id": int(r["id"])}
+                if not fu_ref and note:
                     fu_ref = f"운영자 메모: {note[:200]}"
                 fu_due = str(d.get("follow_up_due") or "").strip()[:80]
-                if not fu_due:
-                    return {"ok": False, "reason": "follow_up_due_required", "id": int(r["id"])}
                 reason_s = note or relax.REASON_LABELS.get(r["reason_code"] or "", "") or "후속 이관 요청 수락"
                 err = relax.validate_accept_defer(reason_s, fu_ref, fu_due)
                 if err:
@@ -2418,11 +2413,17 @@ def decide(
                 ref = decision_ref(r["origin_kind"], r["origin_comment_id"], int(r["source_revision"] or 1))
                 ev_url = r["source_comment_url"] or ref
                 if action == "defer":
+                    fu_ref_v, fu_due_v = p["fu_ref"], p["fu_due"]
+                    fu_txt = (
+                        f"{fu_ref_v} (기한: {fu_due_v})"
+                        if (fu_ref_v and fu_due_v)
+                        else (fu_ref_v or (f"기한: {fu_due_v}" if fu_due_v else ""))
+                    )
                     fres = relax.apply_finding_decision_in_tx(
                         c, finding=f, card=card, action="relax_defer",
                         evidence_label=f"relax_request:inferred:{ev_url} · 후속 이관: {p['reason']}",
                         decision_kind="deferred", decision_comment_id=ref,
-                        follow_up_text=f"{p['fu_ref']} (기한: {p['fu_due']})",
+                        follow_up_text=fu_txt,
                         fallback_file_hash=fallback_hashes.get(f["file"]),
                         enforce_board_membership=False, transition=False, terminal_card_ok=terminal_mode,
                     )
@@ -2733,13 +2734,20 @@ def list_sources(c, repo: str, pr: int) -> list[dict]:
         d["needs_classification"] = (r["infer_reason"] == "contract_invalid")
         vis = re.sub(r"\s+", " ", visible_text(r["body"] or "")).strip() or re.sub(r"\s+", " ", r["body"] or "").strip()
         d["body_preview"] = (vis[:219] + "…") if len(vis) > 220 else vis
+        d["body_full"] = (r["body"] or "").strip()[:1500]
         res_summary = None
         if r["result_json"]:
             try:
                 parsed = json.loads(r["result_json"])
                 if isinstance(parsed, dict) and isinstance(parsed.get("per_ref"), dict):
                     res_summary = [
-                        {"ref": k, "intent": v.get("intent") or "", "state": v.get("state") or ""}
+                        {
+                            "ref": k,
+                            "intent": v.get("intent") or "",
+                            "state": v.get("state") or "",
+                            "finding_id": v.get("finding_id"),
+                            "quote": str(v.get("quote") or "").strip()[:240],
+                        }
                         for k, v in parsed["per_ref"].items()
                         if isinstance(v, dict)
                     ]

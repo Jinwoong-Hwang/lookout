@@ -21,7 +21,84 @@ FEEDBACK_SENTINEL = "리뷰가 도움이 되었나요?"
 FEEDBACK_SCHEMA_PREFIX = "<!-- hermes:feedback-schema "
 LARGE_PR_NOTICE_MARKER = "<!-- hermes:large-pr-notice -->"
 CIRCUIT_BREAKER_MARKER = "<!-- hermes:circuit-breaker -->"
+_FOREIGN_ACK_RE = re.compile(r"<!--\s*hermes:foreign-block-ack=([^>]+?)\s*-->")
 _BLOCKING_LABELS = {"blocking": "[차단]", "non_blocking": "[비차단]", "nit": "[nit]"}
+
+
+def _foreign_fp_token(fp: str) -> str:
+    return hashlib.sha256(str(fp or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _foreign_ack_marker(fps) -> str:
+    tokens = sorted({_foreign_fp_token(fp) for fp in (fps or []) if fp})
+    if not tokens:
+        return ""
+    return f"<!-- hermes:foreign-block-ack={','.join(tokens)} -->"
+
+
+def _extract_acked_foreign_tokens(existing_comments: list, my_login: str) -> set[str]:
+    """Return foreign-blocker fp tokens already acknowledged by `my_login` on this PR."""
+    my_cf = (my_login or "").strip().casefold()
+    acked: set[str] = set()
+    for com in existing_comments or []:
+        if not isinstance(com, dict):
+            continue
+        login = str(com.get("login") or com.get("user") or "").strip().casefold()
+        if my_cf and login != my_cf:
+            continue
+        if not my_cf and login:
+            continue
+        body = str(com.get("body") or "")
+        for m in _FOREIGN_ACK_RE.finditer(body):
+            for tok in m.group(1).split(","):
+                t = tok.strip()
+                if t:
+                    acked.add(t)
+    return acked
+
+
+def _unacked_foreign_blocking_findings(open_foreign: list, existing_comments: list, my_login: str) -> list:
+    if not open_foreign:
+        return []
+    acked = _extract_acked_foreign_tokens(existing_comments, my_login)
+    return [f for f in open_foreign if f["fp"] and _foreign_fp_token(f["fp"]) not in acked]
+
+
+def _record_foreign_origin(c, rows: list, foreign_meta_by_id: dict[int, tuple[str, str]]) -> None:
+    """Persist matched foreign comment URL & reviewer login inside findings.body JSON (best-effort)."""
+    if not rows or not foreign_meta_by_id:
+        return
+    for f in rows:
+        fid = int(f["id"])
+        meta_pair = foreign_meta_by_id.get(fid)
+        if not meta_pair:
+            continue
+        url, login = meta_pair
+        url_s = url if (isinstance(url, str) and url.startswith("https://")) else ""
+        login_s = str(login or "").strip()
+        if not url_s and not login_s:
+            continue
+        row = c.execute("SELECT body FROM findings WHERE id=?", (fid,)).fetchone()
+        if row is None:
+            continue
+        try:
+            detail = json.loads(row["body"]) if row["body"] else {}
+        except ValueError:
+            detail = {}
+        if not isinstance(detail, dict):
+            continue
+        changed = False
+        if url_s and detail.get("foreign_comment_url") != url_s:
+            detail["foreign_comment_url"] = url_s
+            changed = True
+        if login_s and detail.get("foreign_reviewer") != login_s:
+            detail["foreign_reviewer"] = login_s
+            changed = True
+        if changed:
+            c.execute(
+                "UPDATE findings SET body=? WHERE id=?",
+                (json.dumps(detail, ensure_ascii=False), fid),
+            )
 
 
 def _feedback_schema_marker(reviewer_login: str = "") -> str:
@@ -529,6 +606,8 @@ def render_doc_reminder(
     pending_decisions: int = 0,
     hard_ceiling_hit: bool = False,
     model_signature: str = "",
+    hold_blocker_refs: list[dict] | None = None,
+    foreign_ack_fps: list[str] | None = None,
 ) -> str:
     """M10 + S12: Short reminder comment when a new commit has 0 new findings but unresolved 🔴 remain."""
     who = _mention_prefix(target) if mention else ""
@@ -543,11 +622,62 @@ def render_doc_reminder(
     )
     if top_blk:
         blocks += [top_blk, ""]
+    foreign_notice = _render_hold_blocker_notice(
+        None, hold_blocker_refs, repo, head_sha, has_non_blocking=False, has_blocking=True,
+    )
+    if foreign_notice:
+        blocks += [foreign_notice, ""]
     blocks.append(_doc_scope_footer(meta))
     blocks.append(_DOC_REPLY_GUIDE)
     if model_signature:
         blocks.append(model_signature)
     blocks.append(_prior_open_sentinel(len(prior_open)))
+    ack_m = _foreign_ack_marker(
+        foreign_ack_fps or [r.get("fp") for r in (hold_blocker_refs or []) if r.get("kind") == "foreign" and r.get("fp")]
+    )
+    if ack_m:
+        blocks.append(ack_m)
+    return "\n".join(blocks).rstrip()
+
+
+def render_doc_foreign_ack(
+    target,
+    hold_blocker_refs: list[dict],
+    *,
+    repo: str = "",
+    head_sha: str = "",
+    mention: bool = True,
+    meta: dict | None = None,
+    blockers: list | None = None,
+    model_signature: str = "",
+    foreign_ack_fps: list[str] | None = None,
+) -> str:
+    """Standalone doc-review notice when 0 new findings exist but open foreign blocking findings hold approval."""
+    who = _mention_prefix(target) if mention else ""
+    sha_s = f"`{head_sha[:10]}` " if head_sha else ""
+    blks = list(blockers or [])
+    foreign_only = (not blks) or blks == ["foreign_blocking_open"]
+    line1 = f"{BOT_PREFIX}{who}{sha_s}기준 **자동 문서 리뷰**입니다.".strip()
+    if foreign_only:
+        line2 = "추가 필수 결정 지적은 없으며, 아래 타 리뷰어의 차단 지적이 해소되면 승인 가능합니다."
+    else:
+        reasons = ", ".join(db.BLOCKER_LABELS.get(b, b) for b in blks)
+        line2 = f"신규 필수 결정 지적은 없으나, 아래 타 리뷰어 차단 지적 및 잔여 차단 조건({reasons}) 해소 전까지 승인을 보류합니다."
+    blocks = [f"{line1}\n{line2}", ""]
+    notice = _render_hold_blocker_notice(
+        blks or ["foreign_blocking_open"], hold_blocker_refs, repo, head_sha,
+        has_non_blocking=False, foreign_ack_only=True,
+    )
+    if notice:
+        blocks += [notice, ""]
+    blocks.append(_doc_scope_footer(meta))
+    if model_signature:
+        blocks.append(model_signature)
+    ack_m = _foreign_ack_marker(
+        foreign_ack_fps or [r.get("fp") for r in (hold_blocker_refs or []) if r.get("kind") == "foreign" and r.get("fp")]
+    )
+    if ack_m:
+        blocks.append(ack_m)
     return "\n".join(blocks).rstrip()
 
 
@@ -568,6 +698,8 @@ def render_doc_bundle(
     pending_decisions: int = 0,
     hard_ceiling_hit: bool = False,
     model_signature: str = "",
+    hold_blocker_refs: list[dict] | None = None,
+    foreign_ack_fps: list[str] | None = None,
 ) -> str:
     """Collapsible scannable format for `doc` profile reviews (purpose guide + optional top unresolved block + summary table + deduped per-item <details>)."""
     prior_list = list(prior_open or [])
@@ -577,6 +709,15 @@ def render_doc_bundle(
             repo=repo, head_sha=head_sha, mention=mention, meta=meta,
             pending_decisions=pending_decisions, hard_ceiling_hit=hard_ceiling_hit,
             model_signature=model_signature,
+            hold_blocker_refs=hold_blocker_refs,
+            foreign_ack_fps=foreign_ack_fps,
+        )
+    if not findings and hold_blocker_refs:
+        return render_doc_foreign_ack(
+            target, hold_blocker_refs,
+            repo=repo, head_sha=head_sha, mention=mention, meta=meta,
+            model_signature=model_signature,
+            foreign_ack_fps=foreign_ack_fps,
         )
     who = _mention_prefix(target) if mention else ""
     sha_s = f"`{head_sha[:10]}` " if head_sha else ""
@@ -653,6 +794,12 @@ def render_doc_bundle(
             allowed_paths=allowed_paths, shown_problem_in_table=shown_p,
         ), ""]
 
+    foreign_notice = _render_hold_blocker_notice(
+        None, hold_blocker_refs, repo, head_sha, has_non_blocking=False, has_blocking=True,
+    )
+    if foreign_notice:
+        blocks += [foreign_notice, ""]
+
     blocks.append(_doc_scope_footer(meta))
     blocks.append(_DOC_REPLY_GUIDE)
     if model_signature:
@@ -661,6 +808,11 @@ def render_doc_bundle(
         blocks.append(_feedback_schema_marker(reviewer_login))
     if prior_list:
         blocks.append(_prior_open_sentinel(len(prior_list)))
+    ack_m = _foreign_ack_marker(
+        foreign_ack_fps or [r.get("fp") for r in (hold_blocker_refs or []) if r.get("kind") == "foreign" and r.get("fp")]
+    )
+    if ack_m:
+        blocks.append(ack_m)
     return "\n".join(blocks).rstrip()
 
 
@@ -847,10 +999,21 @@ def _hybrid_intro_line(
     partial_review: bool,
     blockers: list | None = None,
     intros: dict | None = None,
+    foreign_ack_only: bool = False,
 ) -> str:
     who = _mention_prefix(target) if mention else ""
     sha_s = f"`{head_sha[:10]}` " if head_sha else ""
     if not fresh:
+        if foreign_ack_only:
+            blks = list(blockers or [])
+            others = [b for b in blks if b != "foreign_blocking_open"]
+            if not others:
+                return f"{BOT_PREFIX}{who}{sha_s}기준으로 추가 차단 지적은 없으며, 아래 타 리뷰어의 차단 지적이 해소되면 승인 가능합니다."
+            other_s = ", ".join(db.BLOCKER_LABELS.get(b, b) for b in others)
+            return (
+                f"{BOT_PREFIX}{who}{sha_s}기준으로 신규 차단 지적은 없으나, "
+                f"아래 타 리뷰어 차단 지적 및 잔여 차단 조건({other_s}) 해소 전까지 승인을 보류합니다."
+            )
         if blockers is not None:
             # Astra S3: 보류 사유는 canonical blocker 를 그대로 설명한다(partial_review 와 foreign 공존,
             # waiver 뒤 foreign 단독 등). 메타의 partial_review 플래그만으로 사유를 추정하지 않는다.
@@ -909,11 +1072,13 @@ def _collect_hold_blocker_refs(
     existing: list,
     my_login: str,
     blockers: list,
+    *,
+    include_foreign: bool = False,
 ) -> list[dict]:
     """Collect clickable GitHub links for open foreign/own blocking findings causing approval hold."""
     refs: list[dict] = []
     blk_set = set(blockers or [])
-    if "foreign_blocking_open" in blk_set:
+    if include_foreign or "foreign_blocking_open" in blk_set:
         for f in db.open_foreign_blocking_findings(c, repo, pr):
             matched_com, _own = _find_marker_owner_comment(f["fp"], existing, my_login)
             url = ""
@@ -923,8 +1088,21 @@ def _collect_hold_blocker_refs(
                 if cand_url.startswith("https://"):
                     url = cand_url
                 reviewer = str(matched_com.get("login") or "").strip()
+            if not url or not reviewer:
+                try:
+                    det = json.loads(f["body"]) if f["body"] else {}
+                except (ValueError, TypeError):
+                    det = {}
+                if isinstance(det, dict):
+                    if not url:
+                        cand_saved = str(det.get("foreign_comment_url") or "").strip()
+                        if cand_saved.startswith("https://"):
+                            url = cand_saved
+                    if not reviewer:
+                        reviewer = str(det.get("foreign_reviewer") or "").strip()
             refs.append({
                 "kind": "foreign",
+                "fp": f["fp"] or "",
                 "title": (f["title"] or "").strip() or "타 리뷰어 차단 지적",
                 "url": url,
                 "reviewer": reviewer,
@@ -936,6 +1114,7 @@ def _collect_hold_blocker_refs(
             cid = str(f["comment_id"] or "").strip()
             refs.append({
                 "kind": "mine",
+                "fp": f["fp"] or "",
                 "title": (f["title"] or "").strip() or "이전 차단 지적",
                 "url": cid if cid.startswith("https://") else "",
                 "reviewer": "",
@@ -952,38 +1131,56 @@ def _render_hold_blocker_notice(
     head_sha: str,
     *,
     has_non_blocking: bool,
+    has_blocking: bool = False,
+    foreign_ack_only: bool = False,
 ) -> str:
     """Render a clear blockquote explaining why approval is held (with links to foreign/prior blockers)."""
     refs = list(hold_blocker_refs or [])
     blks = list(blockers or [])
-    if not refs and not blks:
-        return ""
-    if has_non_blocking:
-        foreign_only = (
-            blks == ["foreign_blocking_open"]
-            or (not blks and refs and all(r.get("kind") == "foreign" for r in refs))
-        )
-        if foreign_only:
-            head_line = (
-                "> ⏸ **승인 보류 사유**: 아래 비차단 항목은 수정 필수가 아니며, "
-                "타 리뷰어의 미해결 차단 지적이 해소될 때까지 승인을 보류합니다."
-            )
-        else:
-            reasons = ", ".join(db.BLOCKER_LABELS.get(b, b) for b in blks)
-            if reasons:
-                head_line = (
-                    f"> ⏸ **승인 보류 사유**: 아래 비차단 항목은 수정 필수가 아니며, "
-                    f"잔여 차단 조건({reasons}) 해소 전까지 승인을 보류합니다."
-                )
-            else:
-                head_line = (
-                    "> ⏸ **승인 보류 사유**: 아래 비차단 항목은 수정 필수가 아니며, "
-                    "잔여 차단 조건 해소 전까지 승인을 보류합니다."
-                )
-    else:
+    if has_blocking:
+        refs = [r for r in refs if r.get("kind") == "foreign"]
         if not refs:
             return ""
-        head_line = "> ⏸ **미해결 차단 지적**:"
+        head_line = "> ⏸ **함께 확인이 필요한 타 리뷰어 차단 지적** (아래 지적도 함께 해소되어야 승인 가능합니다):"
+    else:
+        if not refs and not blks:
+            return ""
+        if has_non_blocking:
+            foreign_only = (
+                blks == ["foreign_blocking_open"]
+                or (not blks and refs and all(r.get("kind") == "foreign" for r in refs))
+            )
+            if foreign_only:
+                head_line = (
+                    "> ⏸ **승인 보류 사유**: 아래 비차단 항목은 수정 필수가 아니며, "
+                    "타 리뷰어의 아래 차단 지적이 해소되면 승인 가능합니다."
+                )
+            else:
+                reasons = ", ".join(db.BLOCKER_LABELS.get(b, b) for b in blks)
+                if reasons:
+                    head_line = (
+                        f"> ⏸ **승인 보류 사유**: 아래 비차단 항목은 수정 필수가 아니며, "
+                        f"잔여 차단 조건({reasons}) 해소 전까지 승인을 보류합니다."
+                    )
+                else:
+                    head_line = (
+                        "> ⏸ **승인 보류 사유**: 아래 비차단 항목은 수정 필수가 아니며, "
+                        "잔여 차단 조건 해소 전까지 승인을 보류합니다."
+                    )
+        else:
+            if not refs:
+                return ""
+            foreign_only = (
+                blks == ["foreign_blocking_open"]
+                or (not blks and refs and all(r.get("kind") == "foreign" for r in refs))
+            )
+            if foreign_ack_only and foreign_only:
+                head_line = "> ⏸ **해소 시 승인 가능한 타 리뷰어 차단 지적**:"
+            elif foreign_ack_only and blks:
+                reasons = ", ".join(db.BLOCKER_LABELS.get(b, b) for b in blks)
+                head_line = f"> ⏸ **승인 보류 사유** ({reasons}):"
+            else:
+                head_line = "> ⏸ **미해결 차단 지적**:"
 
     lines = [head_line]
     for ref in refs:
@@ -1093,6 +1290,8 @@ def render_hybrid_bundle(
     stale_exception: bool = False,
     gpolicy: dict | None = None,
     hold_blocker_refs: list[dict] | None = None,
+    foreign_ack_only: bool = False,
+    foreign_ack_fps: list[str] | None = None,
 ) -> str:
     """Clean pio-aligned hybrid comment format: 🤖 prefix, SHA permalinks, compact non-blocking, 1-line unverified note."""
     blocking_rows = [f for f in findings if _is_blocking_row(f)]
@@ -1106,12 +1305,15 @@ def render_hybrid_bundle(
             lgtm_ready=lgtm_ready, partial_review=bool(meta.get("partial_review")),
             blockers=blockers,
             intros=gpolicy["comment_intros"] if gpolicy else None,
+            foreign_ack_only=foreign_ack_only,
         ),
         "",
     ]
     if not has_blocking and not lgtm_ready:
         hold_notice = _render_hold_blocker_notice(
-            blockers, hold_blocker_refs, repo, head_sha, has_non_blocking=bool(non_blocking_rows),
+            blockers, hold_blocker_refs, repo, head_sha,
+            has_non_blocking=bool(non_blocking_rows),
+            foreign_ack_only=foreign_ack_only,
         )
         if hold_notice:
             blocks += [hold_notice, ""]
@@ -1134,6 +1336,13 @@ def render_hybrid_bundle(
                 i, f, repo, head_sha, numbered=numbered, reminding=reminding, stale_exception=stale_exception,
             ))
             blocks.append("")
+        foreign_co_notice = _render_hold_blocker_notice(
+            blockers, hold_blocker_refs, repo, head_sha,
+            has_non_blocking=bool(non_blocking_rows),
+            has_blocking=True,
+        )
+        if foreign_co_notice:
+            blocks += [foreign_co_notice, ""]
 
     if non_blocking_rows:
         if blocking_rows:
@@ -1161,6 +1370,11 @@ def render_hybrid_bundle(
         blocks.append(sig_line)
     if hidden_large_marker:
         blocks.append(hidden_large_marker)
+    ack_m = _foreign_ack_marker(
+        foreign_ack_fps or [r.get("fp") for r in (hold_blocker_refs or []) if r.get("kind") == "foreign" and r.get("fp")]
+    )
+    if ack_m:
+        blocks.append(ack_m)
 
     # Hidden opt-in feedback schema ONLY on comments containing blocking findings (never LGTM / non-blocking-only).
     if has_blocking:
@@ -2109,6 +2323,7 @@ def process(c, card):
     mine_restored: list[tuple] = []  # (row, restored_url)
     unknown_owner = []
     new_dups = []
+    foreign_meta_by_id: dict[int, tuple[str, str]] = {}
     fresh = []
     for f in postable:
         if f["comment_id"] == "exists":
@@ -2126,6 +2341,10 @@ def process(c, card):
                 mine_restored.append((f, _comment_url_for(repo, pr, matched_com)))
             elif ownership == "foreign":
                 new_dups.append(f)
+                foreign_meta_by_id[int(f["id"])] = (
+                    _comment_url_for(repo, pr, matched_com),
+                    str(matched_com.get("login") or "").strip(),
+                )
             else:
                 # F3: my_login 실패로 소유자를 확정할 수 없으면 foreign('exists')로 덮어쓰지 않고 보류한다.
                 unknown_owner.append(f)
@@ -2160,10 +2379,14 @@ def process(c, card):
         else (meta.get("doc_reminder") if (is_doc and isinstance(meta.get("doc_reminder"), dict)) else None)
     )
     doc_reminder_only = bool(is_doc and (not fresh) and doc_reminder_plan and doc_prior_open)
+    pre_open_foreign_blk = db.open_foreign_blocking_findings(c, repo, pr) if (hybrid or is_doc) else []
+    pre_unacked_foreign = _unacked_foreign_blocking_findings(pre_open_foreign_blk, existing, my_login)
 
-    if not fresh and not new_dups and not large_notice and not doc_reminder_only:
+    if not fresh and not new_dups and not large_notice and not doc_reminder_only and not pre_unacked_foreign:
         if is_doc and (doc_reminder_plan or meta.get("doc_reminder_ready")):
             _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
+        if meta.get("foreign_ack_ready"):
+            _pop_payload_keys(c, card["id"], "foreign_ack_ready")
         # M5-2 / S9 / F3: 실제 후보·마커 채택·규모 안내가 전혀 없는 순수 no-op.
         # 단 unknown_owner가 남아 있으면 소유권 미확정 재시도 대상이므로 절대 done으로 내리지 않는다.
         db.log_event(c, "comment_nothing_to_post", card["key"],
@@ -2213,11 +2436,20 @@ def process(c, card):
 
     # M5-4: 허용된 경로에서만 중복(exists) 반영(관측 행 버전 CAS) → 게시 → 성공 뒤 force 소진.
     _mark_rows(c, card, new_dups, comment_id="exists")
+    _record_foreign_origin(c, new_dups, foreign_meta_by_id)
 
-    if not fresh and not large_notice and not doc_reminder_only:
+    open_foreign_blk = db.open_foreign_blocking_findings(c, repo, pr) if (hybrid or is_doc) else []
+    unacked_foreign_blk = _unacked_foreign_blocking_findings(open_foreign_blk, existing, my_login)
+    foreign_ack_only = bool(
+        (hybrid or is_doc) and not fresh and not large_notice and not doc_reminder_only and unacked_foreign_blk
+    )
+
+    if not fresh and not large_notice and not doc_reminder_only and not foreign_ack_only:
         if is_doc and (doc_reminder_plan or meta.get("doc_reminder_ready")):
             _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
-        # 신규 중복만 받아 둔 경우 — 게시 0회. foreign 차단이면 foreign_blocking_open 으로 LGTM 이 막힌다.
+        if meta.get("foreign_ack_ready"):
+            _pop_payload_keys(c, card["id"], "foreign_ack_ready")
+        # 신규 중복만 받아 둔 경우(비차단만 있거나 이미 안내한 차단 집합) — 게시 0회.
         db.log_event(c, "comment_nothing_to_post", card["key"],
                      {"force": force, "postable": len(postable),
                       "held_author_decision": len(held),
@@ -2243,21 +2475,28 @@ def process(c, card):
         if (hybrid and has_blocking) else ""
     )
     subject = _review_subject(policy)
-    mention = (bool(fresh) if hybrid else (bool(fresh) or doc_reminder_only if is_doc else False)) or force or (not already)
+    mention = (
+        (bool(fresh) or foreign_ack_only if hybrid else (bool(fresh) or doc_reminder_only or foreign_ack_only if is_doc else False))
+        or force or (not already)
+    )
     if hybrid:
         targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent, pr_info=pr_info)
     else:
         targets = _resolve_mention_targets(repo, pr, meta, fetch=mention and not silent)
     lgtm_ready = False
     _index_renderer = "hybrid" if hybrid else ("doc" if is_doc else "legacy")
+    foreign_ack_fps = [f["fp"] for f in open_foreign_blk if f["fp"]]
     if hybrid:
         canon = db.lgtm_blockers(c, card)
         lgtm_ready = (not has_blocking) and (not stale_exception) and (not canon)
         rev_login = my_login if (has_blocking and not silent) else ""
         blockers_list = canon + (["stale_head"] if stale_exception else [])
         hold_refs = (
-            _collect_hold_blocker_refs(c, repo, pr, existing, my_login, blockers_list)
-            if (not has_blocking and not lgtm_ready) else []
+            _collect_hold_blocker_refs(
+                c, repo, pr, existing, my_login, blockers_list,
+                include_foreign=bool(open_foreign_blk),
+            )
+            if ((not has_blocking and not lgtm_ready) or open_foreign_blk) else []
         )
         body = render_hybrid_bundle(
             targets, fresh,
@@ -2271,6 +2510,8 @@ def process(c, card):
             stale_exception=stale_exception,
             gpolicy=gpolicy,
             hold_blocker_refs=hold_refs,
+            foreign_ack_only=foreign_ack_only,
+            foreign_ack_fps=foreign_ack_fps,
         )
     elif is_doc:
         rev_login = my_login if not silent else ""
@@ -2278,12 +2519,28 @@ def process(c, card):
         prior_for_render = [r for r in doc_prior_open if r["fp"] not in fresh_fps]
         doc_slot = meta.get("doc_slot") if isinstance(meta.get("doc_slot"), dict) else {}
         hard_hit = bool(doc_slot.get("hard_ceiling_hit"))
-        if doc_reminder_only:
+        doc_foreign_refs = (
+            _collect_hold_blocker_refs(
+                c, repo, pr, existing, my_login, ["foreign_blocking_open"], include_foreign=True,
+            )
+            if open_foreign_blk else []
+        )
+        if foreign_ack_only:
+            doc_blks = db.lgtm_blockers(c, card)
+            body = render_doc_foreign_ack(
+                targets, doc_foreign_refs,
+                repo=repo, head_sha=card["head_sha"] or "",
+                mention=mention, meta=meta, blockers=doc_blks,
+                model_signature=format_model_signature_line(meta, card),
+                foreign_ack_fps=foreign_ack_fps,
+            )
+        elif doc_reminder_only:
             body = render_doc_reminder(
                 targets, doc_prior_open,
                 repo=repo, head_sha=card["head_sha"] or "",
                 mention=mention, meta=meta, model_signature=format_model_signature_line(meta, card),
                 pending_decisions=len(held), hard_ceiling_hit=hard_hit,
+                hold_blocker_refs=doc_foreign_refs, foreign_ack_fps=foreign_ack_fps,
             )
         else:
             body = render_doc_bundle(
@@ -2296,6 +2553,7 @@ def process(c, card):
                 prior_open=prior_for_render,
                 pending_decisions=len(held),
                 hard_ceiling_hit=hard_hit,
+                hold_blocker_refs=doc_foreign_refs, foreign_ack_fps=foreign_ack_fps,
             )
     else:
         body = render_bundle(targets, fresh, mention=mention, intro=intro,
@@ -2335,14 +2593,15 @@ def process(c, card):
                      {"fps": fps, "count": len(fresh), "has_large_notice": bool(large_notice)})
     elif silent:
         _mark_rows(c, card, fresh, comment_id="SILENT")
-        if not doc_reminder_only:
+        if not doc_reminder_only and not foreign_ack_only:
             _record_posted_index(c, card, fresh, renderer=_index_renderer, post_key=f"silent:{card['key']}", posted=False)
         if is_doc:
             _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
-        db.log_event(c, "comment_silent", card["key"], {"fps": fps, "body": body})
+        _pop_payload_keys(c, card["id"], "foreign_ack_ready")
+        db.log_event(c, "comment_silent", card["key"], {"fps": fps, "body": body, "foreign_ack_only": foreign_ack_only})
     elif effective_dry_run:
         _mark_rows(c, card, fresh, comment_id="DRYRUN")
-        if not doc_reminder_only:
+        if not doc_reminder_only and not foreign_ack_only:
             _record_posted_index(c, card, fresh, renderer=_index_renderer, post_key=f"dryrun:{card['key']}", posted=False)
         if is_doc:
             _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan")
@@ -2355,8 +2614,16 @@ def process(c, card):
                 }})
             else:
                 _pop_payload_keys(c, card["id"], "doc_reminder_ready")
+        if foreign_ack_only:
+            db.merge_payload(c, card["id"], {"foreign_ack_ready": {
+                "head": card["head_sha"] or "",
+                "fps": foreign_ack_fps,
+                "count": len(foreign_ack_fps),
+            }})
+        else:
+            _pop_payload_keys(c, card["id"], "foreign_ack_ready")
         db.log_event(c, "comment_dryrun", card["key"],
-                     {"fps": fps, "body": body, "reminder_only": doc_reminder_only})
+                     {"fps": fps, "body": body, "reminder_only": doc_reminder_only, "foreign_ack_only": foreign_ack_only})
     else:
         # F4 + R3-1 + R3-4: PR 단위 하드 상한(in-flight 포함) 검사·nonce 선점·전송·단일 트랜잭션 정산.
         pub_key = _publish_key(c, card["id"])
@@ -2372,7 +2639,7 @@ def process(c, card):
                 cur_meta = json.loads(cur_row["payload"]) if cur_row["payload"] else {}
                 if isinstance(cur_meta.get("pending_post"), dict):
                     return
-                if is_doc and not doc_reminder_only:
+                if is_doc and not doc_reminder_only and not foreign_ack_only:
                     kept_fresh, ceiling_deferred = _cap_doc_fresh_by_hard_ceiling(
                         c, repo, pr, policy, fresh, exclude_card_id=card["id"]
                     )
@@ -2405,6 +2672,7 @@ def process(c, card):
                     "index_renderer": _index_renderer,
                     "posted_index": posted_index_entries(fresh, _index_renderer),
                     "reminder_only": bool(doc_reminder_only),
+                    "foreign_ack_only": bool(foreign_ack_only),
                     "blocking_posted": bool(roundtrip_blocking),
                     "in_flight": True,
                     "at": db.now(),
@@ -2465,11 +2733,11 @@ def process(c, card):
                     init_judged_head=(card["head_sha"] or "") if is_doc else "",
                     init_seen_reply=(init_reply if isinstance(init_reply, str) else None) if is_doc else None,
                 )
-                if out and not doc_reminder_only:
+                if out and not doc_reminder_only and not foreign_ack_only:
                     _record_posted_index(c, card, fresh, renderer=_index_renderer, post_key=out, posted=True)
                 if is_doc:
                     db.set_last_published_head(c, repo, pr, card["head_sha"] or "", card_id=card["id"])
-                for k in ("pending_post", "owner_check_pending", "doc_reminder", "doc_reminder_plan", "doc_reminder_ready"):
+                for k in ("pending_post", "owner_check_pending", "doc_reminder", "doc_reminder_plan", "doc_reminder_ready", "foreign_ack_ready"):
                     m_after.pop(k, None)
                 if force:
                     m_after.pop("force_post", None)
@@ -2479,7 +2747,7 @@ def process(c, card):
                 if not hybrid and cur_after["status"] not in ("lgtm", "archived", "done"):
                     db.set_status(c, card["id"], "commented")
                 db.log_event(c, "comment_posted", card["key"],
-                             {"fps": fps, "url": out, "body": body, "reminder_only": doc_reminder_only})
+                             {"fps": fps, "url": out, "body": body, "reminder_only": doc_reminder_only, "foreign_ack_only": foreign_ack_only})
             actually_posted = True
         finally:
             _release_publish_slot(pub_key)
@@ -2530,6 +2798,31 @@ def _valid_doc_reminder_ready(c, card, meta: dict, doc_prior_open: list) -> dict
         return None
     ready_fps = {str(x) for x in (ready.get("fps") or []) if x}
     open_fps = {str(r["fp"]) for r in doc_prior_open if r["fp"]}
+    if not (ready_fps & open_fps):
+        return None
+    return ready
+
+
+def _valid_foreign_ack_ready(c, card, meta: dict, open_foreign_blk: list) -> dict | None:
+    """Return `foreign_ack_ready` only when it belongs to this head, at least one recorded
+    foreign blocking fp is still open, and no newer active review card supersedes this card.
+    """
+    ready = meta.get("foreign_ack_ready")
+    if not isinstance(ready, dict):
+        return None
+    head = card["head_sha"] or ""
+    if (ready.get("head") or "") != head:
+        return None
+    newer = c.execute(
+        """SELECT 1 FROM cards
+           WHERE repo=? AND pr_number=? AND kind='review' AND id>? AND status!='archived'
+           LIMIT 1""",
+        (card["repo"], card["pr_number"], card["id"]),
+    ).fetchone()
+    if newer is not None:
+        return None
+    ready_fps = {str(x) for x in (ready.get("fps") or []) if x}
+    open_fps = {str(r["fp"]) for r in (open_foreign_blk or []) if r["fp"]}
     if not (ready_fps & open_fps):
         return None
     return ready
@@ -2705,14 +2998,20 @@ def publish_dryrun(c, card) -> bool:
     doc_prior_open = db.open_my_blocking_findings(c, repo, pr) if is_doc else []
     doc_reminder_ready = _valid_doc_reminder_ready(c, card, meta, doc_prior_open) if is_doc else None
     has_doc_reminder = bool(doc_reminder_ready and doc_prior_open)
-    if not dry and not large_notice and not has_doc_reminder:
+    open_foreign_blk = db.open_foreign_blocking_findings(c, repo, pr) if (hybrid or is_doc) else []
+    foreign_ack_ready = _valid_foreign_ack_ready(c, card, meta, open_foreign_blk) if (hybrid or is_doc) else None
+    has_foreign_ack = bool(foreign_ack_ready and open_foreign_blk)
+    if not dry and not large_notice and not has_doc_reminder and not has_foreign_ack:
         if is_doc and (meta.get("doc_reminder_ready") or meta.get("doc_reminder")):
             _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
+        if meta.get("foreign_ack_ready"):
+            _pop_payload_keys(c, card["id"], "foreign_ack_ready")
         return False
 
     already = any("hermes:fp" in b for b in posted_bodies)
     fresh = []
     new_dups = []
+    foreign_meta_by_id: dict[int, tuple[str, str]] = {}
     mine_restored: list[tuple] = []
     unknown_owner = []
     for f in dry:
@@ -2725,12 +3024,16 @@ def publish_dryrun(c, card) -> bool:
                 mine_restored.append((f, _comment_url_for(repo, pr, matched_com)))
             elif ownership == "foreign":
                 new_dups.append(f)
+                foreign_meta_by_id[int(f["id"])] = (
+                    _comment_url_for(repo, pr, matched_com),
+                    str(matched_com.get("login") or "").strip(),
+                )
             else:
                 unknown_owner.append(f)
         else:
             fresh.append(f)
 
-    if unknown_owner and not fresh and not large_notice and not has_doc_reminder:
+    if unknown_owner and not fresh and not large_notice and not has_doc_reminder and not has_foreign_ack:
         db.log_event(c, "publish_dryrun_refused", card["key"],
                      {"decision": "my_login_unavailable", "unknown_fps": [f["fp"] for f in unknown_owner]})
         return False
@@ -2777,14 +3080,27 @@ def publish_dryrun(c, card) -> bool:
     for row_f, orig_url in mine_restored:
         _mark_rows(c, card, [row_f], comment_id=orig_url, preserve_my_post=False)
     _mark_rows(c, card, new_dups, comment_id="exists")
+    _record_foreign_origin(c, new_dups, foreign_meta_by_id)
     if is_doc:
         doc_prior_open = db.open_my_blocking_findings(c, repo, pr)
         doc_reminder_ready = _valid_doc_reminder_ready(c, card, meta, doc_prior_open)
         has_doc_reminder = bool(doc_reminder_ready and doc_prior_open)
-    if not fresh and not large_notice and not has_doc_reminder:
+    if hybrid or is_doc:
+        open_foreign_blk = db.open_foreign_blocking_findings(c, repo, pr)
+        unacked_foreign_blk = _unacked_foreign_blocking_findings(open_foreign_blk, existing, my_login)
+        foreign_ack_ready = _valid_foreign_ack_ready(c, card, meta, open_foreign_blk)
+        has_foreign_ack = bool(
+            open_foreign_blk and (foreign_ack_ready or (new_dups and unacked_foreign_blk))
+        )
+    else:
+        open_foreign_blk = []
+        has_foreign_ack = False
+    if not fresh and not large_notice and not has_doc_reminder and not has_foreign_ack:
         # R3-2: 과거 마커 복원(mine_restored)만으로 POST 0회 상태에서 last_published_head를 이동하지 않는다.
         if is_doc and (meta.get("doc_reminder_ready") or meta.get("doc_reminder")):
             _pop_payload_keys(c, card["id"], "doc_reminder", "doc_reminder_plan", "doc_reminder_ready")
+        if meta.get("foreign_ack_ready"):
+            _pop_payload_keys(c, card["id"], "foreign_ack_ready")
         cur_chk = c.execute("SELECT status FROM cards WHERE id=?", (card["id"],)).fetchone()
         if cur_chk and cur_chk["status"] not in ("lgtm", "archived", "done"):
             db.set_status(c, card["id"], "commented")
@@ -2798,6 +3114,7 @@ def publish_dryrun(c, card) -> bool:
         nonce = uuid.uuid4().hex[:16]
         claimed_fresh = fresh
         claimed_reminder_only = False
+        claimed_foreign_ack_only = False
         claimed_blocking_posted = False
         with db.immediate_tx(c):
             cur_row = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
@@ -2823,9 +3140,21 @@ def publish_dryrun(c, card) -> bool:
                 has_doc_reminder = bool(live_ready and doc_prior_open)
             else:
                 has_doc_reminder = False
-            if not claimed_fresh and not large_notice and not has_doc_reminder:
+            if hybrid or is_doc:
+                open_foreign_blk = db.open_foreign_blocking_findings(c, repo, pr)
+                live_fack = _valid_foreign_ack_ready(c, cur_row, cur_meta, open_foreign_blk)
+                has_foreign_ack = bool(
+                    open_foreign_blk and (live_fack or (new_dups and _unacked_foreign_blocking_findings(open_foreign_blk, existing, my_login)))
+                )
+            else:
+                open_foreign_blk = []
+                has_foreign_ack = False
+            if not claimed_fresh and not large_notice and not has_doc_reminder and not has_foreign_ack:
                 return False
             claimed_reminder_only = bool(is_doc and not claimed_fresh and has_doc_reminder)
+            claimed_foreign_ack_only = bool(
+                (hybrid or is_doc) and not claimed_fresh and not large_notice and not claimed_reminder_only and has_foreign_ack
+            )
             claimed_blocking_rows = [f for f in claimed_fresh if _is_blocking_row(f)]
             claimed_blocking_posted = bool(
                 hybrid and claimed_blocking_rows and _roundtrip_blocking(cur_row, claimed_blocking_rows)
@@ -2840,6 +3169,7 @@ def publish_dryrun(c, card) -> bool:
                 "posted_index": posted_index_entries(
                     claimed_fresh, "hybrid" if hybrid else ("doc" if is_doc else "legacy")),
                 "reminder_only": claimed_reminder_only,
+                "foreign_ack_only": claimed_foreign_ack_only,
                 "blocking_posted": claimed_blocking_posted,
                 "in_flight": True,
                 "at": db.now(),
@@ -2859,15 +3189,22 @@ def publish_dryrun(c, card) -> bool:
             if (hybrid and has_blocking) else ""
         )
         subject = _review_subject(policy)
-        mention = (bool(fresh) if hybrid else (bool(fresh) or claimed_reminder_only if is_doc else False)) or (not already)
+        mention = (
+            (bool(fresh) or claimed_foreign_ack_only if hybrid else (bool(fresh) or claimed_reminder_only or claimed_foreign_ack_only if is_doc else False))
+            or (not already)
+        )
+        foreign_ack_fps = [f["fp"] for f in open_foreign_blk if f["fp"]]
         if hybrid:
             targets = _resolve_mention_targets(repo, pr, meta, fetch=mention, pr_info=pr_info)
             canon = db.lgtm_blockers(c, card)
             lgtm_ready = (not has_blocking) and (not canon)
             rev_login = my_login if has_blocking else ""
             hold_refs = (
-                _collect_hold_blocker_refs(c, repo, pr, existing, my_login, canon)
-                if (not has_blocking and not lgtm_ready) else []
+                _collect_hold_blocker_refs(
+                    c, repo, pr, existing, my_login, canon,
+                    include_foreign=bool(open_foreign_blk),
+                )
+                if ((not has_blocking and not lgtm_ready) or open_foreign_blk) else []
             )
             body = render_hybrid_bundle(
                 targets, fresh,
@@ -2881,6 +3218,8 @@ def publish_dryrun(c, card) -> bool:
                 stale_exception=stale_exception,
                 gpolicy=gpolicy,
                 hold_blocker_refs=hold_refs,
+                foreign_ack_only=claimed_foreign_ack_only,
+                foreign_ack_fps=foreign_ack_fps,
             )
         elif is_doc:
             targets = _resolve_mention_targets(repo, pr, meta, fetch=mention, pr_info=pr_info)
@@ -2889,12 +3228,28 @@ def publish_dryrun(c, card) -> bool:
             held_n = len(db.pending_decision_findings(c, repo, pr))
             hard_ceiling = 10 if policy.get("hard_open_blocking_ceiling") is None else max(0, int(policy["hard_open_blocking_ceiling"]))
             hard_hit = len(doc_prior_open) >= hard_ceiling
-            if claimed_reminder_only:
+            doc_foreign_refs = (
+                _collect_hold_blocker_refs(
+                    c, repo, pr, existing, my_login, ["foreign_blocking_open"], include_foreign=True,
+                )
+                if open_foreign_blk else []
+            )
+            if claimed_foreign_ack_only:
+                doc_blks = db.lgtm_blockers(c, card)
+                body = render_doc_foreign_ack(
+                    targets, doc_foreign_refs,
+                    repo=repo, head_sha=card["head_sha"] or "",
+                    mention=mention, meta=meta, blockers=doc_blks,
+                    model_signature=format_model_signature_line(meta, card),
+                    foreign_ack_fps=foreign_ack_fps,
+                )
+            elif claimed_reminder_only:
                 body = render_doc_reminder(
                     targets, doc_prior_open,
                     repo=repo, head_sha=card["head_sha"] or "",
                     mention=mention, meta=meta, model_signature=format_model_signature_line(meta, card),
                     pending_decisions=held_n, hard_ceiling_hit=hard_hit,
+                    hold_blocker_refs=doc_foreign_refs, foreign_ack_fps=foreign_ack_fps,
                 )
             else:
                 body = render_doc_bundle(
@@ -2907,6 +3262,7 @@ def publish_dryrun(c, card) -> bool:
                     prior_open=prior_for_render,
                     pending_decisions=held_n,
                     hard_ceiling_hit=hard_hit,
+                    hold_blocker_refs=doc_foreign_refs, foreign_ack_fps=foreign_ack_fps,
                 )
         else:
             targets = _resolve_mention_targets(repo, pr, meta, fetch=mention)
@@ -2948,7 +3304,7 @@ def publish_dryrun(c, card) -> bool:
                 init_judged_head=(card["head_sha"] or "") if is_doc else "",
                 init_seen_reply=(init_reply if isinstance(init_reply, str) else None) if is_doc else None,
             )
-            if out and not claimed_reminder_only:
+            if out and not claimed_reminder_only and not claimed_foreign_ack_only:
                 _record_posted_index(
                     c, card, fresh,
                     renderer=("hybrid" if hybrid else ("doc" if is_doc else "legacy")),
@@ -2964,7 +3320,7 @@ def publish_dryrun(c, card) -> bool:
                     "UPDATE review_attempts SET blocking_posted=1, updated_at=? WHERE attempt_id=?",
                     (db.now(), card["key"]),
                 )
-            for k in ("pending_post", "doc_reminder", "doc_reminder_plan", "doc_reminder_ready"):
+            for k in ("pending_post", "doc_reminder", "doc_reminder_plan", "doc_reminder_ready", "foreign_ack_ready"):
                 m_after.pop(k, None)
             c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
                       (json.dumps(m_after, ensure_ascii=False), db.now(), card["id"]))
@@ -2972,7 +3328,8 @@ def publish_dryrun(c, card) -> bool:
                 db.set_status(c, card["id"], "commented")
             db.log_event(c, "comment_dryrun_published", card["key"],
                          {"fps": [f["fp"] for f in fresh], "url": out, "body": body,
-                          "reminder_only": claimed_reminder_only})
+                          "reminder_only": claimed_reminder_only,
+                          "foreign_ack_only": claimed_foreign_ack_only})
         return True
     finally:
         _release_publish_slot(pub_key)

@@ -190,7 +190,14 @@ class HybridIntegrationTest(unittest.TestCase):
         with db.connect() as c:
             def other_reviewer_comments(_r, _p):
                 fps = [r["fp"] for r in c.execute("SELECT fp FROM findings WHERE pr_number=?", (pr,)).fetchall()]
-                return [{"body": "타 리뷰어 지적\n" + "".join(f"<!-- hermes:fp={fp} -->" for fp in fps)}]
+                cms = [{
+                    "id": 99001,
+                    "login": "breadceo",
+                    "body": "타 리뷰어 지적\n" + "".join(f"<!-- hermes:fp={fp} -->" for fp in fps),
+                }]
+                for idx, (_repo, _pr, body) in enumerate(posted, 1):
+                    cms.append({"id": 99100 + idx, "login": "lovejaco", "body": body})
+                return cms
 
             base_patches = dict(
                 my_login=mock.patch.object(ghclient, "my_login", return_value="lovejaco"),
@@ -216,14 +223,30 @@ class HybridIntegrationTest(unittest.TestCase):
                     verifier.process(c, c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone())
                     commenter.process(c, c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone())
                 card1 = c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone()
+                # dry_run_comments=True 이므로 실제 POST 는 0회이고, 타 리뷰어 차단 링크 안내가 DRYRUN 초안으로 저장된다.
                 self.assertEqual(posted, [])
+                dry_ev = c.execute(
+                    "SELECT detail FROM events WHERE key=? AND type='comment_dryrun' ORDER BY id DESC LIMIT 1",
+                    (card1["key"],),
+                ).fetchone()
+                self.assertIsNotNone(dry_ev)
+                dry_det = json.loads(dry_ev["detail"])
+                self.assertTrue(dry_det.get("foreign_ack_only"))
+                ack_body = dry_det.get("body") or ""
+                self.assertIn("@teammate", ack_body)
+                self.assertIn(f"https://github.com/{repo}/pull/{pr}#issuecomment-99001", ack_body)
+                self.assertIn("`breadceo` 리뷰", ack_body)
+                self.assertNotIn("@breadceo", ack_body)
+                self.assertIn("해소되면 승인 가능합니다", ack_body)
+                self.assertIn("hermes:foreign-block-ack=", ack_body)
+                self.assertNotIn("hermes:fp=", ack_body)
                 self.assertEqual(card1["status"], "commented")
                 f = c.execute("SELECT * FROM findings WHERE pr_number=?", (pr,)).fetchone()
                 self.assertEqual((f["status"], f["comment_id"]), ("posted", "exists"))
                 self.assertEqual(db.lgtm_blockers(c, card1), ["foreign_blocking_open"])
                 self.assertEqual(c.execute("SELECT COUNT(*) FROM cards WHERE kind='approve'").fetchone()[0], 0)
 
-                # 새 head: foreign 은 리마인드·반복 차단으로 바뀌지 않고, 내 이름으로 게시되지 않는다.
+                # 새 head: foreign 소유를 유지(리마인드·반복 차단 집계 0)하고 내 이름으로 게시되지 않는다.
                 db.set_status(c, card1["id"], "archived")
                 card2 = self._create_hybrid_card(c, repo, pr, h2, title="copy: email")
                 with mock.patch.object(ghclient, "pr_view", return_value={

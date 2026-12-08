@@ -898,6 +898,33 @@ class S3LegacyStageCounterTest(_DbMixin, unittest.TestCase):
             self.assertEqual(db.get_meta(c, db.AUTO_RR_STATE), "{}")
             self.assertNotEqual(db.get_meta(c, db.AUTO_STAGE_RR_STATE) or "{}", "{}")
 
+    def test_hybrid_refresh_author_decisions_auto_pool_parses_payload(self):
+        """Regression for PR #10519: hybrid refresh_author_decisions with auto engine parses card payload via _json."""
+        with db.connect() as c:
+            self._configure(c, COMBOS["claude_codex"], False)
+            cid = db.upsert_card(
+                c, "review:s3h", "review", "o/r", 9, "commenting", "head",
+                payload={"title": "t", "author": "a", "review_pipeline": "hybrid", "hybrid_tier": "light",
+                         "review_policy": {"profile_type": "code"}},
+            )
+            db.set_engine(c, cid, engines.AUTO_ENGINE)
+            fid = db.upsert_finding(
+                c, cid, "o/r", 9, "head", "o/r#9:a.tsx:rule", "제목",
+                json.dumps({"problem": "p"}), "src/a.tsx", "1", "medium", "high", "posted",
+            )
+            c.execute("UPDATE findings SET comment_id=? WHERE id=?", ("https://github.com/o/r/pull/9#issuecomment-1", fid))
+            diff = "diff --git a/src/a.tsx b/src/a.tsx\n+x\n"
+            with mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "a"}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=diff), \
+                 mock.patch.object(worktree, "make_worktree", return_value="/tmp/wt"), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(profiles, "policy_from_card", return_value={"profile_type": "code"}), \
+                 mock.patch.object(reviewer, "_run_closure") as run_closure:
+                reviewer.refresh_author_decisions(c, db.get_card(c, "review:s3h"))
+            run_closure.assert_called_once()
+            self.assertIn(run_closure.call_args.args[4], ("claude", "codex"))
+
 
 class R1TomlQuoteTest(unittest.TestCase):
     """R1: config.toml 의 작은따옴표 · 큰따옴표 문자열을 모두 읽는다(tomllib + 깨진 파일의 줄 단위 폴백)."""

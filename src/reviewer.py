@@ -699,7 +699,7 @@ def refresh_author_decisions(c, card):
             )
         elif engines.is_auto_pool_configured(c) or (card["engine"] or "") == engines.AUTO_ENGINE:
             try:
-                card_meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+                card_meta = _json.loads(card["payload"] or "{}") if card["payload"] else {}
             except ValueError:
                 card_meta = {}
             card_tier = str(card_meta.get("hybrid_tier") or "") if isinstance(card_meta, dict) else ""

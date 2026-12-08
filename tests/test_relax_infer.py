@@ -550,16 +550,14 @@ class RelaxInferTest(unittest.TestCase):
         self.assertIn(f"ref=issue:{POS_ID}@r1", self.posted[0])
         self.assertEqual(self.source()["reply_status"], "posted")
 
-    def test_defer_requires_follow_up_or_memo(self):
+    def test_defer_allows_optional_follow_up_and_due(self):
         self.infer_51()
         r2 = [r for r in self.rows() if r["finding_id"] == self.fids[1]][0]
-        res = relax_infer.decide(self.c, [{"request_id": r2["id"], "decision": "accept"}])
-        self.assertEqual(res["reason"], "follow_up_or_memo_required")
-        res = relax.apply_manual_decision(self.c, int(r2["id"]), decision="accept", finding_id=self.fids[1],
-                                          follow_up_ref="#77", follow_up_due="2026-12-31")
-        self.assertTrue(res["ok"], res)
-        disp = self.c.execute("SELECT * FROM pr_finding_dispositions WHERE finding_id=?", (self.fids[1],)).fetchone()
-        self.assertEqual((disp["follow_up_ref"], disp["follow_up_due"]), ("#77", "2026-12-31"))
+        res_empty = relax_infer.decide(self.c, [{"request_id": r2["id"], "decision": "accept"}])
+        self.assertTrue(res_empty["ok"], res_empty)
+        disp0 = self.c.execute("SELECT * FROM pr_finding_dispositions WHERE finding_id=?", (self.fids[1],)).fetchone()
+        self.assertEqual((disp0["follow_up_ref"], disp0["follow_up_due"]), ("", ""))
+        self.assertTrue(disp0["reason"])
 
     def test_blocking_first_then_nonblocking_on_terminal_card_single_transition(self):
         self.infer_51()
@@ -1137,28 +1135,18 @@ class RelaxInferTest(unittest.TestCase):
         self.sync(comments=_comments(pos_body=quoted))
         self.assertEqual(self.source()["status"], "active")
 
-    def test_f13_inferred_defer_requires_due_with_shared_validation(self):
+    def test_f13_inferred_defer_optional_due_with_shared_validation(self):
         self.infer_51()
         r2 = self._rows_for(1, "pending_manual")[0]
-        for d in ({"follow_up_ref": "#77"}, {"note": "다음 스프린트에서 처리"}):
-            with self.subTest(d):
-                res = relax_infer.decide(self.c, [{"request_id": r2["id"], "decision": "accept", **d}])
-                self.assertEqual(res["reason"], "follow_up_due_required")
-        self.assertEqual(self.c.execute("SELECT status FROM findings WHERE id=?", (self.fids[1],)).fetchone()[0],
-                         "posted")
-        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM pr_finding_dispositions").fetchone()[0], 0)
-        self.assertEqual(self._rows_for(1)[0]["status"], "pending_manual")
-        self.assertEqual(relax.validate_accept_defer("사유", "#77", ""), "follow_up_required")
         self.assertEqual(relax.validate_accept_defer("", "#77", "2026-12-31"), "reason_required")
+        self.assertEqual(relax.validate_accept_defer("사유", "", ""), "")
+        self.assertEqual(relax.validate_accept_defer("사유", "#77", ""), "")
         res = relax.record_finding_disposition(self.c, finding_id=self.fids[1], disposition="accept_defer",
-                                               reason="r", follow_up_ref="#77", follow_up_due="")
-        self.assertEqual(res["error"], "follow_up_required")
-        res = relax_infer.decide(self.c, [{"request_id": r2["id"], "decision": "accept", "note": "메모",
-                                           "follow_up_due": "2026-12-31"}])
+                                               reason="후속 이관 사유", follow_up_ref="", follow_up_due="")
         self.assertTrue(res["ok"], res)
         disp = self.c.execute("SELECT * FROM pr_finding_dispositions").fetchone()
         self.assertEqual((disp["follow_up_ref"], disp["follow_up_due"], disp["reason"]),
-                         ("운영자 메모: 메모", "2026-12-31", "메모"))
+                         ("", "", "후속 이관 사유"))
 
     def test_f14_terminal_card_exception_is_lgtm_or_approve_blocked_only(self):
         self.infer_51()
@@ -2067,18 +2055,17 @@ process.stdout.write(JSON.stringify({case1, case2, case3}));
         self.assertIn("최신 리뷰 이전 라운드 댓글", c2["statusHtml"])
 
         c3 = res["case3"]
-        self.assertEqual(c3["gateSum"], "👀 머지 차단 확인 · 1건 (답변 1) · 비차단 완화 2건")
+        self.assertEqual(c3["gateSum"], "👀 머지 차단 확인 · 1건 (답변 1)")
         self.assertEqual(c3["pendHtml"], "")
-        self.assertIn('id="relaxNbGroup"', c3["nbHtml"])
-        self.assertNotIn('id="relaxNbGroup" open', c3["nbHtml"])
-        self.assertIn("비차단 완화 요청 · 2건", c3["nbHtml"])
+        self.assertEqual(c3["nbHtml"], "")
+        self.assertNotIn("비차단 완화 요청", c3["nbHtml"])
         self.assertIn("거절됨", c3["histHtml"])
         self.assertNotIn("이전 라운드 제외", c3["histHtml"])
         self.assertNotIn("운영자 제외", c3["histHtml"])
         self.assertIn("타 리뷰어 대상", c3["statusHtml"])
         self.assertEqual(c3["oursState"], [
-            {"has": True, "lnkHidden": False},
-            {"has": True, "lnkHidden": False},
+            {"has": False, "lnkHidden": True},
+            {"has": False, "lnkHidden": True},
             {"has": False, "lnkHidden": True},
         ])
 

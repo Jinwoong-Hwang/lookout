@@ -862,7 +862,8 @@ class CommentDigestTest(unittest.TestCase):
 
     # ── D34 & D37: Dashboard UI wiring + strict zero GitHub writes across entire pipeline ──
     def test_d34_dashboard_ui_and_d37_zero_github_writes(self):
-        # D34: HTML/JS checks for both triage & .modal-detail, timer cleanup, two refresh buttons, quote tooltip
+        # D34: HTML/JS checks for both triage & .modal-detail, timer cleanup, two refresh buttons, quote tooltip,
+        # full section collapse/expand toggle, and hiding excluded comments in UI
         html = dashboard.HTML
         self.assertIn("renderDigestHostHtml(c)", html)
         self.assertGreaterEqual(html.count("renderDigestHostHtml(c)"), 3)  # def + triage + .modal-detail
@@ -871,6 +872,13 @@ class CommentDigestTest(unittest.TestCase):
         self.assertIn("강제 재요약", html)
         self.assertIn("원문 앞부분 발췌(인용 미검증):", html)
         self.assertNotIn("'AI 요약: '", html)
+        self.assertNotIn("제외된 코멘트 보기", html)
+        self.assertNotIn("제외 ${excluded.length}건", html)
+        self.assertNotIn("id=\"digestFoldBtn\"", html)
+        self.assertIn("id=\"digestTitleToggle\"", html)
+        self.assertIn("toggleDigestPanel()", html)
+        self.assertIn("setDigestCollapsed(", html)
+        self.assertIn(".modal-detail .msec.cd-collapsed", html)
 
         # D37: Spy on every ghclient._run call during full start_digest + run_digest_job (incl. health._activity & GraphQL)
         cid = self._seed_card(head=HEAD1, status="commented")

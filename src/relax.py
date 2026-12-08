@@ -12,10 +12,11 @@ import hashlib
 import json
 import re
 import secrets
+import sqlite3
 import subprocess
 from typing import Any
 
-from . import approver, commenter, config, db, ghclient, keys, notify, prdiff, profiles, review_store, settings, worktree
+from . import approver, comment_digest, commenter, config, db, ghclient, keys, notify, prdiff, profiles, review_store, settings, worktree
 
 CFG = config.CFG
 
@@ -1768,15 +1769,21 @@ def pr_relax_summary(c, repo: str, pr: int) -> dict:
     """Derive permanent chip + active mode + pending/unpublished counts for a PR (Q5/M11/M14)."""
     st = db.get_pr_review_state(c, repo, pr) or {}
     rows = c.execute(
-        """SELECT id, status, decision_mode, applied_action, finding_id, reply_status,
-                  source_comment_url, request_id, created_at, edited_after_decision
-           FROM pr_relax_requests
-           WHERE repo=? AND pr_number=? AND status != 'superseded'
-           ORDER BY id DESC""",
+        """SELECT r.id, r.status, r.scope, r.decision_mode, r.applied_action, r.finding_id, r.reply_status,
+                  r.source_comment_url, r.request_id, r.created_at, r.edited_after_decision,
+                  COALESCE(NULLIF(f.blocking_level, ''), 'blocking') AS finding_blocking_level
+           FROM pr_relax_requests r
+           LEFT JOIN findings f ON f.id = r.finding_id
+           WHERE r.repo=? AND r.pr_number=? AND r.status != 'superseded'
+           ORDER BY r.id DESC""",
         (repo, pr),
     ).fetchall()
     now_ts = db.now()
-    pending_rows = [r for r in rows if r["status"] == "pending_manual"]
+
+    def _is_non_blocking_req(row) -> bool:
+        return row["scope"] == "finding" and (row["finding_blocking_level"] or "blocking") != "blocking"
+
+    pending_rows = [r for r in rows if r["status"] == "pending_manual" and not _is_non_blocking_req(r)]
     accepted_rows = [r for r in rows if r["status"] == "accepted"]
     unpublished_rows = [
         r for r in rows
@@ -1788,8 +1795,11 @@ def pr_relax_summary(c, repo: str, pr: int) -> dict:
         (repo, pr),
     ).fetchone()["n"])
     needs_class = int(c.execute(
-        """SELECT COUNT(*) n FROM pr_relax_requests WHERE repo=? AND pr_number=? AND origin='inferred'
-             AND status IN ('needs_classification','low_confidence')""",
+        """SELECT COUNT(*) n FROM pr_relax_requests r
+             LEFT JOIN findings f ON f.id = r.finding_id
+             WHERE r.repo=? AND r.pr_number=? AND r.origin='inferred'
+               AND r.status IN ('needs_classification','low_confidence')
+               AND (r.scope != 'finding' OR COALESCE(NULLIF(f.blocking_level, ''), 'blocking') = 'blocking')""",
         (repo, pr),
     ).fetchone()["n"]) + int(c.execute(
         "SELECT COUNT(*) n FROM relax_sources WHERE repo=? AND pr_number=? AND infer_reason='contract_invalid'",
@@ -1865,14 +1875,18 @@ def bulk_pr_relax_summaries(c, pr_keys: set[tuple[str, int]]) -> dict[tuple[str,
 # ─────────────────────────────────────────────────────────────────────────────
 VALID_DISPOSITIONS = frozenset({
     "keep_blocking",
-    "accept_defer",
     "request_evidence",
+    "downgrade_non_blocking",
+    "out_of_scope",
+    "accept_defer",
     "dismiss_false_positive",
 })
 DISPOSITION_LABELS = {
     "keep_blocking": "차단 유지",
-    "accept_defer": "후속 이관 수락",
     "request_evidence": "증거 요청",
+    "downgrade_non_blocking": "비차단 강등",
+    "out_of_scope": "PR 범위 벗어남",
+    "accept_defer": "후속 이관 수락",
     "dismiss_false_positive": "오탐 종료",
 }
 VALID_DEFECT_STATUSES = frozenset({"confirmed", "refuted", "unverified"})
@@ -1890,6 +1904,7 @@ def _serialize_disposition(row) -> dict:
     d["pr_number"] = int(d["pr_number"])
     d["same_person_judgment"] = bool(d.get("same_person_judgment"))
     d["hard_floor_flag"] = bool(d.get("hard_floor_flag"))
+    d["comment_url"] = str(d.get("comment_url") or "")
     d["disposition_label"] = DISPOSITION_LABELS.get(d.get("disposition") or "", d.get("disposition") or "")
     d["defect_status_label"] = DEFECT_STATUS_LABELS.get(d.get("defect_status") or "", d.get("defect_status") or "")
     return d
@@ -1912,13 +1927,39 @@ def latest_dispositions_by_finding_ids(c, finding_ids: list[int]) -> dict[int, d
         fid = int(r["finding_id"])
         if fid not in out:
             out[fid] = _serialize_disposition(r)
+    # Backfill comment_url from events for legacy rows created before `comment_url` column existed
+    missing = [d for d in out.values() if not d.get("comment_url")]
+    if missing:
+        event_keys = sorted({f"relax:{d['repo']}#{d['pr_number']}" for d in missing})
+        by_disp_id = {d["id"]: d for d in missing}
+        try:
+            k_ph = ",".join("?" * len(event_keys))
+            ev_rows = c.execute(
+                f"""SELECT detail FROM events
+                    WHERE type='finding_disposition_comment_posted' AND key IN ({k_ph})
+                    ORDER BY id DESC""",
+                event_keys,
+            ).fetchall()
+            for er in ev_rows:
+                try:
+                    det = json.loads(er["detail"] or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(det, dict):
+                    continue
+                did = det.get("disposition_id")
+                url = str(det.get("comment_url") or "").strip()
+                if did is not None and url:
+                    target = by_disp_id.get(int(did))
+                    if target is not None and not target["comment_url"]:
+                        target["comment_url"] = url
+        except sqlite3.OperationalError:
+            pass
     return out
 
 
-def validate_accept_defer(reason: str, follow_up_ref: str, follow_up_due: str) -> str:
-    """`accept_defer` 공통 검증 — 후속 참조·기한·사유가 모두 있어야 한다. 오류 코드 또는 빈 문자열."""
-    if not str(follow_up_ref or "").strip() or not str(follow_up_due or "").strip():
-        return "follow_up_required"
+def validate_accept_defer(reason: str, follow_up_ref: str = "", follow_up_due: str = "") -> str:
+    """`accept_defer` 공통 검증 — 사유가 있으면 허용하며 후속 참조·기한은 선택 사항이다. 오류 코드 또는 빈 문자열."""
     if not str(reason or "").strip():
         return "reason_required"
     return ""
@@ -1963,6 +2004,91 @@ def insert_finding_disposition_in_tx(
     ).lastrowid)
 
 
+def _build_disposition_comment_body(
+    *,
+    finding: Any,
+    disposition: str,
+    defect_status: str,
+    reason: str,
+    follow_up_ref: str,
+    follow_up_due: str,
+    decision_question: str,
+    verification_method: str,
+    author_login: str,
+    head_sha: str,
+    review_row: Any = None,
+    nonce: str,
+) -> tuple[str, bool]:
+    """Build a polite Korean GitHub PR comment for a recorded finding disposition.
+
+    Returns `(body, review_summary_included)`. Ends with `<!-- hermes:relax-post=... -->`
+    so Lookout's own relax/closure scanners recognize it as a reviewer reply.
+    """
+    head_short = (head_sha or "")[:10]
+    mention = f"@{author_login} " if author_login else ""
+    head_bit = f"`{head_short}` 기준 " if head_short else ""
+    lines = [f"🤖 {mention}{head_bit}리뷰 처분 안내입니다.", ""]
+
+    title = str(finding["title"] or "").strip() if finding is not None else ""
+    fpath = str(finding["file"] or "").strip() if finding is not None else ""
+    fline = str(finding["line"] or "").strip() if finding is not None else ""
+    loc = f" (`{fpath}{':' + fline if fline else ''}`)" if fpath else ""
+    if title or loc:
+        lines.append(f"- **대상 항목**: {title or '(제목 없음)'}{loc}")
+    disp_lbl = DISPOSITION_LABELS.get(disposition, disposition)
+    def_lbl = DEFECT_STATUS_LABELS.get(defect_status, defect_status)
+    lines.append(f"- **처분 결과**: **{disp_lbl}** ({def_lbl})")
+    if reason:
+        lines.append(f"- **사유**: {reason}")
+    if disposition == "accept_defer" and (follow_up_ref or follow_up_due):
+        due_txt = f" (기한: {follow_up_due})" if follow_up_due else ""
+        ref_txt = follow_up_ref or "미지정"
+        lines.append(f"- **후속 이관**: {ref_txt}{due_txt}")
+    if disposition == "request_evidence" and decision_question:
+        lines.append(f"- **확인 요청 질문**: {decision_question}")
+    if verification_method:
+        lines.append(f"- **확인 방법**: {verification_method}")
+
+    review_included = False
+    if review_row is not None and review_row["result_json"]:
+        try:
+            res = json.loads(review_row["result_json"])
+        except ValueError:
+            res = None
+        if isinstance(res, dict):
+            repro_lbl = str(res.get("repro_status_label") or "").strip()
+            rv_head = str(review_row["head_sha"] or "")
+            stale_note = (
+                f" · 이전 커밋 `{rv_head[:10]}` 기준"
+                if rv_head and head_sha and rv_head != head_sha
+                else ""
+            )
+            hdr_extra = f" ({repro_lbl}{stale_note})" if repro_lbl else (f" ({stale_note.lstrip(' ·')})" if stale_note else "")
+            q_lines = [f"> **작성자 맥락 · 코드 흐름 검증 요약**{hdr_extra}"]
+            if res.get("summary"):
+                q_lines.append(f"> - **결론**: {str(res['summary']).strip()}")
+            if res.get("author_context_analysis"):
+                q_lines.append(f"> - **동작 원인 분석**: {str(res['author_context_analysis']).strip()}")
+            if res.get("blocking_rationale"):
+                q_lines.append(f"> - **판단 사유**: {str(res['blocking_rationale']).strip()}")
+            eng = str(review_row["engine"] or "").strip()
+            mod = str(review_row["model"] or "").strip()
+            eff = str(review_row["effort"] or "").strip()
+            model_str = f"{eng}/{mod}" if (eng and mod) else (mod or eng)
+            if eff and model_str:
+                model_str = f"{model_str} ({eff})"
+            if model_str:
+                q_lines.append(f"> <sub>검증 모델: {model_str} · 정적 코드 흐름 기준</sub>")
+            if len(q_lines) > 1:
+                lines.append("")
+                lines.extend(q_lines)
+                review_included = True
+
+    lines.append("")
+    lines.append(_relax_post_marker(nonce))
+    return "\n".join(lines), review_included
+
+
 def record_finding_disposition(
     c,
     *,
@@ -1977,6 +2103,9 @@ def record_finding_disposition(
     reopen_condition: str = "",
     hard_floor_flag: bool = False,
     my_login: str | None = None,
+    post_comment: bool = False,
+    include_review_summary: bool = False,
+    force_publish_dryrun: bool = False,
 ) -> dict:
     """Record an explicit 4-disposition judgment on a single open finding.
 
@@ -1991,12 +2120,38 @@ def record_finding_disposition(
     if dst not in VALID_DEFECT_STATUSES:
         return {"ok": False, "error": "invalid_defect_status"}
 
-    reason_s = str(reason or "").strip()[:500]
+    user_reason = str(reason or "").strip()[:500]
     fu_ref = str(follow_up_ref or "").strip()[:240]
     fu_due = str(follow_up_due or "").strip()[:80]
     dec_q = str(decision_question or "").strip()[:240]
     ver_m = str(verification_method or "").strip()[:240]
     reopen_s = str(reopen_condition or "").strip()[:240]
+
+    review_row = None
+    review_fallback_reason = ""
+    if include_review_summary:
+        try:
+            review_row = c.execute(
+                """SELECT * FROM pr_finding_reviews
+                   WHERE finding_id=? AND status='ready'
+                   ORDER BY id DESC LIMIT 1""",
+                (int(finding_id),),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            review_row = None
+        if review_row is not None and review_row["result_json"]:
+            try:
+                rv_parsed = json.loads(review_row["result_json"])
+            except ValueError:
+                rv_parsed = None
+            if isinstance(rv_parsed, dict):
+                review_fallback_reason = str(
+                    rv_parsed.get("summary")
+                    or rv_parsed.get("blocking_rationale")
+                    or rv_parsed.get("author_context_analysis")
+                    or ""
+                ).strip()[:500]
+    reason_s = user_reason or review_fallback_reason
 
     if disp == "accept_defer":
         err = validate_accept_defer(reason_s, fu_ref, fu_due)
@@ -2005,7 +2160,7 @@ def record_finding_disposition(
     elif disp == "request_evidence":
         if not dec_q:
             return {"ok": False, "error": "decision_question_required"}
-    elif disp in ("keep_blocking", "dismiss_false_positive"):
+    elif disp in ("keep_blocking", "dismiss_false_positive", "downgrade_non_blocking", "out_of_scope"):
         if not reason_s:
             return {"ok": False, "error": "reason_required"}
 
@@ -2044,7 +2199,7 @@ def record_finding_disposition(
     decided_by = str(my_login or "").strip()
     same_person = bool(decided_by and card_author and decided_by.casefold() == card_author.casefold())
 
-    unblocks = disp in ("accept_defer", "dismiss_false_positive")
+    unblocks = disp in ("accept_defer", "dismiss_false_positive", "downgrade_non_blocking", "out_of_scope")
     target_card = None
     if unblocks:
         target_card, why = resolve_commented_card(c, repo, pr)
@@ -2069,7 +2224,54 @@ def record_finding_disposition(
             if not fresh_f or fresh_f["status"] not in VALID_FINDING_STATUSES:
                 return {"ok": False, "error": "finding_changed"}
             if unblocks and target_card is not None:
-                if disp == "accept_defer":
+                if disp == "downgrade_non_blocking":
+                    cur_card = c.execute("SELECT * FROM cards WHERE id=?", (target_card["id"],)).fetchone()
+                    if not cur_card or cur_card["status"] != "commented" or cur_card["head_sha"] != target_card["head_sha"]:
+                        raise FindingDecisionStale("card_changed")
+                    cur_card2, why2 = resolve_commented_card(c, repo, pr, cur_card["id"])
+                    if cur_card2 is None:
+                        raise FindingDecisionStale(why2)
+                    try:
+                        f_det = json.loads(fresh_f["body"]) if fresh_f["body"] else {}
+                    except ValueError:
+                        f_det = {}
+                    if not isinstance(f_det, dict):
+                        f_det = {}
+                    if not f_det.get("demoted_from"):
+                        f_det["demoted_from"] = "blocking"
+                    f_det["demote_category"] = "operator_downgrade"
+                    f_det["demote_reason"] = reason_s[:240]
+                    next_status = "posted" if fresh_f["status"] in ("dismiss_pending", "defer_pending") else fresh_f["status"]
+                    upd = c.execute(
+                        """UPDATE findings
+                           SET blocking_level='non_blocking', status=?, body=?, updated_at=?
+                           WHERE id=? AND status=? AND COALESCE(comment_id,'')=? AND updated_at=?""",
+                        (
+                            next_status,
+                            json.dumps(f_det, ensure_ascii=False),
+                            ts,
+                            int(finding_id),
+                            fresh_f["status"],
+                            fresh_f["comment_id"] or "",
+                            fresh_f["updated_at"],
+                        ),
+                    )
+                    if upd.rowcount != 1:
+                        raise FindingDecisionStale("finding_changed")
+                    db.log_event(c, "operator_author_decision", cur_card["key"], {
+                        "finding_id": int(finding_id),
+                        "status": "downgraded_non_blocking",
+                        "source_card_id": fresh_f["card_id"],
+                    })
+                    res = finalize_card_transition_in_tx(
+                        c, cur_card, via="operator", finding_id=int(finding_id),
+                    )
+                elif disp == "accept_defer":
+                    fu_txt = (
+                        f"{fu_ref} (기한: {fu_due})"
+                        if (fu_ref and fu_due)
+                        else (fu_ref or (f"기한: {fu_due}" if fu_due else ""))
+                    )
                     res = apply_finding_decision_in_tx(
                         c,
                         finding=fresh_f,
@@ -2077,7 +2279,17 @@ def record_finding_disposition(
                         action="operator_defer",
                         evidence_label=f"후속 이관 수락: {reason_s}",
                         decision_kind="deferred",
-                        follow_up_text=f"{fu_ref} (기한: {fu_due})",
+                        follow_up_text=fu_txt,
+                        enforce_board_membership=False,
+                    )
+                elif disp == "out_of_scope":
+                    res = apply_finding_decision_in_tx(
+                        c,
+                        finding=fresh_f,
+                        card=target_card,
+                        action="operator_dismiss",
+                        evidence_label=f"PR 범위 벗어남: {reason_s}",
+                        decision_kind="accepted_exception",
                         enforce_board_membership=False,
                     )
                 else:
@@ -2112,6 +2324,62 @@ def record_finding_disposition(
     except FindingDecisionStale as exc:
         return {"ok": False, "error": str(exc) or "finding_changed"}
 
+    comment_posted = False
+    comment_url = ""
+    comment_error = ""
+    review_summary_included = False
+    if post_comment:
+        if settings.is_post_paused(c):
+            comment_error = "post_paused"
+        elif bool(CFG.get("dry_run_comments")) and not force_publish_dryrun:
+            comment_error = "dry_run_active"
+        else:
+            nonce = secrets.token_hex(8)
+            body, review_summary_included = _build_disposition_comment_body(
+                finding=f,
+                disposition=disp,
+                defect_status=dst,
+                reason=user_reason if review_row is not None else reason_s,
+                follow_up_ref=fu_ref,
+                follow_up_due=fu_due,
+                decision_question=dec_q,
+                verification_method=ver_m,
+                author_login=card_author,
+                head_sha=head_sha,
+                review_row=review_row,
+                nonce=nonce,
+            )
+            if comment_digest.has_secret(body):
+                comment_error = "secret_detected"
+                review_summary_included = False
+            else:
+                try:
+                    posted = ghclient.pr_comment(repo, pr, body, timeout=30)
+                    comment_url = _comment_url(repo, pr, posted)
+                    if not comment_url:
+                        raise ValueError("unconfirmed_comment_url")
+                    comment_posted = True
+                    try:
+                        c.execute(
+                            "UPDATE pr_finding_dispositions SET comment_url=?, updated_at=? WHERE id=?",
+                            (comment_url, db.now(), disp_id),
+                        )
+                    except sqlite3.OperationalError:
+                        pass
+                    db.log_event(c, "finding_disposition_comment_posted", f"relax:{repo}#{pr}", {
+                        "disposition_id": disp_id,
+                        "finding_id": int(finding_id),
+                        "comment_url": comment_url,
+                        "review_summary_included": review_summary_included,
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    comment_error = "post_failed"
+                    db.log_event(c, "finding_disposition_comment_failed", f"relax:{repo}#{pr}", {
+                        "disposition_id": disp_id,
+                        "finding_id": int(finding_id),
+                        "error": str(exc)[:200],
+                    })
+
     return {
         "ok": True,
         "disposition_id": disp_id,
@@ -2124,4 +2392,8 @@ def record_finding_disposition(
         "hard_floor_flag": bool(hard_floor_flag),
         "transitioned": transitioned,
         "remaining_blockers": remaining_blockers,
+        "comment_posted": comment_posted,
+        "comment_url": comment_url,
+        "comment_error": comment_error,
+        "review_summary_included": review_summary_included,
     }

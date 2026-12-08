@@ -410,6 +410,7 @@ CREATE TABLE IF NOT EXISTS pr_finding_dispositions (
   decided_by_login     TEXT NOT NULL DEFAULT '',
   same_person_judgment INTEGER NOT NULL DEFAULT 0,
   hard_floor_flag      INTEGER NOT NULL DEFAULT 0,
+  comment_url          TEXT NOT NULL DEFAULT '',
   created_at           REAL NOT NULL,
   updated_at           REAL NOT NULL
 );
@@ -586,6 +587,9 @@ def init():
         attempt_cols = {r["name"] for r in c.execute("PRAGMA table_info(review_attempts)").fetchall()}
         if "included_file_hashes" not in attempt_cols:
             c.execute("ALTER TABLE review_attempts ADD COLUMN included_file_hashes TEXT")
+        disp_cols = {r["name"] for r in c.execute("PRAGMA table_info(pr_finding_dispositions)").fetchall()}
+        if "comment_url" not in disp_cols:
+            c.execute("ALTER TABLE pr_finding_dispositions ADD COLUMN comment_url TEXT NOT NULL DEFAULT ''")
         _drop_line_from_fps(c)
         _backfill_doc_blocking_levels(c)
         _migrate_auto_review_from_config(c)

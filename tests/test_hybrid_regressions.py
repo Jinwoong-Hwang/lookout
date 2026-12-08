@@ -3733,21 +3733,38 @@ class HybridRegressionsTest(unittest.TestCase):
         pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}}
         with db.connect() as c:
             card = self._commenting_card(c, repo, pr, h, extra_payload={"force_post": True})
-            # 이전 턴에 받아만 둔 foreign 차단이 confirmed 로 재부착 — 마커 목록이 비어도 게시 금지.
-            self._add_finding(c, card, "foreign", status="confirmed", comment_id="exists")
+            # 이전 턴에 받아만 둔 foreign 차단이 confirmed 로 재부착 — 내 fp 마커로 중복 게시하지 않고,
+            # 미안내 상태면 해소 시 승인 가능 안내(foreign-block-ack)만 1회 남긴다.
+            f1 = self._add_finding(c, card, "foreign", status="confirmed", comment_id="exists")
             with mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
                  mock.patch.object(ghclient, "my_login", return_value="lookout"), \
                  mock.patch.object(reviewer, "refresh_author_decisions"), \
                  mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
                  mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "url"):
                 commenter.process(c, card)
-            self.assertEqual(posted, [])
+            self.assertEqual(len(posted), 1)
+            self.assertIn("해소되면 승인 가능합니다", posted[0][2])
+            self.assertIn("hermes:foreign-block-ack=", posted[0][2])
+            self.assertNotIn("hermes:fp=", posted[0][2])
             after = self._card(c, card["id"])
             self.assertEqual(after["status"], "commented")
             self.assertEqual(db.lgtm_blockers(c, after), ["foreign_blocking_open"])
             self.assertEqual(c.execute("SELECT comment_id FROM findings WHERE card_id=?", (card["id"],)).fetchone()[0], "exists")
 
-        # 이번 턴 처음 나온 지적인데 남의 마커가 이미 있음(dup-only) → exists 로 받아 두고 게시 0회, commented.
+            # 이미 안내(foreign-block-ack)한 동일 foreign 차단이면 재게시 0회.
+            posted.clear()
+            db.set_status(c, card["id"], "commenting")
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_open), \
+                 mock.patch.object(ghclient, "my_login", return_value="lookout"), \
+                 mock.patch.object(reviewer, "refresh_author_decisions"), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[{
+                     "id": 9001, "login": "lookout", "body": commenter._foreign_ack_marker([f1["fp"]]),
+                 }]), \
+                 mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "url"):
+                commenter.process(c, card)
+            self.assertEqual(posted, [])
+
+        # 이번 턴 처음 나온 지적인데 남의 마커가 이미 있음(dup-only) → exists 로 받아 두고 원 댓글 링크 안내 1회, commented.
         repo2, pr2, h2 = "zigbang/ceo-client", 803, "c" * 40
         with db.connect() as c:
             card2 = self._commenting_card(c, repo2, pr2, h2, extra_payload={"force_post": True})
@@ -3756,10 +3773,13 @@ class HybridRegressionsTest(unittest.TestCase):
             with mock.patch.object(ghclient, "pr_view", return_value={**pr_open, "headRefOid": h2}), \
                  mock.patch.object(ghclient, "my_login", return_value="lookout"), \
                  mock.patch.object(reviewer, "refresh_author_decisions"), \
-                 mock.patch.object(ghclient, "list_review_comments", return_value=[{"body": other_body}]), \
+                 mock.patch.object(ghclient, "list_review_comments", return_value=[{"id": 9102, "login": "peer", "body": other_body}]), \
                  mock.patch.object(ghclient, "pr_comment", side_effect=lambda *a: posted.append(a) or "url"):
                 commenter.process(c, card2)
-            self.assertEqual(posted, [])
+            self.assertEqual(len(posted), 1)
+            self.assertIn(f"https://github.com/{repo2}/pull/{pr2}#issuecomment-9102", posted[0][2])
+            self.assertIn("`peer` 리뷰", posted[0][2])
+            self.assertNotIn("hermes:fp=", posted[0][2])
             row = c.execute("SELECT status, comment_id FROM findings WHERE id=?", (f2["id"],)).fetchone()
             self.assertEqual((row["status"], row["comment_id"]), ("posted", "exists"))
             self.assertEqual(self._card(c, card2["id"])["status"], "commented")
