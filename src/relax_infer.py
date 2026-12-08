@@ -94,9 +94,23 @@ _SECTION_NO_RE = re.compile(
     re.I,
 )
 _BARE_NO_RE = re.compile(r"(?<![0-9A-Za-z#])(\d{1,3})\s*번(?!째)")
+_LEAD_LIST_NO_RE = re.compile(r"^\s{0,6}(\d{1,3})[.)]\s+")
+_SECTION_PREFIX_RE = re.compile(r"^\s{0,6}(?:[-*+]\s*)?(비차단|권장\s*보완|차단|필수\s*결정|nit)\b", re.I)
+_FOREIGN_COMMENT_REF_RE = re.compile(
+    r"https://github\.com/[^\s)]+#issuecomment-(\d+)\)*\s*(?:의\s*)?"
+    r"(?:(?:비차단|권장\s*보완|차단|필수\s*결정|nit)\s*)?(?:\d{1,3}\s*번)?",
+    re.I,
+)
+_BACKTICK_RULE_SLUG_RE = re.compile(r"`([a-z][a-z0-9]*(?:-[a-z0-9]+){2,})`")
 _SENT_END_RE = re.compile(r"(?<!\d)[.!?。！？]+(?=\s|$)|\n")
 _PR_REQUEST_RE = re.compile(
     r"(수렴\s*모드|converge[_\s-]*only|리뷰\s*(?:를\s*)?(?:일시\s*)?(?:중단|정지|멈)|자동\s*리뷰\s*(?:를\s*)?(?:중단|정지|멈|끄)|pause[_\s-]*pr)",
+    re.I,
+)
+_RELAX_REPLY_SIGNAL_RE = re.compile(
+    r"(범위\s*밖|후속\s*(?:티켓|이슈|과제|작업|처리|pr)|별도\s*(?:후속|티켓|이슈|pr)|추후\s*(?:반영|처리|개선)|"
+    r"기존\s*동작|base\s*기존|수용(?:해|하|합)|철회|이관|진행하겠습니다|판단\s*보류|보류하|지적\s*감사|오탐|예외\s*승인|"
+    r"out[\s_-]*of[\s_-]*scope|follow[\s_-]*up|base_unexpanded|\bdefer\b|\bdismiss\b)",
     re.I,
 )
 _FOLLOW_UP_REF_RE = re.compile(r"(https?://\S+|[A-Z][A-Z0-9_]*-\d+|#\d+)")
@@ -339,6 +353,34 @@ def _runs(body: str, hidden: list[bool], start: int, end: int) -> list[tuple[int
     return out
 
 
+def _has_relax_reply_signal(body: str) -> bool:
+    """Detect natural-language relax/defer/rebuttal intent signals in visible author text."""
+    vis = visible_text(body)
+    plain = _INLINE_CODE_RE.sub(" ", vis)
+    return bool(_RELAX_REPLY_SIGNAL_RE.search(plain) or _PR_REQUEST_RE.search(plain))
+
+
+def _has_only_foreign_rule_slugs(c, repo: str, pr: int, body: str) -> bool:
+    """True when visible author text cites backticked rule slug(s) and none match my posted findings."""
+    slugs = {
+        m.group(1).casefold()
+        for m in _BACKTICK_RULE_SLUG_RE.finditer(visible_text(body))
+        if len(m.group(1)) >= 18
+    }
+    if not slugs:
+        return False
+    rows = c.execute(
+        "SELECT fp, comment_id FROM findings WHERE repo=? AND pr_number=?",
+        (repo, pr),
+    ).fetchall()
+    my_rules = {
+        str(r["fp"]).rsplit(":", 1)[-1].casefold()
+        for r in rows
+        if db.is_my_post(r["comment_id"])
+    }
+    return bool(slugs) and slugs.isdisjoint(my_rules)
+
+
 def detect_triggers(
     body: str,
     *,
@@ -431,6 +473,8 @@ def observe_issue_comments(
 
     my_post_ids: set[str] = set()
     other_post_ids: set[str] = set()
+    earliest_my_post_ts: float | None = None
+    latest_my_post_ts: float | None = None
     for cm in comments or []:
         if not isinstance(cm, dict):
             continue
@@ -442,6 +486,12 @@ def observe_issue_comments(
         if login == me and str(cm.get("user_type") or "").casefold() != "bot":
             my_post_ids.add(cid)
             _ensure_index_for_my_post(c, repo, pr, cm)
+            cts = _iso_to_ts(cm.get("created_at"))
+            if cts is not None:
+                if earliest_my_post_ts is None or cts < earliest_my_post_ts:
+                    earliest_my_post_ts = cts
+                if latest_my_post_ts is None or cts > latest_my_post_ts:
+                    latest_my_post_ts = cts
         elif cid:
             other_post_ids.add(cid)
 
@@ -464,6 +514,8 @@ def observe_issue_comments(
             prev_ts = _iso_to_ts(existing["remote_updated_at"])
             if obs_ts is not None and prev_ts is not None and obs_ts < prev_ts:
                 continue  # F06: 이미 더 새 편집을 기록했다 — 늦게 도착한 옛 관측은 버린다
+            if existing["status"] == "ignored":
+                continue
         role, uid, login = relax._resolve_sender_role(
             cm, pr_author_id=pr_author_id, pr_author_login=pr_author_login,
             pr_assignees=pr_assignees, my_login=my_login,
@@ -488,6 +540,22 @@ def observe_issue_comments(
             body, repo=repo, pr=pr, my_login=my_login, my_post_ids=my_post_ids,
             other_post_ids=other_post_ids, ignored_logins={_norm_login(login)},
         )
+        created_ts = _iso_to_ts(cm.get("created_at"))
+        if (not token_owned and trig["status"] == "no_trigger"
+                and not trig["other_mentions"] and not trig["other_links"]):
+            after_latest_my_post = bool(my_post_ids) and (
+                latest_my_post_ts is None or created_ts is None or created_ts >= latest_my_post_ts
+            )
+            if after_latest_my_post:
+                if _has_only_foreign_rule_slugs(c, repo, pr, body):
+                    if existing is not None and existing["status"] == "active":
+                        trig = {**trig, "status": "excluded", "reason": "foreign_rule_target"}
+                elif manual:
+                    trig = {**trig, "status": "active", "reason": "", "kind": "manual_reply", "unmentioned": True}
+                elif _has_relax_reply_signal(body):
+                    trig = {**trig, "status": "active", "reason": "", "kind": "reply_signal", "unmentioned": True}
+            elif existing is not None and existing["status"] == "active":
+                trig = {**trig, "status": "stale_round", "reason": "before_latest_review"}
         if existing is None and trig["status"] == "no_trigger" and not token_owned:
             continue
         trig["to"] = my_login
@@ -496,14 +564,24 @@ def observe_issue_comments(
             status, reason = "token_owned", "active_token"
         elif self_pr:
             status, reason = "unauthorized", "self_pr"
+        elif (
+            latest_my_post_ts is not None
+            and created_ts is not None
+            and created_ts < latest_my_post_ts
+            and (status == "held" or (status == "active" and not trig.get("my_links")))
+        ):
+            status, reason = "stale_round", "before_latest_review"
         body_sha = _sha256(body)
-        created_ts = _iso_to_ts(cm.get("created_at"))
         latest_ts = max(x for x in (created_ts, obs_ts, 0.0) if x is not None)
         auto_ok = since is None or latest_ts >= since or bool(existing is not None and existing["manual"])
         if status == "active" and not auto_ok and not manual:
             status, reason = "before_cutoff", "before_deploy_cutoff"
         if existing is not None and existing["body_sha256"] == body_sha and existing["status"] == status:
             if manual and status == "active" and existing["infer_state"] not in ("queued", "running"):
+                if not trig.get("my_links"):
+                    ch = _latest_children(c, existing)
+                    if ch and all(r["status"] in DECIDED for r in ch.values()):
+                        continue
                 _queue(c, existing["id"], int(existing["revision"]), manual=True)
                 out["queued_ids"].append(int(existing["id"]))
             continue
@@ -553,7 +631,15 @@ def observe_issue_comments(
                     " infer_reason=? WHERE id=?",
                     (status, src_id),
                 )
-                _reconcile_children(c, row, [], head_sha="")
+                recon = _reconcile_children(c, row, [], head_sha="")
+                if ((status == "stale_round" or (status == "excluded" and reason == "foreign_rule_target"))
+                        and recon["withdrawn"]):
+                    inv_reason = "before_latest_review" if status == "stale_round" else "foreign_rule_target"
+                    c.execute(
+                        f"UPDATE pr_relax_requests SET invalid_reason=?"
+                        f" WHERE id IN ({','.join('?' * len(recon['withdrawn']))})",
+                        (inv_reason, *recon["withdrawn"]),
+                    )
             out["settle_ids"].append(src_id)
 
     if fetch_complete:
@@ -742,6 +828,8 @@ def _attribute(segments: list[dict], index: list[dict], renderer: str) -> dict:
     section_counts: dict[str, int] = {}
     for e in index:
         section_counts[e["section"]] = section_counts.get(e["section"], 0) + 1
+    single_section = len(section_counts) == 1
+    indexed_post_ids = {str(e.get("post_comment_id") or "") for e in index if e.get("post_comment_id")}
     seg_refs: dict[str, set[int]] = {}
     set_refs: dict[str, set[int]] = {}
     bad: set[str] = set()
@@ -766,6 +854,10 @@ def _attribute(segments: list[dict], index: list[dict], renderer: str) -> dict:
             else:
                 bad.add(seg["id"])
             consumed = _blank(consumed, m)
+        if indexed_post_ids:
+            for m in list(_FOREIGN_COMMENT_REF_RE.finditer(consumed)):
+                if m.group(1) not in indexed_post_ids:
+                    consumed = _blank(consumed, m)
         for m in list(_SECTION_NO_RE.finditer(consumed)):
             sec, n = _section_of(m.group(1)), int(m.group(2))
             hits = {i for i, e in enumerate(index) if e["display_no"] == n and e["section"] == sec}
@@ -777,7 +869,7 @@ def _attribute(segments: list[dict], index: list[dict], renderer: str) -> dict:
         for m in _BARE_NO_RE.finditer(consumed):
             n = int(m.group(1))
             hits = {i for i, e in enumerate(index)
-                    if e["display_no"] == n and (global_numbering or e["section"] == "blocking")}
+                    if e["display_no"] == n and (global_numbering or single_section or e["section"] == "blocking")}
             if len(hits) == 1:
                 refs |= hits
             else:
@@ -787,6 +879,39 @@ def _attribute(segments: list[dict], index: list[dict], renderer: str) -> dict:
             rule = str(e["fp"]).rsplit(":", 1)[-1].casefold()
             if len(rule) >= 6 and rule in low:
                 refs.add(i)
+        if not refs and not sets and seg["id"] not in bad:
+            m_lead = _LEAD_LIST_NO_RE.match(consumed)
+            if m_lead:
+                n = int(m_lead.group(1))
+                hits = {i for i, e in enumerate(index)
+                        if e["display_no"] == n and (global_numbering or single_section or e["section"] == "blocking")}
+                if len(hits) == 1:
+                    refs |= hits
+            else:
+                m_sec = _SECTION_PREFIX_RE.match(consumed)
+                if m_sec:
+                    sec = _section_of(m_sec.group(1))
+                    cands = [i for i, e in enumerate(index) if e["section"] == sec]
+                    colon = seg["text"].find(":")
+                    topic = seg["text"][:colon] if 0 < colon <= 80 else seg["text"]
+                    code_tokens = [
+                        tok for tok in (m.group(0).strip("`").strip().casefold()
+                                        for m in _INLINE_CODE_RE.finditer(topic))
+                        if len(tok) >= 4
+                    ]
+                    if code_tokens:
+                        token_hits = {
+                            i for i in cands
+                            if any(
+                                tok in f"{index[i].get('title') or ''} {index[i].get('fp') or ''} "
+                                       f"{index[i].get('file') or ''}".casefold()
+                                for tok in code_tokens
+                            )
+                        }
+                        if len(token_hits) == 1:
+                            refs |= token_hits
+                    elif len(cands) == 1:
+                        refs.add(cands[0])
         sid = seg["id"]
         groups[seg.get("para") or sid] = groups.get(seg.get("para") or sid, 0) + len(refs) + n_sets
         if seg.get("split") and sid not in bad and not refs and not sets and prev[0] == seg.get("para"):
@@ -807,6 +932,81 @@ def _pr_request_segments(segments: list[dict]) -> list[str]:
         if _PR_REQUEST_RE.search(prose):
             out.append(s["id"])
     return out
+
+
+def _fallback_open_findings(c, repo: str, pr: int) -> list[dict]:
+    """Return open findings posted by me for hierarchical fallback when deterministic attribution fails.
+
+    Prefers all open `blocking` findings; if none exist, falls back to open `non_blocking` findings
+    from the most recent posted review comment.
+    """
+    rows = c.execute(
+        f"""SELECT id, fp, file, line, title, blocking_level, comment_id, updated_at
+            FROM findings
+            WHERE repo=? AND pr_number=? AND status IN ({','.join('?' * len(ELIGIBLE_FINDING_STATUSES))})
+            ORDER BY id ASC""",
+        (repo, pr, *ELIGIBLE_FINDING_STATUSES),
+    ).fetchall()
+    eligible = [r for r in rows if db.is_my_post(r["comment_id"])]
+    if not eligible:
+        return []
+    blocking = [r for r in eligible if (r["blocking_level"] or "blocking") == "blocking"]
+    if blocking:
+        chosen = blocking
+    else:
+        non_blocking = [r for r in eligible if (r["blocking_level"] or "") != "blocking"]
+        latest_cid = max((str(r["comment_id"] or "") for r in non_blocking), default="")
+        same_post = [r for r in non_blocking if str(r["comment_id"] or "") == latest_cid] if latest_cid else non_blocking
+        chosen = same_post or non_blocking
+    out = []
+    for idx, r in enumerate(chosen, 1):
+        sec = r["blocking_level"] or "blocking"
+        out.append({
+            "finding_id": int(r["id"]),
+            "fp": r["fp"],
+            "section": sec if sec in SECTION_LABELS else "blocking",
+            "display_no": idx,
+            "post_comment_id": str(r["comment_id"] or ""),
+            "title": r["title"] or "",
+            "file": r["file"] or "",
+            "line": r["line"] or "",
+            "rule": str(r["fp"]).rsplit(":", 1)[-1],
+            "finding_updated_at": r["updated_at"],
+        })
+    return out
+
+
+def _apply_fallback_refs(c, ctx: dict, src, unattributed: list[str]) -> bool:
+    """Populate `ctx['refs']` from open blocking findings when deterministic targeting held."""
+    fb = _fallback_open_findings(c, ctx["repo"], ctx["pr"])
+    if not fb:
+        return False
+    ctx["hold"] = ""
+    ctx["finding_hold"] = ""
+    for item in fb[:MAX_REFS]:
+        ctx["refs"].append({
+            "ref": "",
+            "finding_id": item["finding_id"],
+            "fp": item["fp"],
+            "section": item["section"],
+            "display_no": item["display_no"],
+            "post_comment_id": item["post_comment_id"],
+            "title": item["title"],
+            "file": item["file"],
+            "line": item["line"],
+            "rule": item["rule"],
+            "span_ids": list(unattributed),
+            "set_span_ids": list(unattributed),
+            "finding_updated_at": item["finding_updated_at"],
+        })
+    for item in fb[MAX_REFS:]:
+        ctx["excluded"].append({
+            "fp": item["fp"], "section": item["section"], "display_no": item["display_no"],
+            "why": "ref_limit", "finding_id": item["finding_id"],
+        })
+    for n, r in enumerate(ctx["refs"], 1):
+        r["ref"] = f"F{n}"
+    return True
 
 
 def resolve_context(c, src) -> dict:
@@ -887,6 +1087,15 @@ def resolve_context(c, src) -> dict:
             index = [{"section": e["section"], "display_no": int(e["display_no"]), "fp": e["fp"],
                       "post_comment_id": e.get("comment_id") or ""} for e in picked]
     ctx["renderer"] = renderer
+    if index and not hold:
+        f_meta = {
+            r["fp"]: (r["title"] or "", r["file"] or "")
+            for r in c.execute("SELECT fp, title, file FROM findings WHERE repo=? AND pr_number=?", (repo, pr)).fetchall()
+        }
+        for e in index:
+            title_v, file_v = f_meta.get(e["fp"], ("", ""))
+            e.setdefault("title", title_v)
+            e.setdefault("file", file_v)
     segments = _segments(body)
     attr = _attribute(segments, index if not hold else [], renderer or "hybrid")
     split_ids = {para for para, n in attr["groups"].items() if n >= 2}
@@ -902,16 +1111,29 @@ def resolve_context(c, src) -> dict:
     ctx["pr_ref"] = bool(pr_ids)
     if pr_ids:
         ctx["pr_span_ids"] = pr_ids
-    if hold:
-        ctx["finding_hold"] = hold
-        if not ctx["pr_ref"]:
-            ctx["hold"] = hold
-        return ctx
     seg_refs, set_refs = attr["seg_refs"], attr["set_refs"]
     attributed_any = set().union(*seg_refs.values()) if seg_refs else set()
     # 대상을 특정하지 못한 문장은 대상이 하나뿐일 때만 그 대상의 범위로 쓴다(F01).
     unattributed = [s["id"] for s in segments
                     if not seg_refs.get(s["id"]) and s["id"] not in bad and s["id"] not in pr_ids]
+    if bool(trig.get("unmentioned")) and _has_only_foreign_rule_slugs(c, repo, pr, body):
+        ctx["finding_hold"] = "foreign_rule_target"
+        if not ctx["pr_ref"]:
+            ctx["hold"] = "foreign_rule_target"
+        return ctx
+    need_fallback = (
+        hold in ("mention_without_unique_post", "mention_without_unique_target")
+        or (bool(trig.get("unmentioned")) and not index)
+    )
+    if (need_fallback and unattributed
+            and (bool(trig.get("unmentioned")) or bool(src["manual"]) or _has_relax_reply_signal(body))):
+        if _apply_fallback_refs(c, ctx, src, unattributed):
+            return ctx
+    if hold:
+        ctx["finding_hold"] = hold
+        if not ctx["pr_ref"]:
+            ctx["hold"] = hold
+        return ctx
     for i, e in enumerate(index):
         f, why = _eligible_finding(c, repo, pr, e["fp"])
         if f is None:
@@ -1416,6 +1638,92 @@ def promote_queued(c, repo: str, pr: int) -> list[int]:
     return promoted
 
 
+def promote_low_confidence(c, request_id: int) -> dict:
+    """Explicitly promote a single `low_confidence` inferred request to `pending_manual` for operator review."""
+    with db.immediate_tx(c):
+        row = c.execute(
+            "SELECT * FROM pr_relax_requests WHERE id=? AND origin='inferred'",
+            (int(request_id),),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "reason": "not_found"}
+        if row["status"] != "low_confidence":
+            return {"ok": False, "reason": "not_low_confidence", "status": row["status"]}
+        ts = db.now()
+        if row["scope"] == "finding":
+            f = c.execute("SELECT status, comment_id FROM findings WHERE id=?", (row["finding_id"],)).fetchone()
+            if not f or f["status"] not in ELIGIBLE_FINDING_STATUSES or not db.is_my_post(f["comment_id"]):
+                c.execute(
+                    "UPDATE pr_relax_requests SET status='withdrawn', invalid_reason='target_closed', updated_at=? WHERE id=?",
+                    (ts, row["id"]),
+                )
+                return {"ok": False, "reason": "target_closed"}
+        if _pending_count(c, row["repo"], int(row["pr_number"])) >= relax.MAX_PENDING_PER_PR:
+            return {"ok": False, "reason": "pending_cap_reached"}
+        cas = c.execute(
+            "UPDATE pr_relax_requests SET status='pending_manual', updated_at=? WHERE id=? AND status='low_confidence'",
+            (ts, row["id"]),
+        )
+        if cas.rowcount != 1:
+            return {"ok": False, "reason": "state_changed"}
+    return {"ok": True, "request_id": int(request_id), "status": "pending_manual"}
+
+
+def ignore_source(c, source_id: int) -> dict:
+    """Locally ignore an author reply source and withdraw its undecided inferred requests (0 GitHub comments)."""
+    with db.immediate_tx(c):
+        row = _source(c, int(source_id))
+        if row is None:
+            return {"ok": False, "reason": "not_found"}
+        if row["status"] == "ignored":
+            return {"ok": True, "source_id": int(source_id), "status": "ignored", "withdrawn": []}
+        if row["infer_state"] == "running":
+            _stop_process(row["runner_pid"], int(source_id))
+        ts = db.now()
+        c.execute(
+            """UPDATE relax_sources
+               SET status='ignored', status_reason='operator_ignored',
+                   infer_state='none', infer_reason='operator_ignored',
+                   run_token=NULL, lease_until=NULL, runner_pid=NULL, updated_at=?
+               WHERE id=?""",
+            (ts, int(source_id)),
+        )
+        recon = _reconcile_children(c, _source(c, int(source_id)), [], head_sha="")
+        ids = recon["withdrawn"]
+        if ids:
+            c.execute(
+                f"UPDATE pr_relax_requests SET invalid_reason='operator_ignored'"
+                f" WHERE id IN ({','.join('?' * len(ids))})",
+                tuple(ids),
+            )
+    promote_queued(c, row["repo"], int(row["pr_number"]))
+    settle_source_reply(c, int(source_id))
+    return {"ok": True, "source_id": int(source_id), "status": "ignored", "withdrawn": ids}
+
+
+def restore_source(c, source_id: int, *, spawn: bool = True) -> dict:
+    """Restore a locally ignored author reply source and re-queue it for interpretation."""
+    with db.immediate_tx(c):
+        row = _source(c, int(source_id))
+        if row is None:
+            return {"ok": False, "reason": "not_found"}
+        if row["status"] != "ignored":
+            return {"ok": False, "reason": "not_ignored", "status": row["status"]}
+        ts = db.now()
+        cas = c.execute(
+            """UPDATE relax_sources
+               SET status='active', status_reason=NULL,
+                   infer_state='queued', infer_reason=NULL,
+                   manual=1, not_before=NULL, llm_started_at=NULL, error=NULL, updated_at=?
+               WHERE id=? AND status='ignored'""",
+            (ts, int(source_id)),
+        )
+        if cas.rowcount != 1:
+            return {"ok": False, "reason": "state_changed"}
+    started = dispatch_queued(c, spawn=spawn)
+    return {"ok": True, "source_id": int(source_id), "status": "active", "started": int(source_id) in started}
+
+
 def _notify_source_once(c, src) -> None:
     """M5: one notification per original comment (edits don't re-notify)."""
     if src["notified_revision"] is not None:
@@ -1573,7 +1881,7 @@ def dispatch_queued(c, *, spawn: bool = True, publish_replies: bool = True) -> l
     rows = c.execute(
         """SELECT * FROM relax_sources WHERE infer_state='queued' AND status='active'
              AND (not_before IS NULL OR not_before <= ?)
-           ORDER BY updated_at, id""",
+           ORDER BY COALESCE(remote_created_at, '') DESC, id DESC""",
         (now,),
     ).fetchall()
     for row in rows:
@@ -2195,17 +2503,17 @@ def _safe_note(text: str, limit: int = 160) -> str:
 def _build_source_reply(src, decided: list, nonce: str, head: str) -> str:
     ref = decision_ref(src["source_kind"], src["comment_id"], int(src["revision"]))
     lines = [
-        f"🤝 **리뷰 완화 요청 처리 (답글 해석 · 수동)** ← `@{src['author_login']}` · "
+        f"💬 **리뷰 의견 반영** ← `@{src['author_login']}` · "
         f"`[lookout:relax-reply v={relax.PROTOCOL_VERSION} ref={ref} status=bundled mode=manual"
         + (f" head={head[:10]}" if head else "") + "]`",
     ]
     for r in decided:
         if r["status"] == "accepted":
-            what = {"dismiss": "의견 철회 수락", "defer": "후속 이관 수락",
-                    "converge_only": "수렴 모드 적용", "pause_pr": "PR 자동 리뷰 일시 중단"}.get(
-                r["applied_action"] or "", r["applied_action"] or "수락")
+            what = {"dismiss": "지적 철회", "defer": "후속 과제로 이관",
+                    "converge_only": "기존 지적 중심 확인으로 전환", "pause_pr": "자동 리뷰 일시 중지"}.get(
+                r["applied_action"] or "", r["applied_action"] or "의견 반영")
         else:
-            what = "유지(거절)"
+            what = "기존 지적 유지"
         target = f"`{r['rule']}`" if r["rule"] else "PR 전체"
         note = _safe_note(r["decision_reason"] or "")
         lines.append(f"- {target}: {what}" + (f" — {note}" if note else ""))
@@ -2421,8 +2729,23 @@ def list_sources(c, repo: str, pr: int) -> list[dict]:
         d = {k: r[k] for k in ("id", "source_kind", "comment_id", "comment_url", "revision", "author_login",
                                "author_role", "trigger_kind", "status", "status_reason", "infer_state",
                                "infer_reason", "infer_revision", "manual", "engine", "model", "effort",
-                               "reply_status", "reply_comment_url", "reply_reason")}
+                               "reply_status", "reply_body", "reply_comment_url", "reply_reason", "remote_created_at")}
         d["needs_classification"] = (r["infer_reason"] == "contract_invalid")
+        vis = re.sub(r"\s+", " ", visible_text(r["body"] or "")).strip() or re.sub(r"\s+", " ", r["body"] or "").strip()
+        d["body_preview"] = (vis[:219] + "…") if len(vis) > 220 else vis
+        res_summary = None
+        if r["result_json"]:
+            try:
+                parsed = json.loads(r["result_json"])
+                if isinstance(parsed, dict) and isinstance(parsed.get("per_ref"), dict):
+                    res_summary = [
+                        {"ref": k, "intent": v.get("intent") or "", "state": v.get("state") or ""}
+                        for k, v in parsed["per_ref"].items()
+                        if isinstance(v, dict)
+                    ]
+            except ValueError:
+                res_summary = None
+        d["result_summary"] = res_summary
         children = _latest_children(c, r)
         d["pending_ids"] = sorted(int(x["id"]) for x in children.values() if x["status"] == "pending_manual")
         d["child_count"] = len(children)
@@ -2437,6 +2760,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--revision", type=int, default=None)
     ns = parser.parse_args(argv)
     run_infer_job(ns.id, token=ns.token, revision=ns.revision)
+    with db.connect() as c:
+        dispatch_queued(c)
     return 0
 
 

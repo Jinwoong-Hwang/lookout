@@ -962,11 +962,10 @@ def _build_reply_body(
     head_sha: str,
     nonce: str,
 ) -> str:
-    mode_ko = {"manual": "수동", "self": "자기 완화", "auto": "자동"}.get(mode, mode)
     if status == "accepted":
-        title = f"🤝 **리뷰 완화 수락 ({mode_ko})**"
+        title = "💬 **리뷰 의견 반영**"
     else:
-        title = f"🤝 **리뷰 완화 거절 ({mode_ko})**"
+        title = "💬 **리뷰 의견 회신**"
     ref = req["request_id"] or f"c{req['source_comment_id']}"
     token_parts = [
         f"v={PROTOCOL_VERSION}",
@@ -980,15 +979,24 @@ def _build_reply_body(
     if head_sha:
         token_parts.append(f"head={head_sha[:10]}")
     mention = f" ← `@{req['requester_login']}`" if req.get("requester_login") and mode != "self" else ""
-    action_ko = ACTION_LABELS.get(applied_action or "none", applied_action or "none")
+    reply_action_labels = {
+        "dismiss": "지적 철회",
+        "defer": "후속 과제로 이관",
+        "converge_only": "기존 지적 중심 확인으로 전환",
+        "pause_pr": "자동 리뷰 일시 중지",
+    }
+    action_ko = reply_action_labels.get(
+        applied_action or "none",
+        ACTION_LABELS.get(applied_action or "none", applied_action or "none"),
+    )
     detail = (note or "").strip()
     if status == "accepted":
-        summary = f"{action_ko} 적용" + (f" — {detail}" if detail else "")
+        summary = f"{action_ko}" + (f" — {detail}" if detail else "")
     else:
         summary = f"기존 지적 유지 — {detail}"
     lines = [
         f"{title}{mention} · `[lookout:relax-reply {' '.join(token_parts)}]`",
-        f"- **처리**: {summary}",
+        f"- **결과**: {summary}",
         _relax_post_marker(nonce),
     ]
     return "\n".join(lines)
@@ -1006,11 +1014,42 @@ def _comment_url(repo: str, pr: int, raw: str | None, cid=None) -> str:
 def _effective_comment_modes(c, repo: str, pr: int) -> set[str]:
     modes = {profiles.policy_for_repo(repo).get("comment_policy", "global")}
     card = c.execute(
-        "SELECT * FROM cards WHERE repo=? AND pr_number=? AND kind='review' ORDER BY id DESC LIMIT 1",
+        """SELECT * FROM cards
+           WHERE repo=? AND pr_number=? AND kind IN ('review', 'approve') AND status != 'archived'
+           ORDER BY id DESC LIMIT 1""",
         (repo, pr),
     ).fetchone()
+    if card is None:
+        card = c.execute(
+            "SELECT * FROM cards WHERE repo=? AND pr_number=? AND kind='review' ORDER BY id DESC LIMIT 1",
+            (repo, pr),
+        ).fetchone()
     if card is not None:
-        modes.add(profiles.policy_from_card(card).get("comment_policy", "global"))
+        try:
+            meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+        except ValueError:
+            meta = {}
+        card_mode = profiles.policy_from_card(card).get("comment_policy", "global")
+        src = meta.get("source") if isinstance(meta, dict) else ""
+        is_rereview_dryrun = (
+            card_mode == "dry_run"
+            and (
+                src == "manual-rereview"
+                or (
+                    src == "review-stopped"
+                    and (
+                        ":rereview:" in str(card["key"] or "")
+                        or bool(isinstance(meta, dict) and meta.get("rereview_source_card_id"))
+                        or card["status"] == "archived"
+                    )
+                )
+            )
+        )
+        # 수동 재리뷰(manual-rereview) 및 취소·아카이브된 재리뷰 파생 카드(review-stopped)가
+        # 리뷰 코멘트 초안 확인용으로 건 dry_run 은 완화 응답 댓글 자동 게시까지 막지 않는다
+        # (silent·레포/전역 dry_run·일반 카드의 dry_run 은 그대로 유지).
+        if not is_rereview_dryrun:
+            modes.add(card_mode)
     return modes
 
 

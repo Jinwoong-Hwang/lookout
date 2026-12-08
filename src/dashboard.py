@@ -422,6 +422,7 @@ def build_board():
                 "progress": card_progress,
                 "pipeline": profiles.pipeline_of(card),
                 "hybrid_tier": meta.get("hybrid_tier") or "",
+                "hybrid_tier_reason": meta.get("hybrid_tier_reason") or (auto_preview.get("tier_reason") if isinstance(auto_preview, dict) else "") or "",
                 "auto_preview": auto_preview,
                 "insights": insights,
                 "health_risks": signals["risks"],
@@ -638,7 +639,61 @@ def do_action(action, card_id, engine=None, model_tier=None):
             kick = True
         elif action == "stop" and card["status"] in ACTIVE_REVIEW:
             prev_status = card["status"]
-            if prev_status == "intake":
+            try:
+                p_obj = json.loads(card["payload"] or "{}") if card["payload"] else {}
+                if not isinstance(p_obj, dict):
+                    p_obj = {}
+            except ValueError:
+                p_obj = {}
+            src_id = p_obj.get("rereview_source_card_id")
+            if src_id is None and p_obj.get("source") in ("manual-rereview", "coverage-drain"):
+                m_src = re.search(r":rereview:(\d+)(?:$|:)", card["key"] or "")
+                if m_src:
+                    src_id = int(m_src.group(1))
+            src_card = None
+            if src_id is not None:
+                try:
+                    src_id_int = int(src_id)
+                except (TypeError, ValueError):
+                    src_id_int = 0
+                if src_id_int > 0 and src_id_int != int(card["id"]):
+                    cand = c.execute(
+                        """SELECT * FROM cards
+                           WHERE id=? AND repo=? AND pr_number=? AND head_sha=? AND status='archived'""",
+                        (src_id_int, card["repo"], int(card["pr_number"]), card["head_sha"]),
+                    ).fetchone()
+                    other_active = c.execute(
+                        """SELECT 1 FROM cards
+                           WHERE repo=? AND pr_number=? AND kind IN ('review','approve')
+                             AND status!='archived' AND id!=? LIMIT 1""",
+                        (card["repo"], int(card["pr_number"]), int(card["id"])),
+                    ).fetchone()
+                    if cand is not None and other_active is None:
+                        src_card = cand
+            if src_card is not None:
+                db.set_status(c, card["id"], "archived")
+                c.execute(
+                    "UPDATE findings SET status='superseded', updated_at=? WHERE card_id=? AND status='pending_verify'",
+                    (db.now(), card["id"]),
+                )
+                orig_st = p_obj.get("rereview_source_status") or ""
+                if src_card["kind"] == "approve":
+                    restore_status = orig_st if orig_st in ("approve_blocked", "done") else "approve_blocked"
+                    db.set_status(
+                        c, src_card["id"], restore_status,
+                        blocked=(1 if restore_status == "approve_blocked" else 0),
+                    )
+                else:
+                    restore_status = orig_st if orig_st in ("commented", "lgtm", "done") else "commented"
+                    db.set_status(c, src_card["id"], restore_status)
+                db.log_event(c, "review_stopped", card["key"], {
+                    "from": prev_status,
+                    "restored_card_id": int(src_card["id"]),
+                    "restored_status": restore_status,
+                })
+                if prev_status != "intake":
+                    stop_target = (card["repo"], card["pr_number"])
+            elif prev_status == "intake":
                 db.set_status(c, card["id"], "triage")
                 db.log_event(c, "review_stopped", card["key"], {
                     "from": prev_status, "triage_card_id": int(card["id"]),
@@ -649,12 +704,6 @@ def do_action(action, card_id, engine=None, model_tier=None):
                     "UPDATE findings SET status='superseded', updated_at=? WHERE card_id=? AND status='pending_verify'",
                     (db.now(), card["id"]),
                 )
-                try:
-                    p_obj = json.loads(card["payload"] or "{}") if card["payload"] else {}
-                    if not isinstance(p_obj, dict):
-                        p_obj = {}
-                except ValueError:
-                    p_obj = {}
                 p_obj["source"] = "review-stopped"
                 new_key = keys.rereview_key(
                     card["repo"], int(card["pr_number"]), card["head_sha"] or "", int(card["id"])
@@ -2295,6 +2344,21 @@ a.cd-src:hover{border-color:var(--accent);color:var(--accent)}
 .rlx-ai-foot{margin-top:7px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)}
 .rlx-ai-apply{height:26px;padding:0 9px;border-radius:6px;font-size:11.5px;font-weight:600;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
 .rlx-ai-apply:hover{border-color:var(--accent);color:var(--accent)}
+.rlx-src-grp{margin:0 0 10px;border:1px solid var(--line);border-radius:10px;background:var(--panel);overflow:hidden}
+details.grp .rlx-src-grp{margin:10px}
+.rlx-src-grp-head{padding:9px 12px;border-bottom:1px solid var(--line);background:rgba(96,165,250,.07);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px}
+.rlx-src-grp-prev{padding:6px 12px;border-bottom:1px solid var(--line);font-size:11.5px;color:var(--muted);white-space:pre-wrap;background:var(--panel2)}
+.rlx-src-grp > .finding,.rlx-src-grp > .msec-box{margin:8px;background:var(--panel2)}
+.rlx-subhdr{margin:8px 10px 4px;padding:4px 8px;border-radius:6px;background:rgba(255,255,255,.04);font-size:11.5px;font-weight:700;color:var(--muted);display:flex;align-items:center;gap:6px}
+.rlx-nb-grp{margin:10px;border:1px dashed var(--line);border-radius:10px;background:var(--panel)}
+.rlx-nb-grp > summary{cursor:pointer;padding:8px 12px;font-size:12px;font-weight:650;color:var(--ink);list-style:none}
+.rlx-nb-grp > summary::-webkit-details-marker{display:none}
+.rlx-item-ctrl{margin-top:7px;border-top:1px dashed var(--line);padding-top:6px}
+.rlx-item-ctrl > summary{cursor:pointer;font-size:11.5px;font-weight:600;color:var(--muted);list-style:none}
+.rlx-item-ctrl > summary::-webkit-details-marker{display:none}
+.finding-has-relax > .tbody,.finding-has-relax > .lbl2,.finding-has-relax > .finding-direct-actions{display:none}
+.finding-has-relax.finding-expand-body > .tbody,.finding-has-relax.finding-expand-body > .lbl2{display:block}
+.finding-relax-link{margin-top:6px;padding:6px 9px;border-radius:7px;background:rgba(96,165,250,.08);border:1px solid rgba(96,165,250,.28);font-size:11.5px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .disp-q-box{margin-top:6px;padding:7px 9px;border-radius:7px;background:rgba(251,191,36,.10);border:1px solid rgba(251,191,36,.35);font-size:12px;line-height:1.48;color:var(--ink)}
 .disp-box{margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);font-size:12px;line-height:1.48}
 .disp-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px}
@@ -3209,7 +3273,7 @@ function rdModelOpts(e,cur){
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur]);
   return [...opts,['__custom','직접 입력…']];}
 // 모델 effort 계약(서버 engines.MODEL_EFFORT_CONTRACT · AGY_FAMILY_CONTRACT 와 같은 값) —
-// 저장할 수 없는 조합(예: Sol/medium, Fable/xhigh, Carbon-xhigh)은 선택지에서 뺀다.
+// 저장할 수 없는 조합(예: Sol/max, Opus/max, Fable/max, Carbon-xhigh)은 선택지에서 뺀다.
 const RD_AGY_SUFFIX=/-(low|medium|high|xhigh|max)$/;
 function rdCodexSlug(model){const o=RD.options.codex;
   const slug=model==='latest'?((o.models[0]||{}).slug||''):model;
@@ -4082,6 +4146,22 @@ function renderByAuthor(){
   }
 }
 function escA(s){return esc(s).replace(/"/g,'&quot;');}
+const TIER_AXIS_LABEL={light:'경량',standard:'표준',deep_single:'심화',large:'심화',multi_agent:'표준+고급',large_security:'표준+고급',sync:'사람확인'};
+function formatTierReasonJS(reason){
+  const raw=String(reason||'').trim();
+  if(!raw)return '';
+  if(raw==='uncertain->standard')return '분류 미확정→표준';
+  if(raw==='default_standard')return '기본 표준';
+  return raw.split('+').map(part=>{
+    if(part.startsWith('large_or_omitted'))return part.replace('large_or_omitted','대형/생략');
+    if(part.startsWith('risk('))return part.replace('risk(','리스크(');
+    if(part.startsWith('converge_deep('))return part.replace('converge_deep(','심층 수렴(');
+    if(part.startsWith('deep('))return part.replace('deep(','심화 조건(');
+    if(part.startsWith('light('))return part.replace('light(','경량 대상(');
+    if(part.startsWith('sync_pattern('))return part.replace('sync_pattern(','동기화 PR(');
+    return part;
+  }).join(' + ');
+}
 function autoToggle(login){
   const a=AUTHORS.find(x=>x.login===login);if(!a)return '';
   const tip=(a.auto_review?'자동 리뷰 켜짐 — 새 PR·새 커밋을 바로 대기열에 등록해 리뷰합니다':'자동 리뷰 꺼짐 — 새 PR 은 리뷰 대상에서 기다립니다')
@@ -4114,15 +4194,21 @@ function tile(c){
   let engText='', engTip='', engAuto=false;
   if(c.status==='triage'){
     if(ap){
+      const axisLbl=TIER_AXIS_LABEL[ap.tier]||'';
+      const tierTxt=axisLbl?`${ap.tier}(${axisLbl})`:ap.tier;
+      const reasonTxt=ap.tier_reason?` · 근거: ${formatTierReasonJS(ap.tier_reason)}`:'';
       engText=`⚡ ${ap.tier} · ${ap.short_label}`;
-      engTip=`Auto 예상: ${ap.tier} — ${(ap.models||[]).join(' + ')||ap.short_label} (${ap.reason||''}) · diff 본문 확인 후 상향될 수 있음`;
+      engTip=`Auto 예상: ${tierTxt} — ${(ap.models||[]).join(' + ')||ap.short_label} (${ap.reason||''}${reasonTxt}) · diff 본문 확인 후 상향될 수 있음`;
       engAuto=true;
     }
   }else{
     const baseEng=c.engine==='auto'?'⚡ auto':(c.model?[c.model,c.effort].filter(Boolean).join(' · '):c.engine);
     const tier=(c.pipeline==='hybrid'&&c.hybrid_tier)?c.hybrid_tier:'';
     engText=[baseEng,tier].filter(Boolean).join(' · ');
-    engTip=c.engine==='auto'?'Auto (하이브리드) — PR 티어별 최적 모델 자동 선택':rdLabel(c.engine,c);
+    const baseTip=c.engine==='auto'?'Auto (하이브리드) — PR 티어별 최적 모델 자동 선택':rdLabel(c.engine,c);
+    const axisLbl=tier?(TIER_AXIS_LABEL[tier]||''):'';
+    const tierInfo=tier?`티어: ${tier}${axisLbl?` (${axisLbl})`:''}${c.hybrid_tier_reason?` · 근거: ${formatTierReasonJS(c.hybrid_tier_reason)}`:''}`:'';
+    engTip=tierInfo?`${baseTip} · ${tierInfo}`:baseTip;
     engAuto=c.engine==='auto';
   }
   const byline=`<div class="cmeta">`
@@ -4797,7 +4883,7 @@ function openModal(c,focus){
       body+=`<div class="tbanner"><span class="tbanner-h" style="color:var(--accent)">⏳ 대기열 등록됨</span><span class="tbanner-sep">·</span><span class="tbanner-txt">실행 중인 리뷰가 끝나면 자동으로 분석을 시작합니다.</span></div>`;
     if(c.error)body+=`<div class="msec"><div class="lbl">참고 / 안내</div><div class="msec-box err"><div class="pre">${esc(c.error)}</div></div></div>`;
     if(c.relax&&(c.relax.pending_count||c.relax.total_accept_count||c.relax.mode||c.relax.unpublished_reply_count)){
-      body+=`<div class="msec msec-relax-active" id="relaxPanelHost"><div class="lbl"><span>작성자 요청 · 완화 상태</span><button type="button" class="tfocus-btn" id="relaxSyncBtn" style="margin-left:auto" onclick="refreshRelaxForOpenCard()">🔄 댓글 동기화</button><button type="button" class="tfocus-btn" id="relaxReinterpretBtn" title="배포 이전 댓글을 포함해 이 PR의 작성자 답글을 다시 해석합니다" onclick="relaxReinterpret()">🔍 답글 다시 해석</button></div><div id="relaxModeBannerSlot"></div><div id="relaxPendingSlot"><div class="tloading"><span class="spin"></span>불러오는 중…</div></div><div id="relaxHistorySlot"></div></div>`;
+      body+=`<div class="msec msec-relax-active" id="relaxPanelHost"><div class="lbl"><span>작성자 요청 · 완화 상태</span><button type="button" class="tfocus-btn" id="relaxSyncBtn" style="margin-left:auto" onclick="refreshRelaxForOpenCard()">🔄 댓글 동기화</button><button type="button" class="tfocus-btn" id="relaxReinterpretBtn" title="배포 이전 댓글을 포함해 이 PR의 작성자 답글을 다시 해석합니다" onclick="relaxReinterpret()">🔍 답글 다시 해석</button></div><div id="relaxModeBannerSlot"></div><div id="relaxStatusSlot"></div><div id="relaxPendingSlot"><div class="tloading"><span class="spin"></span>불러오는 중…</div></div><div id="relaxHistorySlot"></div></div>`;
     }
     const cached=TRIAGE_BRIEF_CACHE[c.id+':'+(c.head||'')]||null;
     body+=`<div id="triageBriefBody" data-card-id="${c.id}">${renderTriageBriefBody(c,cached)}</div>`;
@@ -4832,7 +4918,13 @@ function openModal(c,focus){
       foreign_blocking_open:c.foreign_blocking?`타 리뷰어 차단 ${c.foreign_blocking}건`:'타 리뷰어 차단',
       author_decision_pending:c.pending_blocking?`답변 확인 대기 ${c.pending_blocking}건`:'답변 확인 대기'};
     const covParts=[];
-    if(c.hybrid_tier)covParts.push(`<span class="tf-tier" title="리뷰 티어">⚡ ${esc(c.hybrid_tier)}</span>`);
+    if(c.hybrid_tier){
+      const axisLbl=TIER_AXIS_LABEL[c.hybrid_tier]||'';
+      const reasonTitle=c.hybrid_tier_reason?`리뷰 티어 · ${formatTierReasonJS(c.hybrid_tier_reason)} (${c.hybrid_tier_reason})`:'리뷰 티어';
+      covParts.push(`<span class="tf-tier" title="${escA(reasonTitle)}">⚡ ${esc(c.hybrid_tier)}${axisLbl?` (${esc(axisLbl)})`:''}</span>`);
+      if(c.hybrid_tier_reason)
+        covParts.push(`<span class="tf-size" title="${escA(c.hybrid_tier_reason)}">근거: ${esc(formatTierReasonJS(c.hybrid_tier_reason))}</span>`);
+    }
     if(turns)covParts.push(`<span class="tf-mod">${turns}회차${c.roundtrip_count?` (왕복 ${c.roundtrip_count}회)`:''}</span>`);
     if(c.reviewed_files_count||c.waived_files_count)
       covParts.push(`<span class="tf-size">검토 ${c.reviewed_files_count||0}개${c.waived_files_count?` · 면제 ${c.waived_files_count}`:''}</span>`);
@@ -4987,7 +5079,7 @@ function openModal(c,focus){
     const activeCount=c.findings.filter(f=>f.status!=='rejected').length;
     const syncBtn=`<button type="button" class="tfocus-btn" id="relaxSyncBtn" style="margin-left:auto" title="GitHub PR의 완화 요청 댓글을 동기화합니다" onclick="refreshRelaxForOpenCard()">🔄 댓글 동기화</button><button type="button" class="tfocus-btn" id="relaxReinterpretBtn" title="배포 이전 댓글을 포함해 이 PR의 작성자 답글을 다시 해석합니다" onclick="relaxReinterpret()">🔍 답글 다시 해석</button>`;
     bodyHtml+=`<div class="msec${hasActiveRelax?' msec-relax-active':''}" id="relaxPanelHost"><div class="lbl"><span>리뷰 코멘트${activeCount?` · ${activeCount}건`:''}</span>${syncBtn}</div>`;
-    bodyHtml+=`<div id="relaxModeBannerSlot"></div>`;
+    bodyHtml+=`<div id="relaxModeBannerSlot"></div><div id="relaxStatusSlot"></div>`;
     const mine=f=>['dismiss_pending','defer_pending'].includes(f.status);
     const others=f=>f.comment_id==='exists';
     const rejected=f=>f.status==='rejected';
@@ -5005,15 +5097,17 @@ function openModal(c,focus){
     const renderFindingCard=(f,gk)=>{
       const sc=SEVC[f.severity]||'#6b7688';
       const ob=findingOutcomeBadge(f);
-      return `<div class="finding" style="border-left-color:${stripe(sc)}">
+      return `<div class="finding" data-finding-id="${Number(f.id)}" data-group="${gk}" style="border-left-color:${stripe(sc)}">
         <div class="ft">${esc(f.title)}</div>
         <div class="meta">
           ${f.blocking_level?`<span class="sevtag" style="${pill(f.blocking_level==='blocking'?'#fb7185':f.blocking_level==='non_blocking'?'#fbbf24':'#9fabbe')}">${esc(f.blocking_level==='blocking'?'차단':f.blocking_level==='non_blocking'?(f.demoted_from==='blocking'?'비차단·검증됨':'비차단'):'nit')}</span>`:''}
           <span class="sevtag" style="${pill(sc)}">${esc(f.severity||'?')}</span>
           <span>확신도 ${esc(f.confidence||'?')}</span><span>·</span>
           <code>${esc(f.file||'')}${f.line?(':'+esc(f.line)):''}</code>
+          ${f.comment_id==='DRYRUN'?`<span class="sevtag" style="${pill('#9fabbe')}">미게시(DRYRUN)</span>`:''}
           ${ob?`<span class="sevtag" style="${pill(ob[1])};margin-left:auto">${esc(ob[0])}</span>`:''}
         </div>
+        ${gk==='ours'?`<div class="finding-relax-link" hidden><span>🤝 위 완화 요청 영역에서 검토·수락/거절을 진행 중입니다</span><button type="button" class="tfocus-btn" onclick="this.closest('.finding').classList.toggle('finding-expand-body')">원문 보기</button></div>`:''}
         ${f.demoted_from==='blocking'&&f.demote_reason?`<div class="tbody" style="margin-bottom:6px;color:var(--muted)">검증 강등 근거 (${esc(f.demote_category||'verified')}): ${esc(f.demote_reason)}</div>`:''}
         <div class="tbody">${renderMiniMd(f.problem||'')}</div>
         ${f.fix?`<div class="lbl2">제안</div><div class="tbody">${renderMiniMd(f.fix)}</div>`:''}
@@ -5023,11 +5117,12 @@ function openModal(c,focus){
         ${gk==='gate'?`<div class="lbl2">작성자 답변</div><div class="tbody">${renderMiniMd(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">추후 반영 참조</div><div class="tbody">${renderMiniMd(f.decision_follow_up||'참조 없음')}</div>`:''}${actionable?`<div class="btns"><button class="go" ${fadAttrs(f,c,'accept_author_decision',false)}>답변 수용</button></div>`:''}`:''}
         ${(f.status==='deferred'||f.status==='dismissed')&&f.decision_evidence?`<div class="lbl2">${['operator override',LOCAL_ACCEPT_EV].includes(f.decision_evidence)?'처리 이력':'작성자 결정 근거'}</div><div class="tbody">${renderMiniMd(f.decision_evidence==='operator override'?'운영자가 직접 의견을 철회했습니다.':f.decision_evidence===LOCAL_ACCEPT_EV?'운영자가 다른 리뷰어의 차단 지적을 로컬에서 수용·해제했습니다(코드 수정 확인 아님).':f.decision_evidence)}</div>`:''}
         ${f.latest_disposition?renderFindingDispositionBadge(f.latest_disposition):''}
-        ${(gk==='ours'||gk==='gate')&&actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}
-        ${gk==='ours'&&actionable&&['posted','confirmed','unresolved'].includes(f.status)?`<div class="btns"><button class="btn-withdraw" ${fadAttrs(f,c,'operator_dismiss',false)}>의견 철회</button></div>`:''}
+        ${gk==='ours'
+          ?`<div class="finding-direct-actions">${actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}${actionable&&['posted','confirmed','unresolved'].includes(f.status)?`<div class="btns"><button class="btn-withdraw" ${fadAttrs(f,c,'operator_dismiss',false)}>의견 철회</button></div>`:''}</div>`
+          :`${gk==='gate'&&actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}`}
       </div>`;
     };
-    bodyHtml+=`<details class="grp" id="relaxGateGroup" data-gate-count="${gateRows.length}"${gateHidden}${gateOpen}><summary id="relaxGateSummary">${initGateTitle}</summary><div id="relaxPendingSlot">${initPendingN?'<div class="tloading" style="margin:10px"><span class="spin"></span>완화 요청을 불러오는 중…</div>':''}</div>${gateRows.map(f=>renderFindingCard(f,'gate')).join('')}</details>`;
+    bodyHtml+=`<details class="grp" id="relaxGateGroup" data-gate-count="${gateRows.length}"${gateHidden}${gateOpen}><summary id="relaxGateSummary">${initGateTitle}</summary><div id="relaxPendingSlot">${initPendingN?'<div class="tloading" style="margin:10px"><span class="spin"></span>완화 요청을 불러오는 중…</div>':''}</div><div class="rlx-subhdr" id="relaxGateSubhdr"${gateRows.length?'':' hidden'}>💬 자동 검증(Closure) 감지 답변 · ${gateRows.length}건 — 아래 '답변 수용'으로 차단을 해제할 수 있습니다</div>${gateRows.map(f=>renderFindingCard(f,'gate')).join('')}<div id="relaxNonBlockingSlot"></div></details>`;
     const otherGroups=[
       {k:'ours', t:'내 의견', rows:c.findings.filter(f=>!mine(f)&&!others(f)&&!rejected(f))},
       {k:'them', t:themBlk?`다른 리뷰어 의견 — 미해결 차단 ${themBlk}건 (승인 차단 중)`:'다른 리뷰어 의견 — 할 일 없음', rows:c.findings.filter(f=>!mine(f)&&others(f)&&!rejected(f))},
@@ -5081,7 +5176,7 @@ function openModal(c,focus){
   document.getElementById('ov').classList.add('show');
   window._OPEN_RELAX_CARD=c;
   window._OPEN_DIGEST_CARD=c;
-  if(hasRelaxInfo)loadRelaxPanel(c,false);
+  if(document.getElementById('relaxPanelHost'))loadRelaxPanel(c,false);
   if(document.getElementById('digestPanelHost'))loadDigestPanel(c);
   pendingCommentFetches.forEach(([elId,repo,url])=>loadCommentBody(elId,repo,url));
 }
@@ -5343,6 +5438,7 @@ async function loadRelaxPanel(card,doSync){
     window._RELAX_POLL_ERRS=0;
     window._OPEN_RELAX_DATA=j;
     renderRelaxPanel(card,j);
+    const wasRunning=Boolean(window._RELAX_HAD_RUNNING);
     const hasRunning=(Array.isArray(j.requests)&&j.requests.some(x=>x.latest_review&&x.latest_review.status==='running'))
       ||(Array.isArray(j.inferred_sources)&&j.inferred_sources.some(x=>x.infer_state==='queued'||x.infer_state==='running'));
     window._RELAX_HAD_RUNNING=hasRunning;
@@ -5350,6 +5446,8 @@ async function loadRelaxPanel(card,doSync){
       window._RELAX_REVIEW_TIMER=setTimeout(()=>{
         if(gen===window._RELAX_LOAD_GEN&&window._OPEN_RELAX_CARD&&window._OPEN_RELAX_CARD.id===card.id)loadRelaxPanel(card,false);
       },2000);
+    }else if(wasRunning&&!doSync){
+      load();
     }
     if(doSync){
       const pCnt=Number((j.summary&&j.summary.pending_count)||0);
@@ -5436,11 +5534,11 @@ function renderRelaxAiReviewHtml(reqId,rv,req){
     const defLbl=res.defect_status_label||rv.defect_status_label||'';
     const defPill=defLbl?` <span class="stag" style="${pill(defCol)}" title="결함 유무(머지 차단 처분과 분리)">${esc(defLbl)}</span>`:'';
     const meta=[rv.model||rv.engine,rv.effort].filter(Boolean).join(' · ');
-    const stMap={supported:['✓','#4ade80','확인됨'],partial:['△','#fbbf24','부분 확인'],refuted:['✕','#fb7185','반박·불일치'],unverified:['?','#9fabbe','미확인']};
+    const stMap={supported:['✓ 작성자 주장 확인','#4ade80','작성자 주장이 코드·근거와 일치함'],partial:['△ 부분 확인','#fbbf24','작성자 주장의 일부만 확인됨'],refuted:['✕ 작성자 주장 반박','#fb7185','작성자 주장이 코드·근거와 불일치하거나 반박됨'],unverified:['? 미확인','#9fabbe','제공된 diff·근거만으로 단정 불가']};
     const checks=Array.isArray(res.checks)?res.checks:[];
     const checkHtml=checks.length?`<ul class="rlx-ai-checks">${checks.map(ch=>{
       const sm=stMap[ch.status]||stMap.unverified;
-      return `<li><span style="color:${sm[1]};font-weight:750;flex:0 0 auto" title="${sm[2]}">${sm[0]}</span><div><b>${esc(ch.claim)}</b>${ch.evidence?' — <span style="color:var(--muted)">'+esc(ch.evidence)+'</span>':''}</div></li>`;
+      return `<li style="display:block;padding:4px 0"><div><span class="stag" style="${pill(sm[1])}" title="${sm[2]}">${sm[0]}</span> <b>작성자 주장:</b> ${esc(ch.claim)}</div>${ch.evidence?`<div style="margin-top:3px;color:var(--muted)"><b>검토 근거:</b> ${esc(ch.evidence)}</div>`:''}</li>`;
     }).join('')}</ul>`:'';
     const qHtml=res.decision_question?`<div class="disp-q-box"><b>❓ 판정을 바꿀 질문:</b> ${esc(res.decision_question)}${res.verification_method?`<div style="margin-top:3px;font-size:11.5px;color:var(--muted)"><b>확인 방법:</b> ${esc(res.verification_method)}</div>`:''}</div>`:'';
     const risks=Array.isArray(res.residual_risks)?res.residual_risks:[];
@@ -5474,17 +5572,36 @@ function applyRelaxSuggestedNote(reqId){
   const txt=window._RELAX_SUGGESTED_NOTES[reqId]||'';
   if(el&&txt){el.value=txt;el.focus();showToast('AI 사유 초안을 입력창에 채웠습니다 (최종 수락/거절은 직접 선택하세요)',false);}
 }
+function fmtRelaxTs(iso){
+  if(!iso)return '';
+  const d=new Date(iso);
+  if(Number.isNaN(d.getTime()))return '';
+  const mm=String(d.getMonth()+1).padStart(2,'0');
+  const dd=String(d.getDate()).padStart(2,'0');
+  const hh=String(d.getHours()).padStart(2,'0');
+  const mi=String(d.getMinutes()).padStart(2,'0');
+  return `${mm}/${dd} ${hh}:${mi}`;
+}
 function renderRelaxPanel(card,data){
   const host=document.getElementById('relaxPanelHost');
   const modeSlot=document.getElementById('relaxModeBannerSlot');
+  const statusSlot=document.getElementById('relaxStatusSlot');
   const pendSlot=document.getElementById('relaxPendingSlot');
+  const nbSlot=document.getElementById('relaxNonBlockingSlot');
   const histSlot=document.getElementById('relaxHistorySlot');
   if(!host||!pendSlot)return;
-  // Preserve any in-progress typed notes AND candidate selections across polling re-renders (M4)
+  // Preserve any in-progress typed notes, candidate selections, open compact controls, and NB fold state across polls (M4)
   const savedNotes={};
   const savedCands={};
-  pendSlot.querySelectorAll('input[id^="rlxNote_"],input[id^="rlxFu_"],input[id^="rlxDue_"],input[id^="rlxBatchNote_"]').forEach(inp=>{savedNotes[inp.id]=inp.value;});
-  pendSlot.querySelectorAll('select[id^="rlxCand_"]').forEach(sel=>{savedCands[sel.id]=sel.value;});
+  const savedOpenItems=new Set();
+  if(host.querySelectorAll){
+    host.querySelectorAll('input[id^="rlxNote_"],input[id^="rlxFu_"],input[id^="rlxDue_"],input[id^="rlxBatchNote_"]').forEach(inp=>{savedNotes[inp.id]=inp.value;});
+    host.querySelectorAll('select[id^="rlxCand_"]').forEach(sel=>{savedCands[sel.id]=sel.value;});
+    host.querySelectorAll('details.rlx-item-ctrl[open][data-req-id]').forEach(el=>{savedOpenItems.add(String(el.dataset.reqId));});
+  }
+  const prevNbGrp=document.getElementById('relaxNbGroup');
+  const hadNb=Boolean(prevNbGrp);
+  const nbWasOpen=Boolean(prevNbGrp&&prevNbGrp.open);
   const s=data.summary||{};
   const reqs=Array.isArray(data.requests)?data.requests:[];
   const canDecideFinding=Boolean(data.can_decide_finding);
@@ -5505,102 +5622,220 @@ function renderRelaxPanel(card,data){
     }
   }
 
-  const CLASSIFY_ST=['queued','low_confidence','needs_classification'];
   const pending=reqs.filter(r=>r.status==='pending_manual');
-  const classify=reqs.filter(r=>CLASSIFY_ST.includes(r.status));
-  const history=reqs.filter(r=>r.status!=='pending_manual'&&!CLASSIFY_ST.includes(r.status));
+  const isNonBlockingReq=r=>r.scope==='finding'&&r.finding_blocking_level&&r.finding_blocking_level!=='blocking';
+  const blockingPending=pending.filter(r=>!isNonBlockingReq(r));
+  const nonBlockingPending=pending.filter(isNonBlockingReq);
+  const queuedReqs=reqs.filter(r=>r.status==='queued');
+  const classify=reqs.filter(r=>r.status==='low_confidence'||r.status==='needs_classification');
+  const history=reqs.filter(r=>{
+    if(['pending_manual','queued','low_confidence','needs_classification','superseded'].includes(r.status))return false;
+    if(r.requested_action==='none')return false;
+    if(r.status==='withdrawn'&&['before_latest_review','operator_ignored','foreign_rule_target'].includes(r.invalid_reason))return false;
+    return true;
+  });
+  const pendingByFid={};
+  pending.forEach(r=>{
+    if(r.scope==='finding'&&r.finding_id){
+      const k=Number(r.finding_id);
+      (pendingByFid[k]=pendingByFid[k]||[]).push(r.id);
+    }
+  });
   const srcs=Array.isArray(data.inferred_sources)?data.inferred_sources:[];
-  host.classList.toggle('msec-relax-active', Boolean(pending.length||s.mode));
+  const srcById={};
+  srcs.forEach(x=>{srcById[Number(x.id)]=x;});
+  const hasBusySrc=srcs.some(x=>x.infer_state==='queued'||x.infer_state==='running');
+  host.classList.toggle('msec-relax-active', Boolean(pending.length||s.mode||hasBusySrc||classify.length||queuedReqs.length));
 
   const cardCls=inGateGroup?'finding':'msec-box';
   const cardStyle=inGateGroup?'border-left-color:#fbbf24':'margin-bottom:8px;border-left:3px solid #fbbf24';
-  if(pending.length){
-    const reqActMap={dismiss:'지적 철회',defer:'추후 반영(이관)',converge_only:'수렴 모드',pause_pr:'자동 리뷰 중단'};
-    const acceptBtnMap={dismiss:'수락 (지적 철회)',defer:'수락 (후속 이관)',converge_only:'수락 (수렴 모드)',pause_pr:'수락 (리뷰 중단)'};
-    pendSlot.innerHTML=pending.map(r=>{
-      const ageMin=Math.floor((r.age_seconds||0)/60);
-      const ageTxt=ageMin>=1440?`${Math.floor(ageMin/1440)}일 ${Math.floor((ageMin%1440)/60)}시간 경과`:ageMin>=60?`${Math.floor(ageMin/60)}시간 ${ageMin%60}분 경과`:`${ageMin}분 경과`;
-      const roleKo=r.requester_role==='assignee'?'담당자(assignee)':'PR 작성자';
-      const warn0=(r.requested_action==='converge_only'&&(s.roundtrip_count||0)===0)
-        ?'<div style="margin-top:6px;font-size:11.5px;color:var(--warn)">⚠️ 아직 리뷰 왕복(roundtrip)이 0회입니다. 첫 리뷰 직후 수렴 모드 적용 전 근거를 확인하세요.</div>':'';
-      let targetSel='';
-      if(r.scope==='finding'&&r.target_status==='ambiguous_target'&&Array.isArray(r.candidate_findings)&&r.candidate_findings.length){
-        const opts='<option value="">-- 대상 지적 선택 --</option>'+r.candidate_findings.map(cf=>`<option value="${cf.id}">${esc(cf.file)}${cf.line?':'+esc(cf.line):''} — ${esc(cf.title)}</option>`).join('');
-        targetSel=`<div style="margin-top:6px;font-size:12px"><label>대상 지적 선택 (동일 rule 다중 매칭): <select id="rlxCand_${r.id}" style="margin-left:4px">${opts}</select></label></div>`;
-      }else if(r.scope==='finding'&&r.target_status==='unmatched_target'){
-        targetSel=`<div style="margin-top:6px;font-size:11.5px;color:var(--warn)">⚠️ 현재 열린 내 지적 중 일치하는 대상을 찾지 못했습니다 (${esc(r.target_file||'*')}:${esc(r.rule||'')}).</div>`;
-      }
-      const needCommented=r.scope==='finding'&&r.requested_action==='dismiss'&&r.origin!=='inferred';
-      const acceptDis=(needCommented&&!canDecideFinding)||(r.scope==='finding'&&r.target_status==='unmatched_target');
-      const acceptTip=(needCommented&&!canDecideFinding)?'리뷰 진행 중이거나 피드백 완료 상태가 아니므로 완료 후 결정할 수 있습니다':`${r.action_label} 적용`;
-      const rv=r.latest_review||null;
-      const rvRunning=Boolean(rv&&rv.status==='running');
-      const rvReady=Boolean(rv&&rv.status==='ready');
-      const rvHtml=renderRelaxAiReviewHtml(r.id,rv,r);
-      const reviewBtns=rvRunning
-        ?`<button type="button" class="rlx-btn rlx-btn-review" disabled>검토 중…</button><button type="button" class="rlx-btn" onclick="cancelRelaxReview(${rv.id})">중단</button>`
-        :`<button type="button" class="rlx-btn rlx-btn-review" title="해당 완화 요청과 연관된 diff·열린 지적만 AI로 집중 재검토합니다 (읽기 전용)" onclick="startRelaxReview(${r.id})">${rvReady?'🔄 지적 재검토 다시':'🔍 지적 재검토'}</button>`;
-      const inf=r.origin==='inferred';
-      const isDefer=r.requested_action==='defer';
-      const reqActTitle=reqActMap[r.requested_action]||r.action_label;
-      const acceptBtnLbl=acceptBtnMap[r.requested_action]||'수락';
-      const declineBtnLbl=r.scope==='finding'?'거절 (지적 유지)':'거절 (유지)';
-      const sib=(inf&&r.source_id)?relaxSiblingCounts(reqs,r.source_id):null;
-      const bundleHint=(sib&&sib.total>=2)?`<div class="rlx-bundle-hint" style="margin-top:5px;font-size:11px;color:var(--muted)">💬 같은 답글의 요청 ${esc(relaxSiblingDesc(sib))}이 모두 결정되면 GitHub에 1개 댓글로 묶어 게시됩니다.</div>`:'';
-      const infBadge=inf?`<span class="stag" style="${pill('#60a5fa')}" title="작성자 답글에서 추정한 요청입니다 (토큰 없음)">🔍 추정</span> `:'';
-      const infInfo=inf?`<div style="margin-top:6px;font-size:11.5px;color:var(--muted)">요청 의도 분류: <b>${esc(reqActTitle)}</b>${r.confidence!=null?' · '+esc(Number(r.confidence).toFixed(2)):''}${r.finding_title?` · 대상 지적: ${esc(r.finding_title)}${r.finding_line?' (L'+esc(String(r.finding_line))+')':''}`:''}${r.source_stale?' · <span style="color:var(--warn)">⚠️ 원문이 수정되어 재해석 대기</span>':''}</div>`:'';
-      const bodyHtml0=inf
-        ?`<blockquote style="margin:6px 0 0;padding:4px 10px;border-left:3px solid var(--line);font-size:12px;white-space:pre-wrap">${esc(r.quote||r.evidence_text||'')}</blockquote>`
-        :`<div class="tbody" style="margin-top:6px;font-size:12px">${renderMiniMd(r.evidence_text||'')}</div>`;
-      const deferInputs=(inf&&isDefer)?`<div style="display:flex;gap:6px;flex-wrap:wrap">
-            <input type="text" class="rlx-note-input" style="flex:2;min-width:160px" id="rlxFu_${r.id}" placeholder="후속 참조 (이슈 URL/번호 · 없으면 아래 메모 필수)">
-            <input type="text" class="rlx-note-input" style="flex:1;min-width:110px" id="rlxDue_${r.id}" placeholder="기한 (수락 시 필수 · 예: 2026-12-31)">
-          </div>`:'';
-      const notePh=(inf&&isDefer)?'메모 / 처리 사유 (후속 참조가 없으면 수락 전 필수 · 거절 시 필수)':'처리 사유 입력 (거절 시 필수 · 공개 응답 댓글에 포함)';
-      return `<div class="${cardCls}" style="${cardStyle}">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-          <div style="font-size:12.5px;font-weight:700">${infBadge}🤝 작성자 요청: ${esc(reqActTitle)} · <span style="font-weight:500;color:var(--muted)">${esc(r.reason_label)}</span></div>
-          <span class="stag" style="${pill(r.age_seconds>=86400?'#fb7185':'#fbbf24')}">${esc(ageTxt)}</span>
+  const reqActMap={dismiss:'지적 철회',defer:'추후 반영(이관)',converge_only:'수렴 모드',pause_pr:'자동 리뷰 중단'};
+  const acceptBtnMap={dismiss:'수락 (지적 철회)',defer:'수락 (후속 이관)',converge_only:'수락 (수렴 모드)',pause_pr:'수락 (리뷰 중단)'};
+  const renderPendingCard=(r,compact)=>{
+    const ageMin=Math.floor((r.age_seconds||0)/60);
+    const ageTxt=ageMin>=1440?`${Math.floor(ageMin/1440)}일 ${Math.floor((ageMin%1440)/60)}시간 경과`:ageMin>=60?`${Math.floor(ageMin/60)}시간 ${ageMin%60}분 경과`:`${ageMin}분 경과`;
+    const roleKo=r.requester_role==='assignee'?'담당자(assignee)':'PR 작성자';
+    const warn0=(r.requested_action==='converge_only'&&(s.roundtrip_count||0)===0)
+      ?'<div style="margin-top:6px;font-size:11.5px;color:var(--warn)">⚠️ 아직 리뷰 왕복(roundtrip)이 0회입니다. 첫 리뷰 직후 수렴 모드 적용 전 근거를 확인하세요.</div>':'';
+    let targetSel='';
+    if(r.scope==='finding'&&r.target_status==='ambiguous_target'&&Array.isArray(r.candidate_findings)&&r.candidate_findings.length){
+      const opts='<option value="">-- 대상 지적 선택 --</option>'+r.candidate_findings.map(cf=>`<option value="${cf.id}">${esc(cf.file)}${cf.line?':'+esc(cf.line):''} — ${esc(cf.title)}</option>`).join('');
+      targetSel=`<div style="margin-top:6px;font-size:12px"><label>대상 지적 선택 (동일 rule 다중 매칭): <select id="rlxCand_${r.id}" style="margin-left:4px">${opts}</select></label></div>`;
+    }else if(r.scope==='finding'&&r.target_status==='unmatched_target'){
+      targetSel=`<div style="margin-top:6px;font-size:11.5px;color:var(--warn)">⚠️ 현재 열린 내 지적 중 일치하는 대상을 찾지 못했습니다 (${esc(r.target_file||'*')}:${esc(r.rule||'')}).</div>`;
+    }
+    const needCommented=r.scope==='finding'&&r.requested_action==='dismiss'&&r.origin!=='inferred';
+    const acceptDis=(needCommented&&!canDecideFinding)||(r.scope==='finding'&&r.target_status==='unmatched_target');
+    const acceptTip=(needCommented&&!canDecideFinding)?'리뷰 진행 중이거나 피드백 완료 상태가 아니므로 완료 후 결정할 수 있습니다':`${r.action_label} 적용`;
+    const rv=r.latest_review||null;
+    const rvRunning=Boolean(rv&&rv.status==='running');
+    const rvReady=Boolean(rv&&rv.status==='ready');
+    const rvHtml=renderRelaxAiReviewHtml(r.id,rv,r);
+    const reviewBtns=rvRunning
+      ?`<button type="button" class="rlx-btn rlx-btn-review" disabled>검토 중…</button><button type="button" class="rlx-btn" onclick="cancelRelaxReview(${rv.id})">중단</button>`
+      :`<button type="button" class="rlx-btn rlx-btn-review" title="작성자 완화 요청의 타당성을 코드·diff와 대조해 AI로 검토합니다 (읽기 전용)" onclick="startRelaxReview(${r.id})">${rvReady?'🔄 타당성 재검토':'🔍 타당성 검토'}</button>`;
+    const inf=r.origin==='inferred';
+    const isDefer=r.requested_action==='defer';
+    const reqActTitle=reqActMap[r.requested_action]||r.action_label;
+    const acceptBtnLbl=acceptBtnMap[r.requested_action]||'수락';
+    const declineBtnLbl=r.scope==='finding'?'거절 (지적 유지)':'거절 (유지)';
+    const sib=(inf&&r.source_id)?relaxSiblingCounts(reqs,r.source_id):null;
+    const bundleHint=(!compact&&sib&&sib.total>=2)?`<div class="rlx-bundle-hint" style="margin-top:5px;font-size:11px;color:var(--muted)">💬 같은 답글의 요청 ${esc(relaxSiblingDesc(sib))}이 모두 결정되면 GitHub에 1개 댓글로 묶어 게시됩니다.</div>`:'';
+    const blkPill=r.scope==='finding'
+      ?`<span class="stag" style="${pill(r.finding_blocking_level&&r.finding_blocking_level!=='blocking'?'#fbbf24':'#fb7185')}">${r.finding_blocking_level&&r.finding_blocking_level!=='blocking'?'비차단':'차단'}</span> `
+      :'';
+    const dupN=(r.scope==='finding'&&r.finding_id)?(pendingByFid[Number(r.finding_id)]||[]).length:0;
+    const dupBadge=dupN>=2?`<span class="stag" style="${pill('#a78bfa')}" title="같은 지적에 대해 서로 다른 답글에서 생성된 중복 대기 요청입니다">🔁 중복 요청 ${dupN}건</span> `:'';
+    const dupHint=dupN>=2?`<div style="margin-top:5px;font-size:11px;color:#c4b5fd">🔁 같은 지적에 대한 대기 요청이 ${dupN}건 있습니다 — 최신 답글 1건을 처리하거나 불필요한 답글은 '🚫 이 답글 제외'로 정리하세요.</div>`:'';
+    const infBadge=inf?`<span class="stag" style="${pill('#60a5fa')}" title="작성자 답글에서 추정한 요청입니다 (토큰 없음)">🔍 추정</span> `:'';
+    const infInfo=inf?`<div style="margin-top:6px;font-size:11.5px;color:var(--muted)">요청 의도 분류: <b>${esc(reqActTitle)}</b>${r.confidence!=null?' · '+esc(Number(r.confidence).toFixed(2)):''}${r.finding_title?` · 대상 지적: ${esc(r.finding_title)}${r.finding_line?' (L'+esc(String(r.finding_line))+')':''}`:''}${r.source_stale?' · <span style="color:var(--warn)">⚠️ 원문이 수정되어 재해석 대기</span>':''}</div>`:'';
+    const bodyHtml0=inf
+      ?`<blockquote style="margin:6px 0 0;padding:4px 10px;border-left:3px solid var(--line);font-size:12px;white-space:pre-wrap">${esc(r.quote||r.evidence_text||'')}</blockquote>`
+      :`<div class="tbody" style="margin-top:6px;font-size:12px">${renderMiniMd(r.evidence_text||'')}</div>`;
+    const deferInputs=(inf&&isDefer)?`<div style="display:flex;gap:6px;flex-wrap:wrap">
+          <input type="text" class="rlx-note-input" style="flex:2;min-width:160px" id="rlxFu_${r.id}" placeholder="후속 참조 (이슈 URL/번호 · 없으면 아래 메모 필수)">
+          <input type="text" class="rlx-note-input" style="flex:1;min-width:110px" id="rlxDue_${r.id}" placeholder="기한 (수락 시 필수 · 예: 2026-12-31)">
+        </div>`:'';
+    const notePh=(inf&&isDefer)?'메모 / 처리 사유 (후속 참조가 없으면 수락 전 필수 · 거절 시 필수)':'처리 사유 입력 (거절 시 필수 · 공개 응답 댓글에 포함)';
+    const ctrlInner=`<div class="rlx-controls">
+      ${deferInputs}
+      <input type="text" class="rlx-note-input" id="rlxNote_${r.id}" placeholder="${escA(notePh)}">
+      <div class="rlx-bar">
+        <div class="rlx-bar-left">${reviewBtns}</div>
+        <div class="rlx-bar-right">
+          <button type="button" class="rlx-btn rlx-btn-decline" onclick="relaxDecide(${r.id},'decline','none',null)">${esc(declineBtnLbl)}</button>
+          <button type="button" class="rlx-btn rlx-btn-accept" ${acceptDis?'disabled':''} title="${escA(acceptTip)}" onclick="relaxDecide(${r.id},'accept','${escA(r.requested_action)}',${r.finding_id||'null'})">${esc(acceptBtnLbl)}</button>
         </div>
-        <div style="font-size:11.5px;color:var(--muted);margin-top:4px">요청자 @${esc(r.requester_login)} (${roleKo}) · ${r.scope==='finding'?`<code>${esc(r.target_file||'*')}:${esc(r.rule||'')}</code>`:'PR 전체'} · ${r.attempt_no}회차${r.source_comment_url?` · <a href="${escA(r.source_comment_url)}" target="_blank" rel="noopener">원본 댓글 ↗</a>`:''}</div>
-        ${bodyHtml0}${infInfo}${bundleHint}
-        ${warn0}${targetSel}${rvHtml}
-        <div class="rlx-controls">
-          ${deferInputs}
-          <input type="text" class="rlx-note-input" id="rlxNote_${r.id}" placeholder="${escA(notePh)}">
-          <div class="rlx-bar">
-            <div class="rlx-bar-left">${reviewBtns}</div>
-            <div class="rlx-bar-right">
-              <button type="button" class="rlx-btn rlx-btn-decline" onclick="relaxDecide(${r.id},'decline','none',null)">${esc(declineBtnLbl)}</button>
-              <button type="button" class="rlx-btn rlx-btn-accept" ${acceptDis?'disabled':''} title="${escA(acceptTip)}" onclick="relaxDecide(${r.id},'accept','${escA(r.requested_action)}',${r.finding_id||'null'})">${esc(acceptBtnLbl)}</button>
-            </div>
+      </div>
+    </div>`;
+    const openCtrl=Boolean(isDefer||rvRunning||targetSel||savedNotes['rlxNote_'+r.id]||savedOpenItems.has(String(r.id)));
+    const ctrlHtml=compact
+      ?`<details class="rlx-item-ctrl" data-req-id="${r.id}"${openCtrl?' open':''}><summary>⚙️ 개별 검토 · 사유 입력 · 수락/거절</summary>${ctrlInner}</details>`
+      :ctrlInner;
+    return `<div class="${cardCls}" style="${cardStyle}">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div style="font-size:12.5px;font-weight:700">${blkPill}${infBadge}${dupBadge}🤝 작성자 요청: ${esc(reqActTitle)} · <span style="font-weight:500;color:var(--muted)">${esc(r.reason_label)}</span></div>
+        <span class="stag" style="${pill(r.age_seconds>=86400?'#fb7185':'#fbbf24')}">${esc(ageTxt)}</span>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:4px">요청자 @${esc(r.requester_login)} (${roleKo}) · ${r.scope==='finding'?`<code>${esc(r.target_file||'*')}:${esc(r.rule||'')}</code>`:'PR 전체'} · ${r.attempt_no}회차${r.source_comment_url?` · <a href="${escA(r.source_comment_url)}" target="_blank" rel="noopener">원본 댓글 ↗</a>`:''}</div>
+      ${bodyHtml0}${infInfo}${dupHint}${bundleHint}
+      ${warn0}${targetSel}${rvHtml}
+      ${ctrlHtml}
+    </div>`;
+  };
+  const renderPendingGroupList=(list,subHdrText)=>{
+    if(!list.length)return '';
+    const infBySource={};
+    const tokenPending=[];
+    list.forEach(r=>{
+      if(r.origin==='inferred'&&r.source_id){
+        (infBySource[r.source_id]=infBySource[r.source_id]||[]).push(r);
+      }else{
+        tokenPending.push(r);
+      }
+    });
+    const infGroups=Object.entries(infBySource).sort(([sidA,rowsA],[sidB,rowsB])=>{
+      const sA=srcById[Number(sidA)],sB=srcById[Number(sidB)];
+      const tsA=(sA&&sA.remote_created_at)||(rowsA[0]&&rowsA[0].comment_updated_at)||'';
+      const tsB=(sB&&sB.remote_created_at)||(rowsB[0]&&rowsB[0].comment_updated_at)||'';
+      if(tsA!==tsB)return tsB.localeCompare(tsA);
+      return Number(sidB)-Number(sidA);
+    });
+    const infHtml=infGroups.map(([sid,rows])=>{
+      const sObj=srcById[Number(sid)]||{};
+      const author=sObj.author_login||(rows[0]&&rows[0].requester_login)||'';
+      const tsTxt=fmtRelaxTs(sObj.remote_created_at||(rows[0]&&rows[0].comment_updated_at)||'');
+      const cUrl=sObj.comment_url||(rows[0]&&rows[0].source_comment_url)||'';
+      const prev=sObj.body_preview||'';
+      const trigLbl=sObj.trigger_kind?(RELAX_TRIG_KO[sObj.trigger_kind]||sObj.trigger_kind):'';
+      const compact=rows.length>=2;
+      return `<div class="rlx-src-grp">
+        <div class="rlx-src-grp-head">
+          <div>💬 <b>@${esc(author)}</b> 답글${tsTxt?' · <span style="color:var(--muted)">'+esc(tsTxt)+'</span>':''}${trigLbl?` <span class="stag" style="${pill('#9fabbe')}">${esc(trigLbl)}</span>`:''} <span class="stag" style="${pill('#60a5fa')}">추정 요청 ${rows.length}건</span></div>
+          <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+            ${cUrl?`<a href="${escA(cUrl)}" target="_blank" rel="noopener" style="font-size:11.5px">원본 댓글 ↗</a>`:''}
+            <button type="button" class="tfocus-btn" title="이 답글의 대기 요청을 GitHub 응답 없이 대상에서 제외합니다" onclick="ignoreRelaxSource(${Number(sid)})">🚫 이 답글 제외</button>
           </div>
         </div>
+        ${prev?`<div class="rlx-src-grp-prev">${esc(prev)}</div>`:''}
+        ${rows.map(r=>renderPendingCard(r,compact)).join('')}
+        ${renderRelaxBatchBars(rows,reqs,srcs)}
       </div>`;
-    }).join('')+renderRelaxBatchBars(pending,reqs);
+    }).join('');
+    return (subHdrText?`<div class="rlx-subhdr">${esc(subHdrText)}</div>`:'')+infHtml+tokenPending.map(r=>renderPendingCard(r,false)).join('');
+  };
+
+  const gateGrpEl=document.getElementById('relaxGateGroup');
+  const gCnt=gateGrpEl?Number((gateGrpEl.dataset&&gateGrpEl.dataset.gateCount)||0):0;
+  const blkSub=(inGateGroup&&gCnt>0&&blockingPending.length)?`🤝 머지 차단 완화 요청 · ${blockingPending.length}건`:'';
+  const blkHtml=renderPendingGroupList(blockingPending,blkSub);
+  const nbHtml=renderPendingGroupList(nonBlockingPending,'');
+  if(nbSlot){
+    pendSlot.innerHTML=blkHtml;
+    if(nonBlockingPending.length){
+      const nbOpen=hadNb?nbWasOpen:(blockingPending.length===0&&gCnt===0);
+      nbSlot.innerHTML=`<details class="rlx-nb-grp" id="relaxNbGroup"${nbOpen?' open':''}><summary>📎 비차단 완화 요청 · ${nonBlockingPending.length}건 <span style="font-weight:400;color:var(--muted)">(머지 차단 없음 · 참고용)</span></summary>${nbHtml}</details>`;
+    }else{
+      nbSlot.innerHTML='';
+    }
   }else{
-    pendSlot.innerHTML='';
+    const nbSub=(inGateGroup&&gCnt>0&&nonBlockingPending.length)?`📎 비차단 완화 요청 · ${nonBlockingPending.length}건`:'';
+    pendSlot.innerHTML=blkHtml+renderPendingGroupList(nonBlockingPending,nbSub);
   }
-  pendSlot.insertAdjacentHTML('beforeend',renderRelaxClassifyList(classify,srcs));
+
+  const activeRelaxFids=new Set(pending.filter(r=>r.scope==='finding'&&r.finding_id).map(r=>Number(r.finding_id)));
+  if(host.querySelectorAll){
+    host.querySelectorAll('.finding[data-group="ours"][data-finding-id]').forEach(el=>{
+      const fid=Number(el.dataset&&el.dataset.findingId||0);
+      const hasRx=fid>0&&activeRelaxFids.has(fid);
+      if(el.classList)el.classList.toggle('finding-has-relax',hasRx);
+      const lnk=el.querySelector?el.querySelector('.finding-relax-link'):null;
+      if(lnk)lnk.hidden=!hasRx;
+    });
+  }
+
+  const statusParts=[
+    renderRelaxActiveSources(srcs),
+    renderRelaxQueuedList(queuedReqs,srcs),
+    renderRelaxClassifyList(classify,srcs),
+    renderRelaxNonActionableSources(srcs),
+    renderRelaxExcludedSources(srcs),
+  ].filter(Boolean).join('');
+  if(statusSlot){
+    statusSlot.innerHTML=statusParts;
+  }else if(statusParts){
+    pendSlot.insertAdjacentHTML('beforeend',statusParts);
+  }
 
   const gateGrp=document.getElementById('relaxGateGroup');
   const gateSum=document.getElementById('relaxGateSummary');
+  const gateSub=document.getElementById('relaxGateSubhdr');
   if(gateGrp&&gateSum){
-    const gCnt=Number(gateGrp.dataset.gateCount||0);
-    const total=gCnt+pending.length;
+    if(gateSub)gateSub.hidden=(gCnt===0);
+    const blkTotal=gCnt+blockingPending.length;
+    const nbCnt=nonBlockingPending.length;
+    const total=blkTotal+nbCnt;
     const wasHidden=gateGrp.hidden;
     gateGrp.hidden=(total===0);
     // S5: Only auto-open when transitioning from hidden->visible; preserve user's collapsed state on polls
     if(total>0&&wasHidden)gateGrp.open=true;
-    if(pending.length&&gCnt)gateSum.textContent=`👀 작성자 답변 · 완화 요청 · ${total}건 (답변 ${gCnt} · 완화 ${pending.length})`;
-    else if(pending.length)gateSum.textContent=`👀 작성자 답변 · 완화 요청 · ${pending.length}건`;
-    else gateSum.textContent=`👀 답변 확인 필요 · ${gCnt}건`;
+    if(blkTotal>0){
+      const bits=[];
+      if(gCnt)bits.push(`답변 ${gCnt}`);
+      if(blockingPending.length)bits.push(`차단 완화 ${blockingPending.length}`);
+      gateSum.textContent=`👀 머지 차단 확인 · ${blkTotal}건${bits.length?` (${bits.join(' · ')})`:''}${nbCnt?` · 비차단 완화 ${nbCnt}건`:''}`;
+    }else if(nbCnt>0){
+      gateSum.textContent=`📎 비차단 완화 요청 · ${nbCnt}건 (머지 차단 없음)`;
+    }else{
+      gateSum.textContent=`👀 답변 확인 필요 · ${gCnt}건`;
+    }
   }
 
   if(histSlot){
     if(history.length){
       const hRows=history.slice(0,8).map(r=>{
-        const stKo={accepted:'수락됨',declined:'거절됨',invalid:'형식 오류('+(r.invalid_reason||'')+')',withdrawn:'작성자 철회',superseded:'대체됨'}[r.status]||r.status;
+        const wdLbl=r.invalid_reason==='operator_ignored'?'운영자 제외':(r.invalid_reason==='before_latest_review'?'이전 라운드 제외':'작성자 철회');
+        const stKo={accepted:'수락됨',declined:'거절됨',invalid:'형식 오류('+(r.invalid_reason||'')+')',withdrawn:wdLbl,superseded:'대체됨'}[r.status]||r.status;
         const stCol={accepted:'#2dd4bf',declined:'#fb7185',invalid:'#9fabbe',withdrawn:'#9fabbe'}[r.status]||'#9fabbe';
         const pubBtn=(r.status==='accepted'||r.status==='declined')&&(r.reply_status==='dryrun'||r.reply_status==='post_unknown')
           ?(r.reply_status==='post_unknown'
@@ -5613,7 +5848,8 @@ function renderRelaxPanel(card,data){
           <div>${pubBtn}</div>
         </div>`;
       }).join('');
-      histSlot.innerHTML=`<details class="tmore"${pending.length?'':' open'} style="margin-top:8px"><summary>완화 처리 이력 (${history.length}건)</summary><div style="margin-top:6px">${hRows}${renderRelaxSourceReplies(srcs)}</div></details>`;
+      const histOpen=(!pending.length&&history.some(r=>r.status==='accepted'||r.status==='declined'))?' open':'';
+      histSlot.innerHTML=`<details class="tmore"${histOpen} style="margin-top:8px"><summary>완화 처리 이력 (${history.length}건)</summary><div style="margin-top:6px">${hRows}${renderRelaxSourceReplies(srcs)}</div></details>`;
     }else{
       histSlot.innerHTML='';
     }
@@ -5621,7 +5857,7 @@ function renderRelaxPanel(card,data){
 
   const emptyHint=document.getElementById('relaxEmptyHint');
   if(emptyHint){
-    emptyHint.hidden=Boolean(s.mode||pending.length||history.length||classify.length);
+    emptyHint.hidden=Boolean(s.mode||pending.length||history.length||classify.length||queuedReqs.length||srcs.length);
   }
   Object.entries(savedNotes).forEach(([id,val])=>{
     const el=document.getElementById(id);
@@ -5632,24 +5868,29 @@ function renderRelaxPanel(card,data){
     if(el&&val&&Array.from(el.options).some(o=>o.value===val))el.value=val;
   });
 }
-function renderRelaxBatchBars(pending,reqs){
+function renderRelaxBatchBars(pending,reqs,srcs){
   const groups={};
   const prLeft={};
   pending.filter(r=>r.origin==='inferred'&&r.scope==='finding'&&r.source_id).forEach(r=>{(groups[r.source_id]=groups[r.source_id]||[]).push(r);});
   // S06: 대기열(queued)의 PR 전체 요청도 남은 형제로 센다
   (reqs||pending).filter(r=>r.origin==='inferred'&&r.scope==='pr'&&r.source_id&&(r.status==='pending_manual'||r.status==='queued')).forEach(r=>{prLeft[r.source_id]=(prLeft[r.source_id]||0)+1;});
-  return Object.entries(groups).filter(([,rows])=>rows.length>=2).map(([sid,rows])=>`<div class="msec-box" style="margin-bottom:8px;border-left:3px solid #60a5fa">
-      <div style="font-size:12px;font-weight:700">🔍 같은 답글의 추정 요청 ${rows.length}건 일괄 결정</div>
+  return Object.entries(groups).filter(([,rows])=>rows.length>=2).map(([sid,rows])=>{
+    const sObj=(srcs||[]).find(x=>Number(x.id)===Number(sid));
+    const sTs=sObj?fmtRelaxTs(sObj.remote_created_at):'';
+    const who=sObj&&sObj.author_login?` (@${esc(sObj.author_login)}${sTs?' · '+esc(sTs):''})`:'';
+    return `<div class="msec-box" style="margin-bottom:8px;border-left:3px solid #60a5fa">
+      <div style="font-size:12px;font-weight:700">⚡ 이 답글의 추정 요청 ${rows.length}건 일괄 결정${who}</div>
       <div style="font-size:11.5px;color:var(--muted);margin-top:3px">항목별 입력(사유·후속 참조·기한)을 그대로 쓰고, 비어 있는 사유는 아래 공통 사유로 채웁니다. 한 번에 기록하고 카드 전이는 1회만 수행합니다.</div>
       ${prLeft[sid]?`<div style="font-size:11.5px;color:#fbbf24;margin-top:3px">⚠ 이 답글에는 PR 전체 요청 ${prLeft[sid]}건이 따로 남아 있습니다. 일괄 결정은 지적 항목만 처리하며, PR 전체 요청은 아래 개별 카드에서 결정해야 묶음 응답이 게시됩니다.</div>`:''}
       <div class="rlx-controls">
         <input type="text" class="rlx-note-input" id="rlxBatchNote_${sid}" placeholder="공통 처리 사유 (거절 시 필수)">
-        <div class="rlx-bar"><div class="rlx-bar-left"></div><div class="rlx-bar-right">
+        <div class="rlx-bar"><div class="rlx-bar-left"><button type="button" class="rlx-btn rlx-btn-review" title="이 답글의 모든 완화 요청에 대해 AI 타당성 검토를 시작합니다 (읽기 전용)" onclick="startRelaxReviewBatch(${Number(sid)})">🔍 일괄 타당성 검토</button></div><div class="rlx-bar-right">
           <button type="button" class="rlx-btn rlx-btn-decline" onclick="relaxBatchDecide(${Number(sid)},'decline')">일괄 거절</button>
           <button type="button" class="rlx-btn rlx-btn-accept" onclick="relaxBatchDecide(${Number(sid)},'accept')">일괄 수락</button>
         </div></div>
       </div>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 function relaxSiblingCounts(reqs,sourceId){
   // S06: 같은 원문의 묶음 회신을 막는 형제 — pending + queued, scope 별
@@ -5669,19 +5910,124 @@ function relaxSiblingToast(j){
   const ps=j&&j.pending_siblings;
   return (j&&j.reply_status==='pending_siblings'&&ps&&Number(ps.total))?` — 같은 답글의 남은 요청 ${relaxSiblingDesc(ps)}이 결정되면 1개 댓글로 묶어 게시됩니다`:'';
 }
+const RELAX_SRC_REASON_KO={
+  mention_without_unique_post:'열린 리뷰 댓글이 여러 개여서 대상 미특정',
+  mention_without_unique_target:'본문에서 대상 지적을 특정하지 못함',
+  no_eligible_targets:'현재 열린 내 지적이 없음',
+  recipient_conflict:'다른 사용자와 함께 멘션되어 보류',
+  before_deploy_cutoff:'배포 이전 댓글 (답글 다시 해석으로 수동 실행 가능)',
+  no_engine:'사용 가능한 경량 엔진 없음 (재시도 대기)',
+  launch_failed:'해석 워커 실행 실패 (재시도 대기)',
+  contract_invalid:'AI 분류 응답 형식 오류',
+  timeout:'해석 시간 초과',
+  orphaned:'해석 워커 중단됨',
+  before_latest_review:'최신 리뷰 이전 라운드 댓글',
+  operator_ignored:'운영자가 대상에서 제외',
+  foreign_rule_target:'타 리뷰어 지적(외부 rule slug) 대상 댓글',
+  no_request:'완화 요청 없음',
+  ok:'분류 완료',
+};
+const RELAX_TRIG_KO={mention:'@멘션',link:'댓글 링크','mention+link':'@멘션·링크',reply_signal:'완화 신호 감지',manual_reply:'수동 해석'};
+function relaxSrcReasonText(x){
+  const code=x.infer_reason||x.status_reason||'';
+  return RELAX_SRC_REASON_KO[code]||code;
+}
+function renderRelaxActiveSources(srcs){
+  const items=(srcs||[]).filter(x=>{
+    if(x.status==='deleted'||x.status==='excluded'||x.status==='token_owned'||x.status==='unauthorized'||x.status==='ignored'||x.status==='stale_round')return false;
+    if(x.infer_state==='queued'||x.infer_state==='running')return true;
+    if(x.status==='held'||x.status==='before_cutoff')return true;
+    if(x.needs_classification||x.infer_state==='failed'||x.infer_state==='unknown')return true;
+    if(x.infer_state==='done'&&!x.child_count&&x.infer_reason&&!['ok','no_request','no_eligible_targets'].includes(x.infer_reason))return true;
+    return false;
+  });
+  if(!items.length)return '';
+  return items.map(x=>{
+    const isBusy=(x.infer_state==='queued'||x.infer_state==='running');
+    const stLbl=x.infer_state==='running'?'해석 중':(x.infer_state==='queued'?'해석 대기':(x.status==='held'?'보류':(x.status==='before_cutoff'?'배포 이전':'해석 보류/실패')));
+    const stCol=isBusy?'#60a5fa':((x.infer_state==='failed'||x.needs_classification)?'#fb7185':'#fbbf24');
+    const trigLbl=RELAX_TRIG_KO[x.trigger_kind]||x.trigger_kind||'답글';
+    const rsn=relaxSrcReasonText(x);
+    const engMeta=x.infer_state==='running'?[x.model||x.engine,x.effort].filter(Boolean).join(' · '):'';
+    return `<div class="msec-box" style="margin-bottom:8px;border-left:3px solid ${stCol}">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px">
+        <div>${isBusy?'<span class="spin" style="margin-right:4px"></span>':''}<span class="stag" style="${pill(stCol)}">${esc(stLbl)}</span> <span class="stag" style="${pill('#9fabbe')}">${esc(trigLbl)}</span> <b>@${esc(x.author_login||'')}</b>${engMeta?' · <span style="color:var(--muted)">'+esc(engMeta)+'</span>':''}${rsn?' · <span style="color:var(--muted)">'+esc(rsn)+'</span>':''}</div>
+        <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+          ${x.comment_url?`<a href="${escA(x.comment_url)}" target="_blank" rel="noopener" style="font-size:11.5px">원본 댓글 ↗</a>`:''}
+          ${!isBusy?`<button type="button" class="tfocus-btn" title="이 답글을 대상에서 제외합니다" onclick="ignoreRelaxSource(${Number(x.id)})">🚫 이 답글 제외</button>`:''}
+        </div>
+      </div>
+      ${x.body_preview?`<blockquote style="margin:6px 0 0;padding:4px 10px;border-left:3px solid var(--line);font-size:12px;white-space:pre-wrap;color:var(--muted)">${esc(x.body_preview)}</blockquote>`:''}
+    </div>`;
+  }).join('');
+}
+function renderRelaxNonActionableSources(srcs){
+  const items=(srcs||[]).filter(x=>x.status==='active'&&x.infer_state==='done'&&!x.child_count&&['ok','no_request','no_eligible_targets'].includes(x.infer_reason));
+  if(!items.length)return '';
+  const intentKo={fixed:'수정 완료 보고',question:'질문',none:'완화 요청 아님'};
+  const rows=items.map(x=>{
+    const sum=Array.isArray(x.result_summary)&&x.result_summary.length
+      ?x.result_summary.map(s=>`${s.ref}:${intentKo[s.intent]||s.intent}`).join(', '):relaxSrcReasonText(x)||'완화 요청 없음';
+    return `<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:12px">
+      <div><b>@${esc(x.author_login||'')}</b> <span class="stag" style="${pill('#9fabbe')}">${esc(RELAX_TRIG_KO[x.trigger_kind]||x.trigger_kind||'답글')}</span> · <span style="color:var(--muted)">${esc(sum)}</span>${x.comment_url?` · <a href="${escA(x.comment_url)}" target="_blank" rel="noopener">원본 댓글 ↗</a>`:''}</div>
+      ${x.body_preview?`<blockquote style="margin:4px 0 0;padding:2px 8px;border-left:3px solid var(--line);white-space:pre-wrap;color:var(--muted)">${esc(x.body_preview)}</blockquote>`:''}
+    </div>`;
+  }).join('');
+  return `<details class="tmore" style="margin-top:8px"><summary>감지된 작성자 답글 · 요청 아님 (${items.length}건)</summary><div style="margin-top:6px">${rows}</div></details>`;
+}
+function renderRelaxQueuedList(queuedReqs,srcs){
+  if(!queuedReqs||!queuedReqs.length)return '';
+  const srcById={};
+  (srcs||[]).forEach(x=>{srcById[Number(x.id)]=x;});
+  const rows=queuedReqs.map(r=>{
+    const sObj=r.source_id?srcById[Number(r.source_id)]:null;
+    const tsTxt=fmtRelaxTs((sObj&&sObj.remote_created_at)||r.comment_updated_at||'');
+    const cUrl=(sObj&&sObj.comment_url)||r.source_comment_url||'';
+    return `<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:12px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div><span class="stag" style="${pill('#9fabbe')}">⏳ 대기열</span> <b>${esc(r.intent_label||r.action_label)}</b> · @${esc(r.requester_login||'')}${tsTxt?' ('+esc(tsTxt)+')':''}${r.confidence!=null?' · 요청 의도 분류 '+esc(Number(r.confidence).toFixed(2)):''}${r.finding_title?' · '+esc(r.finding_title):''}${cUrl?` · <a href="${escA(cUrl)}" target="_blank" rel="noopener">원본 댓글 ↗</a>`:''}</div>
+        ${r.source_id?`<button type="button" class="tfocus-btn" title="이 답글의 요청을 대상에서 제외합니다" onclick="ignoreRelaxSource(${Number(r.source_id)})">🚫 이 답글 제외</button>`:''}
+      </div>
+      ${r.quote?`<blockquote style="margin:4px 0 0;padding:2px 8px;border-left:3px solid var(--line);white-space:pre-wrap">${esc(r.quote)}</blockquote>`:''}
+    </div>`;
+  }).join('');
+  return `<details class="tmore" open style="margin-top:8px"><summary>⏳ 상한 초과 대기열 (${queuedReqs.length}건)</summary><div style="margin-top:6px;font-size:11.5px;color:var(--muted)">PR당 동시 대기 상한(5건)을 넘어 순서대로 대기 중인 요청입니다. 위 요청을 처리하거나 불필요한 답글을 제외하면 자동으로 올라옵니다.</div><div style="margin-top:4px">${rows}</div></details>`;
+}
 function renderRelaxClassifyList(classify,srcs){
-  const srcFlag=srcs.filter(x=>x.needs_classification||x.infer_state==='failed'||x.infer_state==='unknown');
-  if(!classify.length&&!srcFlag.length)return '';
-  const stKo={queued:'대기열(상한 초과)',low_confidence:'분류 신뢰 낮음',needs_classification:'출력 계약 위반'};
+  if(!classify.length)return '';
+  const stKo={low_confidence:'분류 신뢰 낮음',needs_classification:'출력 계약 위반'};
   const rows=classify.map(r=>`<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:12px">
-      <span class="stag" style="${pill('#60a5fa')}">🔍 추정</span> <span class="stag" style="${pill('#9fabbe')}">${esc(stKo[r.status]||r.status)}</span>
-      <b>${esc(r.intent_label||r.action_label)}</b>${r.confidence!=null?' · 요청 의도 분류 '+esc(Number(r.confidence).toFixed(2)):''}${r.finding_title?' · '+esc(r.finding_title):''}${r.invalid_reason?' · '+esc(r.invalid_reason):''}
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div><span class="stag" style="${pill('#60a5fa')}">🔍 추정</span> <span class="stag" style="${pill('#9fabbe')}">${esc(stKo[r.status]||r.status)}</span>
+        <b>${esc(r.intent_label||r.action_label)}</b>${r.confidence!=null?' · 요청 의도 분류 '+esc(Number(r.confidence).toFixed(2)):''}${r.finding_title?' · '+esc(r.finding_title):''}${r.invalid_reason?' · '+esc(r.invalid_reason):''}${r.source_comment_url?` · <a href="${escA(r.source_comment_url)}" target="_blank" rel="noopener">원본 댓글 ↗</a>`:''}</div>
+        <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+          ${r.status==='low_confidence'?`<button type="button" class="tfocus-btn" onclick="promoteAndReviewRelax(${r.id})">⬆️ 요청으로 올려 검토</button>`:''}
+          ${r.source_id?`<button type="button" class="tfocus-btn" title="이 답글의 요청을 대상에서 제외합니다" onclick="ignoreRelaxSource(${Number(r.source_id)})">🚫 이 답글 제외</button>`:''}
+        </div>
+      </div>
       ${r.quote?`<blockquote style="margin:4px 0 0;padding:2px 8px;border-left:3px solid var(--line);white-space:pre-wrap">${esc(r.quote)}</blockquote>`:''}
     </div>`).join('');
-  const srows=srcFlag.map(x=>`<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:12px">
-      <span class="stag" style="${pill('#fbbf24')}">답글 해석 ${esc(x.infer_state||'')}</span> @${esc(x.author_login||'')} · ${esc(x.infer_reason||x.status_reason||'')}${x.comment_url?` · <a href="${escA(x.comment_url)}" target="_blank" rel="noopener">원본 댓글 ↗</a>`:''}
-    </div>`).join('');
-  return `<details class="tmore" style="margin-top:8px"><summary>분류 확인 필요 (${classify.length+srcFlag.length}건)</summary><div style="margin-top:6px;font-size:11.5px;color:var(--muted)">자동 실행되지 않는 목록입니다. 원문을 확인한 뒤 필요하면 🔍 답글 다시 해석을 사용하세요.</div><div style="margin-top:4px">${rows}${srows}</div></details>`;
+  return `<details class="tmore" open style="margin-top:8px"><summary>분류 확인 필요 (${classify.length}건)</summary><div style="margin-top:6px;font-size:11.5px;color:var(--muted)">자동 실행되지 않는 목록입니다. 신뢰도가 낮은 항목은 '요청으로 올려 검토'로 타당성 검토를 진행할 수 있습니다.</div><div style="margin-top:4px">${rows}</div></details>`;
+}
+function renderRelaxExcludedSources(srcs){
+  const items=(srcs||[]).filter(x=>x.status==='ignored'||x.status==='stale_round'||(x.status==='excluded'&&x.status_reason==='foreign_rule_target'));
+  if(!items.length)return '';
+  const rows=items.map(x=>{
+    const isIgn=x.status==='ignored';
+    const isForeign=x.status==='excluded'&&x.status_reason==='foreign_rule_target';
+    const stLbl=isIgn?'운영자 제외':(isForeign?'타 리뷰어 대상':'이전 라운드');
+    const stCol=isIgn?'#9fabbe':'#6b7688';
+    const tsTxt=fmtRelaxTs(x.remote_created_at||'');
+    const rsn=relaxSrcReasonText(x);
+    return `<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:12px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div><span class="stag" style="${pill(stCol)}">${esc(stLbl)}</span> <b>@${esc(x.author_login||'')}</b>${tsTxt?' · <span style="color:var(--muted)">'+esc(tsTxt)+'</span>':''}${rsn?' · <span style="color:var(--muted)">'+esc(rsn)+'</span>':''}${x.comment_url?` · <a href="${escA(x.comment_url)}" target="_blank" rel="noopener">원본 댓글 ↗</a>`:''}</div>
+        ${isIgn?`<button type="button" class="tfocus-btn" onclick="restoreRelaxSource(${Number(x.id)})">↩️ 제외 해제</button>`:''}
+      </div>
+      ${x.body_preview?`<blockquote style="margin:4px 0 0;padding:2px 8px;border-left:3px solid var(--line);white-space:pre-wrap;color:var(--muted)">${esc(x.body_preview)}</blockquote>`:''}
+    </div>`;
+  }).join('');
+  return `<details class="tmore" style="margin-top:8px"><summary>제외 · 이전 라운드 답글 (${items.length}건)</summary><div style="margin-top:6px">${rows}</div></details>`;
 }
 function renderRelaxSourceReplies(srcs){
   return srcs.filter(x=>['ready','dryrun','post_unknown','posting','posted','skipped'].includes(x.reply_status)).map(x=>{
@@ -5691,8 +6037,17 @@ function renderRelaxSourceReplies(srcs){
       :(x.reply_status==='posted'
         ?(x.reply_comment_url?`<a href="${escA(x.reply_comment_url)}" target="_blank" rel="noopener" style="font-size:11.5px">묶음 응답 댓글 ↗</a>`:'')
         :`<button type="button" class="tfocus-btn" onclick="relaxSourceReply(${x.id},'publish')">💬 묶음 응답 댓글 게시</button>`);
-    return `<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-      <div><span class="stag" style="${pill('#60a5fa')}">🔍 추정</span> @${esc(x.author_login||'')} 답글 묶음 응답 · ${esc(x.reply_status)}</div><div>${btn}</div>
+    const rawBody=String(x.reply_body||'').replace(/\\n?<!--\\s*hermes:relax-post=[^>]+-->\\s*$/,'').trim();
+    const previewHtml=rawBody
+      ?(x.reply_status==='posted'
+        ?`<details class="tmore" style="margin-top:6px;width:100%"><summary style="font-size:11.5px;color:var(--muted)">게시된 묶음 응답 본문 보기</summary><pre style="margin:4px 0 0;padding:8px 10px;background:var(--bg2);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;word-break:break-word;font-size:11.5px;font-family:inherit;line-height:1.45">${esc(rawBody)}</pre></details>`
+        :`<div style="margin-top:6px;width:100%"><div style="font-size:11px;color:var(--muted);margin-bottom:3px">게시될 묶음 응답 초안:</div><pre style="margin:0;padding:8px 10px;background:var(--bg2);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;word-break:break-word;font-size:11.5px;font-family:inherit;line-height:1.45">${esc(rawBody)}</pre></div>`)
+      :'';
+    return `<div style="padding:6px 0;border-bottom:1px solid var(--line);font-size:12px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div><span class="stag" style="${pill('#60a5fa')}">🔍 추정</span> @${esc(x.author_login||'')} 답글 묶음 응답 · ${esc(x.reply_status)}</div><div>${btn}</div>
+      </div>
+      ${previewHtml}
     </div>`;
   }).join('');
 }
@@ -5735,6 +6090,30 @@ async function relaxReinterpret(){
   }catch(e){showToast('다시 해석 요청 중 오류가 발생했습니다',false);}
   finally{if(btn){btn.disabled=false;btn.textContent='🔍 답글 다시 해석';}}
 }
+async function ignoreRelaxSource(sourceId){
+  if(!confirm('이 답글을 완화 요청 대상에서 제외할까요? (GitHub 댓글은 게시하지 않으며, 대기 중인 추정 요청만 로컬에서 정리됩니다)'))return;
+  try{
+    const r=await fetch('/api/relax/source-ignore',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+      body:JSON.stringify({source_id:sourceId})});
+    const j=await r.json();
+    if(!j.ok){showToast('답글 제외 실패: '+esc(j.reason||'unknown'),false);return;}
+    const wN=(j.withdrawn||[]).length;
+    showToast(wN?`답글을 제외하고 대기 요청 ${wN}건을 정리했습니다`:'답글을 대상에서 제외했습니다',false);
+    await load();
+    if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+  }catch(e){showToast('답글 제외 중 오류가 발생했습니다',false);}
+}
+async function restoreRelaxSource(sourceId){
+  try{
+    const r=await fetch('/api/relax/source-restore',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+      body:JSON.stringify({source_id:sourceId})});
+    const j=await r.json();
+    if(!j.ok){showToast('제외 해제 실패: '+esc(j.reason||'unknown'),false);return;}
+    showToast('답글 제외를 해제하고 다시 해석 대기열에 올렸습니다',false);
+    await load();
+    if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+  }catch(e){showToast('제외 해제 중 오류가 발생했습니다',false);}
+}
 async function relaxSourceReply(sourceId,mode){
   if(mode==='publish'&&!confirm('저장된 묶음 응답 댓글을 GitHub PR에 실제로 게시할까요?'))return;
   const r=await fetch(mode==='publish'?'/api/relax/source-reply-publish':'/api/relax/source-reply-reconcile',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
@@ -5744,17 +6123,68 @@ async function relaxSourceReply(sourceId,mode){
   await load();
   if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
 }
+const RELAX_REVIEW_ERR_KO={
+  request_not_pending:'이미 처리되었거나 대기 상태가 아닌 요청입니다 (목록을 새로고침합니다)',
+  request_not_found:'대상 완화 요청을 찾을 수 없습니다',
+  pr_not_open:'열린 PR이 아니어서 검토할 수 없습니다',
+  remote_unavailable:'GitHub PR 정보를 불러오지 못했습니다',
+  head_unavailable:'PR 최신 커밋 정보를 확인할 수 없습니다',
+  model_unavailable:'사용 가능한 검토 모델이 없습니다',
+  review_active:'이미 타당성 검토가 진행 중입니다',
+  review_limit:'동시 타당성 검토 한도에 도달했습니다 (잠시 후 다시 시도하세요)',
+  launch_failed:'검토 워커 실행에 실패했습니다',
+};
 async function startRelaxReview(reqId){
   try{
     const r=await fetch('/api/relax/review-start',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
       body:JSON.stringify({request_id:reqId})});
     const j=await r.json();
-    if(!j.ok){showToast('검토 시작 실패: '+esc(j.error||j.reason||'unknown'),false);return;}
+    if(!j.ok){
+      const code=String(j.error||j.reason||'unknown');
+      const ko=RELAX_REVIEW_ERR_KO[code];
+      showToast('검토 시작 실패: '+(ko?`${ko} (${esc(code)})`:esc(code)),false);
+      if(code==='request_not_pending'&&window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+      return;
+    }
     window._RELAX_HAD_RUNNING=true;
     window._RELAX_POLL_ERRS=0;
-    showToast('해당 완화 요청만 집중 재검토를 시작했습니다 (읽기 전용)',false);
+    showToast('작성자 완화 요청의 타당성 검토를 시작했습니다 (읽기 전용)',false);
     if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
   }catch(e){showToast('검토 요청 중 오류가 발생했습니다',false);}
+}
+async function startRelaxReviewBatch(sourceId){
+  const data=window._OPEN_RELAX_DATA||{};
+  const rows=(Array.isArray(data.requests)?data.requests:[]).filter(
+    r=>r.status==='pending_manual'&&r.origin==='inferred'&&r.scope==='finding'&&r.source_id===sourceId&&!(r.latest_review&&r.latest_review.status==='running')
+  );
+  if(!rows.length){showToast('검토를 시작할 대기 항목이 없습니다',false);return;}
+  let started=0,busy=0,failed=0;
+  for(const row of rows){
+    try{
+      const r=await fetch('/api/relax/review-start',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+        body:JSON.stringify({request_id:row.id})});
+      const j=await r.json();
+      if(j.ok)started++;
+      else if(j.error==='concurrency_limit')busy++;
+      else failed++;
+    }catch(e){failed++;}
+  }
+  if(started){window._RELAX_HAD_RUNNING=true;window._RELAX_POLL_ERRS=0;}
+  const parts=[];
+  if(started)parts.push(`${started}건 타당성 검토 시작`);
+  if(busy)parts.push(`${busy}건은 동시 실행 한도로 대기(완료 후 다시 클릭)`);
+  if(failed)parts.push(`${failed}건 시작 실패`);
+  showToast(parts.join(' · ')||'검토 시작 실패',false);
+  if(window._OPEN_RELAX_CARD)await loadRelaxPanel(window._OPEN_RELAX_CARD,false);
+}
+async function promoteAndReviewRelax(reqId){
+  try{
+    const pr=await fetch('/api/relax/promote',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+      body:JSON.stringify({request_id:reqId})});
+    const pj=await pr.json();
+    if(!pj.ok){showToast('승격 실패: '+esc(pj.reason||'unknown'),false);return;}
+    await startRelaxReview(reqId);
+  }catch(e){showToast('요청 승격 중 오류가 발생했습니다',false);}
 }
 async function cancelRelaxReview(reviewId){
   try{
@@ -6881,6 +7311,42 @@ class Handler(BaseHTTPRequestHandler):
                     res = relax_infer.reinterpret_pr(c, repo_q, pr_q)
             except Exception as exc:  # noqa: BLE001
                 res = {"ok": False, "reason": str(exc)[:200]}
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/promote":
+            try:
+                req_id = int(data.get("request_id") or 0)
+            except (ValueError, TypeError):
+                req_id = 0
+            if req_id <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax_infer.promote_low_confidence(c, req_id)
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/source-ignore":
+            try:
+                src_id = int(data.get("source_id") or 0)
+            except (ValueError, TypeError):
+                src_id = 0
+            if src_id <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax_infer.ignore_source(c, src_id)
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/source-restore":
+            try:
+                src_id = int(data.get("source_id") or 0)
+            except (ValueError, TypeError):
+                src_id = 0
+            if src_id <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax_infer.restore_source(c, src_id)
             self._send(200, json.dumps(res, ensure_ascii=False))
             return
         elif self.path == "/api/relax/batch-decision":

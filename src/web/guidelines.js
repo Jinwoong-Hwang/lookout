@@ -286,7 +286,18 @@
     previewBusy: false,
     testRun: null,
     pollTimer: null,
+    sideScrollTop: 0,
+    pgScrollTop: 0,
   };
+
+  function _captureModalScroll() {
+    const modal = document.getElementById('modal');
+    if (!modal || typeof modal.querySelector !== 'function') return;
+    const side = modal.querySelector('.gl-side');
+    if (side) GL.sideScrollTop = side.scrollTop;
+    const pg = modal.querySelector('.gl-pg');
+    if (pg) GL.pgScrollTop = pg.scrollTop;
+  }
 
   function _clearTestPoll() {
     if (GL.pollTimer) {
@@ -304,6 +315,8 @@
     if (typeof window.closeDiag === 'function') window.closeDiag();
     _clearTestPoll();
     GL.open = true;
+    GL.sideScrollTop = 0;
+    GL.pgScrollTop = 0;
     const ov = document.getElementById('ov');
     const modal = document.getElementById('modal');
     if (!ov || !modal) return;
@@ -1010,6 +1023,7 @@
     if (!GL.open) return;
     const modal = document.getElementById('modal');
     if (!modal) return;
+    _captureModalScroll();
     const ov = GL.overview || {};
     const warnBanner = ov.warning
       ? '<div class="gl-warn-banner" style="margin:8px 14px 0">' + _glEsc(ov.warning) + '</div>'
@@ -1033,6 +1047,13 @@
         '<div class="gl-col">' + _renderEditorHtml() + '</div>' +
         '<div class="gl-col">' + _renderPlaygroundHtml() + '</div>' +
       '</div>';
+
+    if (typeof modal.querySelector === 'function') {
+      const nextSide = modal.querySelector('.gl-side');
+      if (nextSide) nextSide.scrollTop = GL.sideScrollTop || 0;
+      const nextPg = modal.querySelector('.gl-pg');
+      if (nextPg) nextPg.scrollTop = GL.pgScrollTop || 0;
+    }
   }
 
   function _showValBar(kind, lines) {
@@ -1048,6 +1069,7 @@
   }
 
   async function glSelectFile(relPath) {
+    _captureModalScroll();
     await _loadGuidelineFile(relPath);
     _renderGuidelinesModal();
   }

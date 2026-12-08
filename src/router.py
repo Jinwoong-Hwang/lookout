@@ -146,17 +146,31 @@ def _rereview_refused(c, source, source_card_id: int, reason: str, **extra):
     return None
 
 
+def _resolve_rereview_key(c, base_key: str) -> tuple[str, int | None]:
+    """Return `(key, existing_active_id)` skipping archived stopped-rereview keys."""
+    candidate = base_key
+    n = 1
+    while True:
+        row = db.get_card(c, candidate)
+        if row is None:
+            return candidate, None
+        if row["status"] != "archived":
+            return candidate, int(row["id"])
+        n += 1
+        candidate = f"{base_key}:r{n}"
+
+
 def create_rereview(c, source_card_id: int, engine: str, model_tier: str | None = None):
     """Atomically create one same-head review attempt for a terminal card."""
     source = c.execute("SELECT * FROM cards WHERE id=?", (source_card_id,)).fetchone()
     if not source:
         return _rereview_refused(c, None, source_card_id, "card_gone")
-    target_key = keys.rereview_key(
+    base_key = keys.rereview_key(
         source["repo"], source["pr_number"], source["head_sha"], source_card_id,
     )
-    existing = db.get_card(c, target_key)
-    if existing:
-        return existing["id"]
+    target_key, existing_id = _resolve_rereview_key(c, base_key)
+    if existing_id is not None:
+        return existing_id
     allowed = (
         source["kind"] == "review" and source["status"] in {"commented", "lgtm", "done"}
     ) or (
@@ -182,10 +196,10 @@ def create_rereview(c, source_card_id: int, engine: str, model_tier: str | None 
         if not source:
             c.execute("ROLLBACK")
             return _rereview_refused(c, None, source_card_id, "card_gone_race")
-        existing = db.get_card(c, target_key)
-        if existing:
+        target_key, existing_id = _resolve_rereview_key(c, base_key)
+        if existing_id is not None:
             c.execute("COMMIT")
-            return existing["id"]
+            return existing_id
         allowed = (
             source["kind"] == "review" and source["status"] in {"commented", "lgtm", "done"}
         ) or (
@@ -213,6 +227,9 @@ def create_rereview(c, source_card_id: int, engine: str, model_tier: str | None 
             "assignees": ghclient.pr_assignees(info),
             "head_ref": info.get("headRefName") or "",
             "source": "manual-rereview",
+            "rereview_source_card_id": int(source_card_id),
+            "rereview_source_status": source["status"],
+            "rereview_source_kind": source["kind"],
             "review_policy": review_policy,
             "review_pipeline": config.CFG.get("review_pipeline", "legacy"),
             "review_mode": review_mode,
@@ -274,10 +291,10 @@ def create_coverage_drain(c, source_card_id, engine, model_tier: str | None = No
         return None
     if "partial_review" not in db.lgtm_blockers(c, source):
         return None
-    target_key = f"{keys.rereview_key(source['repo'], source['pr_number'], source['head_sha'], source_card_id)}:drain"
-    existing = db.get_card(c, target_key)
-    if existing:
-        return existing["id"]
+    base_key = f"{keys.rereview_key(source['repo'], source['pr_number'], source['head_sha'], source_card_id)}:drain"
+    target_key, existing_id = _resolve_rereview_key(c, base_key)
+    if existing_id is not None:
+        return existing_id
 
     info = ghclient.pr_view(source["repo"], source["pr_number"])
     if info.get("state") != "OPEN" or info.get("isDraft") or info.get("headRefOid") != source["head_sha"]:
@@ -292,10 +309,10 @@ def create_coverage_drain(c, source_card_id, engine, model_tier: str | None = No
         if "partial_review" not in db.lgtm_blockers(c, source):
             c.execute("ROLLBACK")
             return None
-        existing = db.get_card(c, target_key)
-        if existing:
+        target_key, existing_id = _resolve_rereview_key(c, base_key)
+        if existing_id is not None:
             c.execute("COMMIT")
-            return existing["id"]
+            return existing_id
         if source["head_sha"] != info.get("headRefOid"):
             c.execute("ROLLBACK")
             return None
@@ -308,6 +325,9 @@ def create_coverage_drain(c, source_card_id, engine, model_tier: str | None = No
             "assignees": ghclient.pr_assignees(info),
             "head_ref": info.get("headRefName") or "",
             "source": "coverage-drain",
+            "rereview_source_card_id": int(source_card_id),
+            "rereview_source_status": source["status"],
+            "rereview_source_kind": source["kind"],
             "review_policy": profiles.policy_for_repo(source["repo"]),
             "review_pipeline": "hybrid",
             "review_mode": review_mode,

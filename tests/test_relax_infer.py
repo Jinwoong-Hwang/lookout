@@ -54,13 +54,8 @@ MY_POST_BODY = (
     "<!-- hermes:post=35632327c2084e3a -->"
 )
 
-# 7472400425 — plain author comment: no mention, no link, not an inline reply → 0 calls
-NEG_BODY = (
-    "2건 모두 이번 PR 범위 밖(기존 동작·외부 API 계약 가정)으로 분류하고 후속 과제로 둡니다.\n\n"
-    "1. **지연된 A 토큰 갱신 (`stale-refresh-retains-new-account-profile`)** — 기존 동작이며 이번 PR 범위 밖으로 둡니다.\n"
-    "2. **빈 캐시 전화번호 인증 후 부분 응답 (`partial-profile-refresh-discards-local-verification`)** — "
-    "외부 API 가정에 의존하며 이번 PR 범위를 넘어섭니다."
-)
+# 7472400425 — plain author comment: no mention, no link, no relax signal → 0 calls
+NEG_BODY = "확인했습니다. 로컬에서 빌드하고 테스트를 돌려보고 있습니다."
 
 # 7472400722 — positive: mention + link to my post (verbatim)
 POS_BODY = (
@@ -742,7 +737,7 @@ class RelaxInferTest(unittest.TestCase):
         self.assertIn("요청 의도 분류", dashboard.HTML)
         self.assertIn("분류 확인 필요", dashboard.HTML)
         self.assertIn("🔍 답글 다시 해석", dashboard.HTML)
-        self.assertIn("지적 재검토", dashboard.HTML)
+        self.assertIn("타당성 검토", dashboard.HTML)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
@@ -953,7 +948,10 @@ class RelaxInferTest(unittest.TestCase):
         self.infer_51()
         new_head = "c" * 40
         self.pr_view["headRefOid"] = new_head
-        with patch.object(ghclient, "issue_comments", return_value=_comments()):
+        with patch.object(
+            ghclient, "issue_comments",
+            return_value=[_cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:04:48Z"), _cm(POS_ID, POS_BODY)],
+        ):
             res = relax_infer.reinterpret_pr(self.c, REPO, PR, spawn=False)
         relax_infer.run_infer_job(res["started_ids"][0], run_json=FakeLLM(FULL_OUTPUT))
         rows = self.rows("pending_manual")
@@ -1732,6 +1730,667 @@ process.stdout.write(JSON.stringify({
         self.assertIn("PR 전체 요청 1건이 따로 남아", ui["batch"])
         self.assertIn("relaxSiblingCounts(reqs,r.source_id)", dashboard.HTML)
         self.assertIn("+relaxSiblingToast(j)", dashboard.HTML)
+
+
+    def test_pr1337_multi_post_mention_resolves_open_blocking_findings(self):
+        """PR #1337: 2 open posts (Turn 1 non_blocking + Turn 2 blocking) + @mention resolves open blocking instead of holding."""
+        self.seed()
+        # Add a second posted review comment so open_posts has 2 distinct posts
+        post2_id = "7477113290"
+        post2_url = f"https://github.com/{REPO}/pull/{PR}#issuecomment-{post2_id}"
+        self.c.execute(
+            """INSERT INTO pr_posted_index(repo, pr_number, post_key, comment_id, renderer, ord, section, display_no, fp, posted, created_at)
+               VALUES(?,?,?,?,?,1,?,?,?,1,?)""",
+            (REPO, PR, post2_url, post2_id, "hybrid", "blocking", 1, FPS[0], db.now()),
+        )
+        mention_body = (
+            f"@{ME} 확인 감사합니다. 추가 분기를 늘리지 않고 현 상태(`a5193860b`)를 수용해 진행하겠습니다."
+        )
+        self.sync(comments=[
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:04:48Z"),
+            _cm("7477670149", mention_body, ts="2026-12-07T09:28:58Z"),
+        ])
+        src = self.source("7477670149")
+        self.assertIsNotNone(src)
+        ctx = relax_infer.resolve_context(self.c, src)
+        self.assertEqual(ctx["hold"], "")
+        self.assertEqual({r["fp"] for r in ctx["refs"]}, {FPS[0], FPS[1]})
+        q = "추가 분기를 늘리지 않고 현 상태(`a5193860b`)를 수용해 진행하겠습니다"
+        llm = FakeLLM(_out(("F1", "dismiss", "out_of_scope_base", q, 0.85)))
+        self.run_once(llm)
+        self.assertEqual(len(llm.calls), 1)
+        pending = self.rows("pending_manual")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["finding_id"], self.fids[0])
+
+    def test_pr1337_unmentioned_reply_with_signal_maps_multiple_blocking_findings(self):
+        """PR #1337: unmentioned post-review reply with relax signal auto-triggers and allows shared quote across blocking findings."""
+        self.seed()
+        reply_body = (
+            "지적 감사합니다. 두 항목 모두 본 PR에서 변경하지 않은 기존 동작에 기인하며 "
+            "본 PR 범위 밖으로 두고 별도 후속 티켓 후보로 정리하겠습니다."
+        )
+        self.sync(comments=[
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:04:48Z"),
+            _cm("7478245341", reply_body, ts="2026-12-07T09:52:28Z"),
+        ])
+        src = self.source("7478245341")
+        self.assertIsNotNone(src)
+        self.assertEqual(src["trigger_kind"], "reply_signal")
+        ctx = relax_infer.resolve_context(self.c, src)
+        self.assertEqual(ctx["hold"], "")
+        self.assertEqual({r["fp"] for r in ctx["refs"]}, {FPS[0], FPS[1]})
+        q = "본 PR 범위 밖으로 두고 별도 후속 티켓 후보로 정리하겠습니다"
+        llm = FakeLLM(_out(
+            ("F1", "defer", "out_of_scope_base", q, 0.88),
+            ("F2", "defer", "out_of_scope_base", q, 0.86),
+        ))
+        self.run_once(llm)
+        pending = self.rows("pending_manual")
+        self.assertEqual(len(pending), 2)
+        self.assertEqual({r["finding_id"] for r in pending}, {self.fids[0], self.fids[1]})
+
+    def test_unmentioned_before_post_or_other_mention_ignored_and_manual_reinterpret_includes_post_reply(self):
+        self.seed()
+        # Before my review post (even with signal) + @other mention -> both ignored on auto sync
+        before_cm = _cm("8001", "기존 동작이라 별도 후속 티켓으로 처리하겠습니다.", ts="2026-12-07T04:50:00Z")
+        other_cm = _cm("8002", "@someone-else 기존 동작이라 별도 후속 티켓으로 처리하겠습니다.", ts="2026-12-07T05:10:00Z")
+        plain_after = _cm("8003", "확인했습니다. 로컬 테스트 중입니다.", ts="2026-12-07T05:11:00Z")
+        comments = [
+            before_cm,
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:04:48Z"),
+            other_cm,
+            plain_after,
+        ]
+        self.sync(comments=comments)
+        self.assertIsNone(self.source("8001"))
+        self.assertIsNone(self.source("8002"))
+        self.assertIsNone(self.source("8003"))
+        # Manual reinterpret picks up post-review unmentioned plain reply (8003), still ignores 8001 and 8002
+        with patch.object(ghclient, "issue_comments", return_value=comments):
+            res = relax_infer.reinterpret_pr(self.c, REPO, PR, spawn=False)
+        self.assertEqual(len(res["queued_ids"]), 1)
+        src = self.source("8003")
+        self.assertIsNotNone(src)
+        self.assertEqual(src["trigger_kind"], "manual_reply")
+        self.assertIsNone(self.source("8001"))
+        self.assertIsNone(self.source("8002"))
+
+    def test_promote_low_confidence_and_source_preview(self):
+        self.seed()
+        self.sync()
+        low_out = _out(("F1", "dismiss", "out_of_scope_base", Q1, 0.45))
+        self.run_once(FakeLLM(low_out))
+        low_rows = self.rows("low_confidence")
+        self.assertEqual(len(low_rows), 1)
+        rid = int(low_rows[0]["id"])
+        res = relax_infer.promote_low_confidence(self.c, rid)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["status"], "pending_manual")
+        # Second promote rejects because it's no longer low_confidence
+        res2 = relax_infer.promote_low_confidence(self.c, rid)
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["reason"], "not_low_confidence")
+        # list_sources exposes body_preview and remote_created_at
+        srcs = relax_infer.list_sources(self.c, REPO, PR)
+        self.assertEqual(len(srcs), 1)
+        self.assertTrue(srcs[0]["body_preview"])
+        self.assertIn("remote_created_at", srcs[0])
+
+    def test_pr10530_numbered_list_foreign_link_and_section_code_attribution(self):
+        """PR #10530: leading numbered list items, foreign comment link `N번` isolation, and section+backtick topic matching."""
+        self.seed()
+        self.c.execute("UPDATE findings SET title=? WHERE id=?",
+                       ("인코딩된 `_preload_` 키가 로그인 전 화면의 복원을 가립니다", self.fids[2]))
+        self.c.execute("UPDATE findings SET title=? WHERE id=?",
+                       ("딥링크 양보 종료 콜백의 goLogin이 이동 완료를 걸러내지 못합니다", self.fids[3]))
+        prev_url = f"https://github.com/{REPO}/pull/{PR}#issuecomment-7505059599"
+        reply_body = (
+            f"@{ME} ([원 코멘트]({POST_URL}))\n\n"
+            f"1. 로그인 완료 콜백: [앞선 회신]({prev_url}) 2번과 같습니다. 로그인 완료 흐름(`pages/login/index.tsx`)은 이 PR 이 바꾸지 않았습니다.\n"
+            "2. 스텁 폴백: 이 PR 에서는 고치지 않습니다. 하이드레이션 10초 초과와 그 직후 두 번째 채팅 푸시가 겹쳐야 생기는 좁은 경로입니다. "
+            "후속 티켓 zigbang/product-hub#6661 에서 함께 봅니다.\n"
+            f"- 비차단 — 인코딩된 `_preload_`: [앞선 회신]({prev_url}) 1번과 같습니다.\n"
+            "- 비차단 — 양보 종료 뒤 `goLogin`: dev WebKit 재현 5회 모두 정상 동작했습니다. 재현되지 않아 이 PR 에서는 바꾸지 않습니다."
+        )
+        self.sync(comments=[
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:04:48Z"),
+            _cm("7505154864", reply_body, ts="2026-12-08T03:48:16Z"),
+        ])
+        src = self.source("7505154864")
+        self.assertIsNotNone(src)
+        ctx = relax_infer.resolve_context(self.c, src)
+        self.assertEqual(ctx["hold"], "")
+        got = {(r["finding_id"], tuple(r["span_ids"])) for r in ctx["refs"]}
+        self.assertEqual(got, {
+            (self.fids[0], ("S2",)),
+            (self.fids[1], ("S3",)),
+            (self.fids[2], ("S4",)),
+            (self.fids[3], ("S5",)),
+        })
+        by_fid = {r["finding_id"]: r["ref"] for r in ctx["refs"]}
+        llm = FakeLLM(_out(
+            (by_fid[self.fids[0]], "dismiss", "out_of_scope_base", "은 이 PR 이 바꾸지 않았습니다", 0.88),
+            (by_fid[self.fids[1]], "defer", "out_of_scope_base", "후속 티켓 zigbang/product-hub#6661 에서 함께 봅니다", 0.91),
+            (by_fid[self.fids[2]], "dismiss", "out_of_scope_base", "1번과 같습니다", 0.85),
+            (by_fid[self.fids[3]], "dismiss", "unverified_assumption", "재현되지 않아 이 PR 에서는 바꾸지 않습니다", 0.84),
+        ))
+        self.run_once(llm)
+        pending = self.rows("pending_manual")
+        self.assertEqual(len(pending), 4)
+        self.assertEqual({r["finding_id"] for r in pending}, set(self.fids[:4]))
+
+    def test_single_section_non_blocking_numbered_list_attribution(self):
+        """Hybrid comment with only non_blocking findings attributes `1.` / `2.` list items cleanly."""
+        self.seed()
+        post2_id = "7402190252"
+        post2_url = f"https://github.com/{REPO}/pull/{PR}#issuecomment-{post2_id}"
+        for disp_no, fp in enumerate((FPS[2], FPS[3]), 1):
+            self.c.execute(
+                """INSERT INTO pr_posted_index(repo, pr_number, post_key, comment_id, renderer, ord, section, display_no, fp, posted, created_at)
+                   VALUES(?,?,?,?,?,?,'non_blocking',?,?,1,?)""",
+                (REPO, PR, post2_url, post2_id, "parsed:hybrid", disp_no, disp_no, fp, db.now()),
+            )
+        reply_body = (
+            f"@{ME} ([원 코멘트]({post2_url}))\n\n"
+            "1. 첫 번째 비차단 지적은 의도한 한계로 둡니다.\n"
+            "2. 두 번째 비차단 지적은 이 PR 에서는 다루지 않습니다."
+        )
+        post2_body = (
+            f"1. **[비차단] 첫 번째**: (생략)\n<!-- hermes:fp={FPS[2]} -->\n"
+            f"2. **[비차단] 두 번째**: (생략)\n<!-- hermes:fp={FPS[3]} -->\n"
+            "<!-- hermes:post=7402190252abcdef -->"
+        )
+        self.sync(comments=[
+            _cm(post2_id, post2_body, user=ME, user_id="3001", ts="2026-12-07T04:00:00Z"),
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:04:48Z"),
+            _cm("7505059599", reply_body, ts="2026-12-08T03:40:00Z"),
+        ])
+        src = self.source("7505059599")
+        self.assertIsNotNone(src)
+        ctx = relax_infer.resolve_context(self.c, src)
+        self.assertEqual(ctx["hold"], "")
+        self.assertEqual(
+            [(r["finding_id"], r["section"], r["display_no"], r["span_ids"]) for r in ctx["refs"]],
+            [(self.fids[2], "non_blocking", 1, ["S2"]), (self.fids[3], "non_blocking", 2, ["S3"])],
+        )
+
+    def test_dashboard_relax_status_slot_visible_when_gate_group_hidden(self):
+        """Running interpretation & classify items render into #relaxStatusSlot outside hidden #relaxGateGroup."""
+        import os
+        import re
+        import shutil
+        from src import dashboard
+        from tests.test_advanced_models import _js_fn
+
+        self.assertIn("if(document.getElementById('relaxPanelHost'))loadRelaxPanel(c,false);", dashboard.HTML)
+        idx_status = dashboard.HTML.index('id="relaxStatusSlot"')
+        idx_gate = dashboard.HTML.index('id="relaxGateGroup"')
+        self.assertLess(idx_status, idx_gate)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        const_m = re.search(r"const RELAX_SRC_REASON_KO=\{.*?\};\s*const RELAX_TRIG_KO=\{.*?\};", dashboard.HTML, re.S)
+        self.assertIsNotNone(const_m)
+        fns = ("esc", "escA", "fmtRelaxTs", "relaxSrcReasonText", "renderRelaxActiveSources",
+               "renderRelaxNonActionableSources", "renderRelaxQueuedList", "renderRelaxClassifyList",
+               "renderRelaxExcludedSources", "renderRelaxSourceReplies", "renderRelaxBatchBars",
+               "relaxSiblingCounts", "relaxSiblingDesc", "relaxAiRecommend", "renderRelaxAiReviewHtml",
+               "renderRelaxPanel")
+        src = const_m.group(0) + "\n" + "\n".join(_js_fn(dashboard.HTML, n) for n in fns)
+        harness = r"""
+function pill(c){return '';}
+function makeEl(id,extra){
+  return Object.assign({
+    id, innerHTML:'', hidden:false, open:false, dataset:{},
+    classList:{toggles:{}, toggle(k,v){this.toggles[k]=Boolean(v);}},
+    querySelectorAll(){return [];},
+    insertAdjacentHTML(pos,html){this.innerHTML=(pos==='afterbegin')?(html+this.innerHTML):(this.innerHTML+html);}
+  }, extra||{});
+}
+const mkFinding=(fid)=>{
+  const lnk={hidden:true};
+  return {
+    dataset:{group:'ours',findingId:String(fid)},
+    classList:{toggles:{}, toggle(k,v){this.toggles[k]=Boolean(v);}},
+    querySelector(s){return s==='.finding-relax-link'?lnk:null;},
+    _lnk:lnk,
+  };
+};
+const ourFindings=[mkFinding(101),mkFinding(102),mkFinding(103)];
+const els={
+  relaxPanelHost:makeEl('relaxPanelHost',{querySelectorAll(sel){
+    if(sel&&sel.indexOf('data-group="ours"')>=0)return ourFindings;
+    return [];
+  }}),
+  relaxModeBannerSlot:makeEl('relaxModeBannerSlot'),
+  relaxStatusSlot:makeEl('relaxStatusSlot'),
+  relaxPendingSlot:makeEl('relaxPendingSlot'),
+  relaxNonBlockingSlot:makeEl('relaxNonBlockingSlot'),
+  relaxGateGroup:makeEl('relaxGateGroup',{dataset:{gateCount:'0'}}),
+  relaxGateSummary:makeEl('relaxGateSummary'),
+  relaxGateSubhdr:makeEl('relaxGateSubhdr'),
+  relaxHistorySlot:makeEl('relaxHistorySlot'),
+  relaxEmptyHint:makeEl('relaxEmptyHint'),
+};
+const document={getElementById:id=>els[id]||null};
+const window={_RELAX_SUGGESTED_NOTES:{}};
+renderRelaxPanel({repo:'r',pr:10530},{
+  summary:{mode:null},
+  requests:[{id:22,source_id:45,status:'low_confidence',requested_action:'dismiss',intent_label:'의견 철회 요청',action_label:'의견 철회',confidence:0.45,quote:'이 PR 에서는 고치지 않습니다',finding_title:'스텁 폴백',source_comment_url:'https://github.com/a/b/pull/10530#issuecomment-1'}],
+  inferred_sources:[{id:45,status:'active',infer_state:'running',engine:'codex',model:'gpt-6.1-terra',effort:'medium',trigger_kind:'mention+link',author_login:'Jinwoong-Hwang',comment_url:'https://github.com/a/b/pull/10530#issuecomment-7505154864',body_preview:'1. 로그인 완료 콜백'}],
+});
+const case1={
+  gateHidden:els.relaxGateGroup.hidden,
+  pendHtml:els.relaxPendingSlot.innerHTML,
+  statusHtml:els.relaxStatusSlot.innerHTML,
+  activeCls:els.relaxPanelHost.classList.toggles['msec-relax-active'],
+};
+const mkReq=(id,sid,st,title,blk)=>({
+  id, origin:'inferred', source_id:sid, status:st, scope:'finding', requested_action:'dismiss',
+  action_label:'의견 철회', intent_label:'의견 철회 요청', reason_label:'기존 동작·PR 범위 밖',
+  requester_login:'breadceo', requester_role:'author', target_file:'a.ts', rule:'r'+id,
+  finding_id:100+id, finding_title:title, finding_blocking_level:blk||'blocking',
+  attempt_no:1, age_seconds:60, confidence:0.9,
+  quote:'범위 밖 '+id, source_comment_url:'https://github.com/a/b/pull/1337#issuecomment-'+sid,
+});
+renderRelaxPanel({repo:'r',pr:1337},{
+  summary:{mode:null},
+  requests:[
+    mkReq(1,10,'pending_manual','f1'), mkReq(2,10,'pending_manual','f2'),
+    mkReq(3,20,'pending_manual','f3'), mkReq(4,20,'pending_manual','f4'),
+    mkReq(5,30,'queued','f5'),
+  ],
+  inferred_sources:[
+    {id:10,status:'active',infer_state:'done',trigger_kind:'mention',author_login:'breadceo',remote_created_at:'2026-12-08T04:02:41Z',comment_url:'https://github.com/a/b/pull/1337#issuecomment-10',body_preview:'답글 10'},
+    {id:20,status:'active',infer_state:'done',trigger_kind:'reply_signal',author_login:'breadceo',remote_created_at:'2026-12-08T05:06:50Z',comment_url:'https://github.com/a/b/pull/1337#issuecomment-20',body_preview:'답글 20'},
+    {id:30,status:'ignored',status_reason:'operator_ignored',infer_state:'none',trigger_kind:'mention',author_login:'breadceo',remote_created_at:'2026-12-07T09:28:58Z',comment_url:'https://github.com/a/b/pull/1337#issuecomment-30',body_preview:'제외 답글'},
+    {id:40,status:'stale_round',status_reason:'before_latest_review',infer_state:'none',trigger_kind:'manual_reply',author_login:'breadceo',remote_created_at:'2026-12-07T09:52:28Z',comment_url:'https://github.com/a/b/pull/1337#issuecomment-40',body_preview:'과거 답글'},
+  ],
+});
+const case2={
+  pendHtml:els.relaxPendingSlot.innerHTML,
+  statusHtml:els.relaxStatusSlot.innerHTML,
+};
+els.relaxGateGroup.dataset.gateCount='1';
+renderRelaxPanel({repo:'r',pr:1337},{
+  summary:{mode:null},
+  requests:[
+    mkReq(1,10,'pending_manual','nb1','non_blocking'),
+    mkReq(2,10,'pending_manual','nb2','non_blocking'),
+    Object.assign(mkReq(7,30,'withdrawn','old'),{invalid_reason:'before_latest_review'}),
+    Object.assign(mkReq(8,30,'withdrawn','ign'),{invalid_reason:'operator_ignored'}),
+    Object.assign(mkReq(9,47,'withdrawn','fgn'),{invalid_reason:'foreign_rule_target'}),
+    Object.assign(mkReq(10,38,'declined','dec'),{decision_reason:'수정 필요'}),
+  ],
+  inferred_sources:[
+    {id:10,status:'active',infer_state:'done',trigger_kind:'mention',author_login:'breadceo',remote_created_at:'2026-12-08T04:02:41Z',comment_url:'https://github.com/a/b/pull/1337#issuecomment-10',body_preview:'답글 10'},
+    {id:47,status:'excluded',status_reason:'foreign_rule_target',infer_state:'none',trigger_kind:'reply_signal',author_login:'breadceo',remote_created_at:'2026-12-08T05:06:50Z',comment_url:'https://github.com/a/b/pull/1337#issuecomment-47',body_preview:'타 리뷰어 답글'},
+  ],
+});
+const case3={
+  gateSum:els.relaxGateSummary.textContent,
+  pendHtml:els.relaxPendingSlot.innerHTML,
+  nbHtml:els.relaxNonBlockingSlot.innerHTML,
+  histHtml:els.relaxHistorySlot.innerHTML,
+  statusHtml:els.relaxStatusSlot.innerHTML,
+  oursState:ourFindings.map(f=>({has:Boolean(f.classList.toggles['finding-has-relax']),lnkHidden:f._lnk.hidden})),
+};
+process.stdout.write(JSON.stringify({case1, case2, case3}));
+"""
+        path = os.path.join(self._tmp.name, "relax_status_slot.js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(src + "\n" + harness)
+        r = subprocess.run([node, path], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr[:2000])
+        res = json.loads(r.stdout)
+        out = res["case1"]
+        self.assertTrue(out["gateHidden"])
+        self.assertEqual(out["pendHtml"], "")
+        self.assertTrue(out["activeCls"])
+        self.assertIn("해석 중", out["statusHtml"])
+        self.assertIn("gpt-6.1-terra · medium", out["statusHtml"])
+        self.assertIn("분류 확인 필요", out["statusHtml"])
+
+        c2 = res["case2"]
+        self.assertEqual(c2["pendHtml"].count('class="rlx-src-grp"'), 2)
+        self.assertEqual(c2["pendHtml"].count('class="rlx-item-ctrl"'), 4)
+        self.assertIn("ignoreRelaxSource(10)", c2["pendHtml"])
+        self.assertIn("ignoreRelaxSource(20)", c2["pendHtml"])
+        self.assertIn("rlxBatchNote_10", c2["pendHtml"])
+        self.assertIn("rlxBatchNote_20", c2["pendHtml"])
+        self.assertIn("상한 초과 대기열 (1건)", c2["statusHtml"])
+        self.assertNotIn("분류 확인 필요", c2["statusHtml"])
+        self.assertIn("제외 · 이전 라운드 답글 (2건)", c2["statusHtml"])
+        self.assertIn("restoreRelaxSource(30)", c2["statusHtml"])
+        self.assertIn("최신 리뷰 이전 라운드 댓글", c2["statusHtml"])
+
+        c3 = res["case3"]
+        self.assertEqual(c3["gateSum"], "👀 머지 차단 확인 · 1건 (답변 1) · 비차단 완화 2건")
+        self.assertEqual(c3["pendHtml"], "")
+        self.assertIn('id="relaxNbGroup"', c3["nbHtml"])
+        self.assertNotIn('id="relaxNbGroup" open', c3["nbHtml"])
+        self.assertIn("비차단 완화 요청 · 2건", c3["nbHtml"])
+        self.assertIn("거절됨", c3["histHtml"])
+        self.assertNotIn("이전 라운드 제외", c3["histHtml"])
+        self.assertNotIn("운영자 제외", c3["histHtml"])
+        self.assertIn("타 리뷰어 대상", c3["statusHtml"])
+        self.assertEqual(c3["oursState"], [
+            {"has": True, "lnkHidden": False},
+            {"has": True, "lnkHidden": False},
+            {"has": False, "lnkHidden": True},
+        ])
+
+    def test_stale_round_excludes_unlinked_past_replies_and_keeps_explicit_links(self):
+        """Unlinked past-round replies retire to `stale_round` when a newer review post exists; explicit links stay active."""
+        self.seed()
+        unlinked_mention = f"@{ME} 현 상태(`a5193860b`)를 수용해 진행하겠습니다."
+        unmentioned_sig = "두 항목 모두 본 PR 범위 밖으로 두고 별도 후속 티켓 후보로 정리하겠습니다."
+        linked_reply = f"@{ME} ([원 코멘트]({POST_URL}))\n\n차단 1번은 별도 후속 과제로 둡니다."
+        comments_r1 = [
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:00:00Z"),
+            _cm("8101", unlinked_mention, ts="2026-12-07T06:00:00Z"),
+            _cm("8102", unmentioned_sig, ts="2026-12-07T06:10:00Z"),
+            _cm("8103", linked_reply, ts="2026-12-07T06:20:00Z"),
+        ]
+        self.sync(comments=comments_r1)
+        # Newest-first dispatch (max_concurrent_relax_infer defaults to 1): 8103 -> 8102 -> 8101
+        self.run_once(FakeLLM(_out(("F1", "dismiss", "out_of_scope_base", "차단 1번은 별도 후속 과제로 둡니다", 0.86))))
+        self.run_once(FakeLLM(_out(("F1", "defer", "out_of_scope_base", "별도 후속 티켓 후보로 정리하겠습니다", 0.88))))
+        self.run_once(FakeLLM(_out(("F1", "dismiss", "out_of_scope_base", "현 상태(`a5193860b`)를 수용해 진행하겠습니다", 0.85))))
+        self.assertEqual(len(self.rows("pending_manual")), 3)
+
+        # New review round post arrives at 08:00 + new current-round unlinked reply at 09:00
+        post2_id = "7505386715"
+        current_mention = f"@{ME} 이번 라운드 지적도 범위 밖으로 진행하겠습니다."
+        comments_r2 = comments_r1 + [
+            _cm(post2_id, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-08T08:00:00Z"),
+            _cm("8104", current_mention, ts="2026-12-08T09:00:00Z"),
+        ]
+        self.sync(comments=comments_r2)
+        self.assertEqual(self.source("8101")["status"], "stale_round")
+        self.assertEqual(self.source("8102")["status"], "stale_round")
+        self.assertEqual(self.source("8103")["status"], "active")
+        self.assertEqual(self.source("8104")["status"], "active")
+        self.assertEqual(self.source("8104")["infer_state"], "queued")
+
+        withdrawn_reasons = {
+            r["origin_comment_id"]: r["invalid_reason"]
+            for r in self.rows("withdrawn")
+        }
+        self.assertEqual(withdrawn_reasons, {"8101": "before_latest_review", "8102": "before_latest_review"})
+        self.assertEqual([r["origin_comment_id"] for r in self.rows("pending_manual")], ["8103"])
+
+        # Complete and decide current-round 8104, then reinterpret_pr must skip 8101/8102/decided-8104
+        self.run_once(FakeLLM(_out(("F1", "dismiss", "out_of_scope_base", "이번 라운드 지적도 범위 밖으로 진행하겠습니다", 0.86))))
+        r_8104 = [r for r in self.rows("pending_manual") if r["origin_comment_id"] == "8104"][0]
+        relax.apply_manual_decision(self.c, int(r_8104["id"]), decision="decline", note="유지")
+        with patch.object(ghclient, "pr_author_identity", return_value=_identity()), \
+                patch.object(ghclient, "issue_comments", return_value=comments_r2):
+            re_res = relax_infer.reinterpret_pr(self.c, REPO, PR, spawn=False)
+        self.assertTrue(re_res["ok"])
+        queued_cids = {
+            self.c.execute("SELECT comment_id FROM relax_sources WHERE id=?", (sid,)).fetchone()["comment_id"]
+            for sid in re_res["queued_ids"]
+        }
+        self.assertNotIn("8101", queued_cids)
+        self.assertNotIn("8102", queued_cids)
+        self.assertNotIn("8104", queued_cids)
+        self.assertIn("8103", queued_cids)
+
+    def test_ignore_and_restore_source_withdraws_and_promotes_queued(self):
+        """Ignoring a source withdraws its undecided rows, promotes queued overflow, survives reinterpret, and restores cleanly."""
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from src import dashboard
+
+        self.seed()
+        # Source 1 (older): 2 requests; Source 2 (newer): 4 requests -> 6 total -> 5 pending + 1 queued
+        body_1 = f"@{ME} ([원 코멘트]({POST_URL}))\n\n차단 1번은 별도 후속 과제로 둡니다.\n차단 2번도 별도 후속 과제로 둡니다."
+        body_2 = (
+            f"@{ME} ([원 코멘트]({POST_URL}))\n\n"
+            "차단 1번은 범위 밖입니다.\n"
+            "차단 2번은 범위 밖입니다.\n"
+            "비차단 1번은 범위 밖입니다.\n"
+            "비차단 2번은 범위 밖입니다."
+        )
+        comments = [
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:00:00Z"),
+            _cm("8201", body_1, ts="2026-12-07T06:00:00Z"),
+            _cm("8202", body_2, ts="2026-12-07T07:00:00Z"),
+        ]
+        self.sync(comments=comments)
+        src1_id = int(self.source("8201")["id"])
+        src2_id = int(self.source("8202")["id"])
+        # Newest source (8202) runs first -> 4 pending; older (8201) runs second -> 1 pending + 1 queued
+        started1, _ = self.run_once(FakeLLM(_out(
+            ("F1", "dismiss", "out_of_scope_base", "차단 1번은 범위 밖입니다", 0.9),
+            ("F2", "dismiss", "out_of_scope_base", "차단 2번은 범위 밖입니다", 0.9),
+            ("F3", "dismiss", "out_of_scope_base", "비차단 1번은 범위 밖입니다", 0.9),
+            ("F4", "dismiss", "out_of_scope_base", "비차단 2번은 범위 밖입니다", 0.9),
+        )))
+        self.assertEqual(started1, [src2_id])
+        started2, _ = self.run_once(FakeLLM(_out(
+            ("F1", "defer", "out_of_scope_base", "차단 1번은 별도 후속 과제로 둡니다", 0.9),
+            ("F2", "defer", "out_of_scope_base", "차단 2번도 별도 후속 과제로 둡니다", 0.9),
+        )))
+        self.assertEqual(started2, [src1_id])
+        self.assertEqual(len(self.rows("pending_manual")), 5)
+        self.assertEqual(len(self.rows("queued")), 1)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        port = srv.server_address[1]
+
+        def post_api(path, payload):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Lookout-Action": "1"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        ign = post_api("/api/relax/source-ignore", {"source_id": src2_id})
+        self.assertTrue(ign["ok"], ign)
+        self.assertEqual(ign["status"], "ignored")
+        self.assertEqual(len(ign["withdrawn"]), 4)
+        self.assertEqual(self.source("8202")["status"], "ignored")
+        self.assertEqual(len(self.rows("queued")), 0)
+        self.assertEqual(len(self.rows("pending_manual")), 2)
+        self.assertEqual(len(self.posted), 0)
+
+        # Auto sync & manual reinterpret do NOT un-ignore source 8202
+        self.sync(comments=comments)
+        self.assertEqual(self.source("8202")["status"], "ignored")
+        with patch.object(ghclient, "pr_author_identity", return_value=_identity()), \
+                patch.object(ghclient, "issue_comments", return_value=comments):
+            re_res = relax_infer.reinterpret_pr(self.c, REPO, PR, spawn=False)
+        self.assertNotIn(src2_id, re_res["queued_ids"])
+
+        # Restore re-queues source 8202
+        with patch.object(relax_infer, "dispatch_queued", return_value=[src2_id]) as dq_mock:
+            rst = post_api("/api/relax/source-restore", {"source_id": src2_id})
+        self.assertTrue(rst["ok"], rst)
+        self.assertTrue(rst["started"])
+        self.assertEqual(dq_mock.call_count, 1)
+        self.assertEqual(self.source("8202")["status"], "active")
+        self.assertEqual(self.source("8202")["infer_state"], "queued")
+
+    def test_foreign_rule_slug_excludes_unmentioned_reply_from_fallback(self):
+        """Unmentioned reply citing only another reviewer's rule slug is excluded instead of mapping to my findings."""
+        self.seed()
+        foreign_body = (
+            "확인 감사합니다. 두 항목 모두 본 보안 핫픽스 PR 범위 밖으로 둡니다.\n\n"
+            "1. `background-push-refresh-delays-auth-guard` (`out-of-scope`): 기존 인증 구조입니다.\n"
+            "2. `another-reviewer-only-rule-slug`: 후속 과제로 분리합니다."
+        )
+        own_slug_body = (
+            f"두 항목 모두 범위 밖입니다. `{RULES[2][0]}` 는 후속 과제로 둡니다."
+        )
+        short_kebab_body = "이 항목은 `out-of-scope` 및 `non-blocking` 으로 별도 후속 티켓으로 둡니다."
+        mentioned_foreign = f"@{ME} `background-push-refresh-delays-auth-guard` 는 범위 밖입니다."
+
+        # Unmentioned foreign rule slug comment -> ignored (no relax_sources row)
+        self.sync(comments=[
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:00:00Z"),
+            _cm("8301", foreign_body, ts="2026-12-07T06:00:00Z"),
+        ])
+        self.assertIsNone(self.source("8301"))
+
+        # Even if a legacy row was previously active, sync retires it to excluded(foreign_rule_target) and withdraws children
+        self.c.execute(
+            """INSERT INTO relax_sources(repo, pr_number, source_kind, comment_id, revision, body, body_sha256,
+                 author_id, author_login, author_role, remote_created_at, remote_updated_at, fetch_complete,
+                 trigger_kind, trigger_json, status, infer_state, manual, created_at, updated_at)
+               VALUES(?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,'active','done',0,1,1)""",
+            (REPO, PR, "issue", "8301", foreign_body, relax_infer._sha256(foreign_body),
+             AUTHOR_ID, AUTHOR, "author", "2026-12-07T06:00:00Z", "2026-12-07T06:00:00Z", 1,
+             "reply_signal", json.dumps({"status": "active", "kind": "reply_signal", "unmentioned": True})),
+        )
+        self.c.execute(
+            """INSERT INTO pr_relax_requests(repo, pr_number, request_id, source_comment_id, revision,
+                 requester_login, target_login, scope, requested_action, finding_id, reason_code,
+                 evidence_text, status, created_at, updated_at, origin, origin_kind, origin_comment_id, source_revision)
+               VALUES(?,?,?,?,1,?,?,?,?,?,'out_of_scope_base','q','pending_manual',1,1,'inferred','issue','8301',1)""",
+            (REPO, PR, "inf:8301:f1", "inf:issue:8301#f1", AUTHOR, ME, "finding", "dismiss", self.fids[0]),
+        )
+        self.sync(comments=[
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:00:00Z"),
+            _cm("8301", foreign_body, ts="2026-12-07T06:00:00Z"),
+            _cm("8302", own_slug_body, ts="2026-12-07T06:10:00Z"),
+            _cm("8303", short_kebab_body, ts="2026-12-07T06:20:00Z"),
+            _cm("8304", mentioned_foreign, ts="2026-12-07T06:30:00Z"),
+        ])
+        s_8301 = self.source("8301")
+        self.assertEqual((s_8301["status"], s_8301["status_reason"]), ("excluded", "foreign_rule_target"))
+        wd = self.rows("withdrawn")
+        self.assertEqual([(r["origin_comment_id"], r["invalid_reason"]) for r in wd], [("8301", "foreign_rule_target")])
+        # Unmentioned matching own slug, short backticked kebab phrases, and explicit @mention are NOT excluded
+        self.assertEqual(self.source("8302")["status"], "active")
+        self.assertEqual(self.source("8303")["status"], "active")
+        self.assertEqual(self.source("8304")["status"], "active")
+
+    def test_bundled_reply_preview_and_manual_rereview_dryrun_decoupling(self):
+        # 1) manual-rereview card with dry_run does NOT block relax reply publishing
+        self.seed()
+        self.c.execute(
+            """INSERT INTO cards(key, kind, repo, pr_number, status, head_sha, base_sha, payload, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,1,1)""",
+            (f"rereview:{REPO}#{PR}:manual", "review", REPO, PR, "commented", HEAD, "base", json.dumps({
+                "source": "manual-rereview",
+                "review_policy": {"comment_policy": "dry_run"},
+            })),
+        )
+        modes_manual = relax._effective_comment_modes(self.c, REPO, PR)
+        self.assertNotIn("dry_run", modes_manual)
+
+        # Normal (non-manual-rereview) dry_run card still enforces dry_run
+        self.c.execute(
+            """INSERT INTO cards(key, kind, repo, pr_number, status, head_sha, base_sha, payload, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,2,2)""",
+            (f"doc:{REPO}#{PR}:normal", "review", REPO, PR, "commented", HEAD, "base", json.dumps({
+                "source": "poller",
+                "review_policy": {"comment_policy": "dry_run"},
+            })),
+        )
+        self.assertIn("dry_run", relax._effective_comment_modes(self.c, REPO, PR))
+
+        # silent on manual-rereview card still blocks
+        self.c.execute(
+            """INSERT INTO cards(key, kind, repo, pr_number, status, head_sha, base_sha, payload, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,3,3)""",
+            (f"rereview:{REPO}#{PR}:silent", "review", REPO, PR, "commented", HEAD, "base", json.dumps({
+                "source": "manual-rereview",
+                "review_policy": {"comment_policy": "silent"},
+            })),
+        )
+        self.assertIn("silent", relax._effective_comment_modes(self.c, REPO, PR))
+
+        # 2) archived review-stopped (:rereview:) dry_run + active approve_blocked (global) does NOT enforce dry_run
+        self.c.execute("UPDATE cards SET status='archived' WHERE repo=? AND pr_number=?", (REPO, PR))
+        self.c.execute(
+            """INSERT INTO cards(key, kind, repo, pr_number, status, head_sha, base_sha, payload, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,4,4)""",
+            (f"pr-auto-review:{REPO}#{PR}:review:{HEAD}:rereview:1", "review", REPO, PR, "archived", HEAD, "base", json.dumps({
+                "source": "review-stopped",
+                "review_policy": {"comment_policy": "dry_run"},
+            })),
+        )
+        # Even without any active card, archived review-stopped (:rereview:) dry_run must not block relax replies
+        self.assertNotIn("dry_run", relax._effective_comment_modes(self.c, REPO, PR))
+        self.c.execute(
+            """INSERT INTO cards(key, kind, repo, pr_number, status, head_sha, base_sha, payload, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,5,5)""",
+            (f"pr-auto-review:{REPO}#{PR}:approve:{HEAD}", "approve", REPO, PR, "approve_blocked", HEAD, "base", json.dumps({
+                "source": "monitor-superseded",
+                "review_policy": {"comment_policy": "global"},
+            })),
+        )
+        self.assertNotIn("dry_run", relax._effective_comment_modes(self.c, REPO, PR))
+
+        # 3) list_sources exposes reply_body and dashboard UI renders reply_body preview + Korean review-start errors
+        self.c.execute(
+            """INSERT INTO relax_sources(repo, pr_number, source_kind, comment_id, revision, body, body_sha256,
+                 author_id, author_login, author_role, remote_created_at, remote_updated_at, fetch_complete,
+                 trigger_kind, trigger_json, status, infer_state, manual, reply_status, reply_body, created_at, updated_at)
+               VALUES(?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,'active','done',0,'dryrun',?,1,1)""",
+            (REPO, PR, "issue", "9901", "답글 본문", relax_infer._sha256("답글 본문"),
+             AUTHOR_ID, AUTHOR, "author", "2026-12-08T05:00:00Z", "2026-12-08T05:00:00Z", 1,
+             "reply_signal", "{}", "🤝 묶음 응답 초안\n<!-- hermes:relax-post=deadbeef -->"),
+        )
+        from src import dashboard
+        srcs = relax_infer.list_sources(self.c, REPO, PR)
+        s9901 = next(x for x in srcs if x["comment_id"] == "9901")
+        self.assertIn("🤝 묶음 응답 초안", s9901["reply_body"])
+        self.assertIn("게시될 묶음 응답 초안:", dashboard.HTML)
+        self.assertIn("이미 처리되었거나 대기 상태가 아닌 요청입니다", dashboard.HTML)
+
+        # 4) Bundled public reply uses collaborative wording and keeps relax-reply contract
+        built = relax_infer._build_source_reply(
+            {"source_kind": "issue", "comment_id": "9901", "revision": 1, "author_login": AUTHOR},
+            [
+                {"status": "accepted", "applied_action": "dismiss", "rule": "rule-a", "decision_reason": "PR 범위 밖입니다."},
+                {"status": "accepted", "applied_action": "defer", "rule": "rule-b", "decision_reason": "후속 이슈로 추적합니다."},
+                {"status": "declined", "applied_action": "none", "rule": "rule-c", "decision_reason": "재확인이 필요합니다."},
+            ],
+            "deadbeef01234567",
+            HEAD,
+        )
+        self.assertIn("💬 **리뷰 의견 반영**", built)
+        self.assertIn("`rule-a`: 지적 철회 — PR 범위 밖입니다.", built)
+        self.assertIn("`rule-b`: 후속 과제로 이관 — 후속 이슈로 추적합니다.", built)
+        self.assertIn("`rule-c`: 기존 지적 유지 — 재확인이 필요합니다.", built)
+        self.assertNotIn("리뷰 완화 요청 처리", built)
+        self.assertNotIn("의견 철회 수락", built)
+        self.assertNotIn("유지(거절)", built)
+        self.assertTrue(ghclient.is_relax_reply_comment(built))
+
+    def test_past_round_held_retires_to_stale_round_and_ui_filters_noise(self):
+        self.seed()
+        post2_id = "7505386799"
+        past_held_body = f"@{ME} @other-reviewer ([원 코멘트]({POST_URL})) 기존 라운드 충돌 댓글"
+        cur_held_body = f"@{ME} @other-reviewer 현재 라운드 충돌 댓글"
+        self.sync(comments=[
+            _cm(POST_ID, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-06T05:00:00Z"),
+            _cm("8801", past_held_body, ts="2026-12-06T06:00:00Z"),
+            _cm(post2_id, MY_POST_BODY, user=ME, user_id="3001", ts="2026-12-07T05:00:00Z"),
+            _cm("8802", cur_held_body, ts="2026-12-07T06:00:00Z"),
+        ])
+        s_old = self.source("8801")
+        s_cur = self.source("8802")
+        self.assertEqual((s_old["status"], s_old["status_reason"]), ("stale_round", "before_latest_review"))
+        self.assertEqual((s_cur["status"], s_cur["status_reason"]), ("held", "recipient_conflict"))
+
+        from src import dashboard
+        self.assertIn("'superseded'", dashboard.HTML)
+        self.assertIn("r.requested_action==='none'", dashboard.HTML)
+        self.assertIn("중복 요청", dashboard.HTML)
+        self.assertIn("작성자 주장 반박", dashboard.HTML)
+        self.assertIn("검토 근거:", dashboard.HTML)
 
 
 _real_resolve_engine = relax_infer._resolve_engine

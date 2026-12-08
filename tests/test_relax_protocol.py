@@ -290,6 +290,25 @@ class RelaxProtocolPhase1Test(unittest.TestCase):
         self.assertTrue(ghclient.is_relax_reply_comment(reply_body))
         # T26: relax-reply is NOT parsed as a relax request
         self.assertIsNone(relax.parse_relax_token(reply_body))
+        # New public reply wording keeps relax-reply detection and uses collaborative tone
+        acc_reply = relax._build_reply_body(
+            {"request_id": "c301", "source_comment_id": "301", "requester_login": AUTHOR_LOGIN, "rule": "rule-x"},
+            status="accepted", mode="manual", applied_action="dismiss",
+            note="PR 범위 밖으로 확인했습니다.", head_sha="abcdef123456", nonce="1122334455667788",
+        )
+        dec_reply = relax._build_reply_body(
+            {"request_id": "c302", "source_comment_id": "302", "requester_login": AUTHOR_LOGIN, "rule": "rule-y"},
+            status="declined", mode="manual", applied_action="none",
+            note="추가 확인이 필요합니다.", head_sha="abcdef123456", nonce="8877665544332211",
+        )
+        self.assertIn("💬 **리뷰 의견 반영**", acc_reply)
+        self.assertIn("- **결과**: 지적 철회 — PR 범위 밖으로 확인했습니다.", acc_reply)
+        self.assertIn("💬 **리뷰 의견 회신**", dec_reply)
+        self.assertIn("- **결과**: 기존 지적 유지 — 추가 확인이 필요합니다.", dec_reply)
+        self.assertTrue(ghclient.is_relax_reply_comment(acc_reply))
+        self.assertTrue(ghclient.is_relax_reply_comment(dec_reply))
+        self.assertIsNone(relax.parse_relax_token(acc_reply))
+        self.assertIsNone(relax.parse_relax_token(dec_reply))
         # T18: diagnostic._RESERVED and commenter._INLINE_NOTE_MARKERS sanitize `lookout:relax`
         self.assertIsNotNone(diagnostic._RESERVED.search(req_body))
         sanitized_diag = diagnostic._RESERVED.sub(lambda m: m[0].replace(":", "："), req_body)
@@ -1086,6 +1105,8 @@ class RelaxProtocolPhase1Test(unittest.TestCase):
         )
         pr_view_res = {
             "state": "OPEN", "headRefOid": HEAD1, "baseRefOid": "0" * 40, "isDraft": False,
+            "title": "fix: auth token guard",
+            "body": "PR 범위: 로그인 토큰 갱신만 수정 (secret sk-ant-1234567890abcdefghij)",
             "files": [{"path": "src/auth.ts"}, {"path": "src/unrelated.ts"}],
         }
         ref_cms = [{"id": 7777777, "user": REVIEWER_LOGIN, "body": "1번 지적: token null check with sk-ant-1234567890abcdefghij"}]
@@ -1095,8 +1116,17 @@ class RelaxProtocolPhase1Test(unittest.TestCase):
              patch.object(ghclient, "issue_comments", return_value=ref_cms):
             ctx = relax_review.collect_scoped_context(self.c, req_row, HEAD1)
 
-        # Only scoped file (src/auth.ts) included, unrelated.ts skipped, referenced comment redacted
+        # Only scoped file (src/auth.ts) included, unrelated.ts skipped, referenced comment & PR body redacted
         self.assertEqual(ctx["scoped_files"], ["src/auth.ts"])
+        self.assertEqual(ctx["pr_title"], "fix: auth token guard")
+        self.assertIn("PR 범위:", ctx["pr_body"])
+        self.assertNotIn("sk-ant-", ctx["pr_body"])
+        self.assertIn(
+            "evidence_level: static_inference",
+            relax_review._extract_finding_detail(json.dumps({
+                "problem": "p", "evidence_level": "static_inference", "unverified_assumptions": ["a"],
+            })),
+        )
         self.assertEqual(len(ctx["scoped_findings"]), 1)
         self.assertEqual(len(ctx["referenced_comments"]), 1)
         self.assertNotIn("sk-ant-", ctx["referenced_comments"][0]["body"])

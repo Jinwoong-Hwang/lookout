@@ -164,17 +164,24 @@ class GuidelinesDashboardTest(unittest.TestCase):
         self.assertEqual(j["source"], "custom")
         self.assertIn("claude-custom-test", j["catalog"]["engines"]["claude"]["models"])
 
-        # Reject widening ("low" not in builtin gpt-6.2-sol contract)
+        # Reject widening ("max" not in builtin gpt-6.2-sol contract)
         st, raw, _ = self._req(
             "POST",
             "/api/model-catalog",
             body={
                 "action": "save",
-                "data": {"version": 1, "effort_contracts": {"gpt-6.2-sol": ["low", "high"]}},
+                "data": {"version": 1, "effort_contracts": {"gpt-6.2-sol": ["max", "high"]}},
             },
             headers={"X-Lookout-Action": "1"},
         )
         self.assertEqual(st, 400)
+
+        # Guidelines modal preserves sidebar scroll position across re-renders
+        st_js, raw_js, _ = self._req("GET", "/static/guidelines.js")
+        self.assertEqual(st_js, 200)
+        js_txt = raw_js.decode("utf-8")
+        self.assertIn("_captureModalScroll", js_txt)
+        self.assertIn("nextSide.scrollTop = GL.sideScrollTop", js_txt)
 
         # Reject unknown top-level key / advanced_prefix override
         st, raw, _ = self._req(

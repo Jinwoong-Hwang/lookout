@@ -648,6 +648,41 @@ def create_gate(c, review_card):
         meta = dict(meta or {})
         meta["review_card_id"] = int(review_card["id"])
         meta["review_attempt_id"] = review_card["key"]
+        repo_cp = profiles.policy_for_repo(repo).get("comment_policy", "global")
+        is_manual_rereview_dryrun = (
+            meta.get("source") == "manual-rereview"
+            and policy.get("comment_policy") == "dry_run"
+            and repo_cp not in ("dry_run", "silent")
+            and not CFG.get("dry_run_comments")
+            and not settings.is_post_paused(c)
+        )
+        if profiles.pipeline_of(review_card, policy) == "hybrid" and is_manual_rereview_dryrun:
+            # 수동 재리뷰(manual-rereview)가 리뷰 댓글 초안 확인용으로 건 dry_run 때문에
+            # 미게시 DRYRUN 상태로 남은 비차단/nit 지적은 승인 게이트의 통합 `LGTM with comments` 본문으로 이월한다.
+            # 전역 dry_run_comments·레포 dry_run/silent·post_pause 가 켜진 경우는 기존 H1 계약을 유지한다.
+            dry_nb = c.execute(
+                """SELECT id FROM findings
+                   WHERE card_id=? AND status IN ('posted', 'confirmed', 'unresolved')
+                     AND comment_id='DRYRUN'
+                     AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
+                   ORDER BY id""",
+                (review_card["id"],),
+            ).fetchall()
+            if dry_nb:
+                promoted_ids = [int(r["id"]) for r in dry_nb]
+                ts_prom = db.now()
+                with db.immediate_tx(c):
+                    ph = ",".join("?" for _ in promoted_ids)
+                    c.execute(
+                        f"""UPDATE findings SET status='confirmed', comment_id=NULL, updated_at=?
+                            WHERE id IN ({ph}) AND status IN ('posted', 'confirmed', 'unresolved')
+                              AND comment_id='DRYRUN'""",
+                        (ts_prom, *promoted_ids),
+                    )
+                existing_def = [int(x) for x in (meta.get("deferred_finding_ids") or []) if str(x).isdigit()]
+                meta["deferred_finding_ids"] = sorted(set(existing_def) | set(promoted_ids))
+            if isinstance(meta.get("review_policy"), dict):
+                meta["review_policy"] = {**meta["review_policy"], "comment_policy": repo_cp}
     akey = keys.approve_key(repo, pr, head)
     gate = db.get_card(c, akey)
     opened = False
