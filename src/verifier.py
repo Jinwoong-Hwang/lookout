@@ -238,10 +238,11 @@ def process(c, card):
             except ValueError:
                 v_meta = {}
             rev_engs = set(v_meta.get("hybrid_reviewer_engines") or []) if isinstance(v_meta, dict) else set()
+            card_tier = str((v_meta.get("hybrid_tier") if isinstance(v_meta, dict) else "") or meta.get("hybrid_tier") or "")
             if has_blocking:
                 auto_b = engines.auto_stage_slot(
                     c, "verify", prefer_exclude=rev_engs, commit_state=True, repo_policy=policy,
-                    has_blocking=True, policy=gpolicy,
+                    has_blocking=True, model_axis=("base" if card_tier == "light" else ""), policy=gpolicy,
                 )
                 if not auto_b:
                     raise guidelines.ModelUnavailableError(

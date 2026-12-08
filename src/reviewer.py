@@ -698,7 +698,15 @@ def refresh_author_decisions(c, card):
                 stage_cfg, explicit_engine=single_eng, repo_policy=repo_policy,
             )
         elif engines.is_auto_pool_configured(c) or (card["engine"] or "") == engines.AUTO_ENGINE:
-            auto_cl = engines.auto_stage_slot(c, "closure", commit_state=True, repo_policy=repo_policy, policy=gpolicy)
+            try:
+                card_meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+            except ValueError:
+                card_meta = {}
+            card_tier = str(card_meta.get("hybrid_tier") or "") if isinstance(card_meta, dict) else ""
+            auto_cl = engines.auto_stage_slot(
+                c, "closure", commit_state=True, repo_policy=repo_policy,
+                model_axis=("base" if card_tier == "light" else ""), policy=gpolicy,
+            )
             if not auto_cl:
                 raise guidelines.ModelUnavailableError(
                     "no registered and ready engine available for closure stage",
@@ -994,6 +1002,7 @@ def _process_hybrid(c, card, repo_policy: dict):
     meta["head_ref"] = head_ref
     meta["hybrid_attempt_seq"] = seq
     meta["hybrid_tier"] = plan["tier"]
+    meta["hybrid_tier_reason"] = str(plan.get("tier_reason") or "")
     meta["slot_reduced"] = bool(plan.get("slot_reduced"))
     if meta["slot_reduced"]:
         db.log_event(c, "hybrid_slot_reduced", card["key"], {
@@ -1056,6 +1065,7 @@ def _process_hybrid(c, card, repo_policy: dict):
                 prefer_exclude=set(meta.get("hybrid_reviewer_engines") or []),
                 commit_state=True,
                 repo_policy=repo_policy,
+                model_axis=("base" if plan["tier"] == "light" else ""),
                 policy=gpolicy,
             )
             if not auto_cl:

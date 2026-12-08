@@ -45,6 +45,33 @@ class UiVersionTest(unittest.TestCase):
         self.assertEqual(len(dashboard.UI_VERSION), 12)
         self.assertEqual(dashboard.UI_VERSION, dashboard._compute_ui_version())
 
+    def test_board_and_html_expose_hybrid_tier_reason_and_axis_labels(self):
+        self.assertIn("TIER_AXIS_LABEL", dashboard.HTML)
+        self.assertIn("formatTierReasonJS", dashboard.HTML)
+        self.assertIn("hybrid_tier_reason", dashboard.HTML)
+        with db.connect() as c:
+            cid = db.upsert_card(
+                c,
+                "pr-auto-review:zigbang/ceo-client#9999:review:1",
+                "review",
+                "zigbang/ceo-client",
+                9999,
+                "commented",
+                head_sha="a" * 40,
+                payload={
+                    "title": "test: unit",
+                    "author": "dev",
+                    "hybrid_tier": "light",
+                    "hybrid_tier_reason": "light(types=['test_only'],lines=20,files=1)",
+                },
+            )
+            c.execute("UPDATE cards SET engine='auto' WHERE id=?", (cid,))
+        self.assertTrue(cid)
+        board = dashboard.build_board()
+        card = next(x for x in board if x["pr"] == 9999)
+        self.assertEqual(card["hybrid_tier"], "light")
+        self.assertEqual(card["hybrid_tier_reason"], "light(types=['test_only'],lines=20,files=1)")
+
 
 if __name__ == "__main__":
     unittest.main()

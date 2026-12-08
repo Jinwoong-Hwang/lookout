@@ -139,6 +139,123 @@ class PrClassifierTest(unittest.TestCase):
         self.assertTrue(meta["uncertain"])
         self.assertEqual(meta["tier"], "standard")
 
+    def test_pure_test_pr_with_mock_auth_ui_async_and_jira_routes_to_light(self):
+        diff = _make_diff([
+            ("src/components/__tests__/LoginModal.test.tsx", [
+                "it('[PH-2887] handles 401 Bearer refreshToken with window.location.pathname', async () => {",
+                "  await flushPromises();",
+                "  expect(window.location.pathname).toBe('/login');",
+                "});",
+            ]),
+        ])
+        meta = self._classify(diff, title="[PH-2887] test(auth): add login retry tests")
+        self.assertEqual(meta["types"], ["test_only"])
+        self.assertEqual(meta["risk_signals"], [])
+        self.assertFalse(meta["uncertain"])
+        self.assertEqual(meta["tier"], "light")
+
+    def test_large_pure_test_pr_over_200_lines_falls_back_to_standard_not_deep_or_multi(self):
+        diff = _make_diff([
+            ("src/components/__tests__/BigSuite.test.tsx", [
+                f"it('[PH-2887] case {i} Bearer 401', async () => {{ await Promise.resolve({i}); }});"
+                for i in range(250)
+            ]),
+        ])
+        meta = self._classify(diff, title="test: expand suite")
+        self.assertEqual(meta["types"], ["test_only"])
+        self.assertEqual(meta["risk_signals"], [])
+        self.assertEqual(meta["tier"], "standard")
+
+    def test_mixed_pr_ignores_risk_and_domain_spec_inside_test_files(self):
+        diff = _make_diff([
+            ("src/utils/formatTitle.ts", ["export const formatTitle = (s: string) => s.trim();"]),
+            ("src/utils/__tests__/formatTitle.test.ts", [
+                "const fakeBearer = 'Bearer secret';",
+                "export interface TestFixture { id: string; }",
+                "it('[PH-2887] AC-1 status 401 permission approve', () => {});",
+            ]),
+        ])
+        meta = self._classify(diff, title="[PH-2887] feat: trim title")
+        self.assertEqual(meta["risk_signals"], [])
+        self.assertNotIn("domain_spec", meta["types"])
+        self.assertNotIn("structure_refactor", meta["types"])
+        self.assertEqual(meta["tier"], "standard")
+
+    def test_large_pr_counts_prod_files_and_lines_only(self):
+        entries = [(f"src/utils/u{i}.ts", [f"export const u{i} = {i};" for _ in range(10)]) for i in range(15)]
+        entries.extend([(f"src/utils/__tests__/u{i}.test.ts", [f"it('{i}', () => {{}});" for _ in range(100)]) for i in range(10)])
+        meta = self._classify(_make_diff(entries))
+        self.assertEqual(meta["changed_files_count"], 25)
+        self.assertEqual(meta["prod_changed_files_count"], 15)
+        self.assertFalse(meta["is_large_pr"])
+        self.assertNotIn(meta["tier"], ("large", "large_security"))
+
+    def test_domain_spec_requires_policy_path_or_prefix_not_jira_key(self):
+        diff_jira = _make_diff([("src/components/Banner.tsx", ["// PH-2887 PRD AC-1", "export const Banner = () => null;"])])
+        meta_jira = self._classify(diff_jira, title="[PH-2887] feat: banner")
+        self.assertNotIn("domain_spec", meta_jira["types"])
+        self.assertEqual(meta_jira["tier"], "standard")
+
+        diff_pricing = _make_diff([("src/pricing/discount.ts", ["export const rate = 0.1;"])])
+        meta_pricing = self._classify(diff_pricing, title="feat: pricing")
+        self.assertIn("domain_spec", meta_pricing["types"])
+        self.assertEqual(meta_pricing["tier"], "deep_single")
+
+    def test_structure_refactor_excludes_plain_interface_and_package_json(self):
+        diff_plain = _make_diff([
+            ("package.json", ['"version": "1.0.1"']),
+            ("src/components/Card.tsx", ["export interface CardProps { title: string; }"] + [f"const x{i} = {i};" for i in range(200)]),
+        ])
+        meta_plain = self._classify(diff_plain, title="feat: card props")
+        self.assertNotIn("structure_refactor", meta_plain["types"])
+        self.assertEqual(meta_plain["tier"], "standard")
+
+        diff_contract = _make_diff([
+            ("src/contracts/order.ts", [f"export const k{i} = {i};" for i in range(160)]),
+        ])
+        meta_contract = self._classify(diff_contract, title="feat: order contract")
+        self.assertIn("structure_refactor", meta_contract["types"])
+        self.assertEqual(meta_contract["tier"], "deep_single")
+
+    def test_risk_signals_distinguish_benign_reads_and_os_permissions_from_real_risks(self):
+        diff_benign = _make_diff([
+            ("src/screens/PushModal.tsx", [
+                "const p = window.location.pathname;",
+                "const same = window.location === window.top;",
+                "const granted = await Notification.requestPermission();",
+                "const permission = Notification.permission;",
+                "const approveLabel = '허용';",
+            ]),
+        ])
+        meta_benign = self._classify(diff_benign)
+        self.assertEqual(meta_benign["risk_signals"], [])
+
+        for line, expected_sig in [
+            ("window.location.href = nextUrl;", "unsafe_html_redirect"),
+            ("window.location.replace(nextUrl);", "unsafe_html_redirect"),
+            ("requirePermission(user, 'admin');", "payment_permission"),
+            ("charge(orderId, amount);", "payment_permission"),
+        ]:
+            meta_risk = self._classify(_make_diff([("src/services/action.ts", [line])]))
+            self.assertIn(expected_sig, meta_risk["risk_signals"], f"expected {expected_sig} for {line!r}")
+
+    def test_preview_auto_plan_includes_tier_reason(self):
+        preview = pr_classifier.preview_auto_plan(
+            self.policy,
+            repo="zigbang/ceo-client",
+            pr_number=777,
+            info={
+                "title": "test: unit spec",
+                "headRefName": "test/unit",
+                "baseRefName": "main",
+                "headRefOid": "b" * 40,
+                "author": {"login": "dev"},
+                "files": [{"path": "src/__tests__/foo.test.ts", "additions": 20, "deletions": 0}],
+            },
+        )
+        self.assertEqual(preview["tier"], "light")
+        self.assertTrue(preview["tier_reason"].startswith("light("))
+
 
 if __name__ == "__main__":
     unittest.main()

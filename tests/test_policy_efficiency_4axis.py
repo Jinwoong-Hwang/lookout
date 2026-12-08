@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from src import config, db, engines, guidelines, handler, pr_classifier, prdiff, relax_review
+from src import config, db, engines, guidelines, handler, pr_classifier, prdiff, relax_review, verifier
 
 
 READY = {e: {"installed": True, "logged_in": True, "ready": True} for e in engines.ENGINES}
@@ -125,7 +125,7 @@ class PolicyEfficiency4AxisTest(unittest.TestCase):
         self.assertEqual(rr, ("claude", "claude-opus-5-5", "medium"))
 
     def test_d4_deep_single_uses_prod_lines_and_scaled_structure_refactor(self):
-        # Small UI PR with `export interface` + 400 lines of unit tests -> standard (not deep_single)
+        # Plain UI component with `export interface` + 400 lines of unit tests -> no structure_refactor, standard
         small_ui_with_tests = _make_diff([
             ("src/components/Menu.tsx", ["export interface MenuProps { open: boolean; }"] + [f"const x{i} = {i};" for i in range(39)]),
             ("src/components/__tests__/Menu.test.tsx", [f"it('case {i}', () => expect({i}).toBe({i}));" for i in range(400)]),
@@ -134,10 +134,19 @@ class PolicyEfficiency4AxisTest(unittest.TestCase):
             self.policy, repo="zigbang/ceo-client", pr_number=1341, title="ui: menu tweak",
             author="dev", base_ref="main", head_ref="feat/menu", head_sha="a" * 40, raw_diff=small_ui_with_tests,
         )
-        self.assertIn("structure_refactor", meta_small["types"])
+        self.assertNotIn("structure_refactor", meta_small["types"])
         self.assertEqual(meta_small["prod_changed_lines"], 40)
         self.assertEqual(meta_small["prod_changed_files_count"], 1)
         self.assertEqual(meta_small["tier"], "standard")
+
+        # Small types file matches structure_refactor, but under 150 prod lines & <5 prod files -> standard
+        small_types = _make_diff([("src/types/menu.ts", ["export interface MenuItem { id: string; }"] + [f"const t{i} = {i};" for i in range(39)])])
+        meta_types = pr_classifier.classify_pr(
+            self.policy, repo="zigbang/ceo-client", pr_number=1346, title="feat: menu type",
+            author="dev", base_ref="main", head_ref="feat/menu-type", head_sha="f" * 40, raw_diff=small_types,
+        )
+        self.assertIn("structure_refactor", meta_types["types"])
+        self.assertEqual(meta_types["tier"], "standard")
 
         # Larger refactor (150+ prod lines with structure_refactor) -> deep_single
         big_refactor = _make_diff([
@@ -272,6 +281,67 @@ class PolicyEfficiency4AxisTest(unittest.TestCase):
             self.c, "claude", stage="closure", role="primary", model_axis="advanced",
         )
         self.assertEqual((slot_adv["model"], slot_adv["effort"]), ("claude-fable-5-2", "high"))
+
+    def test_d7_light_tier_caps_verify_and_closure_to_base_axis(self):
+        self._configure_4axis()
+        # With model_axis="base", blocking verify and closure both stay on base (standard) instead of advanced/deep
+        v_light = engines.auto_stage_slot(
+            self.c, "verify", has_blocking=True, model_axis="base", policy=self.policy, commit_state=False,
+        )
+        cl_light = engines.auto_stage_slot(
+            self.c, "closure", model_axis="base", policy=self.policy, commit_state=False,
+        )
+        base_models = {"claude": "claude-sonnet-5-5", "codex": "gpt-6.2-sol", "agy": "gemini-4-hydrogen-high"}
+        self.assertEqual(v_light["model"], base_models[v_light["engine"]])
+        self.assertEqual(cl_light["model"], base_models[cl_light["engine"]])
+        if v_light["engine"] != "agy":
+            self.assertEqual(v_light["effort"], "medium")
+        if cl_light["engine"] != "agy":
+            self.assertEqual(cl_light["effort"], "medium")
+
+        # verifier.process passes model_axis="base" for blocking findings when card hybrid_tier == "light"
+        card_id = db.upsert_card(
+            self.c,
+            "fixture:zigbang/ceo-client#9998:a",
+            "review",
+            "zigbang/ceo-client",
+            9998,
+            "verifying",
+            head_sha="a" * 40,
+            payload={
+                "review_pipeline": "hybrid",
+                "hybrid_tier": "light",
+                "hybrid_reviewer_engines": ["codex"],
+            },
+        )
+        db.set_engine(self.c, card_id, "auto")
+        db.upsert_finding(
+            self.c, card_id, "zigbang/ceo-client", 9998, "a" * 40, "fp-light", "bug",
+            '{"file":"tests/a.test.ts","line":"1","title":"bug","blocking_level":"blocking"}',
+            "tests/a.test.ts", "1", "high", "high", "pending_verify", blocking_level="blocking",
+        )
+        card_row = db.get_card(self.c, "fixture:zigbang/ceo-client#9998:a")
+        called = {}
+
+        def _fake_run_json(prompt, engine="claude", **kw):
+            called["engine"] = engine
+            called["model"] = kw.get("model")
+            called["effort"] = kw.get("effort")
+            return {"confirmed": True, "reason": "ok"}
+
+        with mock.patch.object(verifier.prdiff, "fetch", return_value="diff --git a/tests/a.test.ts b/tests/a.test.ts\n--- a/tests/a.test.ts\n+++ b/tests/a.test.ts\n@@ -1 +1 @@\n+x\n"), \
+             mock.patch.object(verifier.ghclient, "pr_author_identity", return_value={"login": "dev"}), \
+             mock.patch.object(verifier.ghclient, "collect_author_replies", return_value=[]), \
+             mock.patch.object(verifier.ledger, "build", return_value=([], "")), \
+             mock.patch.object(verifier.worktree, "make_worktree", return_value=str(self.tmp)), \
+             mock.patch.object(verifier.worktree, "remove_worktree", return_value=None), \
+             mock.patch.object(verifier.engines, "run_json", side_effect=_fake_run_json), \
+             mock.patch.object(verifier.engines, "auto_stage_slot", wraps=engines.auto_stage_slot) as spy_slot:
+            verifier.process(self.c, card_row)
+        blk_calls = [k for _, k in spy_slot.call_args_list if k.get("has_blocking") is True]
+        self.assertTrue(blk_calls)
+        self.assertEqual(blk_calls[0].get("model_axis"), "base")
+        self.assertEqual(called["model"], base_models[called["engine"]])
 
 
 if __name__ == "__main__":
