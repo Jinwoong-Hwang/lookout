@@ -2397,3 +2397,244 @@ def record_finding_disposition(
         "comment_error": comment_error,
         "review_summary_included": review_summary_included,
     }
+
+
+def _foreign_release_marker(fp: str) -> str:
+    tok = commenter._foreign_fp_token(fp)
+    return f"<!-- hermes:foreign-release={tok} -->" if tok else ""
+
+
+def build_foreign_release_comment_body(
+    *,
+    finding: Any,
+    reason: str,
+    author_login: str,
+    head_sha: str,
+    review_row: Any = None,
+    nonce: str,
+) -> tuple[str, bool]:
+    """Build a polite Korean GitHub PR comment releasing only our own approval hold on a foreign blocker.
+
+    Never `@mentions` the original reviewer (uses backticks) and explicitly defers final resolution
+    to the original reviewer. Ends with `<!-- hermes:foreign-release=... -->` and
+    `<!-- hermes:relax-post=... -->` so Lookout's own parsers ignore it.
+    """
+    head_short = (head_sha or "")[:10]
+    author_clean = str(author_login or "").strip().lstrip("@")
+    mention = f"@{author_clean} " if author_clean else ""
+    head_bit = f"`{head_short}` 기준 " if head_short else ""
+
+    try:
+        detail = json.loads(finding["body"]) if (finding is not None and finding["body"]) else {}
+    except (ValueError, TypeError):
+        detail = {}
+    if not isinstance(detail, dict):
+        detail = {}
+
+    foreign_rev = str(detail.get("foreign_reviewer") or "").strip().lstrip("@").replace("`", "")
+    foreign_url_raw = str(detail.get("foreign_comment_url") or "").strip()
+    foreign_url = foreign_url_raw if re.match(r"^https://github\.com/\S+$", foreign_url_raw) else ""
+    rev_ref = f"`{foreign_rev}` 의 " if foreign_rev else "타 리뷰어의 "
+    link_ref = f"[지적]({foreign_url})" if foreign_url else "지적"
+
+    lines = [
+        (
+            f"🤖 {mention}{head_bit}앞서 참조했던 {rev_ref}{link_ref}에 대해 코드 흐름을 재검토한 결과, "
+            "제 기준에서는 머지 차단 사유까지는 아니라고 판단해 **제 쪽 승인 보류를 해제(비차단 의견)** 합니다."
+        ),
+        "",
+    ]
+
+    title = str(finding["title"] or "").strip() if finding is not None else ""
+    fpath = str(finding["file"] or "").strip() if finding is not None else ""
+    fline = str(finding["line"] or "").strip() if finding is not None else ""
+    loc = f" (`{fpath}{':' + fline if fline else ''}`)" if fpath else ""
+    if title or loc:
+        lines.append(f"- **대상 항목**: {title or '(제목 없음)'}{loc}")
+    reason_clean = str(reason or "").strip()
+    if reason_clean:
+        lines.append(f"- **판단 근거**: {reason_clean}")
+    lines.append("- **참고**: 원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다.")
+
+    review_included = False
+    if review_row is not None and review_row["result_json"]:
+        try:
+            res = json.loads(review_row["result_json"])
+        except ValueError:
+            res = None
+        if isinstance(res, dict):
+            repro_lbl = str(res.get("repro_status_label") or "").strip()
+            rv_head = str(review_row["head_sha"] or "")
+            stale_note = (
+                f" · 이전 커밋 `{rv_head[:10]}` 기준"
+                if rv_head and head_sha and rv_head != head_sha
+                else ""
+            )
+            hdr_extra = (
+                f" ({repro_lbl}{stale_note})" if repro_lbl
+                else (f" ({stale_note.lstrip(' ·')})" if stale_note else "")
+            )
+            q_lines = [f"> **코드 흐름 재검토 요약**{hdr_extra}"]
+            if res.get("summary"):
+                q_lines.append(f"> - **결론**: {str(res['summary']).strip()}")
+            if res.get("author_context_analysis"):
+                q_lines.append(f"> - **동작 원인 분석**: {str(res['author_context_analysis']).strip()}")
+            if res.get("blocking_rationale"):
+                q_lines.append(f"> - **판단 사유**: {str(res['blocking_rationale']).strip()}")
+            eng = str(review_row["engine"] or "").strip()
+            mod = str(review_row["model"] or "").strip()
+            eff = str(review_row["effort"] or "").strip()
+            model_str = f"{eng}/{mod}" if (eng and mod) else (mod or eng)
+            if eff and model_str:
+                model_str = f"{model_str} ({eff})"
+            if model_str:
+                q_lines.append(f"> <sub>검증 모델: {model_str} · 정적 코드 흐름 기준</sub>")
+            if len(q_lines) > 1:
+                lines.append("")
+                lines.extend(q_lines)
+                review_included = True
+
+    lines.append("")
+    fp_marker = _foreign_release_marker(str(finding["fp"] or "")) if finding is not None else ""
+    if fp_marker:
+        lines.append(fp_marker)
+    lines.append(_relax_post_marker(nonce))
+    return "\n".join(lines), review_included
+
+
+def post_foreign_release_comment(
+    c,
+    *,
+    finding: Any,
+    card: Any,
+    reason: str = "",
+    include_review_summary: bool = False,
+    force_publish_dryrun: bool = False,
+) -> dict:
+    """Publish a PR comment sharing our approval-hold release & code re-review evidence for a foreign blocker.
+
+    Must be called AFTER the local dismiss transaction has committed (no DB lock during network I/O).
+    Enforces `ui_post_pause`, `dry_run_comments`, secret redaction, and duplicate-post idempotency.
+    """
+    fid = int(finding["id"])
+    repo = str(finding["repo"] or "")
+    pr = int(finding["pr_number"])
+    head_sha = str((card["head_sha"] if card is not None else "") or finding["head_sha"] or "")
+
+    try:
+        card_meta = json.loads(card["payload"] or "{}") if (card is not None and card["payload"]) else {}
+        if isinstance(card_meta, str):
+            card_meta = json.loads(card_meta)
+    except ValueError:
+        card_meta = {}
+    author_login = str((card_meta or {}).get("author") or "")
+
+    # Idempotency: if a release share comment was already posted for this finding, do not post twice.
+    cur_f = c.execute("SELECT decision_comment_id FROM findings WHERE id=?", (fid,)).fetchone()
+    existing_url = str((cur_f["decision_comment_id"] if cur_f else "") or "").strip()
+    if re.match(r"^https://github\.com/\S+$", existing_url):
+        return {
+            "comment_posted": False,
+            "comment_url": existing_url,
+            "comment_error": "already_posted",
+            "review_summary_included": False,
+        }
+
+    user_reason = str(reason or "").strip()[:500]
+    review_row = None
+    review_fallback_reason = ""
+    if include_review_summary:
+        try:
+            review_row = c.execute(
+                """SELECT * FROM pr_finding_reviews
+                   WHERE finding_id=? AND status='ready'
+                   ORDER BY id DESC LIMIT 1""",
+                (fid,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            review_row = None
+        if review_row is not None and review_row["result_json"]:
+            try:
+                rv_parsed = json.loads(review_row["result_json"])
+            except ValueError:
+                rv_parsed = None
+            if isinstance(rv_parsed, dict):
+                review_fallback_reason = str(
+                    rv_parsed.get("summary")
+                    or rv_parsed.get("blocking_rationale")
+                    or rv_parsed.get("author_context_analysis")
+                    or ""
+                ).strip()[:500]
+
+    effective_reason = user_reason or review_fallback_reason
+    if not effective_reason and review_row is None:
+        return {
+            "comment_posted": False,
+            "comment_url": "",
+            "comment_error": "reason_required",
+            "review_summary_included": False,
+        }
+
+    if settings.is_post_paused(c):
+        return {
+            "comment_posted": False,
+            "comment_url": "",
+            "comment_error": "post_paused",
+            "review_summary_included": False,
+        }
+    if bool(CFG.get("dry_run_comments")) and not force_publish_dryrun:
+        return {
+            "comment_posted": False,
+            "comment_url": "",
+            "comment_error": "dry_run_active",
+            "review_summary_included": False,
+        }
+
+    nonce = secrets.token_hex(8)
+    body, review_included = build_foreign_release_comment_body(
+        finding=finding,
+        reason=user_reason if review_row is not None else effective_reason,
+        author_login=author_login,
+        head_sha=head_sha,
+        review_row=review_row,
+        nonce=nonce,
+    )
+    if comment_digest.has_secret(body):
+        return {
+            "comment_posted": False,
+            "comment_url": "",
+            "comment_error": "secret_detected",
+            "review_summary_included": False,
+        }
+
+    try:
+        posted = ghclient.pr_comment(repo, pr, body, timeout=30)
+        comment_url = _comment_url(repo, pr, posted)
+        if not comment_url:
+            raise ValueError("unconfirmed_comment_url")
+        c.execute(
+            "UPDATE findings SET decision_comment_id=?, updated_at=? WHERE id=?",
+            (comment_url, db.now(), fid),
+        )
+        db.log_event(c, "foreign_release_comment_posted", f"relax:{repo}#{pr}", {
+            "finding_id": fid,
+            "comment_url": comment_url,
+            "review_summary_included": review_included,
+        })
+        return {
+            "comment_posted": True,
+            "comment_url": comment_url,
+            "comment_error": "",
+            "review_summary_included": review_included,
+        }
+    except Exception as exc:  # noqa: BLE001
+        db.log_event(c, "foreign_release_comment_failed", f"relax:{repo}#{pr}", {
+            "finding_id": fid,
+            "error": str(exc)[:200],
+        })
+        return {
+            "comment_posted": False,
+            "comment_url": "",
+            "comment_error": "post_failed",
+            "review_summary_included": False,
+        }

@@ -166,10 +166,32 @@ def build_board():
             if pr_key in active_prs:
                 latest_diagnostics[pr_key] = {key: row[key] for key in ("id", "status", "verdict", "head_sha")}
         relax_by_pr = relax.bulk_pr_relax_summaries(c, active_prs) if active_prs else {}
+        acked_foreign_tokens_by_pr: dict[tuple[str, int], set[str]] = {}
         if active_prs:
             for r in c.execute(
+                """SELECT c.repo, c.pr_number, e.detail
+                   FROM events e
+                   JOIN cards c ON c.key = e.key
+                   WHERE c.kind='review'
+                     AND e.type IN ('comment_posted', 'comment_dryrun_published')"""
+            ).fetchall():
+                pk = (r["repo"], r["pr_number"])
+                if pk not in active_prs or not r["detail"]:
+                    continue
+                try:
+                    det = json.loads(r["detail"])
+                except ValueError:
+                    continue
+                btxt = str((det or {}).get("body") or "") if isinstance(det, dict) else ""
+                for m in commenter._FOREIGN_ACK_RE.finditer(btxt):
+                    toks = acked_foreign_tokens_by_pr.setdefault(pk, set())
+                    for tok in m.group(1).split(","):
+                        tok = tok.strip()
+                        if tok:
+                            toks.add(tok)
+            for r in c.execute(
                 """SELECT id, repo, pr_number, title, file, line, status,
-                          decision_kind, decision_evidence, decision_follow_up
+                          decision_kind, decision_evidence, decision_follow_up, decision_comment_id
                    FROM findings
                    WHERE status IN ('dismissed', 'deferred', 'resolved')
                    ORDER BY id DESC"""
@@ -197,6 +219,7 @@ def build_board():
                         "decision_kind": r["decision_kind"] or "",
                         "decision_evidence": (r["decision_evidence"] or "")[:240],
                         "decision_follow_up": (r["decision_follow_up"] or "")[:160],
+                        "decision_comment_id": r["decision_comment_id"] or "",
                     })
         for card in cards:
             meta = json.loads(card["payload"]) if card["payload"] else {}
@@ -248,6 +271,10 @@ def build_board():
                     "comment_id": f["comment_id"],
                     "foreign_comment_url": detail.get("foreign_comment_url") or "",
                     "foreign_reviewer": detail.get("foreign_reviewer") or "",
+                    "foreign_ack_posted": bool(
+                        f["comment_id"] == "exists"
+                        and commenter._foreign_fp_token(f["fp"]) in acked_foreign_tokens_by_pr.get(pr_key0, set())
+                    ),
                     "decision_comment_id": f["decision_comment_id"],
                     "decision_evidence": f["decision_evidence"],
                     "decision_follow_up": f["decision_follow_up"],
@@ -881,7 +908,10 @@ def _resolve_action_card(c, finding, card_id=None):
 
 
 def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, expected_status=None,
-                             expected_comment_id=None, expected_updated_at=None) -> dict:
+                             expected_comment_id=None, expected_updated_at=None, *,
+                             post_comment: bool = False, reason: str = "",
+                             include_review_summary: bool = False,
+                             force_publish_dryrun: bool = False) -> dict:
     """운영자 finding 결정(답변 수용 · 내 의견 철회 · 타 리뷰어 차단 로컬 해제).
 
     M2: 화면에서 본 대상 review 카드·head·finding 관측 상태를 검증하고, 원격 PR 이 현재 OPEN·비draft·
@@ -899,6 +929,10 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
     kick = False
     remaining_blockers: list[str] = []
     counts = {"open": 0, "foreign": 0, "pending": 0}
+    comment_posted = False
+    comment_url = ""
+    comment_error = ""
+    review_summary_included = False
     with db.connect() as c:
         finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
         if not finding or finding["status"] not in allowed:
@@ -958,6 +992,19 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
             meta = {}
         if isinstance(meta, dict) and meta.get("review_pipeline") == "hybrid":
             review_store.project_state_md(c, repo, pr)
+        if post_comment and action == "operator_dismiss" and (finding["comment_id"] or "") == "exists":
+            share_res = relax.post_foreign_release_comment(
+                c,
+                finding=finding,
+                card=card,
+                reason=reason,
+                include_review_summary=include_review_summary,
+                force_publish_dryrun=force_publish_dryrun,
+            )
+            comment_posted = bool(share_res.get("comment_posted"))
+            comment_url = str(share_res.get("comment_url") or "")
+            comment_error = str(share_res.get("comment_error") or "")
+            review_summary_included = bool(share_res.get("review_summary_included"))
     if kick:
         _kick_fast_stages()
     return {
@@ -969,6 +1016,10 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
         "remaining_foreign_blocking": counts["foreign"],
         "remaining_pending_blocking": counts["pending"],
         "stale_head": False,
+        "comment_posted": comment_posted,
+        "comment_url": comment_url,
+        "comment_error": comment_error,
+        "review_summary_included": review_summary_included,
     }
 
 
@@ -1002,6 +1053,10 @@ def _finding_action_from_post(data) -> dict:
         expected_status=str(data.get("expected_status") or "") or None,
         expected_comment_id=None if cid is None else str(cid),
         expected_updated_at=None if upd in (None, "") else upd,
+        post_comment=bool(data.get("post_comment")),
+        reason=str(data.get("reason") or ""),
+        include_review_summary=bool(data.get("include_review_summary")),
+        force_publish_dryrun=bool(data.get("force_publish_dryrun")),
     )
 
 
@@ -6046,7 +6101,7 @@ function openModal(c,focus){
         <div class="tbody">${renderMiniMd(f.problem||'')}</div>
         ${f.fix?`<div class="lbl2">제안</div><div class="tbody">${renderMiniMd(f.fix)}</div>`:''}
         ${gk==='them'?(openBlk(f)
-          ?`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 지적을 이미 올려 중복 게시는 생략했습니다. 그 스레드가 해소되거나 운영자가 로컬에서 수용·해제하기 전까지 이 인스턴스의 승인을 막습니다.</div>${dispHtml}<div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="1"></div><div class="btns">${['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" title="작성자 맥락·스레드가 옳다고 가정하고, 코드 흐름상 정상 동작 원인과 차단 사유 실제 재현 여부를 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔎 코드 흐름 재검토</button>`:''}${actionable?`<button type="button" class="rlx-btn btn-withdraw foreign-dismiss" ${fadAttrs(f,c,'operator_dismiss',true)}>로컬 차단 해제(수용)</button>`:''}</div>`
+          ?`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 지적을 이미 올려 중복 게시는 생략했습니다. 그 스레드가 해소되거나 운영자가 로컬에서 수용·해제하기 전까지 이 인스턴스의 승인을 막습니다.</div>${dispHtml}<div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="1"></div>${actionable?renderForeignReleaseDrawer(f,c):''}<div class="btns">${['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" title="작성자 맥락·스레드가 옳다고 가정하고, 코드 흐름상 정상 동작 원인과 차단 사유 실제 재현 여부를 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔎 코드 흐름 재검토</button>`:''}${actionable?`<button type="button" class="rlx-btn btn-withdraw foreign-dismiss" title="PR 공유 댓글 없이 로컬 승인 차단에서만 즉시 제외합니다" ${fadAttrs(f,c,'operator_dismiss',true)}>로컬 차단 해제(수용)</button>`:''}</div>`
           :`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 의견을 이미 올렸습니다. 중복 게시를 피하려고 묶음에서 뺐습니다.</div>${dispHtml}`):''}
         ${gk==='ours'?`${dispHtml}${openBlk(f)?`<div class="finding-reply-slot" data-reply-fid="${Number(f.id)}"></div><div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="0"></div>`:''}${closedEvHtml}<div class="finding-direct-actions">${actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}${(openBlk(f)&&['commented','approve_blocked'].includes(c.status))||(actionable&&['posted','confirmed','unresolved'].includes(f.status))?`<div class="btns">${openBlk(f)&&['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" title="작성자 맥락·스레드가 옳다고 가정하고, 코드 흐름상 정상 동작 원인과 차단 사유 실제 재현 여부를 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔎 코드 흐름 재검토</button>`:''}${actionable&&['posted','confirmed','unresolved'].includes(f.status)?`<button type="button" class="rlx-btn btn-withdraw" ${fadAttrs(f,c,'operator_dismiss',false)}>의견 철회</button>`:''}</div>`:''}</div>`:''}
         ${gk==='gate'?`${dispHtml}<div class="lbl2">작성자 답변</div><div class="tbody">${renderMiniMd(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">추후 반영 참조</div><div class="tbody">${renderMiniMd(f.decision_follow_up||'참조 없음')}</div>`:''}<div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="0" data-finding-gate="1"></div>${['commented','approve_blocked'].includes(c.status)||actionable?`<div class="btns">${['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" data-frv-gate="1" title="작성자 답변·테스트 맥락이 옳다고 가정하고, 실제 코드 흐름에서 정상 동작하는 원인과 차단 사유 재현 여부를 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔎 작성자 맥락 코드 검증</button>`:''}${actionable?`<button class="rlx-btn go" ${fadAttrs(f,c,'accept_author_decision',false)}>답변 수용</button>`:''}</div>`:''}${actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}`:''}
@@ -6108,6 +6163,7 @@ function openModal(c,focus){
       const evHtml=fmtHistEv(h.decision_evidence);
       const loc=h.file?`<code>${esc(h.file)}${h.line?':'+esc(h.line):''}</code>`:'';
       const origUrl=(typeof h.comment_id==='string'&&/^https:\\/\\/github\\.com\\//.test(h.comment_id))?h.comment_id:'';
+      const shareUrl=(typeof h.decision_comment_id==='string'&&/^https:\\/\\/github\\.com\\//.test(h.decision_comment_id))?h.decision_comment_id:'';
       const dispHtml=h.latest_disposition?renderFindingDispositionBadge(h.latest_disposition,h.id):'';
       const fuTxt=h.decision_follow_up?`<div class="mtrack-row-ev">추후 반영 참조: ${esc(h.decision_follow_up)}</div>`:'';
       return `<div class="mtrack-row" data-finding-id="${Number(h.id)}">
@@ -6116,6 +6172,7 @@ function openModal(c,focus){
           <span class="mtrack-row-t">${esc(h.title)}</span>
           ${loc}
           ${origUrl?`<a href="${escA(origUrl)}" target="_blank" rel="noopener" style="font-size:11.5px">원본 ↗</a>`:''}
+          ${shareUrl?`<a href="${escA(shareUrl)}" target="_blank" rel="noopener" style="font-size:11.5px">공유 댓글 ↗</a>`:''}
         </div>
         ${dispHtml}
         ${evHtml?`<div class="mtrack-row-ev">${evHtml}</div>`:''}
@@ -7477,6 +7534,7 @@ function renderFindingReviews(data){
           :(ready?'🔄 코드 흐름 재검토':'🔎 코드 흐름 재검토'));
     }
     syncDispReviewOption(Number(fid));
+    syncForeignReleaseReviewOption(Number(fid));
   });
 }
 async function startFindingReview(findingId){
@@ -7758,6 +7816,147 @@ async function submitFindingDisposition(fid,btn){
     }
     await load();
   }catch(e){showToast('처분 저장 중 오류가 발생했습니다',false);}
+  finally{if(btn)btn.disabled=false;}
+}
+function renderForeignReleaseDrawer(f,c){
+  const fid=Number(f.id);
+  const acked=Boolean(f.foreign_ack_posted);
+  const revName=String(f.foreign_reviewer||'').replace(/^@+/,'').replace(/`/g,'');
+  const fUrl=(typeof f.foreign_comment_url==='string'&&/^https:\\/\\/github\\.com\\//.test(f.foreign_comment_url))?f.foreign_comment_url:'';
+  const ackBadge=acked?` <span class="stag" style="${pill('#38bdf8')}">참조 댓글 게시됨 · 공유 권장</span>`:'';
+  return `<details class="disp-drawer" id="frelDrawer_${fid}" ontoggle="if(this.open)syncForeignReleaseReviewOption(${fid})">
+    <summary>🔓 로컬 차단 해제 · PR 근거 공유${ackBadge}</summary>
+    <div class="disp-form" id="frelForm_${fid}" data-card-id="${escA(String(c.id))}" data-head="${escA(c.head_sha||'')}" data-status="${escA(f.status||'')}" data-cid="${escA(f.comment_id==null?'':String(f.comment_id))}" data-updated="${escA(f.updated_at==null?'':String(f.updated_at))}" data-title="${escA(f.title||'')}" data-file="${escA(f.file||'')}" data-line="${escA(f.line==null?'':String(f.line))}" data-reviewer="${escA(revName)}" data-furl="${escA(fUrl)}">
+      <input class="disp-inp" id="frelReason_${fid}" type="text" placeholder="판단 근거 입력 (예: 가드 확인됨 · 제 기준 비차단 의견)" oninput="updateForeignReleasePreview(${fid})">
+      <div class="disp-post-opts">
+        <label>
+          <input type="checkbox" id="frelPost_${fid}"${acked?' checked':''} onchange="onForeignReleasePostChange(${fid})"> 💬 GitHub PR에 내 보류 해제 및 코드 근거 공유
+        </label>
+        <label id="frelRevSumWrap_${fid}" class="disp-post-sub"${acked?'':' hidden'}>
+          <input type="checkbox" id="frelRevSum_${fid}" onchange="this.dataset.userTouched='1';updateForeignReleasePreview(${fid})"> 🧭 코드 흐름 재검토 결과 요약 포함 <span id="frelRevSumHint_${fid}" style="color:var(--muted)"></span>
+        </label>
+        <div id="frelPreview_${fid}" class="disp-preview" hidden></div>
+      </div>
+      <div class="disp-foot">
+        <span style="font-size:11px;color:var(--muted)">원 지적은 원 리뷰어 판단에 맡기고 내 승인 보류만 해제합니다</span>
+        <button type="button" class="rlx-btn btn-withdraw" id="frelSubmitBtn_${fid}" onclick="submitForeignRelease(${fid},this)">${acked?'💬 로컬 해제 · PR 근거 공유':'🔓 로컬 차단 해제'}</button>
+      </div>
+    </div>
+  </details>`;
+}
+function syncForeignReleaseReviewOption(fid){
+  const postEl=document.getElementById('frelPost_'+fid);
+  const wrapEl=document.getElementById('frelRevSumWrap_'+fid);
+  const sumEl=document.getElementById('frelRevSum_'+fid);
+  const hintEl=document.getElementById('frelRevSumHint_'+fid);
+  if(!wrapEl||!sumEl)return;
+  const rv=_readyFindingReviewFor(fid);
+  const wantPost=Boolean(postEl&&postEl.checked);
+  if(!wantPost){
+    wrapEl.hidden=true;
+    updateForeignReleasePreview(fid);
+    return;
+  }
+  wrapEl.hidden=false;
+  if(rv){
+    sumEl.disabled=false;
+    if(!sumEl.dataset.userTouched)sumEl.checked=true;
+    if(hintEl)hintEl.textContent=rv.stale?'(이전 커밋 재검토 결과)':'';
+  }else{
+    sumEl.disabled=true;
+    sumEl.checked=false;
+    if(hintEl)hintEl.textContent='(먼저 아래 코드 흐름 재검토를 실행하면 포함할 수 있습니다)';
+  }
+  updateForeignReleasePreview(fid);
+}
+function onForeignReleasePostChange(fid){
+  const postEl=document.getElementById('frelPost_'+fid);
+  const btn=document.getElementById('frelSubmitBtn_'+fid);
+  const wantPost=Boolean(postEl&&postEl.checked);
+  if(btn)btn.textContent=wantPost?'💬 로컬 해제 · PR 근거 공유':'🔓 로컬 차단 해제';
+  syncForeignReleaseReviewOption(fid);
+}
+function updateForeignReleasePreview(fid){
+  const form=document.getElementById('frelForm_'+fid);
+  const postEl=document.getElementById('frelPost_'+fid);
+  const prevEl=document.getElementById('frelPreview_'+fid);
+  const rEl=document.getElementById('frelReason_'+fid);
+  const sumEl=document.getElementById('frelRevSum_'+fid);
+  const rv=_readyFindingReviewFor(fid);
+  const hasSum=Boolean(postEl&&postEl.checked&&sumEl&&!sumEl.disabled&&sumEl.checked&&rv&&rv.result);
+  if(rEl){
+    rEl.placeholder=hasSum?'추가 메모 (선택 — 코드 흐름 재검토 요약으로 대체됨)':'판단 근거 입력 (PR 공유 시 필수)';
+  }
+  if(!prevEl)return;
+  if(!postEl||!postEl.checked){prevEl.hidden=true;return;}
+  const d=(form&&form.dataset)||{};
+  const revRef=d.reviewer?('`'+d.reviewer+'` 의 '):'타 리뷰어의 ';
+  const reason=((rEl&&rEl.value)||'').trim();
+  const loc=d.file?(' (`'+d.file+(d.line?':'+d.line:'')+'`)'):'';
+  const lines=[
+    '[게시 미리보기]',
+    `🤖 ${(d.head||'').slice(0,10)?'`'+(d.head||'').slice(0,10)+'` 기준 ':''}앞서 참조했던 ${revRef}지적에 대해 코드 흐름을 재검토한 결과, 제 기준에서는 머지 차단 사유까지는 아니라고 판단해 제 쪽 승인 보류를 해제(비차단 의견) 합니다.`,
+    `- 대상 항목: ${d.title||'(제목 없음)'}${loc}`,
+  ];
+  if(reason)lines.push(`- 판단 근거: ${reason}`);
+  lines.push('- 참고: 원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다.');
+  if(hasSum){
+    const r=rv.result;
+    lines.push('', `> 코드 흐름 재검토 요약${r.repro_status_label?' ('+r.repro_status_label+')':''}`);
+    if(r.summary)lines.push(`> - 결론: ${r.summary}`);
+    if(r.author_context_analysis)lines.push(`> - 동작 원인 분석: ${r.author_context_analysis}`);
+    if(r.blocking_rationale)lines.push(`> - 판단 사유: ${r.blocking_rationale}`);
+  }
+  prevEl.textContent=lines.join('\\n');
+  prevEl.hidden=false;
+}
+async function submitForeignRelease(fid,btn){
+  const form=document.getElementById('frelForm_'+fid);
+  if(!form)return;
+  const d=form.dataset||{};
+  const reason=((document.getElementById('frelReason_'+fid)||{}).value||'').trim();
+  const post_comment=Boolean((document.getElementById('frelPost_'+fid)||{}).checked);
+  const sumEl=document.getElementById('frelRevSum_'+fid);
+  const include_review_summary=Boolean(post_comment&&sumEl&&!sumEl.disabled&&sumEl.checked&&_readyFindingReviewFor(fid));
+  if(post_comment&&!reason&&!include_review_summary){
+    showToast('PR 공유 댓글을 올리려면 판단 근거를 입력하거나 코드 흐름 재검토 요약을 포함하세요',false);
+    return;
+  }
+  const q=post_comment
+    ?`타 리뷰어 차단 지적의 로컬 승인 보류를 해제하고, GitHub PR에 보류 해제 및 근거 댓글${include_review_summary?' (재검토 요약 포함)':''}을 실제로 게시할까요?\\n원 리뷰어의 GitHub 스레드는 그대로 남습니다.`
+    :'다른 리뷰어가 올린 이 차단 지적을 로컬에서 수용(해제)할까요?\\n코드 수정 확인이 아니라, 이 Lookout 인스턴스의 승인 차단에서만 제외합니다.';
+  if(!confirm(q))return;
+  const payload={
+    action:'operator_dismiss',
+    finding_id:Number(fid),
+    post_comment,
+    reason,
+    include_review_summary,
+    force_publish_dryrun:post_comment,
+  };
+  if(d.cardId)payload.card_id=Number(d.cardId);
+  if(d.head)payload.head_sha=d.head;
+  if(d.status)payload.expected_status=d.status;
+  if(d.cid!==undefined)payload.expected_comment_id=d.cid;
+  if(d.updated!==undefined&&d.updated!=='')payload.expected_updated_at=Number(d.updated);
+  if(btn)btn.disabled=true;
+  try{
+    const r=await fetch('/api/finding-action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(payload)});
+    const j=await r.json();
+    if(!j.ok){
+      const REJ={head_moved:'PR에 새 커밋이 올라와 처리하지 않았습니다 — 새 리뷰 카드에서 다시 확인하세요',newer_attempt:'같은 PR의 더 새 리뷰가 있어 처리하지 않았습니다',finding_changed:'그 사이 지적 상태가 바뀌어 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',card_changed:'그 사이 카드 상태가 바뀌어 처리하지 않았습니다',card_not_commented:'피드백 완료 카드에서만 처리할 수 있습니다',card_required:'대상 리뷰 카드를 확인할 수 없어 처리하지 않았습니다 — 새로 고침 후 다시 시도하세요',card_mismatch:'대상 리뷰 카드가 이 지적과 맞지 않아 처리하지 않았습니다',not_on_board:'이 카드에서 처리할 수 있는 지적이 아니어서 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',head_mismatch:'화면의 커밋과 카드의 커밋이 달라 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',pr_view_failed:'PR 상태를 확인할 수 없어 처리하지 않았습니다',pr_not_open:'열린(비draft) PR이 아니라 처리하지 않았습니다'};
+      showToast(REJ[j.reason]||'로컬 해제할 수 없습니다',false);
+      return;
+    }
+    let msg=j.transitioned?'로컬 해제됨 — 모든 차단 해소, LGTM/승인 단계로 이동합니다 ✅':'타 리뷰어 차단을 로컬에서 해제했습니다';
+    if(post_comment){
+      if(j.comment_posted)msg+=` · PR 근거 공유 댓글 게시 완료${j.review_summary_included?' (재검토 요약 포함)':''}`;
+      else msg+=` · 단, 공유 댓글 미게시 (${esc(j.comment_error||'unknown')})`;
+    }
+    showToast(msg,!!j.transitioned);
+    closeM();
+    load();
+  }catch(e){showToast('로컬 차단 해제 요청 중 오류가 발생했습니다',false);}
   finally{if(btn)btn.disabled=false;}
 }
 async function relaxPublishReply(reqId){
