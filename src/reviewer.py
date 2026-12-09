@@ -30,6 +30,21 @@ def _is_stale(card) -> bool:
     return info["headRefOid"] != card["head_sha"]
 
 
+def _check_findings(result: dict, where: str) -> dict:
+    """지적마다 severity · confidence 가 있어야 한다 — 없으면 아래 필터가 조용히 버려 실제 지적이 있는
+    리뷰가 LGTM 이 된다(실측: agy 가 형식을 바꿔 답해 high 13건이 전부 사라짐). 형식 위반은 실패로 올려
+    다시 돌게 한다."""
+    findings = result.get("findings", [])
+    if not isinstance(findings, list):
+        raise ValueError(f"{where}: findings must be a list")
+    for f in findings:
+        if not (isinstance(f, dict) and all(isinstance(f.get(k), str) and f[k].strip()
+                                            for k in ("severity", "confidence"))):
+            keys = sorted(f) if isinstance(f, dict) else type(f).__name__
+            raise ValueError(f"{where}: finding without severity/confidence (keys={keys})")
+    return result
+
+
 def _actionable_conf(policy: dict) -> set[str]:
     return {"high"} if policy.get("min_confidence") == "high" else {"high", "medium"}
 
@@ -348,7 +363,8 @@ def process(c, card):
                 CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
                 AUTHOR_NOTES=author_notes, MAX_FINDINGS=policy["max_findings"],
             )
-        result = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
+        result = engines.run_json(prompt, engine=engine, cwd=wt, add_dir=wt,
+                                  check=lambda r: _check_findings(r, "review"), **opts)
         audit_result = {"findings": []}
         meta.pop("pathway_audit_invalid", None)
         if (not is_doc and CFG.get("pathway_audit_enabled", True)
@@ -363,9 +379,10 @@ def process(c, card):
             )
             db.log_event(c, "pathway_audit_started", card["key"], {"engine": engine})
             try:
-                audit_result = pathway_auditor.validate_result(
-                    engines.run_json(audit_prompt, engine=engine, cwd=wt, add_dir=wt, **opts)
-                )
+                audit_result = engines.run_json(
+                    audit_prompt, engine=engine, cwd=wt, add_dir=wt,
+                    check=lambda r: _check_findings(pathway_auditor.validate_result(r), "pathway audit"),
+                    **opts)
             except Exception as e:  # Audit failure must preserve the primary review and block LGTM.
                 if engines.is_quota_error(str(e)):
                     raise

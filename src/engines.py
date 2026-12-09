@@ -56,9 +56,15 @@ def run(prompt: str, engine: str = "claude", **kw) -> str:
     return claude_runner.run(prompt, **kw)
 
 
-def run_json(prompt: str, engine: str = "claude", **kw) -> dict:
-    """엔진 응답을 dict 로 돌려준다 — 모델이 배열로 답해도 호출부가 죽지 않게."""
-    return claude_runner.parse_obj(run(prompt, engine=engine, **kw))
+def run_json(prompt: str, engine: str = "claude", check=None, **kw) -> dict:
+    """엔진 응답을 dict 로 돌려준다 — 모델이 배열로 답해도 호출부가 죽지 않게.
+    check 는 호출부의 형식 검증(틀리면 ValueError)으로, 통과한 값을 돌려준다. agy 는 JSON 대신 글로 답하거나
+    키를 빼는 일이 잦아(실측: gemini-4-neon 의 마크다운 리뷰, coverage 없는 경로 점검) 같은 대화에서 바로잡게
+    한다 — 다른 엔진은 검증 실패가 그대로 올라간다."""
+    if engine == "agy":
+        kw.update(expect_json=True, check=check)
+    obj = claude_runner.parse_obj(run(prompt, engine=engine, **kw))
+    return check(obj) if check else obj
 
 
 # ── 가용성 검사 (설치 + 로그인) ──────────────────────────────────────────────
