@@ -267,13 +267,30 @@ def build_board():
                     " LIMIT 1", (card["key"], card["key"])).fetchone():
                 quiet = None      # 그 뒤에 실제로 게시됐으면 사유를 띄우지 않는다
             ev = c.execute(
-                "SELECT type, detail FROM events WHERE key=? AND type IN ('comment_dryrun','comment_posted','comment_dryrun_published') ORDER BY id",
+                "SELECT id, type, detail FROM events WHERE key=? AND type IN "
+                "('comment_dryrun','comment_posted','comment_dryrun_published','comment_post_recovered') ORDER BY id",
                 (card["key"],),
             ).fetchall()
+            last_pub_id = max(
+                (int(e["id"]) for e in ev if e["type"] in ("comment_posted", "comment_dryrun_published", "comment_post_recovered")),
+                default=0,
+            )
             comments = []
+            url_idx: dict[str, int] = {}
             for e in ev:
+                if e["type"] == "comment_dryrun" and last_pub_id and int(e["id"]) < last_pub_id:
+                    continue
                 d = json.loads(e["detail"]) if e["detail"] else {}
-                comments.append({"type": e["type"], "body": d.get("body", ""), "url": d.get("url", "")})
+                item = {"type": e["type"], "body": d.get("body", ""), "url": d.get("url", "")}
+                u = (item["url"] or "").strip()
+                if u and u in url_idx:
+                    prev = comments[url_idx[u]]
+                    if item["body"] and not prev["body"]:
+                        comments[url_idx[u]] = item
+                    continue
+                if u:
+                    url_idx[u] = len(comments)
+                comments.append(item)
             approve_comment = ""
             if card["kind"] == "approve":
                 if card["status"] == "done":
@@ -2909,7 +2926,7 @@ background:transparent;border:none;border-radius:6px;opacity:.45;margin:-1px -3p
 /* detail modal clear section-card separation */
 .modal-detail .mbody{background:var(--bg);padding:16px 20px 22px;display:flex;flex-direction:column;gap:14px}
 .modal-detail .msec{margin-top:0;background:var(--panel2);border:1px solid var(--line);border-radius:12px;
-  padding:0 14px 14px;box-shadow:0 1px 2px var(--shadow)}
+  padding:0 14px 14px;box-shadow:0 1px 2px var(--shadow);flex:0 0 auto}
 :root[data-theme="light"] .modal-detail .msec{border-color:#dce2ec;box-shadow:0 1px 3px rgba(15,23,42,.045)}
 .modal-detail .msec.msec-plain{background:transparent;border:none;padding:0;box-shadow:none}
 .modal-detail .msec.msec-plain .tbanner{margin-bottom:0}
@@ -2940,16 +2957,22 @@ background:transparent;border:none;border-radius:6px;opacity:.45;margin:-1px -3p
 .modal-detail details.grp > .finding,.modal-detail details.grp #relaxPendingSlot > .finding{margin:10px;background:var(--panel2)}
 .modal-detail .tlinks{margin-top:2px}
 /* comment digest section */
-#digestPanelHost > .lbl{flex-wrap:wrap;row-gap:6px}
+#digestPanelHost{margin-top:12px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:0 13px 12px;flex:0 0 auto}
+#digestPanelHost > .lbl{margin:0 -13px 10px;padding:9px 13px;border-bottom:1px solid var(--line);border-radius:9px 9px 0 0;font-size:12px;font-weight:700;color:var(--ink);letter-spacing:0;text-transform:none;flex-wrap:wrap;row-gap:6px}
+#digestPanelHost.cd-collapsed{padding-bottom:0}
+#digestPanelHost.cd-collapsed > .lbl{margin-bottom:0;border-bottom:none;border-radius:9px}
+.modal-detail #digestPanelHost{margin-top:0;border-radius:12px;padding:0 14px 14px}
+.modal-detail #digestPanelHost > .lbl{margin:0 -14px 12px;padding:10px 14px;border-radius:11px 11px 0 0;font-size:12.5px;font-weight:750}
+.modal-detail #digestPanelHost.cd-collapsed,.modal-detail .msec.cd-collapsed{padding-bottom:0}
+.modal-detail #digestPanelHost.cd-collapsed > .lbl,.modal-detail .msec.cd-collapsed > .lbl{margin-bottom:0;border-bottom:none;border-radius:11px}
 .msec.cd-collapsed > .lbl{margin-bottom:0}
-.modal-detail .msec.cd-collapsed{padding-bottom:0}
-.modal-detail .msec.cd-collapsed > .lbl{margin-bottom:0;border-bottom:none;border-radius:11px}
 .cd-collapsed #digestPanelBody,#digestPanelBody[hidden]{display:none}
-button.cd-title-toggle{border:none;background:transparent;color:inherit;font:inherit;letter-spacing:inherit;text-transform:inherit;padding:0;margin:0;display:inline-flex;align-items:center;gap:6px;cursor:pointer;line-height:inherit}
-button.cd-title-toggle:hover{filter:none;opacity:.85}
+.cd-subhint{font-size:11.5px;font-weight:500;color:var(--muted)}
+button.cd-title-toggle{border:none;background:transparent;color:inherit;font:inherit;letter-spacing:inherit;text-transform:inherit;padding:0;margin:0;display:inline-flex;align-items:center;gap:7px;cursor:pointer;line-height:inherit}
+button.cd-title-toggle:hover{filter:none;opacity:.88}
 button.cd-title-toggle:active{transform:none}
-button.cd-title-toggle::before{content:'▾';font-size:11px;color:var(--muted);display:inline-block;transition:transform .14s}
-.cd-collapsed button.cd-title-toggle::before{transform:rotate(-90deg)}
+button.cd-title-toggle::before{content:'▸';font-size:11px;color:var(--muted);display:inline-block;transition:transform .15s ease;flex-shrink:0}
+#digestPanelHost:not(.cd-collapsed) button.cd-title-toggle::before{transform:rotate(90deg);color:var(--accent)}
 .cd-ctrl{margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
 .cd-ctrl select{font:inherit;font-size:11.5px;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:2px 6px;height:26px}
 .cd-ctrl button{height:26px;padding:0 9px;font-size:11.5px;border-radius:7px}
@@ -3044,8 +3067,8 @@ details.grp .rlx-src-grp{margin:10px}
 .disp-preview{margin-top:4px;padding:7px 9px;border-radius:6px;background:var(--bg);border:1px solid var(--line);font-size:11.5px;line-height:1.5;color:var(--muted);white-space:pre-wrap;word-break:break-word;max-height:180px;overflow-y:auto}
 .finding-reply-box{margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(56,189,248,.07);border:1px solid rgba(56,189,248,.28);border-left:3px solid #38bdf8;font-size:12px;line-height:1.5}
 .finding-reply-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:5px;font-size:11.5px}
-.finding a,.finding-reply-box a,.disp-box a,#relaxStatusSlot a,.rlx-src-grp-head a,.rlx-card a{color:var(--accent);text-decoration:none}
-.finding a:hover,.finding-reply-box a:hover,.disp-box a:hover,#relaxStatusSlot a:hover,.rlx-src-grp-head a:hover,.rlx-card a:hover{text-decoration:underline}
+.finding a,.finding-reply-box a,.disp-box a,#relaxStatusSlot a,.rlx-src-grp-head a,.rlx-card a,.mtrack-row a,#relaxHistorySlot a{color:var(--accent);text-decoration:none}
+.finding a:hover,.finding-reply-box a:hover,.disp-box a:hover,#relaxStatusSlot a:hover,.rlx-src-grp-head a:hover,.rlx-card a:hover,.mtrack-row a:hover,#relaxHistorySlot a:hover{text-decoration:underline}
 .rlx-jump-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;padding:7px 10px;border-radius:8px;background:rgba(56,189,248,.08);border:1px solid rgba(56,189,248,.30);font-size:12px;line-height:1.45}
 .finding-flash{outline:2px solid var(--accent);outline-offset:2px}
 .mgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
@@ -3058,12 +3081,17 @@ details.grp .rlx-src-grp{margin:10px}
 .mtrack{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
 .mtrack-it{display:inline-flex;align-items:center;gap:5px}
 .mtrack-it b{color:var(--ink);font-weight:700}
+.mtrack-sum-chips{display:inline-flex;align-items:center;flex-wrap:wrap;gap:5px 10px;font-size:11.5px;font-weight:600;color:var(--muted);margin-left:4px;font-variant-numeric:tabular-nums}
+.mtrack-sum-chips b{color:var(--ink);font-weight:700}
+.mtrack-list{padding:10px;display:flex;flex-direction:column;gap:7px}
 .mtrack-hist{display:none;margin-top:10px;padding-top:10px;border-top:1px solid var(--line);flex-direction:column;gap:7px}
 .mtrack-box.open .mtrack-hist{display:flex}
-.mtrack-row{display:flex;flex-direction:column;gap:3px;padding:7px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--line);font-size:12px}
+.mtrack-row{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);font-size:12px}
 .mtrack-row-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .mtrack-row-t{font-weight:650;color:var(--ink)}
 .mtrack-row-ev{font-size:11.5px;color:var(--muted);line-height:1.45}
+.mfeedback-inline{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:7px 10px;margin-bottom:8px;border-radius:8px;background:var(--panel);border:1px solid var(--line);font-size:12px;color:var(--muted)}
+.mfeedback-inline-lbl{font-size:11.5px;font-weight:700;color:var(--ink)}
 button.btn-withdraw{background:rgba(251,113,133,.11);border-color:rgba(251,113,133,.45);color:var(--bad);font-weight:700}
 button.btn-withdraw:hover{background:rgba(251,113,133,.20);border-color:var(--bad);filter:none}
 :root[data-theme="light"] button.btn-withdraw{background:#fff1f2;border-color:#fda4af;color:#e11d48}
@@ -3150,7 +3178,9 @@ button.btn-withdraw:hover{background:rgba(251,113,133,.20);border-color:var(--ba
 .tnongoals-h{font-weight:700;color:var(--ink);margin-bottom:4px;font-size:11.5px}
 .tnongoals ul{margin:0;padding-left:15px}
 .tnongoals li{margin:2px 0}
-.tbrief-fold{margin-top:12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);overflow:hidden}
+.tbrief-fold{margin-top:12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);overflow:hidden;flex:0 0 auto}
+.modal-detail .mbody > .tbrief-fold{margin-top:0;border-radius:12px}
+.modal-detail .mbody > .tbrief-fold > summary{padding:10px 14px;font-size:12.5px;font-weight:750}
 .tbrief-fold>summary{cursor:pointer;padding:9px 13px;font-size:12px;font-weight:700;color:var(--ink);display:flex;align-items:center;gap:8px;list-style:none;user-select:none;min-width:0}
 .tbrief-fold>summary::-webkit-details-marker{display:none}
 .tbrief-fold>summary::before{content:'▸';color:var(--muted);font-size:11px;transition:transform .15s ease;flex-shrink:0}
@@ -3776,7 +3806,7 @@ const STATUS_META={
   approving:{c:'#a78bfa',ko:'승인 중'}, done:{c:'#6b7688',ko:'머지 대기'},
   failed:{c:'#fb7185',ko:'실패'}};
 function smeta(s){return STATUS_META[s]||{c:'#6b7688',ko:s};}
-function esc(s){return (s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function repoShort(r){return (r||'').split('/')[1]||r;}
 const REPO_COLORS=['#2dd4bf','#a78bfa','#fbbf24','#60a5fa','#4ade80','#fb7185'];
 function repoColor(r){let h=0;for(const ch of (r||''))h=(h*31+ch.charCodeAt(0))>>>0;return REPO_COLORS[h%REPO_COLORS.length];}
@@ -5916,66 +5946,27 @@ function openModal(c,focus){
     }
   }
 
-  // Closure tracking — borderless inline stat strip + expandable PR-wide history (Option A)
+  // Closure summary (closed outcomes only — active unresolved/pending live in the ledger groups below)
   const clHist=Array.isArray(c.closure_history)?c.closure_history:[];
-  if(c.closure||clHist.length){
-    const clAcc=c.closure?(c.closure.accepted!==undefined?c.closure.accepted:(c.closure.dismissed||0)):0;
-    const clWdr=c.closure?(c.closure.withdrawn||0):0;
-    const clItems=c.closure?[
-      [c.closure.resolved,'<span style="color:var(--good);font-weight:700">✓</span>','해결'],
-      [clAcc,'🤝','답변 수용'],
-      [clWdr,'↩️','철회'],
-      [c.closure.local_accepted||0,'🧷','로컬 해제'],
-      [c.closure.deferred,'📌','추후 반영'],
-      [c.closure.unresolved,'⚠️','미해결'],
-      [c.closure.pending,'👀','확인 대기'],
-    ].filter(([n])=>n>0):[];
-    if(clItems.length||clHist.length){
-      const histBtn=clHist.length
-        ?`<button type="button" class="tfocus-btn" data-cnt="${clHist.length}" onclick="toggleTrackHist(this)">이력 보기 (${clHist.length}) ▾</button>`:'';
-      const histRows=clHist.map(h=>{
-        const b=findingOutcomeBadge(h)||[h.status,'#9fabbe'];
-        const ev=h.decision_evidence===LOCAL_ACCEPT_EV
-          ?'운영자 로컬 차단 해제(수용) — 타 리뷰어 지적, 코드 수정 확인 아님'
-          :(h.decision_evidence&&h.decision_evidence!=='operator override')
-          ?h.decision_evidence
-          :(h.decision_evidence==='operator override'?'운영자 직접 철회':'');
-        const loc=h.file?`<code>${esc(h.file)}${h.line?':'+esc(h.line):''}</code>`:'';
-        return `<div class="mtrack-row">
-          <div class="mtrack-row-top">
-            <span class="sevtag" style="${pill(b[1])}">${esc(b[0])}</span>
-            <span class="mtrack-row-t">${esc(h.title)}</span>
-            ${loc}
-          </div>
-          ${ev?`<div class="mtrack-row-ev">${esc(ev)}</div>`:''}
-        </div>`;
-      }).join('');
-      bodyHtml+=`<div class="msec"><div class="lbl">이전 리뷰${histBtn}</div>
-        <div class="msec-box msec-flat mtrack-box">
-          ${clItems.length?`<div class="mtrack">${clItems.map(([n,ic,lb])=>`<span class="mtrack-it">${ic} ${lb} <b>${n}</b></span>`).join('<span class="tf-div">·</span>')}</div>`:''}
-          ${clHist.length?`<div class="mtrack-hist">${histRows}</div>`:''}
-        </div>
-      </div>`;
-    }
-  }
+  const clAcc=c.closure?(c.closure.accepted!==undefined?c.closure.accepted:(c.closure.dismissed||0)):0;
+  const clWdr=c.closure?(c.closure.withdrawn||0):0;
+  const clDoneItems=c.closure?[
+    [c.closure.resolved,'<span style="color:var(--good);font-weight:700">✓</span>','해결'],
+    [clAcc,'🤝','답변 수용'],
+    [clWdr,'↩️','철회'],
+    [c.closure.local_accepted||0,'🧷','로컬 해제'],
+    [c.closure.deferred,'📌','추후 반영'],
+  ].filter(([n])=>n>0):[];
 
-  // Review feedback — borderless inline stat strip, hide zero items
-  if(c.feedback){
-    const fbItems=[
-      [c.feedback.up,'👍','도움됨'],
-      [c.feedback.down,'👎','과도/오탐'],
-      [c.feedback.confused,'😕','불명확'],
-      [c.feedback.replies,'💬','작성자 답글'],
-    ].filter(([n])=>n>0);
-    if(fbItems.length){
-      bodyHtml+=`<div class="msec"><div class="lbl">리뷰 피드백</div>
-        <div class="msec-box msec-flat"><div class="mtrack">${fbItems.map(([n,ic,lb])=>
-          `<span class="mtrack-it">${ic} ${lb} <b>${n}</b></span>`).join('<span class="tf-div">·</span>')}${c.feedback.needs_inspection?`<span class="stag" style="${pill('#fbbf24')}">확인 필요</span>`:''}</div></div>
-      </div>`;
-    }
-  }
+  const fbItems=c.feedback?[
+    [c.feedback.up,'👍','도움됨'],
+    [c.feedback.down,'👎','과도/오탐'],
+    [c.feedback.confused,'😕','불명확'],
+    [c.feedback.replies,'💬','작성자 답글'],
+  ].filter(([n])=>n>0):[];
+  const fbInlineHtml=fbItems.length?`<div class="mfeedback-inline"><span class="mfeedback-inline-lbl">GitHub 반응</span>${fbItems.map(([n,ic,lb])=>`<span class="mtrack-it">${ic} ${lb} <b>${n}</b></span>`).join('<span class="tf-div">·</span>')}${c.feedback&&c.feedback.needs_inspection?`<span class="stag" style="${pill('#fbbf24')}">확인 필요</span>`:''}</div>`:'';
 
-  // M6: Fixed digest placement above 리뷰 코멘트 (or above 게시된 댓글 when findings==0)
+  // Briefing fold layer: 1) PR purpose/risks (0-LLM) + 2) Cross-reviewer open thread digest (on-demand)
   const digestEligibleCard=['commented','approve_blocked','done'].includes(c.status);
   if(digestEligibleCard){
     const postCached=TRIAGE_BRIEF_CACHE[c.id+':'+(c.head||'')]||null;
@@ -5986,22 +5977,44 @@ function openModal(c,focus){
     bodyHtml+=renderDigestHostHtml(c);
   }
 
-  // Unified Review Comments + Author Relax Requests section (no standalone relax section)
-  const showReviewCommentsSec=Boolean(c.findings.length||hasRelaxInfo||['commented','approve_blocked'].includes(c.status));
+  // Unified Lookout Findings + Author Relax + Closed Lifecycle History Ledger
+  const closed=f=>['resolved','dismissed','deferred'].includes(f.status);
+  const hasClosedLedger=Boolean(clDoneItems.length||clHist.length||c.findings.some(closed));
+  const showReviewCommentsSec=Boolean(c.findings.length||hasRelaxInfo||hasClosedLedger||['commented','approve_blocked'].includes(c.status));
+  if(!showReviewCommentsSec&&fbInlineHtml){
+    bodyHtml+=`<div class="msec">${fbInlineHtml}</div>`;
+  }
   if(showReviewCommentsSec){
-    const activeCount=c.findings.filter(f=>f.status!=='rejected').length;
-    const syncBtn=`<button type="button" class="tfocus-btn" id="relaxSyncBtn" style="margin-left:auto" title="GitHub PR의 완화 요청 댓글을 동기화합니다" onclick="refreshRelaxForOpenCard()">🔄 댓글 동기화</button><button type="button" class="tfocus-btn" id="relaxReinterpretBtn" title="배포 이전 댓글을 포함해 이 PR의 작성자 답글을 다시 해석합니다" onclick="relaxReinterpret()">🔍 답글 다시 해석</button>`;
-    bodyHtml+=`<div class="msec${hasActiveRelax?' msec-relax-active':''}" id="relaxPanelHost"><div class="lbl"><span>리뷰 코멘트${activeCount?` · ${activeCount}건`:''}</span>${syncBtn}</div>`;
-    bodyHtml+=`<div id="relaxModeBannerSlot"></div><div id="relaxStatusSlot"></div>`;
     const mine=f=>['dismiss_pending','defer_pending'].includes(f.status);
     const others=f=>f.comment_id==='exists';
     const rejected=f=>f.status==='rejected';
     // M2: 결정 버튼은 처리 가능한 카드(피드백 완료 review)에서만, 열린 차단 행에만 노출한다.
     const actionable=c.kind==='review'&&c.status==='commented';
     const openBlk=f=>['posted','confirmed','unresolved'].includes(f.status)&&(!f.blocking_level||f.blocking_level==='blocking');
-    const themBlk=c.findings.filter(f=>!mine(f)&&others(f)&&!rejected(f)&&openBlk(f)).length;
     const gateRows=c.findings.filter(mine);
+    const oursRows=c.findings.filter(f=>!mine(f)&&!others(f)&&!rejected(f)&&!closed(f));
+    const themRows=c.findings.filter(f=>!mine(f)&&others(f)&&!rejected(f)&&!closed(f));
+    const rejRows=c.findings.filter(rejected);
+    const closedCardRows=c.findings.filter(closed);
+    const oursBlk=oursRows.filter(openBlk).length;
+    const oursNb=oursRows.length-oursBlk;
+    const themBlk=themRows.filter(openBlk).length;
+    const themNb=themRows.length-themBlk;
     const initPendingN=Number((c.relax&&c.relax.pending_count)||0);
+    const gateTotal=gateRows.length+initPendingN;
+    const totalOpenBlk=oursBlk+themBlk;
+    const totalOpenNb=oursNb+themNb;
+
+    const hdrChips=[];
+    if(gateTotal)hdrChips.push(`<span class="stag" style="${pill('#fbbf24')}">확인 필요 ${gateTotal}건</span>`);
+    if(totalOpenBlk)hdrChips.push(`<span class="stag" style="${pill('#fb7185')}">열린 차단 ${totalOpenBlk}건</span>`);
+    if(totalOpenNb)hdrChips.push(`<span class="stag" style="${pill('#9fabbe')}">비차단 ${totalOpenNb}건</span>`);
+    if(!gateTotal&&!totalOpenBlk&&!totalOpenNb&&hasClosedLedger)hdrChips.push(`<span class="stag" style="${pill('#4ade80')}">열린 지적 없음</span>`);
+
+    const syncBtn=`<button type="button" class="tfocus-btn" id="relaxSyncBtn" style="margin-left:auto" title="GitHub PR의 완화 요청 댓글을 동기화합니다" onclick="refreshRelaxForOpenCard()">🔄 댓글 동기화</button><button type="button" class="tfocus-btn" id="relaxReinterpretBtn" title="배포 이전 댓글을 포함해 이 PR의 작성자 답글을 다시 해석합니다" onclick="relaxReinterpret()">🔍 답글 다시 해석</button>`;
+    bodyHtml+=`<div class="msec${hasActiveRelax?' msec-relax-active':''}" id="relaxPanelHost"><div class="lbl"><span>리뷰 지적 · 완화</span>${hdrChips.length?`<span style="display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap">${hdrChips.join('')}</span>`:''}${syncBtn}</div>`;
+    bodyHtml+=`${fbInlineHtml}<div id="relaxModeBannerSlot"></div><div id="relaxStatusSlot"></div>`;
+
     const gateHidden=(!gateRows.length&&!initPendingN)?' hidden':'';
     const gateOpen=(gateRows.length||initPendingN)?' open':'';
     const initGateTitle=initPendingN
@@ -6041,34 +6054,107 @@ function openModal(c,focus){
       </div>`;
     };
     bodyHtml+=`<details class="grp" id="relaxGateGroup" data-gate-count="${gateRows.length}"${gateHidden}${gateOpen}><summary id="relaxGateSummary">${initGateTitle}</summary><div id="relaxPendingSlot">${initPendingN?'<div class="tloading" style="margin:10px"><span class="spin"></span>완화 요청을 불러오는 중…</div>':''}</div><div class="rlx-subhdr" id="relaxGateSubhdr"${gateRows.length?'':' hidden'}>💬 자동 검증(Closure) 감지 답변 · ${gateRows.length}건 — 아래 '답변 수용'으로 차단을 해제할 수 있습니다</div>${gateRows.map(f=>renderFindingCard(f,'gate')).join('')}<div id="relaxNonBlockingSlot"></div></details>`;
-    const otherGroups=[
-      {k:'ours', t:'내 의견', rows:c.findings.filter(f=>!mine(f)&&!others(f)&&!rejected(f))},
-      {k:'them', t:themBlk?`다른 리뷰어 의견 — 미해결 차단 ${themBlk}건 (승인 차단 중)`:'다른 리뷰어 의견 — 할 일 없음', rows:c.findings.filter(f=>!mine(f)&&others(f)&&!rejected(f))},
-      {k:'rej', t:'검증 기각 (미게시)', rows:c.findings.filter(rejected)},
+
+    const oursSub=oursBlk&&oursNb?` (차단 ${oursBlk} · 비차단 ${oursNb})`:oursBlk?` (차단 ${oursBlk})`:' (비차단 참고)';
+    const themSub=themBlk?` — 미해결 차단 ${themBlk}건 (승인 차단 중)`:' (비차단 참고)';
+    const activeGroups=[
+      {k:'ours', sum:`내 지적 · ${oursRows.length}건${oursSub}`, rows:oursRows},
+      {k:'them', sum:`타 리뷰어 중복 지적 · ${themRows.length}건${themSub}`, rows:themRows},
     ].filter(g=>g.rows.length);
-    otherGroups.forEach(g=>{
+    activeGroups.forEach(g=>{
       const oursNeedsAttn=g.k==='ours'&&g.rows.some(f=>openBlk(f)&&f.latest_disposition&&f.latest_disposition.disposition==='request_evidence');
-      const open=(g.k===focus||(g.k==='them'&&themBlk)||oursNeedsAttn)?' open':'';
-      bodyHtml+=`<details class="grp" data-grp-key="${g.k}"${open}><summary>${g.t} · ${g.rows.length}건</summary>${g.rows.map(f=>renderFindingCard(f,g.k)).join('')}</details>`;
+      const open=(g.k===focus||(g.k==='ours'&&oursBlk>0)||(g.k==='them'&&themBlk>0)||oursNeedsAttn)?' open':'';
+      bodyHtml+=`<details class="grp" data-grp-key="${g.k}"${open}><summary>${g.sum}</summary>${g.rows.map(f=>renderFindingCard(f,g.k)).join('')}</details>`;
     });
-    bodyHtml+=`<div id="relaxHistorySlot"></div>`;
-    if(!c.findings.length){
-      bodyHtml+=`<div id="relaxEmptyHint" style="font-size:12px;color:var(--muted)"${hasRelaxInfo?' hidden':''}>표시할 리뷰 코멘트나 대기 중인 완화 요청이 없습니다.</div>`;
+
+    // Deduplicated closed findings history (PR-wide closure_history + current card closed findings) + relax decision history
+    const closedById=new Map();
+    closedCardRows.forEach(f=>{closedById.set(Number(f.id),f);});
+    const mergedHist=[];
+    const seenHistIds=new Set();
+    closedCardRows.forEach(f=>{
+      const fid=Number(f.id);
+      if(!clHist.some(h=>Number(h.id)===fid)&&!seenHistIds.has(fid)){
+        seenHistIds.add(fid);
+        mergedHist.push(f);
+      }
+    });
+    clHist.forEach(h=>{
+      const hid=Number(h.id);
+      if(seenHistIds.has(hid))return;
+      seenHistIds.add(hid);
+      const rich=closedById.get(hid);
+      mergedHist.push(rich?{...h,...rich}:h);
+    });
+    const fmtHistEv=(rawEv)=>{
+      const s=String(rawEv||'').trim();
+      if(!s)return '';
+      if(s===LOCAL_ACCEPT_EV)return esc('운영자 로컬 차단 해제(수용) — 타 리뷰어 지적, 코드 수정 확인 아님');
+      if(s==='operator override')return esc('운영자 직접 철회');
+      if(s.startsWith('relax_request:')){
+        const rest=s.slice('relax_request:'.length);
+        const isInf=rest.startsWith('inferred:');
+        const tail=isInf?rest.slice('inferred:'.length):rest;
+        const urlM=tail.match(/https:\/\/github\.com\/[^\s]+/);
+        const url=urlM?urlM[0]:'';
+        const lbl=isInf?'작성자 답글 완화 요청(추정) 수락으로 철회됨':'작성자 완화 요청 수락으로 철회됨';
+        return `${esc(lbl)}${url?` · <a href="${escA(url)}" target="_blank" rel="noopener">원본 답글 ↗</a>`:''}`;
+      }
+      if(s.startsWith('self_relax:'))return esc('본인 PR 완화 처리');
+      return esc(s);
+    };
+    const histRowsHtml=mergedHist.map(h=>{
+      const b=findingOutcomeBadge(h)||[h.status,'#9fabbe'];
+      const evHtml=fmtHistEv(h.decision_evidence);
+      const loc=h.file?`<code>${esc(h.file)}${h.line?':'+esc(h.line):''}</code>`:'';
+      const origUrl=(typeof h.comment_id==='string'&&/^https:\\/\\/github\\.com\\//.test(h.comment_id))?h.comment_id:'';
+      const dispHtml=h.latest_disposition?renderFindingDispositionBadge(h.latest_disposition,h.id):'';
+      const fuTxt=h.decision_follow_up?`<div class="mtrack-row-ev">추후 반영 참조: ${esc(h.decision_follow_up)}</div>`:'';
+      return `<div class="mtrack-row" data-finding-id="${Number(h.id)}">
+        <div class="mtrack-row-top">
+          <span class="sevtag" style="${pill(b[1])}">${esc(b[0])}</span>
+          <span class="mtrack-row-t">${esc(h.title)}</span>
+          ${loc}
+          ${origUrl?`<a href="${escA(origUrl)}" target="_blank" rel="noopener" style="font-size:11.5px">원본 ↗</a>`:''}
+        </div>
+        ${dispHtml}
+        ${evHtml?`<div class="mtrack-row-ev">${evHtml}</div>`:''}
+        ${fuTxt}
+      </div>`;
+    }).join('');
+    const histSumChips=clDoneItems.map(([n,ic,lb])=>`<span class="mtrack-it">${ic} ${lb} <b>${n}</b></span>`).join('<span class="tf-div">·</span>');
+    const histInitVisible=Boolean(clDoneItems.length||mergedHist.length);
+    bodyHtml+=`<details class="grp" id="relaxHistGroup" data-grp-key="hist" data-has-closure="${histInitVisible?'1':'0'}"${histInitVisible?'':' hidden'}>
+      <summary><span>누적 처리 이력</span>${histSumChips?`<span class="mtrack-sum-chips">${histSumChips}</span>`:''}<span id="relaxHistExtraBadge" class="mtrack-sum-chips"></span></summary>
+      <div class="mtrack-list">
+        ${histRowsHtml}
+        <div id="relaxHistorySlot"></div>
+      </div>
+    </details>`;
+
+    if(rejRows.length){
+      const rejOpen=(focus==='rej')?' open':'';
+      bodyHtml+=`<details class="grp" data-grp-key="rej"${rejOpen}><summary>검증 기각 (미게시) · ${rejRows.length}건</summary>${rejRows.map(f=>renderFindingCard(f,'rej')).join('')}</details>`;
+    }
+
+    if(!gateRows.length&&!oursRows.length&&!themRows.length&&!rejRows.length&&!histInitVisible){
+      bodyHtml+=`<div id="relaxEmptyHint" style="font-size:12px;color:var(--muted)"${hasRelaxInfo?' hidden':''}>표시할 리뷰 지적이나 대기 중인 완화 요청이 없습니다.</div>`;
     }
     bodyHtml+='</div>';
   }
 
   const pendingCommentFetches=[];
   if(c.comments.length){
-    const hasPosted=c.comments.some(cm=>cm.url||cm.type==='comment_posted'||cm.type==='comment_dryrun_published');
+    const hasPosted=c.comments.some(cm=>cm.url||cm.type==='comment_posted'||cm.type==='comment_dryrun_published'||cm.type==='comment_post_recovered');
     const cmtLbl=hasPosted?'게시된 댓글':'게시 예정 댓글';
     bodyHtml+=`<div class="msec"><div class="lbl">${cmtLbl}</div>`;
     c.comments.forEach((cm,idx)=>{
       const clean=stripHtmlComments(cm.body||'');
+      const draftTag=(hasPosted&&cm.type==='comment_dryrun')?`<div style="margin-bottom:6px"><span class="stag" style="${pill('#fbbf24')}">미게시 초안 (DRYRUN)</span></div>`:'';
       if(clean){
         const isLong=clean.length>480||clean.split('\\n').length>9;
         bodyHtml+=`<div class="cmtbox${isLong?'':' open'}">
-          <div class="tbody cmt-clip">${renderMiniMd(clean)}</div>
+          ${draftTag}<div class="tbody cmt-clip">${renderMiniMd(clean)}</div>
           ${(cm.url||isLong)?`<div class="cmt-foot">
             ${cm.url?`<a href="${escA(cm.url)}" target="_blank">원본 댓글 열기 ↗</a>`:'<span></span>'}
             ${isLong?`<button type="button" class="tfocus-btn" onclick="toggleCmtBox(this)">전체 펼치기 ▾</button>`:''}
@@ -6105,7 +6191,7 @@ function clearDigestTimer(){
 function renderDigestHostHtml(c){
   const engOpts=[['','자동(경량)'],['claude','Claude'],['codex','Codex'],['agy','Antigravity']]
     .map(([v,l])=>`<option value="${v}">${l}</option>`).join('');
-  return `<div class="msec cd-collapsed" id="digestPanelHost"><div class="lbl"><button type="button" class="cd-title-toggle" id="digestTitleToggle" aria-expanded="false" aria-controls="digestPanelBody" title="요약 섹션 펼치기" onclick="toggleDigestPanel()"><span>✨ 차단 지적 일반화 요약</span></button><span id="digestHeadBadges" style="display:inline-flex;gap:5px;align-items:center"><span class="tloading" style="padding:0;font-size:11px"><span class="spin"></span>확인 중…</span></span><span class="cd-ctrl"><select id="digestEngine" title="요약 엔진">${engOpts}</select><button type="button" class="go" id="digestStartBtn" onclick="startDigestForOpenCard(false)">✨ 요약 생성</button><button type="button" id="digestRefreshBtn" onclick="startDigestForOpenCard(false)" hidden title="새 댓글·커밋이 없으면 캐시를 재사용합니다">🔄 최신화</button><button type="button" id="digestForceBtn" onclick="startDigestForOpenCard(true)" hidden title="캐시를 무시하고 LLM으로 다시 요약합니다">⚡ 강제 재요약</button><button type="button" class="btn-withdraw" id="digestCancelBtn" onclick="cancelDigestForOpenCard()" hidden>중단</button></span></div><div id="digestPanelBody" hidden><div class="tloading"><span class="spin"></span>요약 상태 확인 중…</div></div></div>`;
+  return `<div class="msec cd-collapsed" id="digestPanelHost"><div class="lbl"><button type="button" class="cd-title-toggle" id="digestTitleToggle" aria-expanded="false" aria-controls="digestPanelBody" title="요약 섹션 펼치기" onclick="toggleDigestPanel()"><span>✨ 전체 리뷰어 미해결 쟁점 요약</span></button><span id="digestHeadBadges" style="display:inline-flex;gap:5px;align-items:center"><span class="tloading" style="padding:0;font-size:11px"><span class="spin"></span>확인 중…</span></span><span class="cd-ctrl"><select id="digestEngine" title="요약 엔진">${engOpts}</select><button type="button" class="go" id="digestStartBtn" onclick="startDigestForOpenCard(false)">✨ 요약 생성</button><button type="button" id="digestRefreshBtn" onclick="startDigestForOpenCard(false)" hidden title="새 댓글·커밋이 없으면 캐시를 재사용합니다">🔄 최신화</button><button type="button" id="digestForceBtn" onclick="startDigestForOpenCard(true)" hidden title="캐시를 무시하고 LLM으로 다시 요약합니다">⚡ 강제 재요약</button><button type="button" class="btn-withdraw" id="digestCancelBtn" onclick="cancelDigestForOpenCard()" hidden>중단</button></span></div><div id="digestPanelBody" hidden><div class="tloading"><span class="spin"></span>요약 상태 확인 중…</div></div></div>`;
 }
 function setDigestCollapsed(collapsed,byUser){
   const host=document.getElementById('digestPanelHost');
@@ -6184,13 +6270,16 @@ function renderDigestPanel(card,data){
   if(badges){
     const bList=[];
     if(isReady)bList.push(`<span class="stag" style="${pill(d.group_count?'#2dd4bf':'#4ade80')}">핵심 ${d.group_count}건</span>`);
+    else if(isRunning)bList.push(`<span class="stag" style="${pill('#60a5fa')}">요약 중…</span>`);
+    else if(d&&d.status==='failed')bList.push(`<span class="stag" style="${pill('#fb7185')}">실패</span>`);
+    else bList.push('<span class="cd-subhint">사람·봇·Lookout 스레드 통합</span>');
     if(data.stale_head)bList.push(`<span class="stag" style="${pill('#fbbf24')}" title="이전 커밋 기준 요약입니다">새 커밋 있음</span>`);
     else if(data.stale_activity)bList.push(`<span class="stag" style="${pill('#fbbf24')}" title="요약 이후 새 댓글/리뷰가 관측되었습니다">새 댓글 있음</span>`);
     badges.innerHTML=bList.join('');
   }
 
   const localDry=Number(data.local_dryrun_blocking_count||0);
-  const localNote=localDry>0?`<div style="margin-top:6px;font-size:11.5px;color:var(--warn)">🧪 로컬 미게시 Lookout 차단 ${localDry}건은 아래 리뷰 코멘트 섹션에서 확인하세요.</div>`:'';
+  const localNote=localDry>0?`<div style="margin-top:6px;font-size:11.5px;color:var(--warn)">🧪 로컬 미게시 Lookout 차단 ${localDry}건은 아래 리뷰 지적 · 완화 섹션에서 확인하세요.</div>`:'';
 
   if(isRunning){
     const pg=d.progress||{label:'요약 진행 중…',pct:20,elapsed_sec:0};
@@ -6206,7 +6295,7 @@ function renderDigestPanel(card,data){
   }
   if(!isReady){
     body.innerHTML=`<div style="font-size:12px;color:var(--muted);line-height:1.55">버튼을 누르면 마지막 커밋·미해결 스레드 기준의 모든 리뷰어(사람·봇·Lookout) 차단 코멘트를 쉬운 한국어로 정규화하고 유사 쟁점끼리 묶어 보여 줍니다. (GitHub에 댓글을 올리지 않습니다)</div>${localNote}`;
-    if(!userToggled)setDigestCollapsed(false,false);
+    if(!userToggled)setDigestCollapsed(!autoExpand&&!(localDry>0),false);
     return;
   }
 
@@ -6551,10 +6640,10 @@ function fmtRelaxEpoch(sec){
 function jumpToFindingCard(fid){
   const m=document.getElementById('modal');
   if(!m)return;
-  const el=m.querySelector(`.finding[data-finding-id="${Number(fid)}"]`);
+  const el=m.querySelector(`[data-finding-id="${Number(fid)}"]`);
   if(!el)return;
-  const grp=el.closest('details.grp');
-  if(grp)grp.open=true;
+  let p=el.parentElement;
+  while(p&&p!==m){if(p.tagName==='DETAILS')p.open=true;p=p.parentElement;}
   el.scrollIntoView({behavior:'smooth',block:'center'});
   el.classList.add('finding-flash');
   setTimeout(()=>el.classList.remove('finding-flash'),1600);
@@ -6852,6 +6941,8 @@ function renderRelaxPanel(card,data){
     }
   }
 
+  const histGrp=document.getElementById('relaxHistGroup');
+  const histExtra=document.getElementById('relaxHistExtraBadge');
   if(histSlot){
     if(history.length){
       const hRows=history.slice(0,8).map(r=>{
@@ -6869,10 +6960,20 @@ function renderRelaxPanel(card,data){
           <div>${pubBtn}</div>
         </div>`;
       }).join('');
-      const histOpen=(!pending.length&&history.some(r=>r.status==='accepted'||r.status==='declined'))?' open':'';
-      histSlot.innerHTML=`<details class="tmore"${histOpen} style="margin-top:8px"><summary>완화 처리 이력 (${history.length}건)</summary><div style="margin-top:6px">${hRows}${renderRelaxSourceReplies(srcs)}</div></details>`;
+      const hasUnpublishedReply=history.some(r=>(r.status==='accepted'||r.status==='declined')&&(r.reply_status==='dryrun'||r.reply_status==='post_unknown'));
+      if(histGrp){
+        histGrp.hidden=false;
+        if(hasUnpublishedReply)histGrp.open=true;
+        if(histExtra)histExtra.innerHTML=`${histGrp.dataset&&histGrp.dataset.hasClosure==='1'?'<span class="tf-div">·</span>':''}<span class="mtrack-it">💬 완화 결정 <b>${history.length}</b></span>`;
+        histSlot.innerHTML=`<div style="margin-top:4px;padding-top:6px;border-top:1px dashed var(--line)"><div style="font-size:11.5px;font-weight:700;color:var(--muted);margin-bottom:4px">완화 요청 결정 이력 (${history.length}건)</div>${hRows}${renderRelaxSourceReplies(srcs)}</div>`;
+      }else{
+        const histOpen=(!pending.length&&history.some(r=>r.status==='accepted'||r.status==='declined'))?' open':'';
+        histSlot.innerHTML=`<details class="tmore"${histOpen} style="margin-top:8px"><summary>완화 처리 이력 (${history.length}건)</summary><div style="margin-top:6px">${hRows}${renderRelaxSourceReplies(srcs)}</div></details>`;
+      }
     }else{
       histSlot.innerHTML='';
+      if(histExtra)histExtra.innerHTML='';
+      if(histGrp&&histGrp.dataset&&histGrp.dataset.hasClosure!=='1')histGrp.hidden=true;
     }
   }
 
