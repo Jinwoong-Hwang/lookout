@@ -30,15 +30,41 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import config, db, engines, ghclient, guidelines, health, profiles, settings
+from . import code_citations, config, db, engines, ghclient, guidelines, health, prdiff, profiles, relax_review, settings, worktree
 
 CFG = config.CFG
 PROMPT_PATH = "guidelines/30-stages/comment-digest.md"
+PASS_GAP_PROMPT_PATH = "guidelines/30-stages/comment-digest-pass-gap.md"
+CONTRACT_PATH = "guidelines/00-core/scope-and-blocking.md"
 PROMPT_VERSION = "v2"
+PASS_GAP_PROMPT_VERSION = "v3"
 SCHEMA_VERSION = "v1"
 REDACTION_VERSION = "v1"
 
 ELIGIBLE_STATUSES = frozenset({"commented", "approve_blocked", "triage", "done"})
+PASS_GAP_STATUSES = frozenset({"approve_blocked", "done"})
+PASS_GAP_DIFF_BUDGET = 36000
+PASS_GAP_FILE_BUDGET = 36000
+PASS_GAP_PER_FILE_LIMIT = 12000
+VALID_GAP_VERDICTS = frozenset({
+    "likely_missed_blocker",
+    "contract_non_blocking",
+    "already_in_ledger",
+    "needs_check",
+})
+GAP_VERDICT_LABELS = {
+    "likely_missed_blocker": "내 리뷰 누락 의심 · 차단 재검토",
+    "contract_non_blocking": "우리 기준 비차단 · 범위 밖",
+    "already_in_ledger": "기존 원장 처리됨",
+    "needs_check": "코드 확인 필요",
+}
+GROUP_ACTION_LABELS = {
+    "likely_missed_blocker": "권장: 승인 보류 · 차단 전환 검토",
+    "contract_non_blocking": "권장: 내 통과 판단 유지 (우리 기준 비차단)",
+    "already_in_ledger": "권장: 내 통과 판단 유지 (원장 기처리)",
+    "needs_check": "권장: 승인 전 해당 코드 직접 확인 후 결정",
+}
+_CAMEL_SYM_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9]{4,40}|use[A-Z][A-Za-z0-9]{3,35})(?![A-Za-z0-9_])")
 VALID_CATEGORIES = frozenset({
     "correctness_bug", "security_auth", "data_state", "concurrency_race",
     "error_handling", "api_contract", "performance", "maintainability_scope", "other",
@@ -318,9 +344,18 @@ def _resolve_result_json(c, row) -> tuple[dict | None, dict | None]:
         return None, reused_meta
 
 
-def _resolve_engine_slot(c, card, requested_engine: str = "") -> tuple[str, str, str] | None:
-    """MF1/C8: Resolve verified engine/model/effort via stage SWRR + the light model axis, honoring `repo_policy`,
-    quota cooldowns, and `require_verified_model`."""
+def mode_for_card(card) -> str:
+    """Select `pass_gap` mode on passing/approved cards (`approve_blocked`, `done`), else `standard`."""
+    if card is not None and card["status"] in PASS_GAP_STATUSES:
+        return "pass_gap"
+    return "standard"
+
+
+def _resolve_engine_slot(
+    c, card, requested_engine: str = "", *, model_axis: str = "light"
+) -> tuple[str, str, str] | None:
+    """MF1/C8: Resolve verified engine/model/effort via stage SWRR + requested model axis (`light` or `deep`),
+    honoring `repo_policy`, quota cooldowns, and `require_verified_model`."""
     avail = engines.availability()
     repo_policy = profiles.policy_from_card(card) if card is not None else None
     reg = list(engines.registered_engines(c))
@@ -338,7 +373,7 @@ def _resolve_engine_slot(c, card, requested_engine: str = "") -> tuple[str, str,
             commit_state=True,
             availability_fn=lambda: avail,
             repo_policy=repo_policy,
-            model_axis="light",
+            model_axis=model_axis,
         )
         if slot and slot.get("engine") in engines.ENGINES:
             seen.add(slot["engine"])
@@ -359,7 +394,7 @@ def _resolve_engine_slot(c, card, requested_engine: str = "") -> tuple[str, str,
             candidates.append((eng, None))
 
     for eng, pre_spec in candidates:
-        spec = pre_spec or engines.resolve_auto_slot(c, eng, model_axis="light")
+        spec = pre_spec or engines.resolve_auto_slot(c, eng, model_axis=model_axis)
         if not spec:
             continue
         model = engines.effective_model(eng, spec.get("model") or "")
@@ -453,16 +488,59 @@ def lookup(c, *, card_id: int | None = None, digest_id: int | None = None) -> di
             "updated_at": row["updated_at"],
         }
 
+    rec_mode = mode_for_card(card)
+    item_mode = ""
+    if item and isinstance(item.get("result"), dict):
+        item_mode = str(item["result"].get("mode") or "standard")
+    mode_mismatch = bool(
+        item is not None
+        and item["status"] == "ready"
+        and rec_mode == "pass_gap"
+        and item_mode != "pass_gap"
+    )
+
     return {
         "ok": True,
         "eligible": eligible,
         "card_status": card["status"] if card else "",
         "card_head_sha": cur_head,
+        "recommended_mode": rec_mode,
+        "mode_mismatch": mode_mismatch,
         "stale_head": stale_head,
         "stale_activity": stale_activity,
         "local_dryrun_blocking_count": local_dryrun_n,
         "digest": item,
     }
+
+
+def bulk_latest_pass_gap_digests(c, pr_keys: set[tuple[str, int]]) -> dict[tuple[str, int], dict]:
+    """0-API bulk lookup of latest ready `pass_gap` digest verdict summary per PR (for board badges & confirm gate)."""
+    if not pr_keys:
+        return {}
+    out: dict[tuple[str, int], dict] = {}
+    rows = c.execute(
+        """SELECT * FROM pr_comment_digests
+           WHERE status='ready'
+           ORDER BY id DESC"""
+    ).fetchall()
+    for row in rows:
+        pk = (row["repo"], int(row["pr_number"]))
+        if pk not in pr_keys or pk in out:
+            continue
+        result, _ = _resolve_result_json(c, row)
+        if not isinstance(result, dict) or result.get("mode") != "pass_gap":
+            continue
+        pg = result.get("pass_gap") if isinstance(result.get("pass_gap"), dict) else {}
+        out[pk] = {
+            "id": int(row["id"]),
+            "head_sha": row["head_sha"] or "",
+            "status": "ready",
+            "group_count": int(row["group_count"] or 0),
+            "comments_total": row["comments_total"],
+            "reviews_total": row["reviews_total"],
+            "verdict_counts": dict(pg.get("verdict_counts") or {}),
+        }
+    return out
 
 
 def start_digest(c, *, card_id: int, engine: str = "", force: bool = False) -> dict:
@@ -484,7 +562,9 @@ def start_digest(c, *, card_id: int, engine: str = "", force: bool = False) -> d
     if remote.get("headRefOid") != head:
         return _error("card_not_current", cur_head=remote.get("headRefOid") or "")
 
-    resolved = _resolve_engine_slot(c, card, engine)
+    mode = mode_for_card(card)
+    axis = "deep" if mode == "pass_gap" else "light"
+    resolved = _resolve_engine_slot(c, card, engine, model_axis=axis)
     if not resolved:
         return _error("model_unavailable")
     eng, model, effort = resolved
@@ -511,7 +591,7 @@ def start_digest(c, *, card_id: int, engine: str = "", force: bool = False) -> d
             init_prog = json.dumps(
                 {"phase": "starting", "label": _PHASE_META["starting"][0],
                  "base_pct": _PHASE_META["starting"][1], "phase_started_at": now,
-                 "force": bool(force)},
+                 "force": bool(force), "mode": mode},
                 ensure_ascii=False,
             )
             digest_id = int(c.execute(
@@ -524,7 +604,7 @@ def start_digest(c, *, card_id: int, engine: str = "", force: bool = False) -> d
     except sqlite3.IntegrityError:
         return _error("digest_active")
 
-    cmd = [sys.executable, "-m", "src.comment_digest", "--id", str(digest_id)]
+    cmd = [sys.executable, "-m", "src.comment_digest", "--id", str(digest_id), "--mode", mode]
     if force:
         cmd.append("--force")
     try:
@@ -718,7 +798,91 @@ def _inline_root_id(item: dict, by_id: dict[str, dict]) -> str:
     return str(item.get("id") or "")
 
 
-def collect_and_prepare(c, repo: str, pr: int, head_sha: str, deadline: float) -> dict:
+def _collect_ledger_findings(c, repo: str, pr: int, *, limit: int = 40) -> tuple[list[dict], dict[int, dict]]:
+    """Collect recent Lookout ledger findings (all statuses, incl. rejected/non_blocking/closed) for pass-gap comparison."""
+    rows = c.execute(
+        """SELECT id, head_sha, file, line, title, status, COALESCE(blocking_level, 'blocking') AS bl,
+                  severity, confidence, body, decision_kind, decision_evidence, comment_id
+           FROM findings
+           WHERE repo=? AND pr_number=?
+           ORDER BY id DESC
+           LIMIT ?""",
+        (repo, int(pr), int(limit)),
+    ).fetchall()
+    items: list[dict] = []
+    by_id: dict[int, dict] = {}
+    for r in rows:
+        try:
+            body_obj = json.loads(r["body"]) if r["body"] else {}
+        except ValueError:
+            body_obj = {}
+        if not isinstance(body_obj, dict):
+            body_obj = {}
+        rec = {
+            "id": int(r["id"]),
+            "head": str(r["head_sha"] or "")[:10],
+            "file": redact_secrets(str(r["file"] or ""), 180),
+            "line": str(r["line"] or "")[:20],
+            "title": _sanitize_output_text(r["title"], 140),
+            "status": str(r["status"] or ""),
+            "blocking_level": str(r["bl"] or ""),
+            "severity": str(r["severity"] or ""),
+            "foreign": bool(r["comment_id"] == "exists"),
+            "demote_reason": _sanitize_output_text(body_obj.get("demote_reason"), 160),
+            "decision_kind": str(r["decision_kind"] or ""),
+            "decision_evidence": _sanitize_output_text(r["decision_evidence"], 160),
+        }
+        items.append(rec)
+        by_id[rec["id"]] = rec
+    return items, by_id
+
+
+def _preferred_diff_files(candidates: list[dict], changed_files: list[str]) -> list[str]:
+    changed_set = set(changed_files)
+    basenames: dict[str, list[str]] = {}
+    for p in changed_files:
+        basenames.setdefault(os.path.basename(p).casefold(), []).append(p)
+    prefer: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str):
+        if p and p in changed_set and p not in seen:
+            seen.add(p)
+            prefer.append(p)
+
+    for cand in candidates:
+        _add(str(cand.get("path") or ""))
+        body = str(cand.get("body") or "")
+        for m in _FILE_LOC_RE.findall(body):
+            path_only = m.split(":", 1)[0]
+            if path_only in changed_set:
+                _add(path_only)
+            else:
+                for matched in basenames.get(os.path.basename(path_only).casefold(), []):
+                    _add(matched)
+        body_cf = body.casefold()
+        for bn, paths in basenames.items():
+            if len(bn) >= 6 and bn in body_cf:
+                for p in paths:
+                    _add(p)
+    return prefer
+
+
+def _compute_timing_vs_review(cand: dict, review_completed_iso: str) -> str:
+    if not review_completed_iso:
+        return "unknown"
+    created = str(cand.get("created_at") or "")
+    updated = str(cand.get("updated_at") or created)
+    if not created and not updated:
+        return "unknown"
+    if created > review_completed_iso or updated > review_completed_iso:
+        return "after_review"
+    return "before_review"
+
+
+def collect_and_prepare(
+    c, repo: str, pr: int, head_sha: str, deadline: float, *, mode: str = "standard", card=None
+) -> dict:
     """M1/M2/M3/S1-S7: Collect PR timeline via REST + GraphQL thread annotations and build candidate set."""
     info, commits, entries = health._activity(repo, pr, deadline)
     if info.get("state") != "open" or (info.get("head") or {}).get("sha") != head_sha:
@@ -789,13 +953,24 @@ def collect_and_prepare(c, repo: str, pr: int, head_sha: str, deadline: float) -
                     "date": date,
                 }
 
+    # Resolve our own GitHub login so other developers' Lookout instances are preserved with their real login
+    try:
+        my_actor = normalize_login(ghclient.my_login(timeout=5))
+    except Exception:  # noqa: BLE001
+        my_actor = ""
+
     # DB findings snapshot for Lookout FP splitting (S1/M2/D22)
     db_findings_by_fp: dict[str, dict] = {}
+    my_posted_urls: set[str] = set()
     for fr in c.execute(
         "SELECT id, fp, file, line, status, comment_id, COALESCE(blocking_level, 'blocking') AS bl FROM findings WHERE repo=? AND pr_number=?",
         (repo, int(pr)),
     ).fetchall():
-        db_findings_by_fp[str(fr["fp"])] = dict(fr)
+        drow = dict(fr)
+        db_findings_by_fp[str(fr["fp"])] = drow
+        cid_val = str(drow.get("comment_id") or "").strip()
+        if cid_val and db.is_my_post(cid_val):
+            my_posted_urls.add(cid_val)
 
     candidates: list[dict] = []
     pre_excluded: list[dict] = []
@@ -832,9 +1007,23 @@ def collect_and_prepare(c, repo: str, pr: int, head_sha: str, deadline: float) -
 
         login_raw = str(actor.get("login") or "")
         norm_actor = normalize_login(login_raw)
-        is_lookout = ghclient.is_bot_body(raw_body)
-        if is_lookout:
+        is_lookout_body = ghclient.is_bot_body(raw_body)
+        is_known_mine = bool(
+            (url and url in my_posted_urls)
+            or (my_actor and norm_actor and norm_actor == my_actor)
+        )
+        is_foreign_lookout = bool(
+            is_lookout_body
+            and not is_known_mine
+            and my_actor
+            and norm_actor
+            and norm_actor != my_actor
+        )
+        is_own_lookout = bool(is_lookout_body and not is_foreign_lookout)
+        if is_own_lookout:
             author_kind = "lookout"
+        elif is_foreign_lookout:
+            author_kind = "human_reviewer"
         elif is_author:
             continue
         elif str(actor.get("type") or "").casefold() == "bot":
@@ -877,13 +1066,14 @@ def collect_and_prepare(c, repo: str, pr: int, head_sha: str, deadline: float) -
             continue
 
         # S1/D22: Split Lookout bundled issue comments deterministically by FP_MARKER
-        if author_kind == "lookout" and ghclient.FP_MARKER in raw_body:
+        if is_lookout_body and ghclient.FP_MARKER in raw_body:
+            display_login = f"{login_raw} (Lookout)" if is_foreign_lookout else "Lookout"
             rest_seg = raw_body
             for fp, _title, where, _rule in ghclient.parse_findings(raw_body):
                 seg, _, rest_seg = rest_seg.partition(f"<!-- hermes:fp={fp} -->")
                 fp_hash = hashlib.sha1(fp.encode("utf-8")).hexdigest()[:8]
                 sub_ref = f"{source}:{cid_str}#fp:{fp_hash}"
-                f_db = db_findings_by_fp.get(fp)
+                f_db = db_findings_by_fp.get(fp) if is_own_lookout else None
                 if f_db is not None:
                     if f_db["status"] in ("resolved", "dismissed", "deferred", "superseded", "rejected"):
                         pre_excluded.append({
@@ -908,16 +1098,17 @@ def collect_and_prepare(c, repo: str, pr: int, head_sha: str, deadline: float) -
                 if not is_cur and not is_open_mine:
                     pre_excluded.append({
                         "ref_id": sub_ref, "reason": "pre_anchor",
-                        "note": "기준 시점 이전 Lookout 지적", "author_login": "Lookout", "url": url,
+                        "note": f"기준 시점 이전 {display_login} 지적", "author_login": display_login, "url": url,
                     })
                     continue
-                lookout_fp_latest[fp] = {
+                fp_key = (norm_actor if is_foreign_lookout else "lookout", fp)
+                lookout_fp_latest[fp_key] = {
                     "ref_id": sub_ref,
                     "source": source,
-                    "actor_key": "lookout",
-                    "anon_actor": "lookout",
-                    "author_login": "Lookout",
-                    "author_kind": "lookout",
+                    "actor_key": norm_actor if is_foreign_lookout else "lookout",
+                    "anon_actor": _anon_label(norm_actor, "human_reviewer") if is_foreign_lookout else "lookout",
+                    "author_login": display_login,
+                    "author_kind": "human_reviewer" if is_foreign_lookout else "lookout",
                     "created_at": date,
                     "updated_at": updated_at,
                     "review_state": "",
@@ -939,7 +1130,7 @@ def collect_and_prepare(c, repo: str, pr: int, head_sha: str, deadline: float) -
             continue
 
         # Skip pure prior-open reminder banners when individual findings are already tracked
-        if author_kind == "lookout":
+        if is_lookout_body:
             continue
 
         # Review / inline / general issue comment
@@ -1124,7 +1315,8 @@ def collect_and_prepare(c, repo: str, pr: int, head_sha: str, deadline: float) -
     else:
         candidates = sorted(carried_cands + current_cands, key=lambda x: (x["created_at"], x["ref_id"]))
 
-    return {
+    result_obj = {
+        "mode": "pass_gap" if mode == "pass_gap" else "standard",
         "repo": repo,
         "pr_number": pr,
         "head_sha": head_sha,
@@ -1143,10 +1335,127 @@ def collect_and_prepare(c, repo: str, pr: int, head_sha: str, deadline: float) -
         "local_dryrun_blocking_count": _local_dryrun_blocking_count(c, repo, pr, head_sha),
     }
 
+    if result_obj["mode"] == "pass_gap":
+        rev_ts = health.review_completed_timestamp(c, card)
+        rev_iso = health.epoch_to_iso_utc(rev_ts)
+        for cand in candidates:
+            cand["timing_vs_review"] = _compute_timing_vs_review(cand, rev_iso)
+        ledger_items, ledger_by_id = _collect_ledger_findings(c, repo, pr)
+        base_sha = str((info.get("base") or {}).get("sha") or "")
+        raw_diff, diff_source = relax_review._fetch_readonly_diff(repo, pr, base_sha, head_sha)
+        diff_available = bool(raw_diff and diff_source != "diff_unavailable")
+        diff_text = ""
+        diff_manifest = ""
+        diff_omitted_count = 0
+        diff_included_files: list[str] = []
+        diff_omitted_files: list[str] = []
+        if diff_available:
+            pref = _preferred_diff_files(candidates, changed_files)
+            packed_text, packed_manifest, diff_omitted_count = prdiff.pack(
+                raw_diff, budget=PASS_GAP_DIFF_BUDGET, prefer=pref,
+            )
+            diff_text = redact_secrets(packed_text)
+            diff_manifest = redact_secrets(packed_manifest)
+            all_diff_files = [p for p, _ch, _a, _d in prdiff.split_by_file(raw_diff) if p]
+            inc_set = {p for p, _ch, _a, _d in prdiff.split_by_file(packed_text) if p}
+            diff_included_files = [p for p in all_diff_files if p in inc_set]
+            diff_omitted_files = [p for p in all_diff_files if p not in inc_set]
+        else:
+            diff_manifest = "(PR diff를 가져오지 못했습니다. 코드 확인이 필요한 항목은 반드시 needs_check로 판정하세요.)"
+            diff_omitted_files = list(changed_files)
+        diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()[:16] if diff_available else "unavailable"
+        pref_paths = _preferred_diff_files(candidates, changed_files)
+        cand_texts = [str(x.get("body") or "") for x in candidates]
+        fctx = code_citations.load_repo_files(
+            repo,
+            head_sha,
+            primary_paths=pref_paths,
+            mention_texts=cand_texts,
+            changed_files=changed_files,
+            budget=PASS_GAP_FILE_BUDGET,
+            per_file_limit=PASS_GAP_PER_FILE_LIMIT,
+            redact_fn=redact_secrets,
+        )
+        result_obj.update({
+            "review_completed_at": rev_ts,
+            "review_completed_iso": rev_iso,
+            "our_ledger_findings": ledger_items,
+            "our_ledger_by_id": ledger_by_id,
+            "diff_available": diff_available,
+            "diff_source": diff_source,
+            "diff_text": diff_text,
+            "diff_manifest": diff_manifest,
+            "diff_omitted_count": int(diff_omitted_count),
+            "diff_included_files": diff_included_files,
+            "diff_omitted_files": diff_omitted_files,
+            "diff_sha": diff_sha,
+            "file_context_text": fctx["formatted_text"],
+            "file_context_paths": fctx["loaded_paths"],
+            "file_context_missing": fctx["missing_paths"],
+            "file_context_sha": fctx["sha16"],
+            "_lines_by_path": fctx["lines_by_path"],
+        })
 
-def _prompt_template_text() -> str:
-    tpl_path = Path(config.HERMES_HOME) / PROMPT_PATH
+    return result_obj
+
+
+def _read_local_repo_files(
+    repo: str,
+    head_sha: str,
+    candidates: list[dict],
+    changed_files: list[str],
+    *,
+    budget: int = PASS_GAP_FILE_BUDGET,
+) -> tuple[str, list[str], str]:
+    """Delegate to shared `code_citations.load_repo_files` (offline read-only `git show`)."""
+    fctx = code_citations.load_repo_files(
+        repo,
+        head_sha,
+        primary_paths=_preferred_diff_files(candidates, changed_files),
+        mention_texts=[str(c.get("body") or "") for c in candidates],
+        changed_files=changed_files,
+        budget=budget,
+        per_file_limit=PASS_GAP_PER_FILE_LIMIT,
+        redact_fn=redact_secrets,
+    )
+    return fctx["formatted_text"], fctx["loaded_paths"], fctx["sha16"]
+
+
+def _build_recommended_action(vcounts: dict[str, int]) -> dict[str, str]:
+    """Server-derived unambiguous 1-line decision banner for pass_gap results."""
+    missed = int(vcounts.get("likely_missed_blocker") or 0)
+    needs = int(vcounts.get("needs_check") or 0)
+    if missed > 0:
+        return {
+            "action": "hold_and_recheck",
+            "label": "승인 보류 · 차단 재검토 권장",
+            "summary": "내 리뷰가 실제 결함을 놓쳤을 가능성이 높습니다. 내 통과 판단을 그대로 승인하지 말고, 아래 지적을 확인한 뒤 재리뷰하거나 수정 후 승인하세요.",
+        }
+    if needs > 0:
+        return {
+            "action": "verify_before_approve",
+            "label": "승인 전 직접 확인 필요 (판단 유보)",
+            "summary": "제공된 diff·파일만으로 차단/통과를 자동 단정할 수 없는 쟁점이 남아 있습니다. 아래 [확인 포인트]를 직접 확인한 뒤 승인 또는 보류를 결정하세요.",
+        }
+    return {
+        "action": "keep_pass",
+        "label": "내 통과 판단 유지 권장 (승인 가능)",
+        "summary": "타 리뷰어 지적은 모두 우리 기준상 비차단·범위 밖이거나 기존 원장에서 처리된 항목입니다. 내 통과 판단을 유지하고 승인할 수 있습니다.",
+    }
+
+
+def _prompt_template_text(mode: str = "standard") -> str:
+    rel = PASS_GAP_PROMPT_PATH if mode == "pass_gap" else PROMPT_PATH
+    tpl_path = Path(config.HERMES_HOME) / rel
     return tpl_path.read_text(encoding="utf-8")
+
+
+def _contract_text() -> str:
+    p = Path(config.HERMES_HOME) / CONTRACT_PATH
+    try:
+        return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def compute_input_sha256(
@@ -1157,10 +1466,11 @@ def compute_input_sha256(
     effort: str,
 ) -> str:
     """S8/SF6/D31: Deterministic cache key including prompt body hash, changed_files, pre_excluded, thread flags."""
+    mode = "pass_gap" if collected.get("mode") == "pass_gap" else "standard"
     try:
-        prompt_sha = hashlib.sha256(_prompt_template_text().encode("utf-8")).hexdigest()[:16]
+        prompt_sha = hashlib.sha256(_prompt_template_text(mode).encode("utf-8")).hexdigest()[:16]
     except OSError:
-        prompt_sha = PROMPT_VERSION
+        prompt_sha = PASS_GAP_PROMPT_VERSION if mode == "pass_gap" else PROMPT_VERSION
     key_obj = {
         "prompt_version": PROMPT_VERSION,
         "prompt_sha": prompt_sha,
@@ -1185,11 +1495,31 @@ def compute_input_sha256(
             for x in sorted(collected["candidates"], key=lambda item: item["ref_id"])
         ],
     }
+    if mode == "pass_gap":
+        contract_sha = hashlib.sha256(_contract_text().encode("utf-8")).hexdigest()[:16]
+        ledger_sig = [
+            (f["id"], f["status"], f["blocking_level"], f["decision_kind"], f["head"])
+            for f in (collected.get("our_ledger_findings") or [])
+        ]
+        key_obj.update({
+            "mode": "pass_gap",
+            "pass_gap_prompt_version": PASS_GAP_PROMPT_VERSION,
+            "contract_sha": contract_sha,
+            "review_completed_iso": str(collected.get("review_completed_iso") or ""),
+            "diff_sha": str(collected.get("diff_sha") or ""),
+            "file_context_sha": str(collected.get("file_context_sha") or "none"),
+            "ledger_sha": hashlib.sha256(json.dumps(ledger_sig, sort_keys=True).encode("utf-8")).hexdigest()[:16],
+        })
     return hashlib.sha256(json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def _escape_untrusted_tags(text: str) -> str:
+    return (text or "").replace("<", "\\u003c").replace(">", "\\u003e")
+
+
 def _build_prompt(collected: dict) -> str:
-    template = _prompt_template_text()
+    mode = "pass_gap" if collected.get("mode") == "pass_gap" else "standard"
+    template = _prompt_template_text(mode)
     llm_payload = {
         "repo": collected["repo"],
         "pr_number": collected["pr_number"],
@@ -1209,13 +1539,24 @@ def _build_prompt(collected: dict) -> str:
                 "line": x["line"],
                 "author_replied_after": bool(x["author_replied_after"]),
                 "body": x["body"],
+                **({"timing_vs_review": x.get("timing_vs_review", "unknown")} if mode == "pass_gap" else {}),
             }
             for x in collected["candidates"]
         ],
     }
-    # SF4: Escape angle brackets so untrusted comment text can never close </UNTRUSTED_PR_TIMELINE>
-    safe_json = json.dumps(llm_payload, ensure_ascii=False, indent=2).replace("<", "\\u003c").replace(">", "\\u003e")
-    return template.replace("__TIMELINE_JSON__", safe_json)
+    if mode == "pass_gap":
+        llm_payload["review_completed_at"] = str(collected.get("review_completed_iso") or "")
+        llm_payload["our_ledger_findings"] = list(collected.get("our_ledger_findings") or [])
+    # SF4: Escape angle brackets so untrusted comment/diff text can never close wrapper tags
+    safe_json = _escape_untrusted_tags(json.dumps(llm_payload, ensure_ascii=False, indent=2))
+    out = template.replace("__TIMELINE_JSON__", safe_json)
+    if mode == "pass_gap":
+        out = out.replace("__CONTRACT_TEXT__", _contract_text())
+        out = out.replace("__DIFF_MANIFEST__", _escape_untrusted_tags(str(collected.get("diff_manifest") or "")))
+        out = out.replace("__DIFF_TEXT__", _escape_untrusted_tags(str(collected.get("diff_text") or "")))
+        fctx = str(collected.get("file_context_text") or "").strip() or "(로컬 미러 원본 파일 없음 — diff 기준으로만 보수 판정하세요.)"
+        out = out.replace("__FILE_CONTEXT_TEXT__", _escape_untrusted_tags(fctx))
+    return out
 
 
 def _has_location_signal(sources: list[dict], changed_files: set[str]) -> bool:
@@ -1299,6 +1640,7 @@ def validate_and_rebind(raw_llm: dict, collected: dict) -> dict:
                 "url": _strict_pr_url(repo, pr, cand["url"]),
                 "quote": display_quote,
                 "quote_verified": q_verified,
+                **({"timing_vs_review": cand.get("timing_vs_review", "unknown")} if collected.get("mode") == "pass_gap" else {}),
             })
         if not rebound_sources:
             continue
@@ -1350,7 +1692,7 @@ def validate_and_rebind(raw_llm: dict, collected: dict) -> dict:
         has_current = any(s["round"] == "current" for s in rebound_sources)
         has_author_reply = any(bool(s.get("author_replied_after")) for s in rebound_sources)
 
-        groups_out.append({
+        group_entry = {
             "group_id": f"g{len(groups_out) + 1}",
             "category": cat,
             "category_label": CATEGORY_LABELS[cat],
@@ -1367,7 +1709,109 @@ def validate_and_rebind(raw_llm: dict, collected: dict) -> dict:
             "round": "both" if (has_current and has_carried) else ("carried" if has_carried else "current"),
             "has_author_reply": has_author_reply,
             "sources": rebound_sources,
-        })
+        }
+
+        if collected.get("mode") == "pass_gap":
+            # Server-computed timing_vs_review (never trusted to LLM)
+            src_timings = {s.get("timing_vs_review", "unknown") for s in rebound_sources}
+            has_after = "after_review" in src_timings
+            has_before = "before_review" in src_timings
+            if has_after and has_before:
+                timing_vs_review = "both"
+            elif has_after:
+                timing_vs_review = "after_review"
+            elif has_before:
+                timing_vs_review = "before_review"
+            else:
+                timing_vs_review = "unknown"
+
+            # Server-validated related_finding_ids against actual DB ledger rows
+            ledger_by_id = collected.get("our_ledger_by_id") or {}
+            rel_ids: list[int] = []
+            rel_findings: list[dict] = []
+            for raw_fid in (g.get("related_finding_ids") or []):
+                try:
+                    fid_int = int(raw_fid)
+                except (TypeError, ValueError):
+                    continue
+                if fid_int in ledger_by_id and fid_int not in rel_ids:
+                    rel_ids.append(fid_int)
+                    lf = ledger_by_id[fid_int]
+                    rel_findings.append({
+                        "id": lf["id"],
+                        "head": lf["head"],
+                        "status": lf["status"],
+                        "blocking_level": lf["blocking_level"],
+                        "file": lf["file"],
+                        "line": lf["line"],
+                        "title": lf["title"],
+                    })
+
+            raw_verdict = str(g.get("gap_verdict") or "needs_check").strip()
+            gap_verdict = raw_verdict if raw_verdict in VALID_GAP_VERDICTS else "needs_check"
+            gap_reason = _sanitize_output_text(g.get("gap_reason"), 360)
+            gap_code_evidence = _sanitize_output_text(g.get("gap_code_evidence"), 260)
+            next_check_point = _sanitize_output_text(g.get("next_check_point"), 220)
+            gap_downgrade_reason = ""
+
+            diff_available = bool(collected.get("diff_available"))
+            diff_omitted_set = set(collected.get("diff_omitted_files") or [])
+            file_ctx_set = set(collected.get("file_context_paths") or [])
+            lines_by_path = collected.get("_lines_by_path") if isinstance(collected.get("_lines_by_path"), dict) else {}
+            raw_cites = g.get("code_citations")
+            has_raw_cites = isinstance(raw_cites, list) and len(raw_cites) > 0
+            verified_cites, rejected_cites = code_citations.verify_code_citations(
+                raw_cites,
+                repo=repo,
+                head_sha=collected["head_sha"],
+                lines_by_path=lines_by_path,
+                allow_mirror_lookup=bool(lines_by_path),
+                redact_fn=redact_secrets,
+                sanitize_fn=_sanitize_output_text,
+            )
+            provenance = code_citations.summarize_provenance(
+                verified_cites,
+                has_comment_sources=bool(rebound_sources),
+            )
+            has_any_code_ctx = diff_available or bool(file_ctx_set)
+            if gap_verdict == "already_in_ledger" and not rel_ids:
+                gap_verdict = "needs_check"
+                gap_downgrade_reason = "no_matching_ledger_finding"
+            elif gap_verdict in ("likely_missed_blocker", "contract_non_blocking"):
+                if not has_any_code_ctx:
+                    gap_verdict = "needs_check"
+                    gap_downgrade_reason = "diff_unavailable"
+                elif aff and all((f in diff_omitted_set and f not in file_ctx_set) for f in aff):
+                    gap_verdict = "needs_check"
+                    gap_downgrade_reason = "affected_files_omitted_from_diff"
+                elif has_raw_cites and not verified_cites:
+                    gap_verdict = "needs_check"
+                    gap_downgrade_reason = "all_code_citations_invalid"
+                elif lines_by_path and not verified_cites:
+                    gap_verdict = "needs_check"
+                    gap_downgrade_reason = "no_verified_code_citation"
+                elif not gap_code_evidence and not verified_cites:
+                    gap_verdict = "needs_check"
+                    gap_downgrade_reason = "no_code_evidence"
+
+            group_entry.update({
+                "timing_vs_review": timing_vs_review,
+                "gap_verdict": gap_verdict,
+                "gap_verdict_label": GAP_VERDICT_LABELS[gap_verdict],
+                "group_action_label": GROUP_ACTION_LABELS[gap_verdict],
+                "gap_verdict_downgraded": bool(gap_downgrade_reason),
+                "gap_downgrade_reason": gap_downgrade_reason,
+                "gap_reason": gap_reason,
+                "gap_code_evidence": gap_code_evidence,
+                "code_citations": verified_cites,
+                "rejected_citation_count": int(rejected_cites),
+                "provenance": provenance,
+                "next_check_point": next_check_point if gap_verdict == "needs_check" else "",
+                "related_finding_ids": rel_ids,
+                "related_findings": rel_findings,
+            })
+
+        groups_out.append(group_entry)
 
     # M4: Server-verified exclusions + contradiction guard -> needs_review
     valid_excluded: list[dict] = list(collected["pre_excluded"])
@@ -1461,7 +1905,7 @@ def validate_and_rebind(raw_llm: dict, collected: dict) -> dict:
         f"마지막 non-merge 커밋 {collected['anchor_sha'][:10]} 기준 (새 라운드 후보 {current_n}건 · 이전 라운드 미해결 {carried_n}건)"
     )
 
-    return {
+    out = {
         "schema_version": SCHEMA_VERSION,
         "boundary": {
             "floor_at": collected["floor_iso"],
@@ -1482,6 +1926,41 @@ def validate_and_rebind(raw_llm: dict, collected: dict) -> dict:
         "omitted": list(collected.get("omitted") or []),
         "excluded": valid_excluded,
     }
+    if collected.get("mode") == "pass_gap":
+        vcounts = {k: 0 for k in ("likely_missed_blocker", "contract_non_blocking", "already_in_ledger", "needs_check")}
+        tcounts = {"after_review": 0, "before_review": 0, "both": 0, "unknown": 0}
+        for grp in groups_out:
+            gv = grp.get("gap_verdict") or "needs_check"
+            if gv in vcounts:
+                vcounts[gv] += 1
+            tv = grp.get("timing_vs_review") or "unknown"
+            if tv in tcounts:
+                tcounts[tv] += 1
+        pg_summary = _sanitize_output_text(raw_llm.get("pass_gap_summary"), 320)
+        if not pg_summary:
+            if not groups_out:
+                pg_summary = "내 리뷰 통과 이후에도 남아 있는 타 리뷰어 차단 쟁점이 없습니다."
+            elif vcounts["likely_missed_blocker"]:
+                pg_summary = f"타 리뷰어 지적 중 내 리뷰 누락 의심 {vcounts['likely_missed_blocker']}건이 발견되어 재검토가 권장됩니다."
+            elif vcounts["needs_check"]:
+                pg_summary = f"코드·원장만으로 확정하기 어려운 타 리뷰어 지적 {vcounts['needs_check']}건의 직접 확인이 필요합니다."
+            else:
+                pg_summary = "타 리뷰어 지적은 모두 우리 기준 비차단·범위 밖이거나 기존 원장에서 처리된 항목으로 확인되었습니다."
+        rec_action = _build_recommended_action(vcounts)
+        out["mode"] = "pass_gap"
+        out["pass_gap"] = {
+            "recommended_action": rec_action,
+            "summary": pg_summary,
+            "review_completed_at": str(collected.get("review_completed_iso") or ""),
+            "diff_available": bool(collected.get("diff_available")),
+            "diff_omitted_count": int(collected.get("diff_omitted_count") or 0),
+            "file_context_count": len(collected.get("file_context_paths") or []),
+            "file_context_paths": list(collected.get("file_context_paths") or [])[:12],
+            "missing_source_paths": list(collected.get("file_context_missing") or [])[:10],
+            "verdict_counts": vcounts,
+            "timing_counts": tcounts,
+        }
+    return out
 
 
 def _prune_old_rows(c, repo: str, pr: int):
@@ -1504,13 +1983,24 @@ def _prune_old_rows(c, repo: str, pr: int):
         )
 
 
-def run_digest_job(digest_id: int, *, force: bool = False):
+def run_digest_job(digest_id: int, *, force: bool = False, mode: str = ""):
     """Worker entrypoint executed in a background subprocess (`python -m src.comment_digest --id N`)."""
     with db.connect() as c:
         row = _get(c, digest_id)
         if not row or row["status"] != "running":
             return
         token = row["run_token"] or ""
+        card = _card(c, row["card_id"]) if row["card_id"] else None
+        eff_mode = mode if mode in ("standard", "pass_gap") else ""
+        if not eff_mode:
+            try:
+                pmeta = json.loads(row["progress_json"] or "{}")
+            except (TypeError, ValueError):
+                pmeta = {}
+            if isinstance(pmeta, dict) and pmeta.get("mode") in ("standard", "pass_gap"):
+                eff_mode = str(pmeta["mode"])
+            else:
+                eff_mode = mode_for_card(card)
         # Nit: worker self-stamps runner_pid so recovery sees real PID even if parent HTTP thread died after Popen
         c.execute(
             "UPDATE pr_comment_digests SET runner_pid=?, updated_at=? WHERE id=? AND run_token=? AND status='running'",
@@ -1522,7 +2012,7 @@ def run_digest_job(digest_id: int, *, force: bool = False):
         try:
             _set_progress(c, digest_id, token, "collecting")
             deadline = time.monotonic() + min(120.0, max(10.0, lease_until - db.now()))
-            collected = collect_and_prepare(c, repo, pr, head, deadline)
+            collected = collect_and_prepare(c, repo, pr, head, deadline, mode=eff_mode, card=card)
             input_sha = compute_input_sha256(collected, engine=eng, model=model, effort=effort)
 
             # Q4/D9/D32: Cache hit reuse without calling LLM
@@ -1623,5 +2113,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--id", type=int, required=True)
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--mode", default="", choices=("", "standard", "pass_gap"))
     ns = parser.parse_args()
-    run_digest_job(ns.id, force=ns.force)
+    run_digest_job(ns.id, force=ns.force, mode=ns.mode)

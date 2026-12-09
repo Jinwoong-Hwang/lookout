@@ -11,6 +11,7 @@ Strictly READ-ONLY: zero GitHub writes, zero mutations to `findings`, `cards`, o
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    code_citations,
     comment_digest,
     commenter,
     config,
@@ -320,7 +322,7 @@ def _is_blocking(finding) -> bool:
     return str(bl or "").strip() in ("", "blocking")
 
 
-def start_finding_review(c, *, finding_id: int, engine: str = "") -> dict:
+def start_finding_review(c, *, finding_id: int, engine: str = "", force: bool = False) -> dict:
     """Start an on-demand read-only AI review for a single open blocking finding."""
     _ensure_table(c)
     finding = c.execute("SELECT * FROM findings WHERE id=?", (int(finding_id),)).fetchone()
@@ -384,6 +386,7 @@ def start_finding_review(c, *, finding_id: int, engine: str = "") -> dict:
                     "label": _PHASE_META["starting"][0],
                     "base_pct": _PHASE_META["starting"][1],
                     "phase_started_at": now,
+                    "force": bool(force),
                 },
                 ensure_ascii=False,
             )
@@ -398,6 +401,8 @@ def start_finding_review(c, *, finding_id: int, engine: str = "") -> dict:
         return _error("review_active", 409)
 
     cmd = [sys.executable, "-m", "src.finding_review", "--id", str(review_id)]
+    if force:
+        cmd.append("--force")
     try:
         child = subprocess.Popen(
             cmd,
@@ -816,6 +821,30 @@ def collect_finding_context(c, finding, head_sha: str) -> dict:
         }
     if latest_disp:
         finding_ctx["latest_disposition"] = latest_disp
+
+    # Read-only offline full source files at head_sha (including untouched lines & referenced hooks/configs)
+    primary_file_paths: list[str] = []
+    if finding["file"]:
+        primary_file_paths.append(str(finding["file"]))
+    for sp in selected_paths:
+        if sp not in primary_file_paths:
+            primary_file_paths.append(sp)
+    file_mention_texts = [
+        json.dumps(detail, ensure_ascii=False),
+        str((origin_comment or {}).get("body") or ""),
+        decision_evidence,
+        decision_follow_up,
+        *(str(r.get("body") or "") for r in author_replies),
+    ]
+    fctx = code_citations.load_repo_files(
+        repo,
+        head_sha,
+        primary_paths=primary_file_paths,
+        mention_texts=file_mention_texts,
+        changed_files=changed_files,
+        redact_fn=comment_digest.redact_secrets,
+    )
+
     ctx = {
         "repo": repo,
         "pr_number": pr,
@@ -832,13 +861,59 @@ def collect_finding_context(c, finding, head_sha: str) -> dict:
         "referenced_commits": referenced_commits,
         "scoped_files": [d["file"] for d in diff_slices],
         "diff_slices": diff_slices,
+        "source_file_paths": fctx["loaded_paths"],
+        "missing_source_paths": fctx["missing_paths"],
+        "source_files_sha": fctx["sha16"],
+        "source_files_text": fctx["formatted_text"],
     }
-    return relax_review._redact_deep(ctx)
+    redacted_ctx = relax_review._redact_deep(ctx)
+    # Keep raw server line arrays outside prompt JSON for literal server-side citation extraction
+    redacted_ctx["_lines_by_path"] = fctx["lines_by_path"]
+    return redacted_ctx
+
+
+def compute_input_sha256(ctx: dict, *, engine: str, model: str, effort: str) -> str:
+    """Deterministic cache key for identical finding review inputs (0 schema migration)."""
+    try:
+        prompt_sha = hashlib.sha256(PROMPT_TEMPLATE_PATH.read_text(encoding="utf-8").encode("utf-8")).hexdigest()[:16]
+    except OSError:
+        prompt_sha = "v2"
+    diff_sig = hashlib.sha256(
+        json.dumps(ctx.get("diff_slices") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    replies_sig = hashlib.sha256(
+        json.dumps(ctx.get("author_replies") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    origin_sig = hashlib.sha256(
+        json.dumps(ctx.get("origin_comment") or {}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    f_obj = ctx.get("finding") or {}
+    key_obj = {
+        "schema": "finding_review_v2",
+        "prompt_sha": prompt_sha,
+        "engine": engine,
+        "model": model,
+        "effort": effort,
+        "head_sha": str(ctx.get("head_sha") or ""),
+        "base_sha": str(ctx.get("base_sha") or ""),
+        "finding_id": f_obj.get("id"),
+        "finding_fp": str(f_obj.get("fp") or ""),
+        "finding_status": str(f_obj.get("status") or ""),
+        "finding_title": str(f_obj.get("title") or ""),
+        "decision_reply": f_obj.get("author_decision_reply") or {},
+        "diff_sig": diff_sig,
+        "source_files_sha": str(ctx.get("source_files_sha") or "none"),
+        "origin_sig": origin_sig,
+        "replies_sig": replies_sig,
+        "ref_commits": [str(rc.get("sha") or "") for rc in (ctx.get("referenced_commits") or []) if isinstance(rc, dict)],
+    }
+    return hashlib.sha256(json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _build_prompt(ctx: dict) -> str:
     tpl = PROMPT_TEMPLATE_PATH.read_text(encoding="utf-8")
-    safe_ctx = relax_review._redact_deep(ctx)
+    prompt_ctx = {k: v for k, v in ctx.items() if not str(k).startswith("_")}
+    safe_ctx = relax_review._redact_deep(prompt_ctx)
     raw_json = json.dumps(safe_ctx, ensure_ascii=False, indent=2)
     safe_json = raw_json.replace("<", "\\u003c").replace(">", "\\u003e")
     return tpl.replace("__FINDING_CONTEXT_JSON__", safe_json, 1)
@@ -923,7 +998,13 @@ def validate_finding_review_result(raw_llm: dict, ctx: dict) -> dict:
     provided_slice_files = [
         d["file"] for d in (ctx.get("diff_slices") or []) if isinstance(d, dict) and d.get("file")
     ]
-    provided_set = set(provided_slice_files)
+    source_file_paths = [
+        str(p) for p in (ctx.get("source_file_paths") or []) if isinstance(p, str) and p
+    ]
+    missing_source_paths = [
+        str(p) for p in (ctx.get("missing_source_paths") or []) if isinstance(p, str) and p
+    ]
+    provided_set = set(provided_slice_files) | set(source_file_paths)
     scoped_files: list[str] = []
     for p in (raw_llm.get("scoped_files") or []):
         if isinstance(p, str) and p in provided_set and p not in scoped_files:
@@ -931,15 +1012,58 @@ def validate_finding_review_result(raw_llm: dict, ctx: dict) -> dict:
     if not scoped_files:
         scoped_files = provided_slice_files[:8]
 
-    # Evidence-gated downgrade: never recommend release without concrete checks or diff/thread basis
+    # Server-verified code citations (literal lines extracted from head_sha, never LLM prose)
+    raw_cites = raw_llm.get("code_citations")
+    has_raw_cites = isinstance(raw_cites, list) and len(raw_cites) > 0
+    lines_by_path = ctx.get("_lines_by_path") if isinstance(ctx.get("_lines_by_path"), dict) else {}
+    verified_cites, rejected_cites = code_citations.verify_code_citations(
+        raw_cites,
+        repo=str(ctx.get("repo") or ""),
+        head_sha=str(ctx.get("head_sha") or ""),
+        lines_by_path=lines_by_path,
+        allow_mirror_lookup=bool(source_file_paths),
+        redact_fn=comment_digest.redact_secrets,
+        sanitize_fn=comment_digest._sanitize_output_text,
+    )
+    unverified_check_n = sum(1 for ch in checks_out if ch.get("status") == "unverified")
+    provenance = code_citations.summarize_provenance(
+        verified_cites,
+        unverified_checks=unverified_check_n,
+        has_comment_sources=bool(ctx.get("origin_comment") or ctx.get("author_replies")),
+    )
+
+    # Evidence-gated downgrade: prevent coin-flipping on unverified checks or missing/invalid code citations
     evidence_downgraded = False
+    downgrade_reason = ""
+    decisive_verdicts = ("keep_blocking", "downgrade_non_blocking", "false_positive")
     if verdict in ("downgrade_non_blocking", "false_positive") and not checks_out:
         verdict = "needs_check"
         evidence_downgraded = True
-        if repro_st == "not_reproducible":
+        downgrade_reason = "no_checks"
+    elif verdict in decisive_verdicts and (defect_status == "unverified" or unverified_check_n > 0):
+        verdict = "needs_check"
+        evidence_downgraded = True
+        downgrade_reason = "unverified_evidence"
+    elif verdict in decisive_verdicts and has_raw_cites and not verified_cites:
+        verdict = "needs_check"
+        evidence_downgraded = True
+        downgrade_reason = "all_code_citations_invalid"
+    elif verdict in decisive_verdicts and source_file_paths and not verified_cites:
+        verdict = "needs_check"
+        evidence_downgraded = True
+        downgrade_reason = "no_verified_code_citation"
+
+    if evidence_downgraded:
+        if repro_st == "not_reproducible" or downgrade_reason == "unverified_evidence":
             repro_st = "unclear"
         if not decision_question:
-            decision_question = "제공된 diff와 스레드만으로 동작 원인과 재현 여부를 단정할 수 없어 직접 확인이 필요합니다."
+            reason_q = {
+                "no_checks": "제공된 diff와 스레드만으로 동작 원인과 재현 여부를 단정할 수 없어 직접 확인이 필요합니다.",
+                "unverified_evidence": "미확인(unverified) 상태의 핵심 코드·근거가 남아 있어 차단/비차단을 자동 단정하지 않았습니다. 해당 파일을 직접 확인하세요.",
+                "all_code_citations_invalid": "제출된 코드 출처(파일·행 번호)가 현재 HEAD에서 검증되지 않아 직접 확인이 필요합니다.",
+                "no_verified_code_citation": "서버에서 검증된 실제 코드 출처(파일·행)가 없어 차단/비차단을 자동 단정하지 않았습니다.",
+            }
+            decision_question = reason_q.get(downgrade_reason, reason_q["no_checks"])
 
     return {
         "blocking_verdict": verdict,
@@ -951,6 +1075,12 @@ def validate_finding_review_result(raw_llm: dict, ctx: dict) -> dict:
         "in_pr_scope": in_scope,
         "in_pr_scope_label": SCOPE_LABELS[in_scope],
         "evidence_downgraded": evidence_downgraded,
+        "evidence_downgrade_reason": downgrade_reason,
+        "provenance": provenance,
+        "code_citations": verified_cites,
+        "rejected_citation_count": int(rejected_cites),
+        "source_file_paths": source_file_paths[:10],
+        "missing_source_paths": missing_source_paths[:10],
         "summary": summary,
         "author_context_analysis": author_context_analysis,
         "blocking_rationale": rationale,
@@ -981,7 +1111,25 @@ def _classify_error(exc: Exception) -> str:
     return relax_review._classify_error(exc)
 
 
-def run_finding_review_job(review_id: int) -> None:
+def _find_cached_review(c, finding_id: int, head_sha: str, input_sha: str, exclude_id: int) -> tuple[int, dict] | None:
+    """Zero-schema-change cache hit lookup against recent ready reviews for the exact same input_sha256."""
+    rows = c.execute(
+        """SELECT id, result_json FROM pr_finding_reviews
+           WHERE finding_id=? AND head_sha=? AND status='ready' AND result_json IS NOT NULL AND id != ?
+           ORDER BY id DESC LIMIT 10""",
+        (int(finding_id), head_sha, int(exclude_id)),
+    ).fetchall()
+    for r in rows:
+        try:
+            obj = json.loads(r["result_json"] or "{}")
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("input_sha256") == input_sha:
+            return int(r["id"]), obj
+    return None
+
+
+def run_finding_review_job(review_id: int, *, force: bool = False) -> None:
     """Background subprocess entry point: strict ownership CAS, read-only context, isolated LLM."""
     with db.connect() as c:
         _ensure_table(c)
@@ -989,6 +1137,13 @@ def run_finding_review_job(review_id: int) -> None:
         if not row or row["status"] != "running":
             return
         token = row["run_token"] or ""
+        if not force:
+            try:
+                pmeta = json.loads(row["progress_json"] or "{}")
+            except (TypeError, ValueError):
+                pmeta = {}
+            if isinstance(pmeta, dict) and pmeta.get("force"):
+                force = True
         now = db.now()
         claimed = c.execute(
             """UPDATE pr_finding_reviews SET runner_pid=?, updated_at=?
@@ -1011,6 +1166,28 @@ def run_finding_review_job(review_id: int) -> None:
             if not _set_phase(c, review_id, token, "collecting"):
                 return
             ctx = collect_finding_context(c, finding, head)
+            input_sha = compute_input_sha256(ctx, engine=eng, model=model, effort=effort)
+            if not force:
+                hit = _find_cached_review(c, int(finding["id"]), head, input_sha, review_id)
+                if hit is not None:
+                    orig_id, orig_res = hit
+                    reused = {**orig_res, "input_sha256": input_sha, "reused_from_id": orig_id}
+                    with db.immediate_tx(c):
+                        now_save = db.now()
+                        c.execute(
+                            """UPDATE pr_finding_reviews
+                               SET status='ready', verdict=?, result_json=?, error=NULL, updated_at=?
+                               WHERE id=? AND run_token=? AND status='running' AND lease_until>?""",
+                            (
+                                str(reused.get("blocking_verdict") or "needs_check"),
+                                json.dumps(reused, ensure_ascii=False),
+                                now_save,
+                                int(review_id),
+                                token,
+                                now_save,
+                            ),
+                        )
+                    return
 
         with db.connect() as c:
             if not _set_phase(c, review_id, token, "analyzing"):
@@ -1040,6 +1217,7 @@ def run_finding_review_job(review_id: int) -> None:
             if not _set_phase(c, review_id, token, "validating"):
                 return
         validated = validate_finding_review_result(raw_llm, ctx)
+        validated["input_sha256"] = input_sha
 
         with db.connect() as c:
             with db.immediate_tx(c):
@@ -1066,8 +1244,9 @@ def run_finding_review_job(review_id: int) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Lookout on-demand blocking finding reviewer")
     ap.add_argument("--id", type=int, required=True)
+    ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
-    run_finding_review_job(args.id)
+    run_finding_review_job(args.id, force=args.force)
     return 0
 
 

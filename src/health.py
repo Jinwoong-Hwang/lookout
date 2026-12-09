@@ -9,16 +9,24 @@ import subprocess
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 from . import approver, config, db, ghclient, settings, worktree
 
 CFG = config.CFG
 LOG = logging.getLogger(__name__)
 BOARD_STATUSES = ("commented", "approve_blocked")
+GAP_SIGNAL_STATUSES = ("approve_blocked", "approving", "done")
 SCALARS = ("commits_total", "comments_total", "reviews_total", "changed_files")
 REMOTE_METRICS = (*SCALARS, "non_merge_commits", "non_author_review_turns",
                   "distinct_reviewers", "max_file_churn")
 _PR_COMMITS_REST_LIMIT = 250
+_MAX_FOREIGN_ACTIVITY_ITEMS = 40
+_LGTM_SHORT_RE = re.compile(
+    r"^(?:🤖\s*)?(?:[0-9a-f]{7,40}\s*(?:기준\s*)?)?(?:lgtm|looks good(?: to me)?|approved?|ship it|👍+|🙌+|고생하셨습니다|수고하셨습니다|감사합니다|확인했습니다|좋습니다|통과)[\s.!~🎉✅👍]*$",
+    re.I,
+)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 
 
 class _BudgetExhausted(TimeoutError):
@@ -188,6 +196,221 @@ def _review_metrics(info, commits, entries, allowlist):
     return len(turns), len(reviewers)
 
 
+def _norm_login(login: str | None) -> str:
+    return str(login or "").strip().casefold().removesuffix("[bot]")
+
+
+def _cached_my_norm_login() -> str:
+    """0-API read of already-cached GitHub viewer login (never triggers an extra `gh api user` call)."""
+    for attr in ("_MY_LOGIN", "_my_login_cache"):
+        val = getattr(ghclient, attr, None)
+        if isinstance(val, str) and val.strip():
+            return _norm_login(val)
+    return ""
+
+
+def _is_own_lookout_post(
+    body: str,
+    norm_actor: str,
+    my_actor: str,
+    *,
+    url: str = "",
+    my_posted_urls: set[str] | None = None,
+    my_posted_fps: set[str] | None = None,
+) -> bool:
+    if not ghclient.is_bot_body(body):
+        return False
+    if url and my_posted_urls and url in my_posted_urls:
+        return True
+    if my_actor and norm_actor:
+        return norm_actor == my_actor
+    if my_posted_urls is not None or my_posted_fps is not None:
+        # DB-backed 0-API fallback when viewer login is not yet cached:
+        # treat FP-marked comments as ours only when our DB recorded posting that URL or FP.
+        if ghclient.FP_MARKER in (body or ""):
+            fps = [fp for fp, *_ in ghclient.parse_findings(body or "")]
+            if fps:
+                return bool(my_posted_fps and any(fp in my_posted_fps for fp in fps))
+    return True
+
+
+def _foreign_activity_summary(
+    info,
+    commits,
+    entries,
+    allowlist,
+    *,
+    repo: str = "",
+    pr: int = 0,
+    my_login: str | None = None,
+    my_posted_urls: set[str] | None = None,
+    my_posted_fps: set[str] | None = None,
+) -> dict:
+    """0-LLM, 0-extra-API summary of non-author, non-own-Lookout reviewer activity from REST timeline."""
+    my_actor = _norm_login(my_login) if my_login is not None else _cached_my_norm_login()
+    all_commits = list(commits or [])
+    chosen = None
+    for cm in reversed(all_commits):
+        parents = cm.get("parents")
+        if isinstance(parents, list) and len(parents) >= 2:
+            continue
+        chosen = cm
+        break
+    if chosen is None and all_commits:
+        chosen = all_commits[-1]
+    cmeta = (chosen.get("commit") or {}) if isinstance(chosen, dict) else {}
+    floor_iso = str(
+        (cmeta.get("committer") or {}).get("date")
+        or (cmeta.get("author") or {}).get("date")
+        or ""
+    )
+    anchor_sha = str((chosen.get("sha") if isinstance(chosen, dict) else "") or "")
+    head_sha = str((info.get("head") or {}).get("sha") or "")
+    recent_round_commits = {s for s in (head_sha, anchor_sha) if s}
+    if all_commits and anchor_sha and any(str(cm.get("sha") or "") == anchor_sha for cm in all_commits):
+        for cm in reversed(all_commits):
+            sha_c = str(cm.get("sha") or "")
+            if sha_c:
+                recent_round_commits.add(sha_c)
+            if sha_c == anchor_sha:
+                break
+
+    allowed_bots = {_norm_login(b) for b in (allowlist or []) if b}
+    activities = sorted(
+        _timeline(info, entries),
+        key=lambda r: (r[3], r[0], str(r[1].get("id") or "")),
+    )
+
+    latest_review_by_actor: dict[str, dict] = {}
+    for source, item, actor, date, is_author in activities:
+        body = str(item.get("body") or "")
+        norm_actor = _norm_login(actor.get("login"))
+        item_url = str(item.get("html_url") or "").strip()
+        if is_author or _is_own_lookout_post(
+            body, norm_actor, my_actor, url=item_url,
+            my_posted_urls=my_posted_urls, my_posted_fps=my_posted_fps,
+        ) or ghclient.is_relax_comment(body):
+            continue
+        if source == "review":
+            st = str(item.get("state") or "").upper()
+            if st in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                if norm_actor:
+                    latest_review_by_actor[norm_actor] = {
+                        "id": str(item.get("id") or ""),
+                        "state": st,
+                        "date": str(date or ""),
+                    }
+
+    url_pat = (
+        re.compile(
+            rf"^https://github\.com/{re.escape(repo)}/pull/{int(pr)}#(issuecomment-\d+|discussion_r\d+|pullrequestreview-\d+)$",
+            re.I,
+        )
+        if repo and pr
+        else None
+    )
+
+    items: list[dict] = []
+    changes_requested_reviewers: list[str] = []
+    cr_seen: set[str] = set()
+    for source, item, actor, date, is_author in activities:
+        raw_body = str(item.get("body") or "")
+        cid_str = str(item.get("id") or "")
+        if not cid_str or is_author:
+            continue
+        login_raw = str(actor.get("login") or "").strip()
+        norm_actor = _norm_login(login_raw)
+        if not norm_actor:
+            continue
+        raw_url_chk = str(item.get("html_url") or "").strip()
+        if _is_own_lookout_post(
+            raw_body, norm_actor, my_actor, url=raw_url_chk,
+            my_posted_urls=my_posted_urls, my_posted_fps=my_posted_fps,
+        ) or ghclient.is_relax_comment(raw_body):
+            continue
+        if str(actor.get("type") or "").casefold() == "bot" and norm_actor not in allowed_bots:
+            continue
+
+        cleaned = _HTML_COMMENT_RE.sub("", raw_body).strip()
+        updated_at = str(item.get("updated_at") or date or "")
+        review_state = str(item.get("state") or "").upper() if source == "review" else ""
+        if source == "review" and review_state == "DISMISSED":
+            continue
+
+        latest_rev = latest_review_by_actor.get(norm_actor)
+        reviewer_approved_after = bool(
+            latest_rev is not None
+            and latest_rev["state"] == "APPROVED"
+            and str(date or "") < latest_rev["date"]
+        )
+        if reviewer_approved_after and source != "inline":
+            continue
+
+        is_cur = False
+        is_carried = False
+        if source == "review":
+            if review_state == "APPROVED" and (not cleaned or _LGTM_SHORT_RE.fullmatch(cleaned)):
+                continue
+            if not cleaned and review_state != "CHANGES_REQUESTED":
+                continue
+            commit_id = str(item.get("commit_id") or "")
+            is_cur = (commit_id in recent_round_commits) if commit_id else ((not floor_iso) or str(date) >= floor_iso)
+            is_carried = (
+                not is_cur
+                and latest_rev is not None
+                and latest_rev["id"] == cid_str
+                and latest_rev["state"] == "CHANGES_REQUESTED"
+            )
+            if not is_cur and not is_carried:
+                continue
+            if latest_rev is not None and latest_rev["id"] == cid_str and latest_rev["state"] == "CHANGES_REQUESTED":
+                if norm_actor not in cr_seen:
+                    cr_seen.add(norm_actor)
+                    changes_requested_reviewers.append(login_raw)
+        elif source == "inline":
+            if not cleaned:
+                continue
+            orig_cid = str(item.get("original_commit_id") or item.get("commit_id") or "")
+            edited_after = bool(floor_iso and str(date) < floor_iso <= updated_at)
+            is_cur = (orig_cid in recent_round_commits) or edited_after or ((not orig_cid) and ((not floor_iso) or str(date) >= floor_iso))
+            if not is_cur:
+                continue
+        else:
+            if not cleaned or _LGTM_SHORT_RE.fullmatch(cleaned):
+                continue
+            edited_after = bool(floor_iso and str(date) < floor_iso <= updated_at)
+            is_cur = (not floor_iso) or str(date) >= floor_iso or edited_after
+            if not is_cur:
+                continue
+
+        raw_url = str(item.get("html_url") or "").strip()
+        safe_url = raw_url if (url_pat and url_pat.fullmatch(raw_url)) else ""
+        items.append({
+            "ref_id": f"{source}:{cid_str}",
+            "source": source,
+            "author": login_raw,
+            "created_at": str(date or ""),
+            "updated_at": updated_at,
+            "review_state": review_state,
+            "path": str(item.get("path") or "")[:200],
+            "line": str(item.get("line") or item.get("original_line") or "")[:20],
+            "url": safe_url,
+            "round": "current" if is_cur else "carried",
+        })
+
+    if len(items) > _MAX_FOREIGN_ACTIVITY_ITEMS:
+        cr_items = [x for x in items if x["review_state"] == "CHANGES_REQUESTED"]
+        other_items = [x for x in items if x["review_state"] != "CHANGES_REQUESTED"]
+        rem = max(0, _MAX_FOREIGN_ACTIVITY_ITEMS - len(cr_items))
+        items = sorted(cr_items + (other_items[-rem:] if rem > 0 else []), key=lambda x: (x["created_at"], x["ref_id"]))
+
+    return {
+        "floor_iso": floor_iso,
+        "items": items,
+        "changes_requested_reviewers": changes_requested_reviewers,
+    }
+
+
 def _merge_base(path, base, head, deadline):
     if not base or not head:
         return None
@@ -272,10 +495,26 @@ def _refresh(c):
                 if observed.get("state") != "OPEN" or observed.get("headRefOid") != head:
                     raise ValueError("remote PR state or head changed during sample collection")
             turns, reviewers = _review_metrics(info, commits, entries, thresholds["health_review_bot_allowlist"])
+            my_urls: set[str] = set()
+            my_fps: set[str] = set()
+            for fr in c.execute(
+                "SELECT fp, comment_id FROM findings WHERE repo=? AND pr_number=?",
+                (repo, pr),
+            ).fetchall():
+                cid_val = str(fr["comment_id"] or "").strip()
+                if cid_val and db.is_my_post(cid_val):
+                    my_urls.add(cid_val)
+                    if fr["fp"]:
+                        my_fps.add(str(fr["fp"]))
+            foreign_activity = _foreign_activity_summary(
+                info, commits, entries, thresholds["health_review_bot_allowlist"],
+                repo=repo, pr=pr, my_posted_urls=my_urls, my_posted_fps=my_fps,
+            )
             non_merge = sum(len(commit.get("parents") or []) <= 1 for commit in commits)
             churn, merge_base = _churn(repo, (info.get("base") or {}).get("sha"), head, deadline)
             meta = {"sampled": sampled, "sampled_commits": len(commits), "merge_base": merge_base,
-                    "activity_counts": {source: len(items) for source, items in entries.items()}}
+                    "activity_counts": {source: len(items) for source, items in entries.items()},
+                    "foreign_activity": foreign_activity}
         except _BudgetExhausted:
             break
         except Exception as exc:
@@ -395,3 +634,149 @@ def evaluate_card_risks(c, card, health_row, *, open_blocking=None, thresholds=N
                                      and at_least("non_merge_commits", "min_commits")):
         risks.append("scope_bloat")
     return {"risks": risks, "metrics": metrics}
+
+
+def review_completed_timestamp(c, card) -> float | None:
+    """Resolve the UTC epoch timestamp when our source review for this card finished (0-API)."""
+    if card is None:
+        return None
+    src = approver.gate_source_review(c, card) if card["kind"] == "approve" else card
+    if src is not None:
+        ev = c.execute(
+            """SELECT ts FROM events
+               WHERE key=? AND type IN ('review_lgtm', 'comment_nothing_to_post')
+               ORDER BY id DESC LIMIT 1""",
+            (src["key"],),
+        ).fetchone()
+        if ev and ev["ts"]:
+            return float(ev["ts"])
+        att = c.execute(
+            """SELECT updated_at FROM review_attempts
+               WHERE attempt_id=? AND status='completed'
+               ORDER BY seq DESC LIMIT 1""",
+            (src["key"],),
+        ).fetchone()
+        if att and att["updated_at"]:
+            return float(att["updated_at"])
+        if src["updated_at"]:
+            return float(src["updated_at"])
+    if card["kind"] == "approve":
+        ev = c.execute(
+            """SELECT ts FROM events
+               WHERE key=? AND type IN ('approve_gate_created', 'approve_gate_reactivated')
+               ORDER BY id DESC LIMIT 1""",
+            (card["key"],),
+        ).fetchone()
+        if ev and ev["ts"]:
+            return float(ev["ts"])
+    return None
+
+
+def epoch_to_iso_utc(ts: float | None) -> str:
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | None = None) -> dict | None:
+    """0-LLM, 0-API Stage 1 signal for approve_blocked/done cards showing foreign comments vs our review."""
+    if card is None or card["status"] not in GAP_SIGNAL_STATUSES:
+        return None
+    rev_ts = review_completed_timestamp(c, card)
+    rev_iso = epoch_to_iso_utc(rev_ts)
+    current = health_row if (health_row is not None and health_row["head_sha"] == card["head_sha"]) else None
+    meta = _object(current["metrics_json"]) if current is not None else {}
+    fa = meta.get("foreign_activity") if isinstance(meta.get("foreign_activity"), dict) else None
+
+    if current is None:
+        health_state = "unknown"
+    elif current["dirty"] and current["refreshed_at"]:
+        health_state = "stale"
+    elif current["dirty"]:
+        health_state = "pending"
+    elif fa is None:
+        health_state = "uncollected"
+    else:
+        health_state = "fresh"
+
+    items = list(fa.get("items") or []) if isinstance(fa, dict) else []
+    cr_reviewers = list(fa.get("changes_requested_reviewers") or []) if isinstance(fa, dict) else []
+
+    pre_items: list[dict] = []
+    post_items: list[dict] = []
+    reviewers: list[str] = []
+    rev_seen: set[str] = set()
+    latest_at = ""
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        author = str(it.get("author") or "").strip()
+        if author and _norm_login(author) not in rev_seen:
+            rev_seen.add(_norm_login(author))
+            reviewers.append(author)
+        created = str(it.get("created_at") or "")
+        updated = str(it.get("updated_at") or created)
+        if created > latest_at:
+            latest_at = created
+        if rev_iso and (created > rev_iso or updated > rev_iso):
+            post_items.append(it)
+        else:
+            pre_items.append(it)
+
+    for cr in cr_reviewers:
+        if cr and _norm_login(cr) not in rev_seen:
+            rev_seen.add(_norm_login(cr))
+            reviewers.append(cr)
+
+    total_count = len(pre_items) + len(post_items)
+    has_signal = bool(total_count > 0 or cr_reviewers)
+
+    # Determine whether Stage 2 pass_gap digest already verified current head clean with no new comments (Q9)
+    verified_clean = False
+    gap_digest_summary = None
+    if isinstance(latest_pass_gap, dict) and latest_pass_gap.get("status") == "ready":
+        cur_cm = current["comments_total"] if current is not None else None
+        cur_rv = current["reviews_total"] if current is not None else None
+        stale_act = bool(
+            (cur_cm is not None and latest_pass_gap.get("comments_total") is not None and int(cur_cm) > int(latest_pass_gap["comments_total"]))
+            or (cur_rv is not None and latest_pass_gap.get("reviews_total") is not None and int(cur_rv) > int(latest_pass_gap["reviews_total"]))
+        )
+        stale_head = bool(card["head_sha"] and latest_pass_gap.get("head_sha") != card["head_sha"])
+        counts = latest_pass_gap.get("verdict_counts") or {}
+        missed_n = int(counts.get("likely_missed_blocker") or 0)
+        needs_n = int(counts.get("needs_check") or 0)
+        gap_digest_summary = {
+            "id": latest_pass_gap.get("id"),
+            "stale_head": stale_head,
+            "stale_activity": stale_act,
+            "missed_count": missed_n,
+            "needs_check_count": needs_n,
+            "non_blocking_count": int(counts.get("contract_non_blocking") or 0),
+            "ledger_count": int(counts.get("already_in_ledger") or 0),
+            "total_groups": int(latest_pass_gap.get("group_count") or 0),
+        }
+        if not stale_head and not stale_act and missed_n == 0 and needs_n == 0:
+            verified_clean = True
+
+    needs_confirm = bool(
+        card["status"] == "approve_blocked"
+        and has_signal
+        and not verified_clean
+    )
+
+    return {
+        "has_signal": has_signal,
+        "needs_confirm": needs_confirm,
+        "verified_clean": verified_clean,
+        "health_state": health_state,
+        "refreshed_at": current["refreshed_at"] if current is not None else None,
+        "review_completed_at": rev_ts,
+        "review_completed_iso": rev_iso,
+        "total_count": total_count,
+        "pre_review_count": len(pre_items),
+        "post_review_count": len(post_items),
+        "reviewers": reviewers,
+        "changes_requested_reviewers": cr_reviewers,
+        "latest_at": latest_at,
+        "pass_gap_digest": gap_digest_summary,
+    }
