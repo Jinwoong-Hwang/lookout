@@ -4,7 +4,29 @@ Head-change re-review is primarily driven by webhooks/poller (which create a new
 review card for the new head). Monitor is the deterministic fallback + cleanup:
 closed/merged PRs are archived, stale commented cards are superseded.
 """
-from . import db, feedback, ghclient
+from . import db, feedback, ghclient, router
+
+
+def guard_current_head(c, card, event_type: str, source: str) -> bool:
+    """Stop a downstream mutation when the reviewed head is no longer current.
+
+    Monitor's periodic supersession (process_active_stale) only runs each tick,
+    so a review that passed minutes ago can still reach an irreversible step
+    (e.g. posting a comment) after the author force-pushed. Re-check the head
+    synchronously right before that step: if it moved — or the PR closed —
+    archive this stale card and re-queue a fresh review for the current head.
+    """
+    info = ghclient.pr_view(card["repo"], card["pr_number"])
+    current = info.get("state") == "OPEN" and info.get("headRefOid") == card["head_sha"]
+    if current:
+        return True
+    db.set_status(c, card["id"], "archived")
+    db.log_event(c, event_type, card["key"],
+                 {"old": card["head_sha"], "new": info.get("headRefOid"),
+                  "state": info.get("state")})
+    if info.get("state") == "OPEN":
+        router.ensure_pr_cards(c, card["repo"], card["pr_number"], source=source)
+    return False
 
 
 def process_root(c, card, info=None):

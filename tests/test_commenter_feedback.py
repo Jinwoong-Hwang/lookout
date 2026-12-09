@@ -5,6 +5,23 @@ import unittest
 from src import commenter, db, ghclient, reviewer
 
 
+_GUARD = None
+
+
+def setUpModule():
+    # commenter re-checks the live PR head via gh right before posting; keep it
+    # current in tests so these cases exercise the posting path, not the guard.
+    global _GUARD
+    from unittest import mock
+    from src import monitor
+    _GUARD = mock.patch.object(monitor, "guard_current_head", return_value=True)
+    _GUARD.start()
+
+
+def tearDownModule():
+    _GUARD.stop()
+
+
 class Finding(dict):
     def __getitem__(self, key):
         return self.get(key)

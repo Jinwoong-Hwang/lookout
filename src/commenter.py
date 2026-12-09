@@ -6,7 +6,7 @@ Ethan 봇 스타일 — 이모지/severity 데코 없이, 시니어 동료의 �
 """
 import json
 
-from . import db, feedback, ghclient, profiles, reviewer
+from . import db, feedback, ghclient, monitor, profiles, reviewer
 from .config import CFG
 
 BOT_PREFIX = "🤖 "
@@ -138,6 +138,8 @@ def render_bundle(target, findings, mention: bool = True, intro: str = "",
 
 def process(c, card):
     repo, pr = card["repo"], card["pr_number"]
+    if not monitor.guard_current_head(c, card, "comment_stale_skipped", "comment-stale"):
+        return
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}
     intro = meta.get("intro", "")
@@ -218,6 +220,10 @@ def process(c, card):
                          subject=subject,
                          feedback_subject=_feedback_subject(policy, posted_bodies))
     fps = [f["fp"] for f in fresh]
+    # Verification can take minutes; close the head-change window once more right
+    # before this irreversible post.
+    if not monitor.guard_current_head(c, card, "comment_stale_skipped", "comment-stale"):
+        return
     if silent:
         for f in fresh:
             db.set_finding_status(c, f["id"], "posted", comment_id="SILENT")
@@ -267,6 +273,8 @@ def publish_dryrun(c, card) -> bool:
     body = render_bundle(targets, fresh, mention=mention, intro=intro,
                          subject=subject,
                          feedback_subject=_feedback_subject(policy, posted_bodies))
+    if not monitor.guard_current_head(c, card, "comment_stale_skipped", "comment-stale"):
+        return False
     out = ghclient.pr_comment(repo, pr, body)
     for f in fresh:
         db.set_finding_status(c, f["id"], "posted", comment_id=out or "posted")
