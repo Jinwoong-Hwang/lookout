@@ -518,3 +518,21 @@ class ReviewerClosureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewShapeTest(unittest.TestCase):
+    """severity · confidence 없는 지적은 필터에서 조용히 사라져 실제 지적이 있는 리뷰가 LGTM 이 된다
+    — 형식 위반은 실패로 올린다(실측: agy 가 body/suggestion 으로 답해 high 13건이 전부 빠짐)."""
+
+    def test_findings_need_severity_and_confidence(self):
+        ok = {"lgtm": False, "findings": [{"severity": "high", "confidence": "medium", "title": "t"}]}
+        self.assertIs(reviewer._check_findings(ok, "review"), ok)
+        self.assertEqual(reviewer._check_findings({"lgtm": True}, "review"), {"lgtm": True})
+        # low confidence 는 형식 위반이 아니다 — 아래 필터가 의도대로 거른다
+        reviewer._check_findings({"findings": [{"severity": "medium", "confidence": "low"}]}, "review")
+        for bad in ({"findings": [{"severity": "high", "title": "t", "body": "b", "suggestion": "s"}]},
+                    {"findings": [{"severity": "", "confidence": "high"}]},
+                    {"findings": ["text"]},
+                    {"findings": {"severity": "high"}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                reviewer._check_findings(bad, "review")

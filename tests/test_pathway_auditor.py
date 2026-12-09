@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+import json
 import sqlite3
 import unittest
 from unittest import mock
@@ -303,7 +304,8 @@ class PathwayAuditorIntegrationTest(unittest.TestCase):
                 mock.patch.object(worktree, "make_worktree", return_value="/tmp/wt"), \
                 mock.patch.object(worktree, "remove_worktree"), \
                 mock.patch.object(prompt_tpl, "render", side_effect=lambda name, **_kw: name), \
-                mock.patch.object(reviewer.engines, "run_json", side_effect=run), \
+                mock.patch.object(reviewer.engines, "run",
+                                  side_effect=lambda p, **kw: json.dumps(run(p, **kw))), \
                 mock.patch.dict(reviewer.CFG, {"pathway_audit_enabled": True}):
             reviewer.process(self.c, card)
 
@@ -332,7 +334,9 @@ class PathwayAuditorIntegrationTest(unittest.TestCase):
                 mock.patch.object(worktree, "make_worktree", return_value="/tmp/wt"), \
                 mock.patch.object(worktree, "remove_worktree"), \
                 mock.patch.object(prompt_tpl, "render", side_effect=lambda name, **_kw: name), \
-                mock.patch.object(reviewer.engines, "run_json", side_effect=[primary, audit]), \
+                mock.patch.object(reviewer.engines, "run",
+                                  side_effect=[x if isinstance(x, BaseException) else json.dumps(x)
+                                               for x in (primary, audit)]), \
                 mock.patch.dict(reviewer.CFG, {"pathway_audit_enabled": True}):
             reviewer.process(self.c, card)
 
