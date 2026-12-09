@@ -1247,6 +1247,8 @@ def build_review_defaults():
         deep = engines.deep_models(c)
         adv = engines.advanced_models(c)
         cooldowns = engines.active_cooldowns(c)
+        agy = engines.agy_catalog(c)
+    engines.refresh_agy_catalog_soon(agy)   # 오래됐으면 뒤에서 — 새 목록은 다음 폴링에 나온다
     codex_listed = engines.codex_models()
     agy_listed = engines.agy_models()
     codex_cfg = engines.codex_config_default()
@@ -1260,7 +1262,7 @@ def build_review_defaults():
             "deep": deep,
             "advanced": adv,
             "cooldowns": cooldowns,
-            "resolved": {e: engines.resolve(d, e) for e in engines.REVIEW_MODES},
+            "resolved": {e: engines.resolve(d, e, agy=agy) for e in engines.REVIEW_MODES},
             "resolved_light": {e: engines.resolve_light(light, e) for e in engines.ENGINES},
             "resolved_deep": {e: engines.resolve_deep(deep, e) for e in engines.ENGINES},
             "resolved_advanced": {e: engines.resolve_advanced(adv, e) for e in engines.ENGINES},
@@ -1271,7 +1273,11 @@ def build_review_defaults():
                           "efforts": list(engines.CODEX_EFFORTS),
                           # resolve() 와 같은 우선순위(config.toml → codex_model)로 선택기 기본 모델을 맞춘다
                           "config": {**codex_cfg, "model": codex_eff_model}},
-                "agy": {"models": agy_listed, "efforts": list(engines.AGY_EFFORTS)},
+                # agy: `agy models` 를 계열로 묶은 것(models), 기본 계열·effort(config), 경량/심층/고급 프리셋(presets)
+                "agy": {"models": agy["models"],
+                        "efforts": list(engines.AGY_EFFORTS),
+                        "config": agy["default"],
+                        "presets": agy_listed},
                 "advanced_efforts": list(engines.ADVANCED_EFFORTS),
                 "light_defaults": engines.DEFAULT_LIGHT_MODELS,
                 "deep_defaults": engines.DEFAULT_DEEP_MODELS,
@@ -2818,8 +2824,8 @@ def do_ui_settings(data):
 def _json_for_script(obj) -> str:
     return (json.dumps(obj, ensure_ascii=False)
             .replace("</", r"<\/")
-            .replace(" ", "\u2028")
-            .replace(" ", "\u2029"))
+            .replace("\u2028", r"\u2028")
+            .replace("\u2029", r"\u2029"))
 
 
 HTML = ui.build_html()

@@ -2,12 +2,20 @@
 
 Read-only by construction: `--sandbox` isolates shell commands inside the OS
 sandbox (no network, no writes/reads outside the worktree), while session-only
-`--settings` locks `agentMode="plan"`, `toolPermission="request-review"`, and
+`--settings` locks `agentMode="plan"`, `toolPermission="proceed-in-sandbox"`, and
 `allowNonWorkspaceAccess=false` so user settings (`always-proceed` etc.) cannot
 weaken isolation. `read_file` is scoped to the canonical worktree path (no globs,
-which `--sandbox` rejects), `allow` contains only pure stdout commands with no
-exec/file-write flags, and sensitive env vars (`GH_TOKEN`, `GITHUB_TOKEN`, etc.)
-are stripped from the subprocess environment (ADR-001, ADR-009).
+which `--sandbox` rejects), `deny` rules (which win over `allow`) block commands
+with exec/file-write/network flags, and sensitive env vars (`GH_TOKEN`,
+`GITHUB_TOKEN`, etc.) are stripped from the subprocess environment (ADR-001, ADR-009).
+
+Headless agy ends the run the moment it needs an approval it cannot ask for
+(reported as `denied_actions`), so the session must never need one:
+`proceed-in-sandbox` auto-approves any non-denied command *inside* the sandbox
+(before, an unlisted command or a glob argument asked → the run died mid-review),
+and only a request to run *outside* the sandbox still asks. When a run stops
+anyway, or a JSON stage gets prose back, the same conversation is resumed with a
+corrective message (`--conversation`) instead of throwing the work away.
 
 Prompts are sent over stdin as NDJSON (`--input-format stream-json`) so large
 120KB+ PR diffs never hit OS `ARG_MAX` limits or non-TTY stdin hangs.
@@ -15,8 +23,10 @@ Prompts are sent over stdin as NDJSON (`--input-format stream-json`) so large
 import json
 import os
 import subprocess
+import sys
+import tempfile
 
-from . import config
+from . import claude_runner, config
 
 CFG = config.CFG
 AGY = config.resolve_bin(CFG.get("agy_bin") or "agy")
@@ -26,9 +36,11 @@ RUN_TIMEOUT = int(CFG.get("agy_timeout") or 600)
 
 # agy는 모델에 별도 Grep/Glob 도구 대신 read_file + run_command를 노출하고,
 # command(...) 규칙은 토큰 프리픽스 매칭을 사용한다(파이프된 각 명령도 개별 검사,
-# `>` 리다이렉션은 별도 차단). 임의 실행·파일 쓰기 옵션이 없는 순수 stdout 명령만
-# allow하고, 위험 옵션이 있거나 모델이 검증용으로 시도할 수 있는 명령은 명시적
-# deny로 두어 ask에 의한 턴 중단 대신 TOOL_ERROR를 받고 폴백하게 한다.
+# `>` 리다이렉션은 별도 차단). deny 가 allow 보다 우선한다(실측: deny command(*) 를
+# 더하면 allow 한 grep 도 막힌다). 위험 옵션이 있거나 모델이 검증용으로 시도할 수 있는
+# 명령은 deny 로 두어 TOOL_ERROR 를 받고 폴백하게 한다. 목록에 없는 명령은
+# proceed-in-sandbox 가 sandbox 안에서 돌린다 — 쓰기는 sandbox 가 막는다(실측).
+# allow 는 그 모드에서 결과가 같지만, 읽기 전용으로 쓰라고 정한 명령의 목록으로 남겨 둔다.
 READONLY_COMMAND_ALLOW = (
     "command(grep)",
     "command(ls)",
@@ -236,7 +248,9 @@ def _readonly_settings(target_dir: str | None, *, input_only=False) -> str:
     return json.dumps(
         {
             "agentMode": "plan",
-            "toolPermission": "request-review",
+            # request-review 는 목록에 없는 명령 · 글롭 인자마다 승인을 물었고, 헤드리스는 그 자리에서
+            # 실행을 끝냈다. sandbox 안 명령은 자동 승인, sandbox 밖으로 나가려는 것만 묻는다.
+            "toolPermission": "proceed-in-sandbox",
             "allowNonWorkspaceAccess": False,
             "permissions": {
                 "allow": read_rules if input_only else [*read_rules, *READONLY_COMMAND_ALLOW],
@@ -249,6 +263,16 @@ def _readonly_settings(target_dir: str | None, *, input_only=False) -> str:
 
 class AgyError(RuntimeError):
     pass
+
+
+class AgyStopped(AgyError):
+    """헤드리스라 승인을 받을 수 없는 동작을 만나 agy 가 실행을 끝냈다. 그때까지의 응답은 중간
+    문장일 뿐이라 쓰지 않는다 — 대화(conversation_id)를 이어서 마저 끝내게 할 수 있다."""
+
+    def __init__(self, msg: str, conversation_id: str = "", actions: list = ()):
+        super().__init__(msg)
+        self.conversation_id = conversation_id
+        self.actions = list(actions)
 
 
 # glog 정보 줄이나 스택트레이스 프레임은 걷어내고 실제 실패 원인이 남는 뒤쪽을 보존한다.
@@ -296,13 +320,27 @@ def _extract_stdout_error(stdout: str) -> str:
     return " | ".join(errs)[-500:]
 
 
-def _extract_result(stdout: str, stderr: str = "") -> str:
-    """Parse `stream-json` NDJSON (or single JSON) output and return the final text.
+def _stopped_actions(result_obj: dict, stderr: str) -> list:
+    """헤드리스라 승인을 못 받아 건너뛴 동작들. 있으면 agy 는 그 자리에서 실행을 끝낸 것이다.
+    `denied_actions`(1.5.x JSON 결과)를 쓰고, 없으면 stderr 의 'auto-denied' 안내로 안다.
+    deny 규칙에 걸린 명령은 여기 들지 않는다 — 그건 TOOL_ERROR 를 받고 실행이 이어진다."""
+    raw = result_obj.get("denied_actions")
+    actions = [a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
+               for a in (raw if isinstance(raw, list) else [raw] if raw else [])]
+    if not actions and "auto-denied" in (stderr or ""):
+        actions = ["(stderr: auto-denied)"]
+    return [a[:200] for a in actions]
+
+
+def _parse_result(stdout: str, stderr: str = "") -> tuple:
+    """Parse `stream-json` NDJSON (or single JSON) output → (final text, conversation_id).
 
     Fail closed whenever stream-json events were seen but no completed non-empty
     `result.response` was emitted — returning raw NDJSON or stale intermediate
     `step_update` deltas would let parse_obj pick up metadata or mid-turn text
-    and silently turn a failure into a zero-finding LGTM.
+    and silently turn a failure into a zero-finding LGTM. A run that stopped at an
+    approval it could not get raises AgyStopped even if it left a mid-turn sentence
+    in `response` ("관련 호출부를 확인 중입니다…").
     """
     saw_event = False
     result_obj = None
@@ -329,6 +367,7 @@ def _extract_result(stdout: str, stderr: str = "") -> str:
             result_obj = obj
 
     if result_obj is not None:
+        conv = str(result_obj.get("conversation_id") or "")
         status = str(result_obj.get("status") or "").upper()
         if status and status != "SUCCESS":
             detail = (result_obj.get("error") or result_obj.get("message")
@@ -336,28 +375,109 @@ def _extract_result(stdout: str, stderr: str = "") -> str:
             raise AgyError(f"agy failed (status={status}): {str(detail).strip()[-500:]}")
         if result_obj.get("error"):
             raise AgyError(f"agy failed: {str(result_obj['error']).strip()[-500:]}")
+        detail = _clean_stderr(stderr)
+        suffix = f": {detail}" if detail else ""
+        stopped = _stopped_actions(result_obj, stderr)
+        if stopped:
+            raise AgyStopped(f"agy stopped at an action headless mode cannot approve "
+                             f"({'; '.join(stopped)[:300]}){suffix}", conv, stopped)
         finished_reason = result_obj.get("finished_reason")
         if finished_reason:
-            detail = _clean_stderr(stderr)
-            suffix = f": {detail}" if detail else ""
             raise AgyError(f"agy terminated early (finished_reason={finished_reason}){suffix}")
         resp = result_obj.get("response")
         if isinstance(resp, str) and resp.strip():
-            return resp
-        detail = _clean_stderr(stderr)
-        suffix = f": {detail}" if detail else ""
+            return resp, conv
         raise AgyError(f"agy returned no response{suffix}")
 
     if saw_event or not (stdout or "").strip():
         detail = _clean_stderr(stderr)
         suffix = f": {detail}" if detail else ""
         raise AgyError(f"agy returned no response{suffix}")
-    return stdout
+    return stdout, ""
+
+
+def _extract_result(stdout: str, stderr: str = "") -> str:
+    return _parse_result(stdout, stderr)[0]
+
+
+# 모든 호출 앞에 붙는 실행 환경 규칙 — 헤드리스 agy 가 실행을 끝내 버리는 길(sandbox 밖 실행 요청)과,
+# 끝난 줄 모르고 중간 문장으로 답하는 길(서브에이전트를 띄우고 기다림)을 막는다. 실측한 실패들이다.
+RULES = """[실행 환경 — 반드시 지킬 것]
+- 셸 명령은 네트워크 없는 읽기 전용 sandbox 에서 돈다. 명령이 실패하거나 거부되면 같은 명령을 다시 시도하거나 sandbox 밖에서 실행해 달라고 하지 말고, read_file 과 다른 명령으로 계속한다.
+- 서브에이전트(invoke_subagent)를 쓰지 않는다. 조사는 직접 하고, 무엇을 기다리겠다는 말로 답을 끝내지 않는다.
+- 이 한 번의 답으로 일을 끝내고, 아래 지시가 정한 형식의 최종 결과만 답한다.
+
+"""
+# 끊기거나 형식이 틀린 답을 같은 대화에서 바로잡는 횟수 — 처음 실행까지 합쳐 최대 1 + 이만큼 돈다
+MAX_FOLLOWUPS = 2
+_STOPPED_NUDGE = ("방금 하려던 동작은 허용되지 않아 건너뛰었다: {actions}. 다시 시도하거나 sandbox 밖 실행을 "
+                  "요청하지 말고, 멈춘 곳에서 이어서 일을 끝낸 뒤 처음 지시가 정한 형식의 최종 결과만 답하라.")
+_JSON_NUDGE = ("방금 답은 처음 지시가 요구한 형식이 아니다({why}). 서브에이전트나 다른 결과를 기다리지 말고, 남은 확인이 "
+               "있으면 직접 마친 뒤 JSON 객체 하나만 답하라 — 앞뒤 설명 · 마크다운 · 코드펜스 없이. 키 이름과 값의 "
+               "종류는 아래 형식 그대로 쓴다(이름을 바꾸거나 빼지 말 것).\n\n{spec}")
+# JSON 을 받는 프롬프트는 모두 출력 형식을 'JSON ONLY' / 'JSON only' 로 시작하는 마지막 절에 둔다(diff 같은 큰
+# 내용은 그 앞). 바로잡을 때 형식을 다시 보여 주지 않으면 모델이 키 이름을 지어낸다 — 실측: problem/fix/confidence
+# 대신 body/suggestion 으로 답해, confidence 없는 지적 13건이 리뷰어 필터에서 전부 사라졌다.
+_SPEC_MARKERS = ("JSON ONLY", "JSON only")
+_SPEC_LIMIT = 6000
+
+
+def _output_spec(prompt: str) -> str:
+    """프롬프트 끝의 출력 형식 절(마지막 'JSON ONLY' 줄부터 끝까지). 못 찾으면 빈 문자열."""
+    at = max(prompt.rfind(m) for m in _SPEC_MARKERS)
+    if at < 0:
+        return ""
+    return prompt[prompt.rfind("\n", 0, at) + 1:][:_SPEC_LIMIT].strip()
+
+
+def _format_problem(text: str, check) -> str:
+    """JSON 답이 쓸 만하면 빈 문자열, 아니면 무엇이 틀렸는지 — 바로잡는 메시지에 그대로 실린다.
+    check 는 호출부의 형식 검증(예: 경로 점검의 coverage, 지적의 severity · confidence)."""
+    try:
+        obj = claude_runner.parse_obj(text)
+    except claude_runner.ClaudeError:
+        return "JSON 객체가 아님"
+    if check is None:
+        return ""
+    try:
+        check(obj)
+    except (ValueError, TypeError, KeyError) as e:
+        return str(e)[:300] or type(e).__name__
+    return ""
+
+
+def _turn(args: list, message: str, conversation: str, cwd, timeout) -> tuple:
+    """agy 한 번 — conversation 이 있으면 그 대화를 이어서. → (final text, conversation_id)"""
+    full = args + (["--conversation", conversation] if conversation else [])
+    ndjson_in = json.dumps(
+        {"event": "user", "message": {"content": message}},
+        ensure_ascii=False,
+    ) + "\n"
+    proc = subprocess.run(
+        full,
+        cwd=cwd,
+        input=ndjson_in,
+        capture_output=True,
+        text=True,
+        timeout=timeout or RUN_TIMEOUT,
+        env=_subprocess_env(),
+    )
+    if proc.returncode != 0:
+        parts = [p for p in (_extract_stdout_error(proc.stdout), _clean_stderr(proc.stderr)) if p]
+        detail = " | ".join(parts)[-500:] if parts else _clean_stderr(proc.stdout)
+        raise AgyError(f"agy failed (rc={proc.returncode}): {detail}")
+    text, conv = _parse_result(proc.stdout, proc.stderr)
+    return text, conv or conversation
 
 
 def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
-        model: str = None, effort: str = None, input_only: bool = False) -> str:
-    """Run agy headless in read-only mode, returning the assistant's final text."""
+        model: str = None, effort: str = None, input_only: bool = False,
+        expect_json: bool = False, check=None) -> str:
+    """Run agy headless in read-only mode, returning the assistant's final text.
+
+    승인을 못 받아 멈췄거나(AgyStopped), expect_json 인데 JSON 객체가 아니거나 check(호출부 형식 검증)에
+    걸리는 답이 오면 같은 대화를 이어 바로잡게 한다(최대 MAX_FOLLOWUPS 번). 그래도 안 되면 멈춘 건
+    AgyStopped, 형식은 마지막 답을 그대로 돌려줘 호출부의 검증 실패로 남긴다 — 빈 결과로 때우지 않는다."""
     # worktree.kill_review_process()는 argv의 worktree 경로(`<slug>__pr<pr>__`)로
     # 프로세스를 찾으므로 --add-dir에 작업 디렉토리를 항상 실어준다.
     target_dir = add_dir or cwd
@@ -388,21 +508,44 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
     if target_dir:
         args += ["--add-dir", target_dir]
 
-    ndjson_in = json.dumps(
-        {"event": "user", "message": {"content": prompt}},
-        ensure_ascii=False,
-    ) + "\n"
-    proc = subprocess.run(
-        args,
-        cwd=cwd,
-        input=ndjson_in,
-        capture_output=True,
-        text=True,
-        timeout=eff_timeout + 15,
-        env=_subprocess_env(),
-    )
-    if proc.returncode != 0:
-        parts = [p for p in (_extract_stdout_error(proc.stdout), _clean_stderr(proc.stderr)) if p]
-        detail = " | ".join(parts)[-500:] if parts else _clean_stderr(proc.stdout)
-        raise AgyError(f"agy failed (rc={proc.returncode}): {detail}")
-    return _extract_result(proc.stdout, proc.stderr)
+    message, conversation = RULES + prompt, ""
+    for followup in range(MAX_FOLLOWUPS + 1):
+        last = followup == MAX_FOLLOWUPS
+        try:
+            text, conversation = _turn(args, message, conversation, cwd, eff_timeout + 15)
+        except AgyStopped as e:
+            if last or not e.conversation_id:
+                raise
+            conversation = e.conversation_id
+            message = _STOPPED_NUDGE.format(actions="; ".join(e.actions)[:300])
+            print(f"agy: resuming {conversation} after a stop ({message[:120]})", file=sys.stderr)
+            continue
+        problem = _format_problem(text, check) if expect_json else ""
+        if not problem or last or not conversation:
+            return text
+        message = _JSON_NUDGE.format(why=problem, spec=_output_spec(prompt) or "(처음 지시의 출력 형식)")
+        print(f"agy: resuming {conversation} for format ({problem}; got: {text[:80]!r})", file=sys.stderr)
+    return text
+
+
+QUERY_TIMEOUT = 30
+
+
+def query(*args: str, timeout: int = QUERY_TIMEOUT) -> str:
+    """토큰을 쓰지 않는 agy 조회(`agy models` · `agy -p /model`)의 stdout. 실패하면 빈 문자열.
+
+    대화를 만들지 않는 명령만 넘긴다. 리뷰와 같은 최소 환경변수로, 아무 레포도 아닌 임시
+    디렉토리에서 돌린다(레포 설정이 기본 모델을 바꾸지 않게)."""
+    try:
+        proc = subprocess.run(
+            [AGY, *args],
+            cwd=tempfile.gettempdir(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_subprocess_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""

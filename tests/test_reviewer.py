@@ -4,7 +4,7 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from src import commenter, config, db, ghclient, prompt_tpl, reviewer, verifier, worktree
+from src import commenter, config, db, engines, ghclient, prompt_tpl, reviewer, verifier, worktree
 
 prompts_dir = pathlib.Path(config.path("prompts"))
 
@@ -13,8 +13,10 @@ class ReviewerClosureTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(config.CFG, diff_source="api_first"))
         # S1: 외부 네트워크(gh) 없이 결정적으로 돈다 — 모킹되지 않은 gh 호출은 실패, 로그인은 고정값.
+        # agy 카드는 리뷰를 시작할 때 agy 에 모델 목록을 묻는다 — 테스트에서는 묻지 않는다.
         for _p in (mock.patch.object(ghclient, "_run", side_effect=ghclient.GhError("network disabled in tests")),
-                   mock.patch.object(ghclient, "my_login", return_value="lookout-test")):
+                   mock.patch.object(ghclient, "my_login", return_value="lookout-test"),
+                   mock.patch.object(engines, "fetch_agy_catalog", return_value=None)):
             _p.start()
             self.addCleanup(_p.stop)
         self.c = sqlite3.connect(":memory:")
@@ -524,3 +526,21 @@ class ReviewerClosureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewShapeTest(unittest.TestCase):
+    """severity · confidence 없는 지적은 필터에서 조용히 사라져 실제 지적이 있는 리뷰가 LGTM 이 된다
+    — 형식 위반은 실패로 올린다(실측: agy 가 body/suggestion 으로 답해 high 13건이 전부 빠짐)."""
+
+    def test_findings_need_severity_and_confidence(self):
+        ok = {"lgtm": False, "findings": [{"severity": "high", "confidence": "medium", "title": "t"}]}
+        self.assertIs(reviewer._check_findings(ok, "review"), ok)
+        self.assertEqual(reviewer._check_findings({"lgtm": True}, "review"), {"lgtm": True})
+        # low confidence 는 형식 위반이 아니다 — 아래 필터가 의도대로 거른다
+        reviewer._check_findings({"findings": [{"severity": "medium", "confidence": "low"}]}, "review")
+        for bad in ({"findings": [{"severity": "high", "title": "t", "body": "b", "suggestion": "s"}]},
+                    {"findings": [{"severity": "", "confidence": "high"}]},
+                    {"findings": ["text"]},
+                    {"findings": {"severity": "high"}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                reviewer._check_findings(bad, "review")

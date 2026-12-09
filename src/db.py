@@ -744,6 +744,7 @@ LIGHT_MODELS = "light_models"                 # 엔진별 경량 모델(보조·
 DEEP_MODELS = "deep_models"                   # 엔진별 심층 모델(Opus high · Sol xhigh · Neon high) 설정
 ADVANCED_MODELS = "advanced_models"           # 엔진별 고급 모델(Fable · Astra · Carbon) 설정
 ENGINE_COOLDOWNS = "engine_cooldowns"         # 쿼터/레이트리밋 소진 엔진 임시 쿨다운 맵
+AGY_CATALOG = "agy_catalog"                   # agy 에 물어 둔 모델 목록 · 기본값(engines.agy_catalog) — 설정이 아니라 캐시
 
 
 def review_defaults_from_config(cfg=None) -> dict:

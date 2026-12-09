@@ -514,6 +514,16 @@ function rdCodexEfforts(model){const o=RD.options.codex;
   if(!slug)slug=o.config.model||'';
   const m=o.models.find(x=>x.slug===slug);
   return m&&m.efforts.length?m.efforts:o.efforts;}
+// 고른 모델이 지원하는 effort(codex · agy) — '' 는 그 CLI 기본(codex config.toml · agy 기본)
+function rdEfforts(e,model){
+  if(e==='codex')return rdCodexEfforts(model);
+  const o=RD.options[e];
+  if(e!=='agy')return o.efforts;
+  let slug=model||'';
+  if(!slug)slug=(o.config||{}).model||'';
+  const m=(o.models||[]).find(x=>x&&typeof x==='object'&&x.slug===slug);
+  if(m)return m.efforts;   // agy 목록의 모델은 가진 effort 만 — 없으면(Orchestrator) --effort 를 거부한다
+  return o.efforts;}
 function rdModelOpts(e,cur){
   if(e==='codex'){const o=RD.options.codex;const first=(o.models[0]||{}).slug;
     const opts=[['latest','최신 — 목록 1순위'+(first?` (${first})`:'')],
@@ -521,10 +531,17 @@ function rdModelOpts(e,cur){
       ...o.models.map(m=>[m.slug,m.slug])];
     if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+' (목록에 없음)']);
     return opts;}
-  // claude · agy 모델 목록 + 직접 입력
-  const opts=e==='agy'
-    ?[['','agy 기본'],...(RD.options.agy.models||[]).filter(rdAgyOk).map(m=>[m,m])]
-    :RD.options[e].models.map(m=>[m,m]);
+  // agy 는 `agy models` 를 계열로 묶은 목록(models) — 아직 못 받았으면 프리셋(presets)으로 보완
+  if(e==='agy'){const o=RD.options.agy||{},b=o.config||{};
+    const now=[b.model,b.effort].filter(Boolean).join(' · ');
+    const listed=(o.models||[]).length
+      ?(o.models||[]).map(m=>typeof m==='string'?m:m.slug).filter(Boolean).filter(rdAgyOk)
+      :(o.presets||[]).filter(rdAgyOk);
+    const opts=[['','agy 기본'+(now?` (${now})`:'')],...listed.map(m=>[m,m])];
+    if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+((o.models||[]).length?' (목록에 없음)':'')]);
+    return [...opts,['__custom','직접 입력…']];}
+  // claude 모델 목록 + 직접 입력
+  const opts=RD.options[e].models.map(m=>[m,m]);
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur]);
   return [...opts,['__custom','직접 입력…']];}
 // 모델 effort 계약(서버 engines.MODEL_EFFORT_CONTRACT · AGY_FAMILY_CONTRACT 와 같은 값) —
@@ -548,14 +565,16 @@ function rdClampEffort(e,model,eff){
   if(!allow||!eff||allow.includes(eff))return eff;
   return allow.includes('high')?'high':allow[allow.length-1];}
 function rdEffortOpts(e,model,guard){
-  let list=e==='codex'?rdCodexEfforts(model):RD.options[e].efforts;
-  let base=e==='codex'?RD.options.codex.config.effort:'';
+  let list=typeof rdEfforts==='function'?rdEfforts(e,model):(e==='codex'?rdCodexEfforts(model):RD.options[e].efforts);
+  if(!list.length)return [['','없음 — 이 모델은 effort 를 고르지 않습니다']];
+  const cfg=(RD.options[e]||{}).config||{};
+  let base=e==='codex'||(e==='agy'&&!model)?cfg.effort||'':'';
   const allow=guard?rdContract(e,model):null;
   if(allow){
     list=list.filter(x=>allow.includes(x));
     if(base&&!allow.includes(base))base=allow.includes('high')?'high':allow[allow.length-1];
   }
-  return [['',e==='codex'?('기본'+(base?` (${base})`:'')):'모델 기본'],...list.map(x=>[x,x])];}
+  return [['',base?`기본 (${base})`:(e==='codex'?'기본':'모델 기본')],...list.map(x=>[x,x])];}
 // 기본 effort 선택기 — agy 접미사 모델이면 접미사가 effort 라 비활성. 직접 입력 중에도 이것만 다시 그린다.
 function rdEffSel(e,cur,setter){
   if(e==='agy'&&rdAgySuffix(cur.model))return '<select disabled><option>모델 접미사로 결정</option></select>';
@@ -586,7 +605,8 @@ function rdAdvModelOpts(e,cur){
   let list;
   if(e==='claude')list=['claude-fable-5-2',...RD.options.claude.models];
   else if(e==='codex')list=['gpt-6.2-astra',...RD.options.codex.models.map(m=>m.slug)];
-  else list=['gemini-4-carbon-high','gemini-4-carbon-medium','gemini-4-carbon-low','gemini-4-neon-xhigh',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
+  else{const flat=[...(RD.options.agy.models||[]).flatMap(m=>typeof m==='string'?[m]:(m&&m.slug?(m.efforts&&m.efforts.length?m.efforts.map(ef=>`${m.slug}-${ef}`):[m.slug]):[])),...(RD.options.agy.presets||[])];
+    list=['gemini-4-carbon-high','gemini-4-carbon-medium','gemini-4-carbon-low','gemini-4-neon-xhigh',...flat.filter(rdAdvAgyOk)];}
   const opts=[...new Set(list)].map(m=>[m,m]);
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(e==='codex'?' (목록에 없음)':'')]);
   return e==='codex'?opts:[...opts,['__custom','직접 입력…']];}
@@ -594,7 +614,8 @@ function rdDeepModelOpts(e,cur){
   let list;
   if(e==='claude')list=['claude-opus-5-5',...RD.options.claude.models];
   else if(e==='codex')list=['gpt-6.2-sol',...RD.options.codex.models.map(m=>m.slug)];
-  else list=['gemini-4-neon-high','gemini-4-neon-xhigh','gemini-4-neon-medium','gemini-4-carbon-high','gemini-4-carbon-medium','gemini-4-carbon-low',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
+  else{const flat=[...(RD.options.agy.models||[]).flatMap(m=>typeof m==='string'?[m]:(m&&m.slug?(m.efforts&&m.efforts.length?m.efforts.map(ef=>`${m.slug}-${ef}`):[m.slug]):[])),...(RD.options.agy.presets||[])];
+    list=['gemini-4-neon-high','gemini-4-neon-xhigh','gemini-4-neon-medium','gemini-4-carbon-high','gemini-4-carbon-medium','gemini-4-carbon-low',...flat.filter(rdAdvAgyOk)];}
   const opts=[...new Set(list)].map(m=>[m,m]);
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(e==='codex'?' (목록에 없음)':'')]);
   return e==='codex'?opts:[...opts,['__custom','직접 입력…']];}
@@ -661,7 +682,8 @@ function rdLightModelOpts(e,cur){
   let list;
   if(e==='claude')list=['claude-sonnet-5-5',...RD.options.claude.models];
   else if(e==='codex')list=['gpt-6.2-sol',...RD.options.codex.models.map(m=>m.slug)];
-  else list=['gemini-4-neon-medium','gemini-4-neon-high','gemini-4-carbon-low',...(RD.options.agy.models||[]).filter(rdAdvAgyOk)];
+  else{const flat=[...(RD.options.agy.models||[]).flatMap(m=>typeof m==='string'?[m]:(m&&m.slug?(m.efforts&&m.efforts.length?m.efforts.map(ef=>`${m.slug}-${ef}`):[m.slug]):[])),...(RD.options.agy.presets||[])];
+    list=['gemini-4-neon-medium','gemini-4-neon-high','gemini-4-carbon-low',...flat.filter(rdAdvAgyOk)];}
   const opts=[...new Set(list)].map(m=>[m,m]);
   if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(e==='codex'?' (목록에 없음)':'')]);
   return e==='codex'?opts:[...opts,['__custom','직접 입력…']];}
@@ -798,8 +820,8 @@ function rdSet(path,v){const d=RD_DRAFT;
   const [e,k]=path.split('.');
   if(k==='model'&&v==='__custom')RD_CUSTOM[e]=true;   // 지금 값을 채운 입력 칸을 편다
   else{if(k==='model')RD_CUSTOM[e]=false;d[e][k]=v;}
-  if(e==='codex'&&k==='model'&&d.codex.effort&&!rdCodexEfforts(d.codex.model).includes(d.codex.effort))
-    d.codex.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
+  if((e==='codex'||e==='agy')&&k==='model'&&d[e].effort&&!rdEfforts(e,d[e].model).includes(d[e].effort))
+    d[e].effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
   d[e].effort=rdClampEffort(e,d[e].model,d[e].effort);  // 모델 계약(Sol high/xhigh 등)
   renderRd();}
 // 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 effort 선택기 · 저장 버튼 · 안내 줄만 고친다
@@ -1070,8 +1092,8 @@ function rcsSet(path,v){const d=RCS_DRAFT;
   const [e,k]=path.split('.');
   if(k==='model'&&v==='__custom')RCS_CUSTOM[e]=true;   // 지금 값을 채운 입력 칸을 편다
   else{if(k==='model')RCS_CUSTOM[e]=false;d[e][k]=v;}
-  if(e==='codex'&&k==='model'&&d.codex.effort&&!rdCodexEfforts(d.codex.model).includes(d.codex.effort))
-    d.codex.effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
+  if((e==='codex'||e==='agy')&&k==='model'&&d[e].effort&&!rdEfforts(e,d[e].model).includes(d[e].effort))
+    d[e].effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
   d[e].effort=rdClampEffort(e,d[e].model,d[e].effort);  // 모델 계약 — 저장 거부될 조합을 남기지 않는다
   renderRcs();}
 // 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 effort 선택기 · 저장 버튼만 고친다

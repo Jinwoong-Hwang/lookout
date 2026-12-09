@@ -48,7 +48,8 @@ DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # 켜기 · 엔진 · 모델 · effort 는 대시보드 🗂 세션 요약의 설정 줄이 유일한 출처다(DB meta recap_settings).
 # config 의 recap_enabled · recap_model · recap_effort 는 db.init 이 한 번만 옮긴다(codex 칸으로).
 # 엔진마다 모델 · effort 를 따로 두고, 고르는 방식 · 풀이는 자동 리뷰 창과 같다(engines.normalize_defaults
-# · resolve) — codex 'latest' = 목록 1순위 · 빈 값 = config.toml, claude 빈 값 = config 모델, agy 빈 값 = agy 기본.
+# · resolve) — codex 'latest' = 목록 1순위 · 빈 값 = config.toml, claude 빈 값 = config 모델, agy 빈 값 = agy 기본
+# (받아 둔 agy 목록이 있으면 그 기본 모델 이름으로).
 DEFAULT_ENGINE = "codex"
 DEFAULT_EFFORT = "high"     # config 시절 요약 기본 effort — 엔진 칸이 처음 생길 때 이 값으로 시작한다
 
@@ -131,12 +132,13 @@ def pick_engine(chosen: str) -> str:
     return next((e for e in engines.ENGINES if engines.is_ready(e)), chosen)
 
 
-def engine_opts(c=None) -> tuple:
+def engine_opts(c=None, fresh: bool = False) -> tuple:
     """실제로 돌릴 (engine, model, effort). 모델 · effort 풀이는 engines.resolve — codex 'latest' 는
-    목록 1순위, 그 모델이 지원하지 않는 effort 는 빼서 codex 가 고르게 한다."""
+    목록 1순위, 그 모델이 지원하지 않는 effort 는 빼서 codex 가 고르게 한다. agy 는 받아 둔 목록 ·
+    기본값으로 푼다 — fresh 면(요약을 막 만들려는 참) 오래된 것을 agy 에 다시 묻는다."""
     s = settings(c)
     engine = pick_engine(s["engine"])
-    opts = engines.resolve(s, engine)
+    opts = engines.resolve(s, engine, agy=engines.agy_catalog(c, fresh) if engine == "agy" else None)
     return engine, opts["model"], opts["effort"]
 
 
@@ -352,7 +354,7 @@ def generate(day: str, tag: str, now: datetime.datetime = None, force: bool = Fa
                 _finish_row(c, day, "ready", until, fp, prev["groups"], prev["sessions"], prev["model"] or "")
             return "unchanged"
         labeled, body = sessions.digest_all(found, int(CFG.get("recap_input_chars", 60000)))
-        engine, model, effort = opts = engine_opts()
+        engine, model, effort = opts = engine_opts(fresh=True)
         with tempfile.TemporaryDirectory(prefix="lookout-recap-") as scratch:
             # 빈 디렉토리에서 돌린다 — 프롬프트에 다 들어 있으니 엔진이 레포를 뒤질 이유가 없다.
             # 엔진이 남기는 세션(claude -p · codex exec)은 sessions.collect 가 빼므로 다음 요약에 섞이지 않는다.

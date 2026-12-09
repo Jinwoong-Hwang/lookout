@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -72,7 +73,8 @@ class RecapSettingsTest(unittest.TestCase):
         self.ready = {"codex", "claude", "agy"}
         for name, kw in (("codex_models", {"return_value": self.LISTED}),
                          ("codex_config_default", {"return_value": {"model": "gpt-toml", "effort": "medium"}}),
-                         ("is_ready", {"side_effect": lambda e: e in self.ready})):
+                         ("is_ready", {"side_effect": lambda e: e in self.ready}),
+                         ("fetch_agy_catalog", {"return_value": None})):   # 진짜 agy 에 묻지 않는다
             p = mock.patch.object(recap.engines, name, **kw)
             p.start()
             self.addCleanup(p.stop)
@@ -138,6 +140,11 @@ class RecapSettingsTest(unittest.TestCase):
             self._save(c, engine="agy", agy={"model": "", "effort": ""})
             self.assertEqual(recap.engine_opts(c), ("agy", "", ""))                     # agy 기본
             self.assertEqual(recap.engine_label(c), "Agy · 기본 모델")
+            # agy 에 물어 둔 기본값이 있으면 그 이름으로 돈다
+            db.set_meta(c, db.AGY_CATALOG, json.dumps({
+                "at": time.time(), "models": [{"slug": "gemini-4-hydrogen", "efforts": ["low", "high"]}],
+                "default": {"model": "gemini-4-hydrogen", "effort": "high"}}))
+            self.assertEqual(recap.engine_label(c), "Agy · gemini-4-hydrogen · high")
 
     def test_unavailable_engine_falls_back_to_a_ready_one(self):
         # codex 가 없는 맥에서도 요약이 돈다 — 고른 값은 그대로 두고 도는 엔진만 바뀐다

@@ -665,7 +665,7 @@ class M3AgyDiscoveryTest(_DbMixin, unittest.TestCase):
                 self.assertIn("model_list_unverified:agy:gemini-4-carbon-high", ctx.exception.reason)
             # Base Neon 은 목록 확인 실패만으로 막지 않는다(기존 동작)
             guidelines.resolve_slot_model({"engine": "agy", "model": "gemini-4-neon-high", "effort": ""})
-            self.assertIn("gemini-4-carbon-high", dashboard.build_review_defaults()["options"]["agy"]["models"])
+            self.assertIn("gemini-4-carbon-high", dashboard.build_review_defaults()["options"]["agy"]["presets"])
 
 
 
@@ -1284,7 +1284,7 @@ def _js_fn(html: str, name: str) -> str:
 class UiContractJsTest(_DbMixin, unittest.TestCase):
     """대시보드 effort 선택기를 Node 에서 실제 함수로 돌린다(M1 · M2 UI, S4 recap, N1 직접 입력)."""
 
-    FNS = ("esc", "escA", "rdCodexEfforts", "rdCodexSlug", "rdRunModel", "rdContract", "rdAgyFamily", "rdAgyOk",
+    FNS = ("esc", "escA", "rdCodexEfforts", "rdEfforts", "rdCodexSlug", "rdRunModel", "rdContract", "rdAgyFamily", "rdAgyOk",
            "rdAgySuffix", "rdClampEffort", "rdEffortOpts", "rdEffSel", "rdTyped", "rcsTyped", "rdAdvEfforts",
            "rdAdvEffSel", "rdAdvFix", "rdAdvTyped", "rdAdvAgyOk", "rdAdvModelOpts")
 

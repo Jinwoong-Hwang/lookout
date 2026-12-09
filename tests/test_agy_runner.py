@@ -7,7 +7,7 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
-from src import agy_runner, cli, config, dashboard, db, engines
+from src import agy_runner, claude_runner, cli, config, dashboard, db, engines
 
 BIG = "가" * 50_000
 
@@ -70,7 +70,9 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertIn("--add-dir", args)
         self.assertEqual(args[args.index("--add-dir") + 1], "/tmp/org__repo__pr1__abcdef1234")
         sent = json.loads(kw["input"])
-        self.assertEqual(sent, {"event": "user", "message": {"content": BIG}})
+        # 실행 환경 규칙(sandbox 밖 실행 · 서브에이전트 금지)이 프롬프트 앞에 붙는다
+        self.assertEqual(sent, {"event": "user", "message": {"content": agy_runner.RULES + BIG}})
+        self.assertNotIn("--conversation", args)
 
         # Explicit timeout syncs --print-timeout and gives subprocess.run +15s grace
         agy_runner.run("short", cwd="/tmp/wt", timeout=180)
@@ -85,7 +87,8 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertIn("--settings", args)
         settings = json.loads(args[args.index("--settings") + 1])
         self.assertEqual(settings["agentMode"], "plan")
-        self.assertEqual(settings["toolPermission"], "request-review")
+        # request-review 는 목록 밖 명령 · 글롭 인자마다 승인을 물어 헤드리스 실행이 끊겼다
+        self.assertEqual(settings["toolPermission"], "proceed-in-sandbox")
         self.assertIs(settings["allowNonWorkspaceAccess"], False)
         perms = settings["permissions"]
         real_wt = os.path.realpath("/tmp/wt")
@@ -187,10 +190,10 @@ class AgyRunnerTest(unittest.TestCase):
             + json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}}) + "\n"
         )
         self.stderr = "jetski: no output produced — tool permission auto-denied\n"
-        with self.assertRaises(agy_runner.AgyError) as cm:
+        with self.assertRaises(agy_runner.AgyStopped) as cm:   # 이어 갈 대화 id 가 없으면 그대로 실패
             agy_runner.run("hi", cwd="/tmp/wt")
-        self.assertIn("agy returned no response", str(cm.exception))
         self.assertIn("auto-denied", str(cm.exception))
+        self.assertEqual(len(self.calls), 1)
 
         # Stream without a result event must fail closed even if step_update existed
         self.stdout = (
@@ -265,12 +268,124 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertIn("rate limit exceeded", str(cm.exception))
 
 
+def _result(response="", conv="conv-1", **extra):
+    return json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS",
+                                                     "response": response, **extra}}) + "\n"
+
+
+class AgyFollowupTest(unittest.TestCase):
+    """헤드리스 agy 가 승인을 못 받아 멈추거나 JSON 대신 글로 답하면 같은 대화를 이어 바로잡는다.
+    실측(2026-12-08): 목록 밖 명령 · 글롭 인자 → 실행 종료, gemini-4-neon 이 마크다운 리뷰로 답함,
+    서브에이전트를 띄우고 '기다리는 중' 으로 끝남."""
+
+    def setUp(self):
+        self.outs, self.calls = [], []
+
+        def fake(args, **kw):
+            self.calls.append((args, kw))
+            stdout, stderr = self.outs.pop(0)
+
+            class P:
+                returncode = 0
+
+            P.stdout, P.stderr = stdout, stderr
+            return P()
+
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(subprocess, "run", side_effect=fake).start()
+        mock.patch.object(agy_runner, "print", create=True).start()   # tick 로그 한 줄 — 테스트에선 조용히
+
+    def sent(self, i):
+        return json.loads(self.calls[i][1]["input"])["message"]["content"]
+
+    def conv_arg(self, i):
+        args = self.calls[i][0]
+        return args[args.index("--conversation") + 1] if "--conversation" in args else None
+
+    def test_stopped_run_is_resumed_and_its_mid_turn_text_is_not_used(self):
+        self.outs = [
+            (_result("관련 호출부를 확인 중입니다.", denied_actions=["command(unzip -l x.zip)"]), ""),
+            (_result('{"lgtm": false, "findings": [1]}'), ""),
+        ]
+        out = agy_runner.run("review", cwd="/tmp/wt", expect_json=True)
+        self.assertEqual(json.loads(out), {"lgtm": False, "findings": [1]})
+        self.assertEqual(len(self.calls), 2)
+        self.assertIsNone(self.conv_arg(0))
+        self.assertEqual(self.conv_arg(1), "conv-1")
+        self.assertIn("unzip -l x.zip", self.sent(1))
+        self.assertNotIn("review", self.sent(1))   # 이어 가는 대화에 원래 프롬프트를 다시 보내지 않는다
+        # 같은 sandbox · 권한으로 이어 간다
+        a0, a1 = self.calls[0][0], self.calls[1][0]
+        self.assertEqual(a0[a0.index("--settings") + 1], a1[a1.index("--settings") + 1])
+        self.assertIn("--sandbox", a1)
+
+    def test_prose_instead_of_json_is_resumed_once_for_json(self):
+        self.outs = [(_result("### 1. [중요] 플래그 해제 지연\n- 위치: a.ts"), ""),
+                     (_result('{"lgtm": true, "findings": []}'), "")]
+        self.assertEqual(engines.run_json("review", engine="agy", cwd="/tmp/wt"), {"lgtm": True, "findings": []})
+        self.assertEqual(self.conv_arg(1), "conv-1")
+        self.assertIn("JSON", self.sent(1))
+
+    def test_json_nudge_restates_the_output_section_of_the_prompt(self):
+        # 형식을 다시 안 보여 주면 모델이 키 이름을 지어낸다(실측: body/suggestion, confidence 없음)
+        prompt = ("## diff\n+ JSON ONLY 라는 글자가 diff 에 있어도\n"
+                  "## 5. 출력 — JSON ONLY (다른 텍스트 금지)\n{\"lgtm\": true, \"findings\": "
+                  "[{\"severity\": \"high|medium\", \"confidence\": \"high|medium\"}]}")
+        self.outs = [(_result("리뷰 결과입니다. ### 1. ..."), ""), (_result('{"lgtm": true, "findings": []}'), "")]
+        agy_runner.run(prompt, cwd="/tmp/wt", expect_json=True)
+        nudge = self.sent(1)
+        self.assertIn('"confidence": "high|medium"', nudge)
+        self.assertIn("## 5. 출력 — JSON ONLY", nudge)
+        self.assertNotIn("## diff", nudge)   # 마지막 출력 절만 — diff 는 다시 보내지 않는다
+        self.assertEqual(agy_runner._output_spec("no marker here"), "")
+
+    def test_caller_check_failure_is_resumed_with_the_reason(self):
+        # 실측: 경로 점검이 JSON 으로 답했지만 coverage 를 빼 무효가 됐다 — 무엇이 틀렸는지 알려 주고 다시 받는다
+        from src import pathway_auditor
+        good = {"coverage": [{"outcome": "o", "entry_point": "e", "trigger": "t", "handler_chain": ["h"],
+                              "success_sink": "s", "failure_sink": "f", "covered_by_change": True,
+                              "evidence": ["a.ts:1"]}], "findings": []}
+        self.outs = [(_result('{"findings": []}'), ""), (_result(json.dumps(good)), "")]
+        out = engines.run_json("audit\nJSON only:\n{\"coverage\": []}", engine="agy", cwd="/tmp/wt",
+                               check=pathway_auditor.validate_result)
+        self.assertEqual(out, good)
+        self.assertIn("coverage must be a non-empty list", self.sent(1))
+        # 다른 엔진은 이어 갈 수 없으니 검증 실패가 그대로 올라간다
+        with mock.patch.object(engines.codex_runner, "run", return_value='{"findings": []}'), \
+                self.assertRaises(ValueError):
+            engines.run_json("audit", engine="codex", check=pathway_auditor.validate_result)
+
+    def test_gives_up_after_max_followups(self):
+        n = agy_runner.MAX_FOLLOWUPS + 1
+        self.outs = [(_result("Waiting for the research subagent."), "")] * n
+        with self.assertRaises(claude_runner.ClaudeError):   # 빈 결과로 때우지 않고 파싱 실패로 남긴다
+            engines.run_json("review", engine="agy", cwd="/tmp/wt")
+        self.assertEqual(len(self.calls), n)
+        self.outs = [(_result("", denied_actions=["x"]), "")] * n
+        self.calls.clear()
+        with self.assertRaises(agy_runner.AgyStopped):
+            agy_runner.run("review", cwd="/tmp/wt", expect_json=True)
+        self.assertEqual(len(self.calls), n)
+
+    def test_text_callers_are_not_nudged_for_json(self):
+        # 세션 요약처럼 글을 받는 호출은 JSON 을 요구하지 않는다
+        self.outs = [(_result("# 오늘 한 일\n- 리뷰 3건"), "")]
+        self.assertEqual(agy_runner.run("recap", cwd="/tmp/s"), "# 오늘 한 일\n- 리뷰 3건")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_rule_denied_commands_do_not_count_as_a_stop(self):
+        # deny 규칙(rg 등)에 걸린 명령은 TOOL_ERROR 를 받고 실행이 이어진다 — 결과에 denied_actions 가 없다
+        self.outs = [(_result('{"lgtm": true}'), "")]
+        self.assertEqual(agy_runner.run("review", cwd="/tmp/wt", expect_json=True), '{"lgtm": true}')
+        self.assertEqual(len(self.calls), 1)
+
+
 class AgyEngineIntegrationTest(unittest.TestCase):
     def test_engine_dispatch_and_run_json(self):
         with mock.patch.object(agy_runner, "run", return_value='{"lgtm": true}') as m:
             out = engines.run_json("prompt", engine="agy", cwd="/tmp/wt", add_dir="/tmp/wt")
         self.assertEqual(out, {"lgtm": True})
-        m.assert_called_once_with("prompt", cwd="/tmp/wt", add_dir="/tmp/wt")
+        m.assert_called_once_with("prompt", cwd="/tmp/wt", add_dir="/tmp/wt", expect_json=True, check=None)
 
     def test_quota_error_detects_resource_exhausted(self):
         self.assertTrue(engines.is_quota_error("agy failed: RESOURCE_EXHAUSTED"))

@@ -2383,11 +2383,11 @@ class HybridRegressionsTest(unittest.TestCase):
             # blocking verify 는 medium 으로 내리지 않는다
             self.assertEqual(s_ver_blocking["model"], "gemini-4-neon-high")
 
-        # 4) Dashboard API exposes pool + agy models and saves both
+        # 4) Dashboard API exposes pool + agy presets (and live agy catalog in models)
         rd = dashboard.build_review_defaults()
         self.assertIn("pool", rd)
-        self.assertIn("gemini-4-neon-high", rd["options"]["agy"]["models"])
-        self.assertIn("gemini-4-neon-medium", rd["options"]["agy"]["models"])
+        self.assertIn("gemini-4-neon-high", rd["options"]["agy"]["presets"])
+        self.assertIn("gemini-4-neon-medium", rd["options"]["agy"]["presets"])
 
     def test_verifier_uses_advanced_model_with_role_effort_in_auto_and_single_modes(self):
         """Auto: 고급 모델이 켜지면 blocking verify 는 고급 모델(high), non_blocking verify 는 기본 모델(medium).

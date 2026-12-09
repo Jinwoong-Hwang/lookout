@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -255,9 +256,15 @@ def run(prompt: str, engine: str = "claude", **kw) -> str:
     return claude_runner.run(prompt, **kw)
 
 
-def run_json(prompt: str, engine: str = "claude", **kw) -> dict:
-    """엔진 응답을 dict 로 돌려준다 — 모델이 배열로 답해도 호출부가 죽지 않게."""
-    return claude_runner.parse_obj(run(prompt, engine=engine, **kw))
+def run_json(prompt: str, engine: str = "claude", check=None, **kw) -> dict:
+    """엔진 응답을 dict 로 돌려준다 — 모델이 배열로 답해도 호출부가 죽지 않게.
+    check 는 호출부의 형식 검증(틀리면 ValueError)으로, 통과한 값을 돌려준다. agy 는 JSON 대신 글로 답하거나
+    키를 빼는 일이 잦아(실측: gemini-4-neon 의 마크다운 리뷰, coverage 없는 경로 점검) 같은 대화에서 바로잡게
+    한다 — 다른 엔진은 검증 실패가 그대로 올라간다."""
+    if engine == "agy":
+        kw.update(expect_json=True, check=check)
+    obj = claude_runner.parse_obj(run(prompt, engine=engine, **kw))
+    return check(obj) if check else obj
 
 
 # ── 가용성 검사 (설치 + 로그인) ──────────────────────────────────────────────
@@ -667,6 +674,149 @@ def is_review_mode_ready(engine: str, c=None) -> bool:
     if c is not None and is_auto_pool_configured(c) and engine not in registered_engines(c):
         return False
     return bool(avail.get(engine, {}).get("ready"))
+
+
+# ── agy 모델 목록 · 기본값 ───────────────────────────────────────────────────────
+# agy 는 모델을 「계열 + effort」로 고른다. `agy models` 는 effort 가 붙은 이름(gemini-4-hydrogen-high)을
+# 늘어놓지만 `--model gemini-4-hydrogen --effort high` 도 같은 것을 고른다. 붙은 이름에 다른 effort 를
+# 같이 주거나, 계열에 없는 effort 를 주면 agy 는 시작도 않고 실패한다. 그래서 목록을 계열로 묶어 모델 칸은
+# 계열을, effort 칸은 그 계열이 가진 effort 를 고르게 한다(codex 목록과 같은 모양).
+# 목록 · 기본값은 agy 서버에 물어야 해서(한 번에 몇 초) DB meta 에 받아 두고 모두 그것을 읽는다 —
+# 대시보드는 뒤에서 새로 받고, 리뷰 · 요약은 막 돌기 전에 오래됐으면 그 자리에서 새로 받는다.
+AGY_CATALOG_TTL = 600.0   # 이보다 오래된 목록 · 기본값은 다시 묻는다(agy 에서 /model 로 기본을 바꿨을 수 있다)
+AGY_RETRY = 120.0         # 대시보드: 못 받았으면 이만큼 뒤에 다시 묻는다
+_AGY_LABEL_EFFORT = re.compile(r"\(([^()]+)\)\s*$")   # 'Gemini 4 Hydrogen (XHigh)' 의 XHigh
+_AGY_BG = {"lock": threading.Lock(), "tried": 0.0}
+
+
+def _no_agy_catalog() -> dict:
+    return {"at": 0.0, "models": [], "default": {"model": "", "effort": ""}}
+
+
+def _agy_split(slug: str, effort) -> tuple:
+    """effort 가 붙은 이름을 (계열, effort) 로. 이름 끝이 '-<effort>' 가 아니면 (이름, '')."""
+    effort = _clean(effort).lower()
+    if effort in AGY_EFFORTS and slug.endswith("-" + effort) and len(slug) > len(effort) + 1:
+        return slug[:-len(effort) - 1], effort
+    return slug, ""
+
+
+def parse_agy_models(text: str) -> list:
+    """`agy models` 출력(줄마다 '이름<TAB>라벨')을 계열로 묶는다 → [{slug, efforts}], agy 가 늘어놓은 순서.
+    라벨 끝 '(High)' 와 이름 끝 '-high' 가 맞을 때만 effort 변형으로 본다. 아니면 그 이름 하나가 모델이다."""
+    fams = {}
+    for line in (text or "").splitlines():
+        slug, tab, label = line.partition("\t")
+        slug = slug.strip()
+        if not tab or not _MODEL_RE.match(slug):
+            continue
+        m = _AGY_LABEL_EFFORT.search(label)
+        base, effort = _agy_split(slug, m.group(1) if m else "")
+        fam = fams.setdefault(base, {"slug": base, "efforts": []})
+        if effort and effort not in fam["efforts"]:
+            fam["efforts"].append(effort)
+    for fam in fams.values():
+        fam["efforts"].sort(key=AGY_EFFORTS.index)
+    return list(fams.values())
+
+
+def parse_agy_default(text: str) -> dict:
+    """`agy -p /model --output-format json` → {model: 계열, effort} — 모델을 주지 않으면 agy 가 쓰는 것."""
+    try:
+        obj = json.loads(text or "null")
+    except ValueError:
+        obj = None
+    cmd = obj.get("command") if isinstance(obj, dict) else None
+    data = cmd.get("data") if isinstance(cmd, dict) else None
+    data = data if isinstance(data, dict) else {}
+    slug = _clean(data.get("id"))
+    if not _MODEL_RE.match(slug):
+        return {"model": "", "effort": ""}
+    model, effort = _agy_split(slug, data.get("effort"))
+    if not effort and _clean(data.get("effort")).lower() in AGY_EFFORTS:
+        effort = _clean(data.get("effort")).lower()
+    return {"model": model, "effort": effort}
+
+
+def fetch_agy_catalog():
+    """agy 에 모델 목록과 지금 기본값을 묻는다 — 둘 다 토큰을 쓰지 않는다. 목록을 못 받으면 None."""
+    models = parse_agy_models(agy_runner.query("models"))
+    if not models:
+        return None
+    default = parse_agy_default(agy_runner.query("-p", "/model", "--output-format", "json"))
+    return {"at": time.time(), "models": models, "default": default}
+
+
+def _read_agy_catalog(c) -> dict:
+    try:
+        data = json.loads(db.get_meta(c, db.AGY_CATALOG) or "null")
+    except (sqlite3.Error, ValueError):   # meta 테이블이 아직 없거나 값이 깨졌다
+        data = None
+    out = _no_agy_catalog()
+    if not isinstance(data, dict):
+        return out
+    # 이름은 CLI 인자로 넘어가므로 저장된 것도 다시 거른다
+    out["models"] = [{"slug": m["slug"], "efforts": [e for e in m.get("efforts") or [] if e in AGY_EFFORTS]}
+                     for m in data.get("models") or []
+                     if isinstance(m, dict) and isinstance(m.get("slug"), str) and _MODEL_RE.match(m["slug"])]
+    d = data.get("default") if isinstance(data.get("default"), dict) else {}
+    model, effort = _clean(d.get("model")), _clean(d.get("effort"))
+    out["default"] = {"model": model if _MODEL_RE.match(model) else "",
+                      "effort": effort if effort in AGY_EFFORTS else ""}
+    at = data.get("at")
+    out["at"] = float(at) if isinstance(at, (int, float)) and out["models"] else 0.0
+    return out
+
+
+def _save_agy_catalog(c, cat: dict):
+    db.set_meta(c, db.AGY_CATALOG, json.dumps(cat, ensure_ascii=False))
+
+
+def agy_catalog(c=None, fresh: bool = False) -> dict:
+    """받아 둔 agy 모델 목록 · 기본값 {at, models, default}. 받은 적이 없으면 빈 목록.
+
+    fresh 는 리뷰 · 요약을 막 돌리려는 참에 쓴다 — 목록이 오래됐으면 그 자리에서 새로 받고, 못 받으면
+    빈 목록을 돌려준다. 오래된 기본값을 --model 로 못 박느니 agy 가 고르게 둔다."""
+    if c is None:
+        try:
+            with db.connect() as conn:
+                return agy_catalog(conn, fresh)
+        except sqlite3.Error:
+            return _no_agy_catalog()
+    cat = _read_agy_catalog(c)
+    if fresh and time.time() - cat["at"] >= AGY_CATALOG_TTL:
+        got = fetch_agy_catalog()
+        if not got:
+            return _no_agy_catalog()
+        _save_agy_catalog(c, got)
+        return _read_agy_catalog(c)
+    return cat
+
+
+def refresh_agy_catalog_soon(cat: dict) -> bool:
+    """대시보드용 — 받아 둔 목록이 오래됐으면 뒤에서 새로 받는다. 대시보드는 5초마다 묻는데 agy 는 몇 초
+    걸려서, 받는 동안은 있던 목록을 그대로 보여 주고 다음 폴링에 새 목록이 나온다. 새로 받기 시작하면 True."""
+    now = time.time()
+    if now - (cat or {}).get("at", 0.0) < AGY_CATALOG_TTL or now - _AGY_BG["tried"] < AGY_RETRY:
+        return False
+    if not is_ready("agy") or not _AGY_BG["lock"].acquire(blocking=False):
+        return False
+    _AGY_BG["tried"] = now
+    target_db = config.CFG.get("db_path")
+
+    def work():
+        try:
+            got = fetch_agy_catalog()
+            if got and target_db and config.CFG.get("db_path") == target_db and os.path.isfile(target_db):
+                with db.connect() as c:
+                    _save_agy_catalog(c, got)
+        except (OSError, sqlite3.Error):
+            pass
+        finally:
+            _AGY_BG["lock"].release()
+
+    threading.Thread(target=work, name="agy-catalog", daemon=True).start()
+    return True
 
 
 def normalize_defaults(data, strict: bool = False):
@@ -1393,9 +1543,10 @@ def auto_stage_slot(
     return {"slot": stage, **slot}
 
 
-def resolve(defaults: dict, engine: str) -> dict:
+def resolve(defaults: dict, engine: str, agy: dict = None) -> dict:
     """설정값을 실제로 넘길 {model, effort} 로 푼다 — 'latest' 는 목록 1순위, 빈 codex 모델 ·
-    effort 는 ~/.codex/config.toml 값. 고른 effort 를 그 모델이 지원하지 않으면 모델 기본으로."""
+    effort 는 ~/.codex/config.toml 값, 빈 agy 모델은 받아 둔 agy 기본(agy=agy_catalog()).
+    고른 effort 를 그 모델이 지원하지 않으면 모델 기본으로."""
     if engine == AUTO_ENGINE:
         return {"model": "티어별 자동", "effort": ""}
     part = (defaults or {}).get(engine) or {}
@@ -1403,7 +1554,9 @@ def resolve(defaults: dict, engine: str) -> dict:
     if engine == "claude":
         return contract_opts("claude", model or _clean(config.CFG.get("claude_model")) or _catalog_attr("CLAUDE_MODELS")[0],
                              effort)
-    if engine != "codex":   # agy: 빈 값이면 --model/--effort 없이 agy 기본
+    if engine != "codex":
+        if agy is not None:
+            return _resolve_agy(model, effort, agy)
         return contract_opts(engine, model, effort)
     listed = codex_models()
     base = codex_config_default()
@@ -1451,6 +1604,27 @@ def single_model_tier(meta: dict | None) -> str:
     return tier if tier in ("deep", "advanced") else "base"
 
 
+def _resolve_agy(model: str, effort: str, cat: dict) -> dict:
+    """빈 모델은 지금 agy 기본으로 채운다(받아 둔 목록이 없으면 비워 두어 --model 없이 agy 기본).
+    effort 가 붙은 이름(gemini-4-hydrogen-high)은 계열과 effort 로 나누고, 그 계열에 없는 effort 는 뺀다
+    — agy 는 둘 다 시작도 않고 실패한다."""
+    cat = cat or _no_agy_catalog()
+    fams = {m["slug"]: m["efforts"] for m in cat["models"]}
+    if model and model not in fams:   # 직접 입력한 effort 붙은 이름 — 고른 effort 가 있으면 그게 이긴다
+        model, eff = next(((s, e) for s, effs in fams.items() for e in effs if model == f"{s}-{e}"),
+                          (model, ""))
+        effort = effort or eff
+    from_default = not model
+    if from_default:
+        model = cat["default"]["model"]
+    supported = fams.get(model)   # 목록에 없으면 None — 모르니 그대로 넘긴다
+    if effort and supported is not None and effort not in supported:
+        effort = ""   # effort 변형이 없는 모델(Orchestrator)은 --effort 자체를 거부한다
+    if from_default and model and not effort:   # 모델 · effort 를 다 안 줬을 때 agy 가 쓰는 그대로
+        effort = cat["default"]["effort"]
+    return {"model": model, "effort": effort}
+
+
 def stamp(c, card) -> dict:
     """리뷰를 시작하는 순간의 기본값으로 이 카드의 모델 · effort 를 정해 찍는다.
     같은 카드를 다시 리뷰하면(재시도 · 대기열 복귀) 그때의 기본값으로 다시 찍힌다.
@@ -1485,7 +1659,7 @@ def stamp(c, card) -> dict:
         db.set_run_opts(c, card["id"], opts["model"], opts["effort"])
         db.log_event(c, "review_engine", card["key"], {"engine": engine, "tier": stier, **opts})
         return {**opts, "require_verified_model": True}
-    opts = resolve(review_defaults(c), engine)
+    opts = resolve(review_defaults(c), engine, agy=agy_catalog(c, fresh=True) if engine == "agy" else None)
     db.set_run_opts(c, card["id"], opts["model"], opts["effort"])
     db.log_event(c, "review_engine", card["key"], {"engine": engine, **opts})
     return opts
@@ -1508,7 +1682,7 @@ def run_opts(c, card) -> dict:
         if stier == "deep" and (deep_models(c).get(engine) or {}).get("enabled"):
             slot = resolve_auto_slot(c, engine, use_deep=True)
             return {"model": slot.get("model") or "", "effort": slot.get("effort") or ""}
-    return resolve(review_defaults(c), engine)
+    return resolve(review_defaults(c), engine, agy=agy_catalog(c) if engine == "agy" else None)
 
 
 def single_engine_spec(c, card, meta: dict | None = None) -> tuple[str | None, dict | None]:
