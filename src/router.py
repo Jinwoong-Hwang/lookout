@@ -9,7 +9,7 @@ Drains the inbox and turns webhook events into Kanban cards:
 """
 import json
 
-from . import config, db, engines, ghclient, guidelines, keys, pr_classifier, profiles, slack_names
+from . import config, db, engines, ghclient, guidelines, health, keys, pr_classifier, profiles, settings, slack_names
 
 CFG = config.CFG
 ALLOWLIST = set(CFG["allowlist"])
@@ -77,10 +77,25 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
         except Exception:  # noqa: BLE001 - preview is best-effort UX metadata
             auto_preview = None
     existing_rev = db.get_card(c, vkey)
+    live_ms = ghclient.merge_status_from_pr_info(info)
+    live_act = ghclient.pr_activity_from_pr_info(info)
     if existing_rev is None:
         pr_st = db.get_pr_review_state(c, repo, pr) or {}
         relax_paused = pr_st.get("relax_mode") == "paused"
         status = "triage" if relax_paused else _initial_status(repo, db.get_auto_review(c, author))
+        held_reasons: list[str] = []
+        held_age_days = None
+        if status == "intake" and settings.effective(c, "hold_auto_review_stale_conflict"):
+            h_eval = health.evaluate_triage_hold(
+                live_ms,
+                live_act,
+                stale_days=settings.effective(c, "stale_pr_days"),
+                dormant_days=settings.effective(c, "dormant_pr_days"),
+            )
+            if h_eval["is_held"]:
+                status = "triage"
+                held_reasons = list(h_eval["reasons"])
+                held_age_days = h_eval["age_days"]
         engine = engines.default_engine(c)
         repo_pol = profiles.policy_for_repo(repo)
         pipeline = config.CFG.get("review_pipeline", "legacy")
@@ -98,6 +113,10 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
             "review_pipeline": pipeline,
             "review_mode": review_mode,
         }
+        if live_ms is not None:
+            rev_payload["merge_status"] = live_ms
+        if live_act is not None:
+            rev_payload["pr_activity"] = live_act
         if auto_preview is not None:
             rev_payload["auto_preview"] = auto_preview
         review_id = db.upsert_card(
@@ -121,15 +140,29 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
                       "engine": engine})
         if relax_paused:
             db.log_event(c, "review_paused_by_relax", vkey, {"head": head, "source": source})
-    elif auto_preview is not None and existing_rev["status"] == "triage":
+        if held_reasons:
+            db.log_event(c, "review_held_stale_or_conflict", vkey,
+                         {"head": head, "source": source, "reasons": held_reasons,
+                          "age_days": held_age_days})
+    elif existing_rev["status"] == "triage" and (auto_preview is not None or live_ms is not None or live_act is not None):
         try:
             emeta = json.loads(existing_rev["payload"] or "{}") if existing_rev["payload"] else {}
         except ValueError:
             emeta = {}
-        if isinstance(emeta, dict) and not emeta.get("auto_preview"):
-            emeta["auto_preview"] = auto_preview
-            c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
-                      (json.dumps(emeta, ensure_ascii=False), db.now(), existing_rev["id"]))
+        if isinstance(emeta, dict):
+            updated_meta = False
+            if auto_preview is not None and not emeta.get("auto_preview"):
+                emeta["auto_preview"] = auto_preview
+                updated_meta = True
+            if live_ms is not None:
+                emeta["merge_status"] = live_ms
+                updated_meta = True
+            if live_act is not None:
+                emeta["pr_activity"] = live_act
+                updated_meta = True
+            if updated_meta:
+                c.execute("UPDATE cards SET payload=? WHERE id=?",
+                          (json.dumps(emeta, ensure_ascii=False), existing_rev["id"]))
     db.mark_seen_head(c, repo, pr, head)
     return root_id
 
@@ -160,7 +193,180 @@ def _resolve_rereview_key(c, base_key: str) -> tuple[str, int | None]:
         candidate = f"{base_key}:r{n}"
 
 
-def create_rereview(c, source_card_id: int, engine: str, model_tier: str | None = None):
+_GAP_LENS_TARGET_VERDICTS = frozenset({"likely_missed_blocker", "needs_check"})
+
+
+def _prior_review_engines_for_head(c, repo: str, pr: int, head_sha: str) -> list[str]:
+    """Collect engine names used by the latest review card on this PR/head for cross-family focus."""
+    row = c.execute(
+        """SELECT engine, payload FROM cards
+           WHERE repo=? AND pr_number=? AND head_sha=? AND kind='review'
+           ORDER BY id DESC LIMIT 1""",
+        (repo, pr, head_sha),
+    ).fetchone()
+    if not row:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    def _add(val: str):
+        s = str(val or "").strip().lower()
+        if s and s != engines.AUTO_ENGINE and s not in seen:
+            seen.add(s)
+            out.append(s)
+    try:
+        meta = json.loads(row["payload"] or "{}") if row["payload"] else {}
+    except ValueError:
+        meta = {}
+    if isinstance(meta, dict):
+        for e in (meta.get("hybrid_reviewer_engines") or []):
+            _add(e)
+        for m in (meta.get("hybrid_reviewer_models") or []):
+            if isinstance(m, dict):
+                _add(m.get("engine") or "")
+        pinned = meta.get("pinned_auto_slots")
+        if isinstance(pinned, dict):
+            for r in (pinned.get("reviewers") or []):
+                if isinstance(r, dict):
+                    _add(r.get("engine") or "")
+    _add(row["engine"] or "")
+    return out
+
+
+def extract_gap_lens_spec(
+    c,
+    repo: str,
+    pr: int,
+    head_sha: str,
+    digest_id: int | None = None,
+) -> dict | None:
+    """Build a focused gap-lens target snapshot from a ready `pass_gap` digest on the same head.
+
+    Includes both `likely_missed_blocker` and `needs_check` groups (Q3) and captures affected files,
+    verified code citations, foreign source references, and prior review engines to avoid repeating
+    the same model family's blind spot (Q2).
+    """
+    row = None
+    try:
+        if digest_id is not None and int(digest_id) > 0:
+            row = c.execute(
+                """SELECT id, repo, pr_number, head_sha, status, comments_total, reviews_total, result_json
+                   FROM pr_comment_digests
+                   WHERE id=? AND repo=? AND pr_number=? AND status='ready'""",
+                (int(digest_id), repo, pr),
+            ).fetchone()
+        else:
+            row = c.execute(
+                """SELECT id, repo, pr_number, head_sha, status, comments_total, reviews_total, result_json
+                   FROM pr_comment_digests
+                   WHERE repo=? AND pr_number=? AND head_sha=? AND status='ready'
+                     AND result_json LIKE '%"mode": "pass_gap"%'
+                   ORDER BY id DESC LIMIT 1""",
+                (repo, pr, head_sha),
+            ).fetchone()
+    except Exception:  # noqa: BLE001 - tolerate minimal test schemas without pr_comment_digests
+        return None
+    if not row or not row["result_json"]:
+        return None
+    if head_sha and (row["head_sha"] or "") != head_sha:
+        return None
+    try:
+        res = json.loads(row["result_json"])
+    except ValueError:
+        return None
+    if not isinstance(res, dict) or res.get("mode") != "pass_gap":
+        return None
+
+    targets: list[dict] = []
+    affected_files: list[str] = []
+    seen_files: set[str] = set()
+
+    def _add_file(path_val: str):
+        p = str(path_val or "").strip().lstrip("./")
+        if p and p not in seen_files:
+            seen_files.add(p)
+            affected_files.append(p)
+
+    for g in (res.get("groups") or []):
+        if not isinstance(g, dict):
+            continue
+        gv = str(g.get("gap_verdict") or "").strip().lower()
+        if gv not in _GAP_LENS_TARGET_VERDICTS:
+            continue
+        g_files: list[str] = []
+        for af in (g.get("affected_files") or []):
+            p = str(af or "").strip().lstrip("./")
+            if p:
+                g_files.append(p)
+                _add_file(p)
+        cites: list[dict] = []
+        for ci in (g.get("code_citations") or [])[:4]:
+            if not isinstance(ci, dict):
+                continue
+            cp = str(ci.get("path") or "").strip().lstrip("./")
+            if cp:
+                _add_file(cp)
+                if cp not in g_files:
+                    g_files.append(cp)
+            cites.append({
+                "path": cp,
+                "start_line": ci.get("start_line"),
+                "end_line": ci.get("end_line"),
+                "role": str(ci.get("role") or "")[:180],
+            })
+        srcs: list[dict] = []
+        for sc in (g.get("sources") or [])[:3]:
+            if not isinstance(sc, dict):
+                continue
+            sp = str(sc.get("path") or "").strip().lstrip("./")
+            if sp:
+                _add_file(sp)
+            srcs.append({
+                "author_login": str(sc.get("author_login") or "")[:80],
+                "url": str(sc.get("url") or "")[:240],
+                "path": sp,
+                "line": str(sc.get("line") or "")[:24],
+            })
+        targets.append({
+            "group_id": str(g.get("group_id") or f"g{len(targets) + 1}")[:32],
+            "gap_verdict": gv,
+            "plain_title": str(g.get("plain_title") or "")[:180],
+            "plain_problem": str(g.get("plain_problem") or "")[:400],
+            "plain_done_criteria": str(g.get("plain_done_criteria") or "")[:300],
+            "gap_reason": str(g.get("gap_reason") or "")[:350],
+            "gap_code_evidence": str(g.get("gap_code_evidence") or "")[:280],
+            "next_check_point": str(g.get("next_check_point") or "")[:280],
+            "affected_files": g_files[:8],
+            "code_citations": cites,
+            "sources": srcs,
+        })
+        if len(targets) >= 8:
+            break
+
+    if not targets:
+        return None
+
+    return {
+        "digest_id": int(row["id"]),
+        "head_sha": head_sha,
+        "comments_total": row["comments_total"],
+        "reviews_total": row["reviews_total"],
+        "target_count": len(targets),
+        "missed_count": sum(1 for t in targets if t["gap_verdict"] == "likely_missed_blocker"),
+        "needs_check_count": sum(1 for t in targets if t["gap_verdict"] == "needs_check"),
+        "affected_files": affected_files[:20],
+        "exclude_engines": _prior_review_engines_for_head(c, repo, pr, head_sha),
+        "targets": targets,
+    }
+
+
+def create_rereview(
+    c,
+    source_card_id: int,
+    engine: str,
+    model_tier: str | None = None,
+    *,
+    gap_lens_digest_id: int | None = None,
+):
     """Atomically create one same-head review attempt for a terminal card."""
     source = c.execute("SELECT * FROM cards WHERE id=?", (source_card_id,)).fetchone()
     if not source:
@@ -210,6 +416,19 @@ def create_rereview(c, source_card_id: int, engine: str, model_tier: str | None 
             return _rereview_refused(c, source, source_card_id, "changed_under_us",
                                      pr_head=info.get("headRefOid"))
 
+        gap_lens_spec = None
+        if gap_lens_digest_id is not None:
+            gap_lens_spec = extract_gap_lens_spec(
+                c,
+                source["repo"],
+                source["pr_number"],
+                source["head_sha"],
+                digest_id=(int(gap_lens_digest_id) if int(gap_lens_digest_id) > 0 else None),
+            )
+            if not gap_lens_spec:
+                c.execute("ROLLBACK")
+                return _rereview_refused(c, source, source_card_id, "gap_lens_no_targets")
+
         # L7: review_mode is always derived consistently from the chosen engine
         review_mode = "auto" if engine == engines.AUTO_ENGINE else "single"
         review_policy = profiles.policy_for_repo(source["repo"])
@@ -226,7 +445,7 @@ def create_rereview(c, source_card_id: int, engine: str, model_tier: str | None 
             "author": (info.get("author") or {}).get("login", ""),
             "assignees": ghclient.pr_assignees(info),
             "head_ref": info.get("headRefName") or "",
-            "source": "manual-rereview",
+            "source": "gap-lens-rereview" if gap_lens_spec else "manual-rereview",
             "rereview_source_card_id": int(source_card_id),
             "rereview_source_status": source["status"],
             "rereview_source_kind": source["kind"],
@@ -234,6 +453,8 @@ def create_rereview(c, source_card_id: int, engine: str, model_tier: str | None 
             "review_pipeline": config.CFG.get("review_pipeline", "legacy"),
             "review_mode": review_mode,
         }
+        if gap_lens_spec:
+            payload["gap_lens"] = gap_lens_spec
         if review_mode == "single" and model_tier in engines.SINGLE_MODEL_TIERS:
             payload["single_model_tier"] = model_tier
         target_id = db.upsert_card(
@@ -275,6 +496,8 @@ def create_rereview(c, source_card_id: int, engine: str, model_tier: str | None 
         db.log_event(c, "operator_rereview", target_key,
                      {"source_card_id": source_card_id, "engine": engine,
                       "superseded_dryrun": sup,
+                      "gap_lens_digest_id": (gap_lens_spec["digest_id"] if gap_lens_spec else None),
+                      "gap_lens_targets": (gap_lens_spec["target_count"] if gap_lens_spec else 0),
                       "comment_policy": review_policy.get("comment_policy")})
         c.execute("COMMIT")
         return target_id

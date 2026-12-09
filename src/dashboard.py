@@ -166,6 +166,8 @@ def build_board():
             if pr_key in active_prs:
                 latest_diagnostics[pr_key] = {key: row[key] for key in ("id", "status", "verdict", "head_sha")}
         relax_by_pr = relax.bulk_pr_relax_summaries(c, active_prs) if active_prs else {}
+        stale_pr_days = settings.effective(c, "stale_pr_days")
+        dormant_pr_days = settings.effective(c, "dormant_pr_days")
         try:
             latest_pass_gap_by_pr = comment_digest.bulk_latest_pass_gap_digests(c, active_prs) if active_prs else {}
         except sqlite3.OperationalError:
@@ -275,6 +277,8 @@ def build_board():
                     "comment_id": f["comment_id"],
                     "foreign_comment_url": detail.get("foreign_comment_url") or "",
                     "foreign_reviewer": detail.get("foreign_reviewer") or "",
+                    "foreign_question_comment_url": detail.get("foreign_question_comment_url") or "",
+                    "foreign_question_head_sha": detail.get("foreign_question_head_sha") or "",
                     "foreign_ack_posted": bool(
                         f["comment_id"] == "exists"
                         and commenter._foreign_fp_token(f["fp"]) in acked_foreign_tokens_by_pr.get(pr_key0, set())
@@ -465,7 +469,22 @@ def build_board():
                 else:
                     done_mode = "approved"
                 approved_at = int(ev_ts or card["updated_at"] or 0)
+            h_row_cur = health_by_pr.get(pr_key)
+            h_meta_cur = (
+                health._object(h_row_cur["metrics_json"])
+                if (h_row_cur is not None and h_row_cur["head_sha"] == card["head_sha"])
+                else {}
+            )
             merge_status = meta.get("merge_status") if isinstance(meta.get("merge_status"), dict) else None
+            if isinstance(h_meta_cur.get("live_merge_status"), dict):
+                merge_status = h_meta_cur["live_merge_status"]
+            pr_activity = meta.get("pr_activity") if isinstance(meta.get("pr_activity"), dict) else None
+            if isinstance(h_meta_cur.get("live_pr_activity"), dict):
+                pr_activity = h_meta_cur["live_pr_activity"]
+            triage_hold = health.evaluate_triage_hold(
+                merge_status, pr_activity,
+                stale_days=stale_pr_days, dormant_days=dormant_pr_days,
+            )
             ap_tier = (auto_preview.get("tier") if isinstance(auto_preview, dict) else "") or ""
             ap_risks = (auto_preview.get("risk_signals") if isinstance(auto_preview, dict) else None)
             rp_type = (meta.get("review_policy") or {}).get("profile_type") if isinstance(meta.get("review_policy"), dict) else ""
@@ -490,6 +509,16 @@ def build_board():
                 "health_risks": signals["risks"],
                 "health_metrics": signals["metrics"],
                 "foreign_gap": foreign_gap,
+                "gap_lens": (
+                    meta.get("gap_lens")
+                    if (meta.get("source") == "gap-lens-rereview" and isinstance(meta.get("gap_lens"), dict))
+                    else None
+                ),
+                "gap_lens_resolution": (
+                    meta.get("gap_lens_resolution")
+                    if isinstance(meta.get("gap_lens_resolution"), dict)
+                    else None
+                ),
                 "latest_diagnostic": latest_diagnostics.get(pr_key),
                 "relax": relax_by_pr.get(pr_key),
                 "prior_reviews": int(prior_reviews),
@@ -522,6 +551,7 @@ def build_board():
                 "done_mode": done_mode,
                 "approved_at": approved_at,
                 "merge_status": merge_status,
+                "triage_hold": triage_hold,
                 "dryrun_pending": dryrun_pending,
                 "feedback": feedback.latest_for_card(c, card["id"]),
                 "quiet": quiet,
@@ -568,9 +598,9 @@ def kick_approve_async(card_id: int):
 _LAST_ACTION_REASON: dict[int, tuple[str, bool]] = {}
 
 
-def do_action_detail(action, card_id, engine=None, model_tier=None) -> dict:
+def do_action_detail(action, card_id, engine=None, model_tier=None, *, digest_id=None, approve_note=None) -> dict:
     _LAST_ACTION_REASON.pop(card_id, None)
-    ok = do_action(action, card_id, engine, model_tier=model_tier)
+    ok = do_action(action, card_id, engine, model_tier=model_tier, digest_id=digest_id, approve_note=approve_note)
     out = {"ok": bool(ok)}
     held = _LAST_ACTION_REASON.pop(card_id, None)
     if held:
@@ -610,7 +640,7 @@ def _resolve_model_tier(c, card, chosen_engine, model_tier) -> str | None:
     return tier
 
 
-def do_action(action, card_id, engine=None, model_tier=None):
+def do_action(action, card_id, engine=None, model_tier=None, *, digest_id=None, approve_note=None):
     if engine not in engines.REVIEW_MODES:
         engine = None
     if model_tier not in engines.SINGLE_MODEL_TIERS:
@@ -670,6 +700,11 @@ def do_action(action, card_id, engine=None, model_tier=None):
                     held["blockers"], db.open_foreign_blocking_findings_count(c, card["repo"], card["pr_number"])),
                     bool(held["review_restored"]))
                 return False
+            clean_note = approver.sanitize_approve_note(approve_note) if approve_note is not None else ""
+            if clean_note:
+                db.merge_payload(c, card["id"], {"operator_approve_note": clean_note})
+            elif approve_note is not None:
+                db.merge_payload(c, card["id"], {"operator_approve_note": ""})
             if not db.gate(c, card, "approving", blocked=0, event="operator_unblock"):
                 return False
             approve_card_id = card["id"]
@@ -700,6 +735,39 @@ def do_action(action, card_id, engine=None, model_tier=None):
             if not router.create_rereview(c, card["id"], chosen_engine, model_tier=tier):
                 return False
             kick = True
+        elif action == "gap_lens_rereview":
+            chosen_engine = (
+                engine if engine in engines.REVIEW_MODES
+                else (engines.AUTO_ENGINE if engines.is_auto_pool_configured(c) else None)
+            )
+            if not chosen_engine:
+                prior = c.execute(
+                    """SELECT engine FROM cards
+                       WHERE repo=? AND pr_number=? AND head_sha=? AND kind='review'
+                       ORDER BY id DESC LIMIT 1""",
+                    (card["repo"], card["pr_number"], card["head_sha"]),
+                ).fetchone()
+                chosen_engine = prior["engine"] if prior and prior["engine"] else engines.default_engine(c)
+            if not engines.is_review_mode_ready(chosen_engine, c=c):
+                db.log_event(c, "operator_rereview_blocked", card["key"],
+                             {"engine": chosen_engine, "mode": "gap_lens"})
+                return False
+            req_tier = model_tier
+            if chosen_engine in engines.ENGINES and req_tier is None:
+                if (engines.deep_models(c).get(chosen_engine) or {}).get("enabled"):
+                    req_tier = "deep"
+            tier = _resolve_model_tier(c, card, chosen_engine, req_tier)
+            if tier is False:
+                db.log_event(c, "operator_rereview_blocked", card["key"],
+                             {"engine": chosen_engine, "reason": "advanced_model_disabled", "mode": "gap_lens"})
+                return False
+            try:
+                did = int(digest_id) if digest_id not in (None, "") else 0
+            except (TypeError, ValueError):
+                did = 0
+            if not router.create_rereview(c, card["id"], chosen_engine, model_tier=tier, gap_lens_digest_id=did):
+                return False
+            kick = True
         elif action == "stop" and card["status"] in ACTIVE_REVIEW:
             prev_status = card["status"]
             try:
@@ -709,7 +777,7 @@ def do_action(action, card_id, engine=None, model_tier=None):
             except ValueError:
                 p_obj = {}
             src_id = p_obj.get("rereview_source_card_id")
-            if src_id is None and p_obj.get("source") in ("manual-rereview", "coverage-drain"):
+            if src_id is None and p_obj.get("source") in ("manual-rereview", "coverage-drain", "gap-lens-rereview"):
                 m_src = re.search(r":rereview:(\d+)(?:$|:)", card["key"] or "")
                 if m_src:
                     src_id = int(m_src.group(1))
@@ -920,8 +988,11 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
                              expected_comment_id=None, expected_updated_at=None, *,
                              post_comment: bool = False, reason: str = "",
                              include_review_summary: bool = False,
-                             force_publish_dryrun: bool = False) -> dict:
-    """운영자 finding 결정(답변 수용 · 내 의견 철회 · 타 리뷰어 차단 로컬 해제).
+                             force_publish_dryrun: bool = False,
+                             comment_mode: str = "auto",
+                             decision_question: str = "",
+                             verification_method: str = "") -> dict:
+    """운영자 finding 결정(답변 수용 · 내 의견 철회 · 타 리뷰어 차단 로컬 해제 · 타 리뷰어 확인 질문 공유).
 
     M2: 화면에서 본 대상 review 카드·head·finding 관측 상태를 검증하고, 원격 PR 이 현재 OPEN·비draft·
     같은 head 일 때만 결정한다. 조회 실패·불일치·모호성이면 결정을 기록하지 않고 거부한다. 기록은
@@ -931,21 +1002,28 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
     F6: head_sha 는 접두가 아니라 전체 SHA 일치만 받는다. finding 버전(status·comment_id·updated_at)은
     화면이 보낸 값(없으면 원격 조회 전에 읽은 값)과 tx 안에서 조건부 UPDATE 로 다시 대조한다.
     """
-    if action not in {"accept_author_decision", "operator_dismiss"}:
+    if action not in {"accept_author_decision", "operator_dismiss", "foreign_share_question"}:
         return {"ok": False, "reason": "bad_action"}
     allowed = ({"dismiss_pending", "defer_pending"} if action == "accept_author_decision"
                else {"posted", "confirmed", "unresolved", "dismiss_pending", "defer_pending"})
+    norm_mode = str(comment_mode or "auto").strip().lower()
+    if action == "operator_dismiss" and post_comment:
+        if norm_mode not in {"", "auto", "release_non_blocking", "release_needs_check", "release_override"}:
+            return {"ok": False, "reason": "bad_comment_mode"}
     kick = False
     remaining_blockers: list[str] = []
     counts = {"open": 0, "foreign": 0, "pending": 0}
     comment_posted = False
     comment_url = ""
     comment_error = ""
+    resolved_comment_mode = ""
     review_summary_included = False
     with db.connect() as c:
         finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
         if not finding or finding["status"] not in allowed:
             return {"ok": False, "reason": "finding_state"}
+        if action == "foreign_share_question" and (finding["comment_id"] or "") != "exists":
+            return {"ok": False, "reason": "not_foreign_finding"}
         if expected_status and finding["status"] != expected_status:
             return {"ok": False, "reason": "finding_changed"}
         if expected_comment_id is not None and (finding["comment_id"] or "") != expected_comment_id:
@@ -962,6 +1040,22 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
         if head_sha is not None and (card["head_sha"] or "") != str(head_sha):
             return {"ok": False, "reason": "head_mismatch"}
         repo, pr = finding["repo"], finding["pr_number"]
+        if action == "operator_dismiss" and post_comment and (finding["comment_id"] or "") == "exists":
+            if norm_mode == "release_override" and not str(reason or "").strip():
+                return {"ok": False, "reason": "reason_required"}
+            if norm_mode in {"", "auto"} and include_review_summary and not str(reason or "").strip():
+                try:
+                    rv_chk = c.execute(
+                        """SELECT result_json FROM pr_finding_reviews
+                           WHERE finding_id=? AND status='ready'
+                           ORDER BY id DESC LIMIT 1""",
+                        (finding_id,),
+                    ).fetchone()
+                    rv_j = json.loads(rv_chk["result_json"]) if (rv_chk and rv_chk["result_json"]) else None
+                except (sqlite3.OperationalError, ValueError, TypeError):
+                    rv_j = None
+                if isinstance(rv_j, dict) and str(rv_j.get("blocking_verdict") or "").strip().lower() == "keep_blocking":
+                    return {"ok": False, "reason": "reason_required"}
         try:
             info = ghclient.pr_view(repo, pr)
         except ghclient.GhError:
@@ -970,6 +1064,51 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
             return {"ok": False, "reason": "pr_not_open"}
         if info.get("headRefOid") != card["head_sha"]:
             return {"ok": False, "reason": "head_moved", "stale_head": True}
+
+        if action == "foreign_share_question":
+            share_res = relax.post_foreign_release_comment(
+                c,
+                finding=finding,
+                card=card,
+                reason=reason,
+                include_review_summary=include_review_summary,
+                force_publish_dryrun=force_publish_dryrun,
+                comment_mode="hold_question",
+                decision_question=decision_question,
+                verification_method=verification_method,
+            )
+            comment_posted = bool(share_res.get("comment_posted"))
+            comment_url = str(share_res.get("comment_url") or "")
+            comment_error = str(share_res.get("comment_error") or "")
+            resolved_comment_mode = str(share_res.get("comment_mode") or "hold_question")
+            review_summary_included = bool(share_res.get("review_summary_included"))
+            card_pol = profiles.policy_from_card(card)
+            is_doc_counts = (profiles.pipeline_of(card, card_pol) != "hybrid"
+                             and card_pol.get("profile_type") == "doc")
+            counts = {
+                "open": db.open_blocking_findings_count(c, repo, pr),
+                "foreign": db.open_foreign_blocking_findings_count(c, repo, pr),
+                "pending": len(
+                    db.pending_decision_findings(c, repo, pr)
+                    if is_doc_counts
+                    else db.pending_blocking_decision_findings(c, repo, pr)
+                ),
+            }
+            return {
+                "ok": True,
+                "transitioned": False,
+                "card_id": int(card["id"]),
+                "remaining_blockers": [],
+                "remaining_open_blocking": counts["open"],
+                "remaining_foreign_blocking": counts["foreign"],
+                "remaining_pending_blocking": counts["pending"],
+                "stale_head": False,
+                "comment_posted": comment_posted,
+                "comment_url": comment_url,
+                "comment_error": comment_error,
+                "comment_mode": resolved_comment_mode,
+                "review_summary_included": review_summary_included,
+            }
 
         try:
             with db.immediate_tx(c):
@@ -1009,10 +1148,14 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
                 reason=reason,
                 include_review_summary=include_review_summary,
                 force_publish_dryrun=force_publish_dryrun,
+                comment_mode=norm_mode or "auto",
+                decision_question=decision_question,
+                verification_method=verification_method,
             )
             comment_posted = bool(share_res.get("comment_posted"))
             comment_url = str(share_res.get("comment_url") or "")
             comment_error = str(share_res.get("comment_error") or "")
+            resolved_comment_mode = str(share_res.get("comment_mode") or "")
             review_summary_included = bool(share_res.get("review_summary_included"))
     if kick:
         _kick_fast_stages()
@@ -1028,6 +1171,7 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
         "comment_posted": comment_posted,
         "comment_url": comment_url,
         "comment_error": comment_error,
+        "comment_mode": resolved_comment_mode,
         "review_summary_included": review_summary_included,
     }
 
@@ -1066,6 +1210,9 @@ def _finding_action_from_post(data) -> dict:
         reason=str(data.get("reason") or ""),
         include_review_summary=bool(data.get("include_review_summary")),
         force_publish_dryrun=bool(data.get("force_publish_dryrun")),
+        comment_mode=str(data.get("comment_mode") or "auto"),
+        decision_question=str(data.get("decision_question") or ""),
+        verification_method=str(data.get("verification_method") or ""),
     )
 
 
@@ -3098,6 +3245,19 @@ a.cd-src:hover{border-color:var(--accent);color:var(--accent)}
 .ccite-pre{margin:0;padding:6px 8px;font-family:var(--mono,ui-monospace,monospace);font-size:11px;line-height:1.45;color:var(--ink);overflow-x:auto;white-space:pre;background:transparent}
 .ccite-files{margin-top:5px;font-size:11px;color:var(--muted);line-height:1.45;display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center}
 .ccite-files code{font-size:10.6px;padding:0 4px;border-radius:4px;background:var(--panel2);border:1px solid var(--line);color:var(--ink)}
+.n-wrap{display:inline-flex;align-items:center;gap:5px}
+.n-hold{font-size:11px;font-weight:600;color:var(--muted);letter-spacing:0}
+.triage-hold-bucket{margin-top:8px;border:1px dashed var(--line);border-radius:10px;background:var(--panel2);padding:6px 7px}
+.triage-hold-bucket>summary{cursor:pointer;list-style:none;font-size:11.8px;font-weight:700;color:var(--muted);display:flex;align-items:center;gap:6px;user-select:none;padding:2px 3px}
+.triage-hold-bucket>summary::-webkit-details-marker{display:none}
+.triage-hold-bucket>summary::before{content:'▸';font-size:11px;transition:transform .15s ease;flex-shrink:0}
+.triage-hold-bucket[open]>summary::before{transform:rotate(90deg);color:var(--accent)}
+.triage-hold-list{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.card.is-held{opacity:.80;border-style:dashed}
+.card.is-held:hover{opacity:1}
+.card.is-held .split-main,.card.is-held .split-toggle{background:var(--panel2);border-color:var(--line);color:var(--ink);font-weight:600}
+.card.is-held .split-toggle{color:var(--muted)}
+.card.is-held .split-main:hover,.card.is-held .split-toggle:hover{border-color:var(--muted)}
 .cd-gap-pills{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px}
 .cd-gap-box{margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);border-left:3px solid var(--accent);background:var(--panel2);font-size:12px;line-height:1.5}
 .cd-gap-box.gv-missed{border-left-color:#fb7185;background:rgba(251,113,133,.06)}
@@ -3113,6 +3273,11 @@ a.cd-src:hover{border-color:var(--accent);color:var(--accent)}
 .fgap-banner.fgap-clean{border-color:rgba(74,222,128,.40);background:rgba(74,222,128,.07)}
 .fgap-banner.fgap-muted{border-color:var(--line);background:var(--panel2);color:var(--muted)}
 .fgap-banner-act{margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
+.fgap-outcomes{flex-basis:100%;margin-top:6px;padding-top:7px;border-top:1px solid rgba(74,222,128,.24);display:flex;flex-direction:column;gap:6px}
+.fgap-out-item{padding:6px 9px;border-radius:7px;background:var(--panel);border:1px solid var(--line);font-size:11.5px;line-height:1.5;color:var(--ink)}
+.fgap-out-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px}
+.fgap-out-why{color:var(--ink)}
+.fgap-out-res{margin-top:3px;font-size:11px;color:var(--warn)}
 /* relax request compact 2-row controls & inline AI review box */
 .rlx-controls{margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
 .rlx-note-input{width:100%;height:34px;padding:6px 10px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:12.5px;outline:none;transition:border-color .15s}
@@ -3167,6 +3332,7 @@ details.grp .rlx-src-grp{margin:10px}
 .disp-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .disp-inp{width:100%;height:30px;padding:0 9px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font-size:12px}
 .disp-warn{padding:6px 8px;border-radius:6px;background:rgba(251,113,133,.10);border:1px solid rgba(251,113,133,.35);font-size:11.5px;color:#fb7185}
+.disp-warn-amber{padding:6px 8px;border-radius:6px;background:rgba(251,191,36,.10);border:1px solid rgba(251,191,36,.35);font-size:11.5px;color:#fbbf24}
 .disp-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:2px}
 .disp-post-opts{display:flex;flex-direction:column;gap:5px;padding:6px 8px;border-radius:6px;background:var(--panel);border:1px solid var(--line);font-size:11.5px;color:var(--ink)}
 .disp-post-opts label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;flex-wrap:wrap}
@@ -3239,7 +3405,7 @@ button.btn-withdraw:hover{background:rgba(251,113,133,.20);border-color:var(--ba
 .tf-mod{font-weight:700;color:var(--ink);white-space:nowrap}
 .tf-size{color:var(--muted);font-weight:500;white-space:nowrap}
 .tf-eta{color:var(--ink);font-weight:700;margin-left:auto;white-space:nowrap}
-.tf-div{color:var(--line);user-select:none}
+.tf-div{color:var(--dim);opacity:.55;user-select:none}
 .trow{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:12px;margin-top:14px}
 @media (max-width:640px){.trow{grid-template-columns:1fr}.tf-eta{margin-left:0}}
 .tlist{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:7px;font-size:12.5px;color:var(--ink)}
@@ -3598,7 +3764,7 @@ a.ehead:hover .etitle{color:var(--accent)}
     <button id="tLane" class="active" onclick="setView('lane')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="5" height="18" rx="1.5"/><rect x="10" y="3" width="5" height="12" rx="1.5"/><rect x="17" y="3" width="4" height="15" rx="1.5"/></svg>리뷰 보드</span><span class="cnt" id="cLane">0</span></button>
     <button id="tAuthor" onclick="setView('author')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>작성자</span><span class="cnt" id="cAuthor">0</span></button>
     <button id="tFeedback" onclick="setView('feedback')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>피드백 이력</span><span class="cnt" id="cFeedback">0</span></button>
-    <button id="tDeferred" onclick="setView('deferred')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>후속 이관</span><span class="cnt" id="cDeferred">0</span></button>
+    <button id="tDeferred" onclick="setView('deferred')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>추후 반영</span><span class="cnt" id="cDeferred">0</span></button>
     <div class="grp">이슈</div>
     <button id="tEpic" onclick="setView('epic')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>에픽 현황</span><span class="cnt" id="cEpic">0</span></button>
     <button id="tDue" onclick="setView('due')"><span class="nav-l"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>마감 일정</span><span class="cnt" id="cDue">0</span></button>
@@ -3712,6 +3878,7 @@ function settingsSaved(){
     overrides:{
       ui_post_pause:Boolean(ov.ui_post_pause??def.ui_post_pause??false),
       max_concurrent_diagnostics:Number(ov.max_concurrent_diagnostics??def.max_concurrent_diagnostics??3),
+      max_concurrent_digests:Number(ov.max_concurrent_digests??def.max_concurrent_digests??3),
       notify_enabled:ov.notify_enabled!==undefined?Boolean(ov.notify_enabled):(def.notify_enabled!==false),
       diagnostic_default_engine:String(ov.diagnostic_default_engine??def.diagnostic_default_engine??''),
       diagnostic_use_advanced_default:ov.diagnostic_use_advanced_default!==undefined?Boolean(ov.diagnostic_use_advanced_default):(def.diagnostic_use_advanced_default!==false),
@@ -3721,6 +3888,9 @@ function settingsSaved(){
       min_file_churn:Number(ov.min_file_churn??def.min_file_churn??4),
       min_churn_turns:Number(ov.min_churn_turns??def.min_churn_turns??3),
       min_large_files:Number(ov.min_large_files??def.min_large_files??25),
+      stale_pr_days:Number(ov.stale_pr_days??def.stale_pr_days??14),
+      dormant_pr_days:Number(ov.dormant_pr_days??def.dormant_pr_days??30),
+      hold_auto_review_stale_conflict:ov.hold_auto_review_stale_conflict!==undefined?Boolean(ov.hold_auto_review_stale_conflict):(def.hold_auto_review_stale_conflict!==false),
     },
   };
 }
@@ -3766,6 +3936,7 @@ function renderSettingsModal(){
   const pollPresets=[1,3,5,10,15,30].map(v=>`<button type="button" class="set-pill${d.poller_interval_minutes===v?' on':''}" onclick="setDraftVal('poller_interval_minutes',${v})">${v}분</button>`).join('');
   const uiBtns=UI_REFRESH_OPTS.map(v=>`<button type="button" class="set-pill${d.ui_refresh_seconds===v?' on':''}" onclick="setDraftVal('ui_refresh_seconds',${v})">${v}초${v===5?' (기본)':''}</button>`).join('');
   const diagConcBtns=[1,2,3].map(v=>`<button type="button" class="set-pill${ov.max_concurrent_diagnostics===v?' on':''}" onclick="setDraftOv('max_concurrent_diagnostics',${v})">${v}개${v===(def.max_concurrent_diagnostics??3)?' (기본)':''}</button>`).join('');
+  const digConcBtns=[1,2,3,4,5].map(v=>`<button type="button" class="set-pill${ov.max_concurrent_digests===v?' on':''}" onclick="setDraftOv('max_concurrent_digests',${v})">${v}개${v===(def.max_concurrent_digests??3)?' (기본)':''}</button>`).join('');
   const diagEngOpts=[['','기본값'],['claude','Claude'],['codex','Codex'],['agy','Antigravity']]
     .map(([v,l])=>`<option value="${v}"${ov.diagnostic_default_engine===v?' selected':''}>${l}</option>`).join('');
   const effCmt=Boolean(saf.global_dry_run_comments)||ov.ui_post_pause;
@@ -3811,9 +3982,29 @@ function renderSettingsModal(){
       <div class="rdnow">리뷰 흐름 진단 모달을 열 때 초기 선택값으로 적용됩니다. 동시 실행을 낮춰도 이미 실행 중인 진단은 끝까지 진행됩니다.</div>
     </div>
     <div class="rdeng on">
+      <div class="rdhead" style="cursor:default"><span class="rdname">✨ 요약 · 통과 간극 대조 동시 실행</span><span class="rdtag">최대 ${ov.max_concurrent_digests}개 동시</span></div>
+      <div class="set-row">
+        <div class="set-pills">${digConcBtns}</div>
+        ${isOv('max_concurrent_digests')?`<button type="button" class="set-reset" onclick="resetDraftOv(['max_concurrent_digests'])">기본값으로</button>`:''}
+      </div>
+      <div class="rdnow">여러 PR의 차단 지적 요약 및 통과 간극 대조를 동시에 실행할 최대 개수입니다 (각 PR은 독립 읽기 전용 환경으로 실행됩니다).</div>
+    </div>
+    <div class="rdeng on">
       <div class="rdhead" style="cursor:default"><span class="rdname">⚠️ 위험 신호 필터 임계값</span>${riskChanged?'<span class="set-src ov">덮어씀</span>':'<span class="set-src">config</span>'}</div>
       <div class="set-grid">${riskInputs}</div>
       <div class="rdnow">저장 즉시 다음 보드 갱신에서 4종 위험 필터를 재평가합니다 (GitHub 재조회 불필요). ${riskChanged?`<button type="button" class="set-reset" onclick="resetRiskOv()">임계값 기본값으로</button>`:''}</div>
+    </div>
+    <div class="rdeng on">
+      <div class="rdhead" style="cursor:default"><span class="rdname">⏸ 방치 · 충돌 PR 보류 정책</span>${(isOv('stale_pr_days')||isOv('dormant_pr_days')||isOv('hold_auto_review_stale_conflict'))?'<span class="set-src ov">덮어씀</span>':'<span class="set-src">config</span>'}</div>
+      <div class="set-grid">
+        <label class="set-field"><span>방치 기준 (마지막 커밋, 일)</span><input type="number" min="1" max="180" value="${Number(ov.stale_pr_days)}" onchange="setDraftOv('stale_pr_days',Math.max(1,Math.min(180,parseInt(this.value,10)||14)))"></label>
+        <label class="set-field"><span>장기 방치 (마지막 커밋, 일)</span><input type="number" min="7" max="365" value="${Number(ov.dormant_pr_days)}" onchange="setDraftOv('dormant_pr_days',Math.max(7,Math.min(365,parseInt(this.value,10)||30)))"></label>
+      </div>
+      <div class="set-row" style="margin-top:8px">
+        <button type="button" class="rcsw${ov.hold_auto_review_stale_conflict?' on':''}" onclick="setDraftOv('hold_auto_review_stale_conflict',${!ov.hold_auto_review_stale_conflict})"><span class="track"><span class="knob"></span></span><span>충돌·방치 PR 자동 리뷰 보류 (triage 대기)</span></button>
+        ${(isOv('stale_pr_days')||isOv('dormant_pr_days')||isOv('hold_auto_review_stale_conflict'))?`<button type="button" class="set-reset" onclick="resetDraftOv(['stale_pr_days','dormant_pr_days','hold_auto_review_stale_conflict'])">기본값으로</button>`:''}
+      </div>
+      <div class="rdnow">충돌(CONFLICTING/DIRTY) 또는 방치 일수를 넘긴 PR을 리뷰 대상 하단 보류 영역으로 분리하고 자동 리뷰 진입을 보류합니다.</div>
     </div>
     <div class="rdeng on">
       <div class="rdhead" style="cursor:default"><span class="rdname">🔔 데스크톱 알림</span>${srcBadge('notify_enabled')}</div>
@@ -4457,15 +4648,16 @@ function toggleSplit(e,id){
 }
 document.addEventListener('click',()=>closeSplitMenu());
 document.addEventListener('keydown',ev=>{if(ev.key==='Escape'){closeSplitMenu();if(document.getElementById('ov').classList.contains('show'))closeM();}});
-function reviewButtons(id,ap){
+function reviewButtons(id,ap,isHeld){
   const ready=['claude','codex','agy'].filter(x=>engRegistered(x)&&engReady(x));
   if(!ready.length)
     return `<div class="engnote">⚠️ 리뷰 엔진 미설정 — <code>claude</code>, <code>codex</code> 또는 <code>agy</code> CLI 로그인이 필요합니다.</div>`;
   const autoTip=ap
     ?`Auto 예상: ${ap.tier} — ${(ap.models||[]).join(' + ')||ap.short_label} (${ap.reason||''})`
     :'Auto (하이브리드) — PR 티어별 최적 모델 자동 선택';
+  const mainLbl=isHeld?'리뷰 실행 (보류 PR)':'⚡ Auto 리뷰';
   return `<div class="rev"><div class="splitbtn">
-    <button class="split-main" title="${escA(autoTip)}" onclick="act(event,'start',${id},'auto')">⚡ Auto 리뷰</button>
+    <button class="split-main" title="${escA(autoTip)}" onclick="act(event,'start',${id},'auto')">${mainLbl}</button>
     <button class="split-toggle" title="단일 모델 직접 선택 (Claude · Codex · Agy / 표준·심층·고급)" onclick="toggleSplit(event,${id})">▾</button>
   </div></div>`;
 }
@@ -4786,8 +4978,8 @@ function renderDeferred(){
   const board=document.getElementById('board');board.className='board stack';board.innerHTML='';
   const sec=document.createElement('div');sec.className='sec';
   const fBtn=(k,lbl,cnt)=>`<button type="button" class="set-pill${DEF_FILTER===k?' on':''}" onclick="setDefFilter('${k}')">${lbl} ${cnt}</button>`;
-  sec.innerHTML=`<h2>📌 후속 이관 추적 <span class="n">${all.length}</span>`
-    +(blkN?`<span class="pill" style="${pill('#fb7185')}">차단 이관 ${blkN}</span>`:'')
+  sec.innerHTML=`<h2>📌 추후 반영 추적 <span class="n">${all.length}</span>`
+    +(blkN?`<span class="pill" style="${pill('#fb7185')}">원래 차단 ${blkN}</span>`:'')
     +(missRefN?`<span class="pill" style="${pill('#fbbf24')}">이슈 미지정 ${missRefN}</span>`:'')
     +`<span class="h2r" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">`
     +fBtn('all','전체',all.length)+fBtn('blocking','차단만',blkN)+fBtn('no_issue','이슈 미지정',missRefN)+fBtn('has_issue','이슈 연결됨',hasRefN)+fBtn('pending','확인 대기',pendN)+(overN?fBtn('overdue','기한 초과',overN):'')
@@ -4795,7 +4987,7 @@ function renderDeferred(){
 
   const kpi=document.createElement('div');kpi.className='mgrid';kpi.style.marginBottom='12px';
   kpi.innerHTML=`
-    <div class="mstat"><div class="mstat-k">전체 후속 이관</div><div class="mstat-v">${all.length}건 <span style="font-size:11.5px;color:var(--muted);font-weight:500">(확정 ${confN} · 대기 ${pendN})</span></div></div>
+    <div class="mstat"><div class="mstat-k">전체 추후 반영</div><div class="mstat-v">${all.length}건 <span style="font-size:11.5px;color:var(--muted);font-weight:500">(확정 ${confN} · 대기 ${pendN})</span></div></div>
     <div class="mstat"><div class="mstat-k">원래 차단 수준</div><div class="mstat-v">${blkN}건 <span style="font-size:11.5px;color:var(--muted);font-weight:500">(비차단 ${all.length-blkN})</span></div></div>
     <div class="mstat"><div class="mstat-k">후속 이슈 연결</div><div class="mstat-v">${hasRefN}건 <span style="font-size:11.5px;color:${missRefN?'var(--warn)':'var(--muted)'};font-weight:600">(미지정 ${missRefN})</span></div></div>
     <div class="mstat"><div class="mstat-k">기한 초과</div><div class="mstat-v" style="color:${overN?'var(--bad)':'var(--ink)'}">${overN}건</div></div>`;
@@ -4809,7 +5001,7 @@ function renderDeferred(){
 
   const cc=document.createElement('div');cc.className='mlist';
   if(!list.length){
-    cc.innerHTML='<div class="empty">해당 조건의 후속 이관 지적이 없습니다</div>';
+    cc.innerHTML='<div class="empty">해당 조건의 추후 반영 항목이 없습니다</div>';
   }else{
     list.forEach(item=>{
       const el=document.createElement('div');
@@ -5054,10 +5246,46 @@ function renderLanes(lanes){
     if(hideEmpty&&!list.length)continue;
     if((sts||[]).length>1)list.sort((a,b)=>(inLaneOrder[a.status]??9)-(inLaneOrder[b.status]??9));
     const col=document.createElement('div');col.className='col';
-    col.innerHTML=`<h2><span class="lh"><span class="dot" style="background:${smeta(key).c}"></span>${label}</span><span class="n">${list.length}</span></h2>`;
     const cc=document.createElement('div');cc.className='cards';cc.dataset.lane=key;
-    if(!list.length)cc.innerHTML='<div class="empty">—</div>';
-    list.forEach(c=>cc.appendChild(tile(c)));
+    if(key==='triage'){
+      const activeList=list.filter(c=>!(c.triage_hold&&c.triage_hold.is_held));
+      const heldList=list.filter(c=>Boolean(c.triage_hold&&c.triage_hold.is_held));
+      heldList.sort((a,b)=>((a.triage_hold.hold_sort_rank??9)-(b.triage_hold.hold_sort_rank??9))||(Number(b.pr||0)-Number(a.pr||0)));
+      const cntHtml=heldList.length
+        ?`<span class="n-wrap"><span class="n">${activeList.length}</span><span class="n-hold" title="충돌·방치로 하단 보류된 PR ${heldList.length}건">+${heldList.length} 보류</span></span>`
+        :`<span class="n">${list.length}</span>`;
+      col.innerHTML=`<h2><span class="lh"><span class="dot" style="background:${smeta(key).c}"></span>${label}</span>${cntHtml}</h2>`;
+      if(!activeList.length&&!heldList.length){
+        cc.innerHTML='<div class="empty">—</div>';
+      }else if(!activeList.length&&heldList.length){
+        cc.innerHTML='<div class="empty">지금 리뷰할 활성 PR이 없습니다</div>';
+      }
+      activeList.forEach(c=>cc.appendChild(tile(c)));
+      if(heldList.length){
+        const cN=heldList.filter(c=>c.triage_hold&&c.triage_hold.is_conflict).length;
+        const sN=heldList.filter(c=>c.triage_hold&&['stale','dormant'].includes(c.triage_hold.age_tier)).length;
+        const staleLbl=Number((heldList[0].triage_hold&&heldList[0].triage_hold.stale_days)||14);
+        const bits=[];
+        if(cN)bits.push(`충돌 ${cN}`);
+        if(sN)bits.push(`${staleLbl}일+ ${sN}`);
+        const det=document.createElement('details');
+        det.className='triage-hold-bucket';
+        det.open=Boolean(window._TRIAGE_HOLD_OPEN);
+        det.addEventListener('toggle',()=>{window._TRIAGE_HOLD_OPEN=det.open;});
+        const sum=document.createElement('summary');
+        sum.textContent=`⏸ 방치 · 충돌 보류 (${heldList.length}건${bits.length?' · '+bits.join(' · '):''})`;
+        det.appendChild(sum);
+        const hlist=document.createElement('div');
+        hlist.className='triage-hold-list';
+        heldList.forEach(c=>hlist.appendChild(tile(c)));
+        det.appendChild(hlist);
+        cc.appendChild(det);
+      }
+    }else{
+      col.innerHTML=`<h2><span class="lh"><span class="dot" style="background:${smeta(key).c}"></span>${label}</span><span class="n">${list.length}</span></h2>`;
+      if(!list.length)cc.innerHTML='<div class="empty">—</div>';
+      list.forEach(c=>cc.appendChild(tile(c)));
+    }
     col.appendChild(cc);board.appendChild(col);
   }
   board.scrollLeft=LANE_SCROLL.left||0;
@@ -5120,10 +5348,17 @@ function _fmtReasonParamsJS(inner){
 function formatTierReasonJS(reason){
   const raw=String(reason||'').trim();
   if(!raw)return '';
-  if(raw==='uncertain->standard')return '분류 미확정→표준';
-  if(raw==='default_standard')return '기본 표준';
-  return raw.split('+').map(part=>{
+  const isScoped=raw.startsWith('scoped:');
+  const core=isScoped?raw.slice(7).trim():raw;
+  const pfx=isScoped?'증분 범위 · ':'';
+  if(core==='gap_lens_focus')return pfx+'쟁점 집중 렌즈';
+  if(core==='uncertain->standard')return pfx+'분류 미확정→표준';
+  if(core==='default_standard')return pfx+'기본 표준';
+  return pfx+core.split('+').map(part=>{
     const p=part.trim();
+    if(p==='gap_lens_focus')return '쟁점 집중 렌즈';
+    if(p==='default_standard')return '기본 표준';
+    if(p==='uncertain->standard')return '분류 미확정→표준';
     if(p==='large_or_omitted')return '대형/생략';
     if(p.startsWith('large_or_omitted(')){
       const detail=_fmtReasonParamsJS(p.slice(17,-1));
@@ -5166,8 +5401,18 @@ async function toggleAutoReview(e,btn){e.stopPropagation();
   try{const r=await fetch('/api/author-setting',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({login,auto_review:next})});j=await r.json();}catch(err){}
   showToast(j.ok?(next?`@${login} 자동 리뷰 켬 — 다음 PR·커밋부터`:`@${login} 자동 리뷰 끔 — 다음 PR 부터 Triage 대기`):'바꿀 수 없습니다',false);
   load();}
+function fmtPrHoldTooltip(th){
+  if(!th)return '';
+  const bits=[];
+  if(th.last_commit_at)bits.push('마지막 커밋: '+th.last_commit_at.slice(0,10));
+  if(th.pr_created_at)bits.push('생성: '+th.pr_created_at.slice(0,10));
+  if(th.pr_updated_at)bits.push('최근 활동: '+th.pr_updated_at.slice(0,10));
+  return bits.join(' · ');
+}
 function tile(c){
-  const el=document.createElement('article');el.className='card';
+  const th=c.triage_hold||null;
+  const isHeldTriage=Boolean(c.status==='triage'&&th&&th.is_held);
+  const el=document.createElement('article');el.className=isHeldTriage?'card is-held':'card';
   const sm=smeta(c.status);
   el.style.borderLeftColor=stripe(sm.c);
   const rc=repoColor(c.repo);
@@ -5176,7 +5421,7 @@ function tile(c){
   const showStatus=(VIEW!=='lane')||multiLaneSt;
   const statusPill=showStatus?`<span class="statuspill" style="${pill(sm.c)}">${sm.ko}</span>`:'';
   const xbtn=(c.status==='triage'||c.status==='failed')
-    ?`<button class="xbtn" title="리뷰 대상에서 제외" onclick="ignoreCard(event,${c.id})">✕</button>`:'';
+    ?`<button class="xbtn" title="현재 커밋 숨김 (새 커밋 push 시 자동 복귀)" onclick="ignoreCard(event,${c.id})">✕</button>`:'';
   const rightHead=(statusPill||xbtn)?`<div class="pr-right">${statusPill}${xbtn}</div>`:'';
 
   // 1-line typographic byline: author · engine/tier (no stacked bordered pills)
@@ -5195,7 +5440,7 @@ function tile(c){
     const tier=(c.pipeline==='hybrid'&&c.hybrid_tier)?c.hybrid_tier:'';
     engText=[baseEng,tier?formatTierLabelJS(tier,false):''].filter(Boolean).join(' · ');
     const baseTip=c.engine==='auto'?'Auto (하이브리드) — PR 티어별 최적 모델 자동 선택':rdLabel(c.engine,c);
-    const tierInfo=tier?`티어: ${formatTierLabelJS(tier,true)} [${tier}]${c.hybrid_tier_reason?` · 근거: ${formatTierReasonJS(c.hybrid_tier_reason)}`:''}`:'';
+    const tierInfo=tier?`티어: ${formatTierLabelJS(tier,true)}${c.hybrid_tier_reason?` · 근거: ${formatTierReasonJS(c.hybrid_tier_reason)}`:''}`:'';
     engTip=tierInfo?`${baseTip} · ${tierInfo}`:baseTip;
     engAuto=c.engine==='auto';
   }
@@ -5233,20 +5478,42 @@ function tile(c){
   }
   if(c.pathway_audit_invalid&&c.status==='commented')
     sigs.push(`<span class="stag" style="${pill('#fb7185')}">⚠️ 경로 감사 실패 · 승인 차단</span>`);
+  if(c.status==='triage'||c.status==='commented'||c.status==='approve_blocked'){
+    if(th&&th.is_conflict)
+      sigs.push(`<span class="stag" style="${pill('#fb7185')}" title="${escA('base('+(th.base_ref||'기본 브랜치')+')와 머지 충돌이 있어 리베이스/충돌 해결이 필요합니다')}">⚔️ 머지 충돌</span>`);
+    else if(th&&th.is_behind&&c.status==='triage')
+      sigs.push(`<span class="stag" style="${pill('#9fabbe')}" title="${escA('base('+(th.base_ref||'기본 브랜치')+')보다 뒤처져 있습니다 (충돌 없음)')}">↕ base 뒤처짐</span>`);
+    if(th&&typeof th.age_days==='number'){
+      const aTip=fmtPrHoldTooltip(th);
+      if(th.age_tier==='dormant')
+        sigs.push(`<span class="stag" style="${pill('#9fabbe')}" title="${escA('장기 방치('+th.dormant_days+'일+) · '+aTip)}">🧊 ${th.age_days}일 방치</span>`);
+      else if(th.age_tier==='stale')
+        sigs.push(`<span class="stag" style="${pill('#fbbf24')}" title="${escA('방치('+th.stale_days+'일+) · '+aTip)}">🕰 ${th.age_days}일 무활동</span>`);
+      else if(th.age_tier==='aging'&&c.status==='triage')
+        sigs.push(`<span class="stag" style="${pill('#9fabbe')}" title="${escA(aTip)}">🕰 ${th.age_days}일 전 커밋</span>`);
+    }
+  }
   if(c.status==='triage'&&c.prior_reviews>0)
     sigs.push(`<span class="stag" style="${pill(c.open_blocking?'#fb7185':'#38bdf8')}" title="${escA('기존 '+c.prior_reviews+'회 리뷰 완료된 PR의 후속 커밋 ('+(c.prior_reviews+1)+'차)'+(c.open_blocking?' · 미해결 차단 '+c.open_blocking+'건':''))}">🔄 후속${c.open_blocking?' · 차단 '+c.open_blocking+'건':''}</span>`);
   const todo=c.closure&&c.closure.pending||0;
   const dup=c.quiet&&c.quiet.postable||0;
   if(todo||dup)
     sigs.push(`<span class="stag" style="${pill(todo?'#a78bfa':'#6b7688')}">${todo?`👀 확인 대기 ${todo}건`:''}${todo&&dup?' · ':''}${dup?`다른 리뷰어 ${dup}`:''}</span>`);
+  if(c.gap_lens&&c.gap_lens.target_count&&['intake','reviewing','verifying','commenting'].includes(c.status))
+    sigs.push(`<span class="stag" style="${pill('#a78bfa')}" title="${escA('통과 간극 대상 쟁점 '+c.gap_lens.target_count+'건 집중 렌즈 재리뷰 진행 중')}">🎯 집중 렌즈 ${Number(c.gap_lens.target_count)}건</span>`);
   if(c.foreign_blocking)
-    sigs.push(`<span class="stag" data-focus="them" style="${pill('#fb7185')};cursor:pointer" title="${escA('다른 리뷰어가 먼저 올려 중복 게시를 생략한 미해결 차단 '+c.foreign_blocking+'건 — 해소·로컬 해제 전까지 승인 차단')}">🧷 타 리뷰어 차단 ${c.foreign_blocking}건</span>`);
+    sigs.push(`<span class="stag" data-focus="them" style="${pill('#fb7185')};cursor:pointer" title="${escA('다른 리뷰어가 먼저 올려 중복 게시를 생략한 미해결 차단 '+c.foreign_blocking+'건 — 해소·보류 해제 전까지 승인 차단')}">🧷 타 리뷰어 차단 ${c.foreign_blocking}건</span>`);
   if(c.status==='approve_blocked'&&c.foreign_gap&&c.foreign_gap.has_signal){
     const fg=c.foreign_gap;
     const pgd=fg.pass_gap_digest;
+    const glr=fg.gap_lens_resolution;
     const freshPg=Boolean(pgd&&!pgd.stale_head&&!pgd.stale_activity);
     if(fg.verified_clean){
-      sigs.push(`<span class="stag" style="${pill('#4ade80')}" title="${escA('타 리뷰어 댓글 '+fg.total_count+'건 통과 간극 대조 완료 — 누락 의심 0건')}">✓ 타 리뷰어 ${Number(fg.total_count)}건 대조 완료</span>`);
+      if(glr&&glr.active){
+        sigs.push(`<span class="stag" style="${pill('#4ade80')}" title="${escA('집중 렌즈 재리뷰로 대상 쟁점 '+glr.target_count+'건 비차단·오탐 확정 — 승인 가능')}">🎯 집중 재검토 완료 (${Number(glr.target_count)}건)</span>`);
+      }else{
+        sigs.push(`<span class="stag" style="${pill('#4ade80')}" title="${escA('타 리뷰어 댓글 '+fg.total_count+'건 통과 간극 대조 완료 — 누락 의심 0건')}">✓ 타 리뷰어 ${Number(fg.total_count)}건 대조 완료</span>`);
+      }
     }else if(freshPg&&pgd.missed_count>0){
       sigs.push(`<span class="stag" style="${pill('#fb7185')}" title="${escA('타 리뷰어 지적 대조 결과 내 리뷰 누락 의심 '+pgd.missed_count+'건 — 재검토 권장')}">🔴 누락 의심 ${Number(pgd.missed_count)}건</span>`);
     }else{
@@ -5378,7 +5645,7 @@ function tile(c){
   // Unified single-container action footer
   let btns='';
   if(c.status==='triage'){
-    btns=reviewButtons(c.id,c.auto_preview);
+    btns=reviewButtons(c.id,c.auto_preview,isHeldTriage);
   }else{
     const actBtns=[];
     if(diagnosable)actBtns.push(`<button class="csec" title="커밋·리뷰 이력으로 회귀·피드백 충돌·범위 확장 등 리뷰 흐름을 진단합니다" onclick="openDiagnostic(event,${c.id})">🔎 리뷰 흐름 진단</button>`);
@@ -5399,8 +5666,8 @@ function tile(c){
       actBtns.push(`<button class="go" onclick="publishDryRun(event,${c.id})">💬 dry-run 게시</button>`);
     if(c.kind==='review'&&c.status==='commented'){
       if(blk.includes('partial_review')){
-        actBtns.push(`<button class="csec" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 미검토 소진</button>`);
-        actBtns.push(`<button class="csec" onclick="overridePartialReview(event,${c.id})">🔓 부분검토 해제</button>`);
+        actBtns.push(`<button class="csec" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 남은 파일 리뷰</button>`);
+        actBtns.push(`<button class="csec" onclick="overridePartialReview(event,${c.id})">🔓 부분검토 통과</button>`);
       }
       if(blk.includes('sync_human_check'))
         actBtns.push(`<button class="go" onclick="overrideSyncCheck(event,${c.id})">✅ Sync 확인 완료</button>`);
@@ -5712,7 +5979,7 @@ function renderTriageBriefBody(c,b){
     :(fc.reason||'-');
   h+=`<div class="msec"><div class="lbl">⚡ Auto 실행 예측</div>
     <div class="tforecast">
-      <span class="tf-tier" title="${escA(fc.tier&&fc.tier!=='-'?`예상 티어 (${fc.tier})`:'예상 티어')}">⚡ ${esc(fc.tier&&fc.tier!=='-'?formatTierLabelJS(fc.tier,true):'-')}</span>
+      <span class="tf-tier" title="${escA(fc.tier&&fc.tier!=='-'?`예상 티어: ${formatTierLabelJS(fc.tier,true)}`:'예상 티어')}">⚡ ${esc(fc.tier&&fc.tier!=='-'?formatTierLabelJS(fc.tier,true):'-')}</span>
       <span class="tf-div">|</span>
       <span class="tf-mod" title="배정 모델">${esc(modsText)}</span>
       <span class="tf-div">|</span>
@@ -5890,7 +6157,7 @@ function dryrunApproveWarn(c){
   if(n>0)return `미게시 DRYRUN 지적 ${n}건 · ${mode}`;
   return '';
 }
-const BLK_LABEL={partial_review:'부분검토 미완료',sync_human_check:'Sync 확인 필요',open_blocking:'미해결 차단',foreign_blocking_open:'타 리뷰어 차단',author_decision_pending:'답변 확인 대기',pending_verify:'검증 대기',stale_head:'PR head 이동',slot_failed:'AI 분석 실행 실패',audit_invalid:'경로 감사 실패',gate_source_unknown:'승인 근거 확인 불가(재 리뷰 필요)'};
+const BLK_LABEL={partial_review:'부분검토 미완료',sync_human_check:'동기화 확인 필요',open_blocking:'미해결 차단',foreign_blocking_open:'타 리뷰어 차단',author_decision_pending:'답변 확인 대기',pending_verify:'검증 대기',stale_head:'PR 커밋 이동',slot_failed:'AI 분석 실행 실패',audit_invalid:'경로 감사 실패',gate_source_unknown:'승인 근거 확인 불가(재 리뷰 필요)'};
 function findingOutcomeBadge(f){
   const st=f.status||'';
   if(st==='dismissed'){
@@ -5901,7 +6168,7 @@ function findingOutcomeBadge(f){
   }
   if(st==='deferred')return ['추후 반영','#38bdf8'];
   if(st==='resolved')return ['해결됨','#4ade80'];
-  if(st==='rejected')return ['오탐 기각 · 미게시','#9fabbe'];
+  if(st==='rejected')return ['오탐 제외 · 미게시','#9fabbe'];
   if(st==='unresolved')return ['미해결','#fb7185'];
   if(st==='defer_pending')return ['추후 반영 대기','#a78bfa'];
   if(st==='dismiss_pending')return ['수용 대기','#a78bfa'];
@@ -5952,6 +6219,15 @@ function openModal(c,focus){
     let body='';
     if(c.status==='intake')
       body+=`<div class="tbanner"><span class="tbanner-h" style="color:var(--accent)">⏳ 대기열 등록됨</span><span class="tbanner-sep">·</span><span class="tbanner-txt">실행 중인 리뷰가 끝나면 자동으로 분석을 시작합니다.</span></div>`;
+    if(c.status==='triage'&&c.triage_hold&&c.triage_hold.is_held){
+      const th=c.triage_hold;
+      const rBits=[];
+      if(th.is_conflict)rBits.push(`base(${th.base_ref||'기본 브랜치'})와 머지 충돌`);
+      if(th.age_tier==='dormant')rBits.push(`마지막 커밋 후 ${th.age_days}일 장기 방치`);
+      else if(th.age_tier==='stale')rBits.push(`마지막 커밋 후 ${th.age_days}일 무활동`);
+      const tipStr=fmtPrHoldTooltip(th);
+      body+=`<div class="msec msec-plain"><div class="fgap-banner${th.is_conflict?' fgap-alert':''}"><span class="tbanner-h" style="color:${th.is_conflict?'var(--bad,#fb7185)':'var(--warn)'}">⏸ 보류 PR</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${esc(rBits.join(' · '))}${tipStr?' ('+esc(tipStr)+')':''} — 자동 리뷰가 보류되며, 새 커밋 push·충돌 해소 시 활성 목록으로 자동 복귀합니다.</span></div></div>`;
+    }
     if(c.error)body+=`<div class="msec"><div class="lbl">참고 / 안내</div><div class="msec-box err"><div class="pre">${esc(c.error)}</div></div></div>`;
     if(c.relax&&(c.relax.pending_count||c.relax.total_accept_count||c.relax.mode||c.relax.unpublished_reply_count)){
       body+=`<div class="msec msec-relax-active" id="relaxPanelHost"><div class="lbl"><span>작성자 요청 · 완화 상태</span><button type="button" class="tfocus-btn" id="relaxSyncBtn" style="margin-left:auto" onclick="refreshRelaxForOpenCard()">🔄 댓글 동기화</button><button type="button" class="tfocus-btn" id="relaxReinterpretBtn" title="배포 이전 댓글을 포함해 이 PR의 작성자 답글을 다시 해석합니다" onclick="relaxReinterpret()">🔍 답글 다시 해석</button></div><div id="relaxModeBannerSlot"></div><div id="relaxStatusSlot"></div><div id="relaxPendingSlot"><div class="tloading"><span class="spin"></span>불러오는 중…</div></div><div id="relaxHistorySlot"></div></div>`;
@@ -5991,14 +6267,15 @@ function openModal(c,focus){
     const covParts=[];
     if(c.hybrid_tier){
       const tierKo=formatTierLabelJS(c.hybrid_tier,true);
-      const reasonTitle=c.hybrid_tier_reason?`리뷰 티어 [${c.hybrid_tier}] · ${formatTierReasonJS(c.hybrid_tier_reason)} (${c.hybrid_tier_reason})`:`리뷰 티어 [${c.hybrid_tier}]`;
+      const reasonKo=c.hybrid_tier_reason?formatTierReasonJS(c.hybrid_tier_reason):'';
+      const reasonTitle=reasonKo?`리뷰 티어: ${tierKo} · ${reasonKo}`:`리뷰 티어: ${tierKo}`;
       covParts.push(`<span class="tf-tier" title="${escA(reasonTitle)}">⚡ ${esc(tierKo)}</span>`);
-      if(c.hybrid_tier_reason)
-        covParts.push(`<span class="tf-size" title="${escA(c.hybrid_tier_reason)}">근거: ${esc(formatTierReasonJS(c.hybrid_tier_reason))}</span>`);
+      if(reasonKo)
+        covParts.push(`<span class="tf-size" title="${escA(reasonTitle)}">근거: ${esc(reasonKo)}</span>`);
     }
     if(turns)covParts.push(`<span class="tf-mod">${turns}회차${c.roundtrip_count?` (왕복 ${c.roundtrip_count}회)`:''}</span>`);
     if(c.reviewed_files_count||c.waived_files_count)
-      covParts.push(`<span class="tf-size">검토 ${c.reviewed_files_count||0}개${c.waived_files_count?` · 면제 ${c.waived_files_count}`:''}</span>`);
+      covParts.push(`<span class="tf-size">검토 ${c.reviewed_files_count||0}개${c.waived_files_count?` · 검토 생략 ${c.waived_files_count}`:''}</span>`);
     const blkChips=mblk.length
       ?mblk.map(b=>`<span class="stag" style="${pill('#fbbf24')}">${esc(blkLabels[b]||b)}</span>`).join(' ')
       :`<span style="color:var(--good);font-weight:700;font-size:12px">차단 없음</span>`;
@@ -6008,7 +6285,7 @@ function openModal(c,focus){
       const areas=groupAreasJS(omitFiles,4);
       const areaChips=areas.map(([a,n])=>`<span class="mchip" style="font-size:11px;padding:2px 8px">📁 ${esc(a)} <b>${n}</b></span>`).join('');
       extraBoxes.push(`<div class="msec-box" style="margin-top:8px">
-        <div style="font-size:12px;color:var(--ink);line-height:1.5">📦 변경량이 커서 <b>${omitFiles.length}개 파일</b>은 diff 예산으로 생략되었습니다 · 완료 후 소진 리뷰 또는 부분검토 해제가 필요합니다.</div>
+        <div style="font-size:12px;color:var(--ink);line-height:1.5">📦 변경량이 커서 <b>${omitFiles.length}개 파일</b>은 diff 예산으로 생략되었습니다 · 완료 후 남은 파일 이어서 리뷰 또는 부분검토 통과가 필요합니다.</div>
         ${areaChips?`<div class="mchips" style="margin-top:8px">${areaChips}</div>`:''}
         <details class="tmore"><summary>미검토 파일 목록 보기 (${omitFiles.length}개)</summary><div class="pre" style="margin-top:6px;font-size:11.5px;color:var(--muted)">${esc(omitFiles.join('\\n'))}</div></details>
       </div>`);
@@ -6020,9 +6297,9 @@ function openModal(c,focus){
     let mbtns='';
     if(c.kind==='review'&&c.status==='commented'){
       if(mblk.includes('partial_review'))
-        mbtns+=`<button class="go" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 미검토 소진(Drain)</button><button onclick="overridePartialReview(event,${c.id})">🔓 부분검토 해제(Waive)</button>`;
+        mbtns+=`<button class="go" onclick="drainCoverage(event,${c.id},'${escA(c.engine||'')}')">🔍 남은 파일 이어서 리뷰</button><button onclick="overridePartialReview(event,${c.id})">🔓 부분검토 통과</button>`;
       if(mblk.includes('sync_human_check'))
-        mbtns+=`<button class="go" onclick="overrideSyncCheck(event,${c.id})">✅ Sync 사람확인 완료</button>`;
+        mbtns+=`<button class="go" onclick="overrideSyncCheck(event,${c.id})">✅ 동기화 사람확인 완료</button>`;
     }
     bodyHtml+=`<div class="msec"><div class="lbl">하이브리드 커버리지 · 차단 게이트</div>
       <div class="tforecast">
@@ -6074,9 +6351,23 @@ function openModal(c,focus){
     if(cleanAp){
       const apLbl=c.status==='done'?'게시된 승인 댓글':'승인 예정 댓글';
       const isLong=cleanAp.length>480||cleanAp.split('\\n').length>9;
+      const canOptNote=Boolean(c.status==='approve_blocked'&&c.foreign_gap&&c.foreign_gap.has_signal);
+      const draftNote=canOptNote?buildApprovePerspectiveDraft(c):'';
+      window._OPEN_APPROVE_BASE_BODY=cleanAp;
+      const optNoteHtml=canOptNote?`<div class="ap-note-wrap" style="margin-bottom:8px;padding:8px 10px;border:1px dashed var(--line);border-radius:8px;background:rgba(45,212,191,.04)">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--ink);cursor:pointer">
+          <input type="checkbox" id="apNoteChk_${Number(c.id)}" onchange="toggleApproveNoteBox(${Number(c.id)})">
+          <span>작성자·원 리뷰어 확인용 검증 관점 함께 남기기 (예외 공유 · 기본 미첨부)</span>
+        </label>
+        <div id="apNoteEditor_${Number(c.id)}" hidden style="margin-top:7px">
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px">반박이 아닌 <b>이슈/비이슈 재검증에 도움이 될 관점</b>만 간단히 담아 승인 본문에 덧붙입니다. 원 리뷰어 @멘션은 자동 제거됩니다.</div>
+          <textarea id="apNoteTxt_${Number(c.id)}" rows="5" oninput="updateApprovePreview(${Number(c.id)})" style="width:100%;font-size:12px;line-height:1.45;padding:7px 9px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-family:inherit;resize:vertical">${esc(draftNote)}</textarea>
+        </div>
+      </div>`:'';
       bodyHtml+=`<div class="msec"><div class="lbl">${apLbl}</div>
-        <div class="cmtbox${isLong?'':' open'}">
-          <div class="tbody cmt-clip">${renderMiniMd(cleanAp)}</div>
+        ${optNoteHtml}
+        <div class="cmtbox${isLong?'':' open'}" id="apPreviewWrap_${Number(c.id)}">
+          <div class="tbody cmt-clip" id="apPreviewBody_${Number(c.id)}">${renderMiniMd(cleanAp)}</div>
           ${isLong?`<div class="cmt-foot"><span></span><button type="button" class="tfocus-btn" onclick="toggleCmtBox(this)">전체 펼치기 ▾</button></div>`:''}
         </div>
       </div>`;
@@ -6159,9 +6450,13 @@ function openModal(c,focus){
       :`👀 답변 확인 필요 · ${gateRows.length}건`;
     const renderFindingCard=(f,gk)=>{
       const sc=SEVC[f.severity]||'#6b7688';
+      const sevKo={critical:'치명',high:'높음',medium:'보통',low:'낮음',blocking:'차단','should-fix':'수정 권장',nit:'참고'}[f.severity]||f.severity||'?';
+      const confKo={high:'높음',medium:'보통',low:'낮음'}[f.confidence]||f.confidence||'?';
+      const demoteCatKo={platform_runtime_assumption:'플랫폼·런타임 미확인 전제',base_unexpanded:'기존 동작 · 범위 미확대',debug_or_test_only_caller:'디버그·테스트 전용 호출자',documented_intended_tradeoff:'문서화된 의도적 트레이드오프',verified:'검증 확인'}[f.demote_category||'verified']||f.demote_category||'검증 확인';
       const ob=findingOutcomeBadge(f);
       const origUrl=(typeof f.comment_id==='string'&&/^https:\\/\\/github\\.com\\//.test(f.comment_id))?f.comment_id:'';
       const foreignUrl=(typeof f.foreign_comment_url==='string'&&/^https:\\/\\/github\\.com\\//.test(f.foreign_comment_url))?f.foreign_comment_url:'';
+      const foreignQUrl=(typeof f.foreign_question_comment_url==='string'&&/^https:\\/\\/github\\.com\\//.test(f.foreign_question_comment_url))?f.foreign_question_comment_url:'';
       const foreignWho=f.foreign_reviewer?` (${f.foreign_reviewer})`:'';
       const dispHtml=f.latest_disposition?renderFindingDispositionBadge(f.latest_disposition,f.id):'';
       const closedEvHtml=(f.status==='deferred'||f.status==='dismissed')&&f.decision_evidence
@@ -6169,28 +6464,29 @@ function openModal(c,focus){
       return `<div class="finding" data-finding-id="${Number(f.id)}" data-group="${gk}" style="border-left-color:${stripe(sc)}">
         <div class="ft">${esc(f.title)}</div>
         <div class="meta">
-          ${f.blocking_level?`<span class="sevtag" style="${pill(f.blocking_level==='blocking'?'#fb7185':f.blocking_level==='non_blocking'?'#fbbf24':'#9fabbe')}">${esc(f.blocking_level==='blocking'?'차단':f.blocking_level==='non_blocking'?(f.demoted_from==='blocking'?'비차단·검증됨':'비차단'):'nit')}</span>`:''}
-          <span class="sevtag" style="${pill(sc)}">${esc(f.severity||'?')}</span>
-          <span>확신도 ${esc(f.confidence||'?')}</span><span>·</span>
+          ${f.blocking_level?`<span class="sevtag" style="${pill(f.blocking_level==='blocking'?'#fb7185':f.blocking_level==='non_blocking'?'#fbbf24':'#9fabbe')}">${esc(f.blocking_level==='blocking'?'차단':f.blocking_level==='non_blocking'?(f.demoted_from==='blocking'?'비차단·검증됨':'비차단'):'참고')}</span>`:''}
+          <span class="sevtag" style="${pill(sc)}">${esc(sevKo)}</span>
+          <span>확신도 ${esc(confKo)}</span><span>·</span>
           <code>${esc(f.file||'')}${f.line?(':'+esc(f.line)):''}</code>
           ${origUrl?`<a href="${escA(origUrl)}" target="_blank" rel="noopener" style="font-size:11.5px">원본 지적 ↗</a>`:''}
           ${gk==='them'&&foreignUrl?`<a href="${escA(foreignUrl)}" target="_blank" rel="noopener" style="font-size:11.5px">타 리뷰어 댓글${esc(foreignWho)} ↗</a>`:''}
+          ${gk==='them'&&foreignQUrl?`<a href="${escA(foreignQUrl)}" target="_blank" rel="noopener" style="font-size:11.5px">확인 질문 댓글 ↗</a>`:''}
           ${f.comment_id==='DRYRUN'?`<span class="sevtag" style="${pill('#9fabbe')}">미게시(DRYRUN)</span>`:''}
           ${ob?`<span class="sevtag" style="${pill(ob[1])};margin-left:auto">${esc(ob[0])}</span>`:''}
         </div>
         ${gk==='ours'?`<div class="finding-relax-link" hidden><span>🤝 위 완화 요청 영역에서 검토·수락/거절을 진행 중입니다</span><button type="button" class="tfocus-btn" onclick="const f=this.closest('.finding');if(!f)return;const exp=f.classList.toggle('finding-expand-body');this.textContent=exp?'원문 접기 ▴':'원문 보기 ▾'">원문 보기 ▾</button></div>`:''}
-        ${f.demoted_from==='blocking'&&f.demote_reason?`<div class="tbody" style="margin-bottom:6px;color:var(--muted)">검증 강등 근거 (${esc(f.demote_category||'verified')}): ${esc(f.demote_reason)}</div>`:''}
+        ${f.demoted_from==='blocking'&&f.demote_reason?`<div class="tbody" style="margin-bottom:6px;color:var(--muted)">비차단 전환 사유 (${esc(demoteCatKo)}): ${esc(f.demote_reason)}</div>`:''}
         <div class="tbody">${renderMiniMd(f.problem||'')}</div>
         ${f.fix?`<div class="lbl2">제안</div><div class="tbody">${renderMiniMd(f.fix)}</div>`:''}
         ${gk==='them'?(openBlk(f)
-          ?`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 지적을 이미 올려 중복 게시는 생략했습니다. 그 스레드가 해소되거나 운영자가 로컬에서 수용·해제하기 전까지 이 인스턴스의 승인을 막습니다.</div>${dispHtml}<div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="1"></div>${actionable?renderForeignReleaseDrawer(f,c):''}<div class="btns">${['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" title="작성자 맥락·스레드가 옳다고 가정하고, 코드 흐름상 정상 동작 원인과 차단 사유 실제 재현 여부를 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔎 코드 흐름 재검토</button>`:''}${actionable?`<button type="button" class="rlx-btn btn-withdraw foreign-dismiss" title="PR 공유 댓글 없이 로컬 승인 차단에서만 즉시 제외합니다" ${fadAttrs(f,c,'operator_dismiss',true)}>로컬 차단 해제(수용)</button>`:''}</div>`
+          ?`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 지적을 이미 올려 중복 게시는 생략했습니다. 그 스레드가 해소되거나 운영자가 내 승인 보류를 해제하기 전까지 이 인스턴스의 승인을 막습니다.</div>${dispHtml}<div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="1"></div>${actionable?renderForeignReleaseDrawer(f,c):''}<div class="btns">${['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" title="작성자 맥락·스레드가 옳다고 가정하고, 코드 흐름상 정상 동작 원인과 차단 사유 실제 재현 여부를 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔎 코드 흐름 재검토</button>`:''}${actionable?`<button type="button" class="rlx-btn btn-withdraw foreign-dismiss" title="PR 공유 댓글 없이 내 승인 보류에서만 즉시 제외합니다" ${fadAttrs(f,c,'operator_dismiss',true)}>내 승인 보류만 해제</button>`:''}</div>`
           :`<div class="tbody muted" style="margin-top:6px">다른 리뷰어가 같은 의견을 이미 올렸습니다. 중복 게시를 피하려고 묶음에서 뺐습니다.</div>${dispHtml}`):''}
         ${gk==='ours'?`${dispHtml}${openBlk(f)?`<div class="finding-reply-slot" data-reply-fid="${Number(f.id)}"></div><div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="0"></div>`:''}${closedEvHtml}<div class="finding-direct-actions">${actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}${(openBlk(f)&&['commented','approve_blocked'].includes(c.status))||(actionable&&['posted','confirmed','unresolved'].includes(f.status))?`<div class="btns">${openBlk(f)&&['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" title="작성자 맥락·스레드가 옳다고 가정하고, 코드 흐름상 정상 동작 원인과 차단 사유 실제 재현 여부를 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔎 코드 흐름 재검토</button>`:''}${actionable&&['posted','confirmed','unresolved'].includes(f.status)?`<button type="button" class="rlx-btn btn-withdraw" ${fadAttrs(f,c,'operator_dismiss',false)}>의견 철회</button>`:''}</div>`:''}</div>`:''}
         ${gk==='gate'?`${dispHtml}<div class="lbl2">작성자 답변</div><div class="tbody">${renderMiniMd(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">추후 반영 참조</div><div class="tbody">${renderMiniMd(f.decision_follow_up||'참조 없음')}</div>`:''}<div class="frv-slot" data-finding-review-id="${Number(f.id)}" data-finding-foreign="0" data-finding-gate="1"></div>${['commented','approve_blocked'].includes(c.status)||actionable?`<div class="btns">${['commented','approve_blocked'].includes(c.status)?`<button type="button" class="rlx-btn rlx-btn-review" data-frv-btn="${Number(f.id)}" data-frv-gate="1" title="작성자 답변·테스트 맥락이 옳다고 가정하고, 실제 코드 흐름에서 정상 동작하는 원인과 차단 사유 재현 여부를 AI로 검증합니다 (읽기 전용)" onclick="startFindingReview(${Number(f.id)})">🔎 작성자 맥락 코드 검증</button>`:''}${actionable?`<button class="rlx-btn go" ${fadAttrs(f,c,'accept_author_decision',false)}>답변 수용</button>`:''}</div>`:''}${actionable&&['posted','confirmed','unresolved','dismiss_pending','defer_pending'].includes(f.status)?renderFindingDispositionDrawer(f,c):''}`:''}
         ${gk==='rej'?`${dispHtml}${closedEvHtml}`:''}
       </div>`;
     };
-    bodyHtml+=`<details class="grp" id="relaxGateGroup" data-gate-count="${gateRows.length}"${gateHidden}${gateOpen}><summary id="relaxGateSummary">${initGateTitle}</summary><div id="relaxPendingSlot">${initPendingN?'<div class="tloading" style="margin:10px"><span class="spin"></span>완화 요청을 불러오는 중…</div>':''}</div><div class="rlx-subhdr" id="relaxGateSubhdr"${gateRows.length?'':' hidden'}>💬 자동 검증(Closure) 감지 답변 · ${gateRows.length}건 — 아래 '답변 수용'으로 차단을 해제할 수 있습니다</div>${gateRows.map(f=>renderFindingCard(f,'gate')).join('')}<div id="relaxNonBlockingSlot"></div></details>`;
+    bodyHtml+=`<details class="grp" id="relaxGateGroup" data-gate-count="${gateRows.length}"${gateHidden}${gateOpen}><summary id="relaxGateSummary">${initGateTitle}</summary><div id="relaxPendingSlot">${initPendingN?'<div class="tloading" style="margin:10px"><span class="spin"></span>완화 요청을 불러오는 중…</div>':''}</div><div class="rlx-subhdr" id="relaxGateSubhdr"${gateRows.length?'':' hidden'}>💬 자동 해소 검증 감지 답변 · ${gateRows.length}건 — 아래 '답변 수용'으로 차단을 해제할 수 있습니다</div>${gateRows.map(f=>renderFindingCard(f,'gate')).join('')}<div id="relaxNonBlockingSlot"></div></details>`;
 
     const oursSub=oursBlk&&oursNb?` (차단 ${oursBlk} · 비차단 ${oursNb})`:oursBlk?` (차단 ${oursBlk})`:' (비차단 참고)';
     const themSub=themBlk?` — 미해결 차단 ${themBlk}건 (승인 차단 중)`:' (비차단 참고)';
@@ -6226,7 +6522,7 @@ function openModal(c,focus){
     const fmtHistEv=(rawEv)=>{
       const s=String(rawEv||'').trim();
       if(!s)return '';
-      if(s===LOCAL_ACCEPT_EV)return esc('운영자 로컬 차단 해제(수용) — 타 리뷰어 지적, 코드 수정 확인 아님');
+      if(s===LOCAL_ACCEPT_EV)return esc('내 승인 보류만 해제 — 타 리뷰어 지적, 코드 수정 확인 아님');
       if(s==='operator override')return esc('운영자 직접 철회');
       if(s.startsWith('relax_request:')){
         const rest=s.slice('relax_request:'.length);
@@ -6368,6 +6664,40 @@ function renderSourceFilesFoot(loaded,missing){
   }
   return `<div class="ccite-files">${bits.join('')}</div>`;
 }
+function jumpToGapLensFinding(findingId){
+  const el=document.querySelector(`.finding[data-finding-id="${Number(findingId)}"]`);
+  if(!el)return;
+  const grp=el.closest('details.grp');
+  if(grp)grp.open=true;
+  if(typeof el.scrollIntoView==='function')el.scrollIntoView({behavior:'smooth',block:'center'});
+  el.classList.remove('finding-flash');
+  void el.offsetWidth;
+  el.classList.add('finding-flash');
+  setTimeout(()=>el.classList.remove('finding-flash'),2200);
+}
+function renderGapLensOutcomesHtml(glr,compact){
+  if(!glr)return '';
+  const items=Array.isArray(glr.outcomes)?glr.outcomes:[];
+  if(!items.length){
+    return `<div class="fgap-outcomes"><div class="fgap-out-item">워크트리 코드 추적 결과 대상 쟁점에서 PR 범위 내 재현 가능한 차단 결함이 확인되지 않아 통과했습니다.</div></div>`;
+  }
+  const rows=items.map(o=>{
+    const isRej=o.outcome==='rejected';
+    const bTxt=isRej?'✅ 오탐 제외':'🟡 비차단 판정';
+    const bCol=isRej?'#4ade80':'#fbbf24';
+    const fname=o.file?String(o.file).split('/').pop():'';
+    const loc=fname?`<code>${esc(fname)}${o.line?':'+esc(o.line):''}</code>`:'';
+    const jumpBtn=o.finding_id?`<button type="button" class="tfocus-btn" style="margin-left:auto" onclick="jumpToGapLensFinding(${Number(o.finding_id)})">해당 지적 펼치기 ↘</button>`:'';
+    const whyTxt=o.rationale||'집중 재검토에서 머지 차단 사유까지는 아닌 것으로 판정했습니다.';
+    const resHtml=(!compact&&o.residual_check)?`<div class="fgap-out-res">🔍 잔여 확인 전제: ${esc(o.residual_check)}</div>`:(compact&&o.residual_check?`<div class="fgap-out-res">🔍 잔여 확인: ${esc(o.residual_check)}</div>`:'');
+    return `<div class="fgap-out-item">
+      <div class="fgap-out-head"><span class="stag" style="${pill(bCol)}">${bTxt}</span><b>${esc(o.title||'대상 쟁점')}</b>${loc}${jumpBtn}</div>
+      <div class="fgap-out-why"><b>왜 비차단·오탐인가:</b> ${esc(whyTxt)}</div>
+      ${resHtml}
+    </div>`;
+  }).join('');
+  return `<div class="fgap-outcomes">${rows}</div>`;
+}
 function renderForeignGapBannerInner(c){
   const fg=c&&c.foreign_gap;
   if(!fg)return '';
@@ -6385,18 +6715,26 @@ function renderForeignGapBannerInner(c){
     if(preN>0)bits.push('내 리뷰 전 '+preN+'건');
     if(revs.length&&!cr.length)bits.push('리뷰어: '+revs.slice(0,4).join(', ')+(revs.length>4?' 외':''));
     if(fg.health_state==='stale')bits.push('최신 댓글 동기화 중');
+    const glr=fg.gap_lens_resolution;
     if(fg.verified_clean){
+      if(glr&&glr.active){
+        const mTxt=(Array.isArray(glr.reviewer_models)&&glr.reviewer_models.length)?` · ${glr.reviewer_models.join(', ')}`:'';
+        return `<div class="fgap-banner fgap-clean"><span class="tbanner-h" style="color:var(--good)">🎯 집중 렌즈 재검토 완료 · 대상 쟁점 ${Number(glr.target_count)}건 비차단·오탐 확정</span><span class="tbanner-sep">·</span><span class="tbanner-txt">현재 커밋에서 추가 재리뷰 없이 승인할 수 있습니다${esc(mTxt)}.</span><span class="fgap-banner-act"><button type="button" class="tfocus-btn" onclick="focusOrStartPassGapDigest(false)">대조 보기</button></span>${renderGapLensOutcomesHtml(glr,true)}</div>`;
+      }
       return `<div class="fgap-banner fgap-clean"><span class="tbanner-h" style="color:var(--good)">✓ 타 리뷰어 댓글 ${totN}건 통과 간극 대조 완료</span><span class="tbanner-sep">·</span><span class="tbanner-txt">누락 의심·확인 필요 0건 (${esc(bits.join(' · ')||'검증 완료')}) — 추가 확인 없이 승인할 수 있습니다.</span><span class="fgap-banner-act"><button type="button" class="tfocus-btn" onclick="focusOrStartPassGapDigest(false)">대조 보기</button></span></div>`;
     }
     const hasMissed=Boolean(freshPg&&pgd.missed_count>0);
     const hasNeeds=Boolean(freshPg&&pgd.needs_check_count>0);
+    const focusCnt=(hasMissed?Number(pgd.missed_count):0)+(hasNeeds?Number(pgd.needs_check_count):0);
+    const canFocusBtn=Boolean(focusCnt>0&&c.kind==='approve'&&['approve_blocked','done'].includes(c.status));
     const isAlert=hasMissed||cr.length>0||postN>0;
     const headTxt=hasMissed
       ?`🔴 내 리뷰 누락 의심 ${Number(pgd.missed_count)}건`
       :(hasNeeds?`🟠 타 리뷰어 지적 확인 필요 ${Number(pgd.needs_check_count)}건`:`💬 타 리뷰어 활동 ${totN}건 감지`);
     const headCol=isAlert?'var(--bad,#fb7185)':'var(--warn)';
     const btnLbl=freshPg?'대조 보기':'✨ 통과 간극 대조';
-    return `<div class="fgap-banner${isAlert?' fgap-alert':''}"><span class="tbanner-h" style="color:${headCol}">${esc(headTxt)}</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${esc(bits.join(' · ')||'내 리뷰 통과 후 타 리뷰어 코멘트가 관측되었습니다.')}</span><span class="fgap-banner-act"><button type="button" class="tfocus-btn" onclick="focusOrStartPassGapDigest(${freshPg?'false':'true'})">${btnLbl}</button></span></div>`;
+    const focusBtnHtml=canFocusBtn?`<button type="button" class="tfocus-btn" style="border-color:rgba(167,139,250,.55);color:#c4b5fd" onclick="startGapLensRereview(event,${Number(c.id)},${Number(pgd.id||0)},${focusCnt})">🎯 쟁점만 집중 재리뷰 (${focusCnt}건)</button> `:'';
+    return `<div class="fgap-banner${isAlert?' fgap-alert':''}"><span class="tbanner-h" style="color:${headCol}">${esc(headTxt)}</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${esc(bits.join(' · ')||'내 리뷰 통과 후 타 리뷰어 코멘트가 관측되었습니다.')}</span><span class="fgap-banner-act">${focusBtnHtml}<button type="button" class="tfocus-btn" onclick="focusOrStartPassGapDigest(${freshPg?'false':'true'})">${btnLbl}</button></span></div>`;
   }
   if(c.status==='approve_blocked'&&['pending','stale','uncollected'].includes(fg.health_state)){
     return `<div class="fgap-banner fgap-muted"><span>⏳ 타 리뷰어 댓글 동기화 대기 중</span><span class="tbanner-sep">·</span><span class="tbanner-txt">최신 댓글 집계가 끝나면 자동 신호가 표시됩니다.</span><span class="fgap-banner-act"><button type="button" class="tfocus-btn" onclick="focusOrStartPassGapDigest(true)">✨ 지금 바로 대조</button></span></div>`;
@@ -6424,7 +6762,9 @@ function syncForeignGapFromDigest(card,data){
     ledger_count:Number(vc.already_in_ledger||0),
     total_groups:Number(d.group_count||0),
   };
-  const clean=Boolean(!staleHead&&!staleAct&&missedN===0&&needsN===0);
+  const glr=card.foreign_gap.gap_lens_resolution;
+  const glrActive=Boolean(glr&&glr.active&&!staleHead&&!staleAct);
+  const clean=Boolean((!staleHead&&!staleAct&&missedN===0&&needsN===0)||glrActive);
   card.foreign_gap.verified_clean=clean;
   card.foreign_gap.needs_confirm=Boolean(card.status==='approve_blocked'&&card.foreign_gap.has_signal&&!clean);
   if(Array.isArray(DATA)){
@@ -6449,24 +6789,45 @@ function focusOrStartPassGapDigest(autoStart){
   if(startBtn&&!startBtn.hidden&&!startBtn.disabled){startDigestForOpenCard(false);return;}
   if(refreshBtn&&!refreshBtn.hidden&&!refreshBtn.disabled&&host.dataset.needPassGapUpgrade==='1'){startDigestForOpenCard(false);}
 }
+function buildStartConfirmMsg(c){
+  const th=c&&c.triage_hold;
+  if(!th||!th.is_held)return '';
+  const lines=['보류 상태의 PR입니다:'];
+  if(th.is_conflict)lines.push(`- ⚔️ 현재 base(${th.base_ref||'기본 브랜치'})와 머지 충돌이 있어 리베이스 후 재리뷰가 필요할 수 있습니다.`);
+  if(th.age_tier==='dormant')lines.push(`- 🧊 마지막 커밋 이후 ${Number(th.age_days)}일이 지난 장기 방치 PR입니다.`);
+  else if(th.age_tier==='stale')lines.push(`- 🕰 마지막 커밋 이후 ${Number(th.age_days)}일이 지난 방치 PR입니다.`);
+  lines.push('\\n그래도 지금 리뷰를 시작할까요?');
+  return lines.join('\\n');
+}
 function buildApproveConfirmMsg(c){
   const fg=c&&c.foreign_gap;
-  if(!fg||!fg.needs_confirm)return '';
-  const lines=['이 PR에는 타 리뷰어의 미해결 활동이 감지되었습니다:'];
-  const bits=[];
-  if((fg.changes_requested_reviewers||[]).length)bits.push('변경 요청(CHANGES_REQUESTED): '+fg.changes_requested_reviewers.join(', '));
-  if(Number(fg.post_review_count||0)>0)bits.push('내 리뷰 완료 후 작성: '+Number(fg.post_review_count)+'건');
-  if(Number(fg.pre_review_count||0)>0)bits.push('내 리뷰 완료 전 작성: '+Number(fg.pre_review_count)+'건');
-  if((fg.reviewers||[]).length)bits.push('참여 리뷰어: '+fg.reviewers.join(', '));
-  if(bits.length)lines.push('- '+bits.join('\\n- '));
-  const pgd=fg.pass_gap_digest;
-  if(pgd&&!pgd.stale_head&&!pgd.stale_activity){
-    if(pgd.missed_count>0)lines.push(`⚠️ 통과 간극 대조에서 '내 리뷰 누락 의심' ${Number(pgd.missed_count)}건이 발견되었습니다.`);
-    if(pgd.needs_check_count>0)lines.push(`⚠️ 통과 간극 대조에서 '코드 확인 필요' ${Number(pgd.needs_check_count)}건이 남아 있습니다.`);
-  }else if(pgd&&(pgd.stale_head||pgd.stale_activity)){
-    lines.push('ℹ️ 이전 대조 이후 새 변경/댓글이 있습니다.');
+  const th=c&&c.triage_hold;
+  const hasFg=Boolean(fg&&fg.needs_confirm);
+  const hasConflict=Boolean(th&&th.is_conflict);
+  if(!hasFg&&!hasConflict)return '';
+  const lines=[];
+  if(hasConflict){
+    lines.push(`⚔️ 현재 base(${th.base_ref||'기본 브랜치'})와 머지 충돌이 있어 승인 후에도 리베이스가 필요합니다.`);
   }
-  lines.push('\\n그래도 이 PR을 승인(Approve)할까요?\\n(먼저 상세 모달의 "✨ 통과 간극 대조"로 원인을 확인할 수 있습니다.)');
+  if(hasFg){
+    lines.push('이 PR에는 타 리뷰어의 미해결 활동이 감지되었습니다:');
+    const bits=[];
+    if((fg.changes_requested_reviewers||[]).length)bits.push('변경 요청(CHANGES_REQUESTED): '+fg.changes_requested_reviewers.join(', '));
+    if(Number(fg.post_review_count||0)>0)bits.push('내 리뷰 완료 후 작성: '+Number(fg.post_review_count)+'건');
+    if(Number(fg.pre_review_count||0)>0)bits.push('내 리뷰 완료 전 작성: '+Number(fg.pre_review_count)+'건');
+    if((fg.reviewers||[]).length)bits.push('참여 리뷰어: '+fg.reviewers.join(', '));
+    if(bits.length)lines.push('- '+bits.join('\\n- '));
+    const pgd=fg.pass_gap_digest;
+    if(pgd&&!pgd.stale_head&&!pgd.stale_activity){
+      if(pgd.missed_count>0)lines.push(`⚠️ 통과 간극 대조에서 '내 리뷰 누락 의심' ${Number(pgd.missed_count)}건이 발견되었습니다.`);
+      if(pgd.needs_check_count>0)lines.push(`⚠️ 통과 간극 대조에서 '코드 확인 필요' ${Number(pgd.needs_check_count)}건이 남아 있습니다.`);
+    }else if(pgd&&(pgd.stale_head||pgd.stale_activity)){
+      lines.push('ℹ️ 이전 대조 이후 새 변경/댓글이 있습니다.');
+    }
+  }
+  lines.push(hasFg
+    ?'\\n그래도 이 PR을 승인(Approve)할까요?\\n(먼저 상세 모달의 "✨ 통과 간극 대조"로 원인을 확인할 수 있습니다.)'
+    :'\\n그래도 이 PR을 승인(Approve)할까요?');
   return lines.join('\\n');
 }
 function clearDigestTimer(){
@@ -6479,7 +6840,7 @@ function renderDigestHostHtml(c){
     .map(([v,l])=>`<option value="${v}">${l}</option>`).join('');
   const titleTxt=isPassGap?'✨ 타 리뷰어 지적 · 내 통과 간극 대조':'✨ 전체 리뷰어 미해결 쟁점 요약';
   const startLbl=isPassGap?'✨ 통과 간극 대조':'✨ 요약 생성';
-  return `<div class="msec cd-collapsed" id="digestPanelHost"><div class="lbl"><button type="button" class="cd-title-toggle" id="digestTitleToggle" aria-expanded="false" aria-controls="digestPanelBody" title="요약 섹션 펼치기" onclick="toggleDigestPanel()"><span>${titleTxt}</span></button><span id="digestHeadBadges" style="display:inline-flex;gap:5px;align-items:center"><span class="tloading" style="padding:0;font-size:11px"><span class="spin"></span>확인 중…</span></span><span class="cd-ctrl"><select id="digestEngine" title="요약 엔진">${engOpts}</select><button type="button" class="go" id="digestStartBtn" onclick="startDigestForOpenCard(false)">${startLbl}</button><button type="button" id="digestRefreshBtn" onclick="startDigestForOpenCard(false)" hidden title="새 댓글·커밋이 없으면 캐시를 재사용합니다">🔄 최신화</button><button type="button" id="digestForceBtn" onclick="startDigestForOpenCard(true)" hidden title="캐시를 무시하고 LLM으로 다시 요약합니다">⚡ 강제 재요약</button><button type="button" class="btn-withdraw" id="digestCancelBtn" onclick="cancelDigestForOpenCard()" hidden>중단</button></span></div><div id="digestPanelBody" hidden><div class="tloading"><span class="spin"></span>요약 상태 확인 중…</div></div></div>`;
+  return `<div class="msec cd-collapsed" id="digestPanelHost"><div class="lbl"><button type="button" class="cd-title-toggle" id="digestTitleToggle" aria-expanded="false" aria-controls="digestPanelBody" title="요약 섹션 펼치기" onclick="toggleDigestPanel()"><span>${titleTxt}</span></button><span id="digestHeadBadges" style="display:inline-flex;gap:5px;align-items:center"><span class="tloading" style="padding:0;font-size:11px"><span class="spin"></span>확인 중…</span></span><span class="cd-ctrl"><select id="digestEngine" title="요약 엔진">${engOpts}</select><button type="button" class="go" id="digestStartBtn" onclick="startDigestForOpenCard(false)">${startLbl}</button><button type="button" id="digestRefreshBtn" onclick="startDigestForOpenCard(false)" hidden title="새 댓글·커밋이 없으면 캐시를 재사용합니다">🔄 최신화</button><button type="button" id="digestForceBtn" onclick="startDigestForOpenCard(true)" hidden title="이전 캐시를 쓰지 않고 LLM으로 다시 요약합니다">🔄 새로 요약</button><button type="button" class="btn-withdraw" id="digestCancelBtn" onclick="cancelDigestForOpenCard()" hidden>중단</button></span></div><div id="digestPanelBody" hidden><div class="tloading"><span class="spin"></span>요약 상태 확인 중…</div></div></div>`;
 }
 function setDigestCollapsed(collapsed,byUser){
   const host=document.getElementById('digestPanelHost');
@@ -6651,8 +7012,23 @@ function renderDigestPanel(card,data){
     if(!pgInfo.diff_available)pills.push(`<span class="sevtag" style="${pill('#fbbf24')}">⚠️ diff 미확보 (보수 판정)</span>`);
     else if(Number(pgInfo.diff_omitted_count||0)>0)pills.push(`<span class="sevtag" style="${pill('#9fabbe')}">diff ${Number(pgInfo.diff_omitted_count)}개 파일 생략</span>`);
     if(pgInfo.review_completed_at)pills.push(`<span style="font-size:11px;color:var(--muted)">내 리뷰 완료: <code>${esc(pgInfo.review_completed_at)}</code></span>`);
+    const glr=card&&card.foreign_gap&&card.foreign_gap.gap_lens_resolution;
+    const glrActive=Boolean(glr&&glr.active&&!data.stale_head&&!data.stale_activity);
+    const focusTotal=missedN+needsN;
+    const canFocusRerevBanner=Boolean(!glrActive&&!data.stale_head&&focusTotal>0&&card.kind==='approve'&&['approve_blocked','done'].includes(card.status));
     const fFoot=renderSourceFilesFoot(pgInfo.file_context_paths,pgInfo.missing_source_paths);
-    out+=`<div class="cd-gap-sum${sumCls}"><div class="cd-gap-decision ${decCls}">${decIcon} 결론: ${esc(rec.label||'')}</div><div class="cd-gap-sub">${esc(rec.summary||'')}</div>${pgInfo.summary?`<div><b>요약 근거</b>: ${esc(pgInfo.summary)}</div>`:''}${pills.length?`<div class="cd-gap-pills">${pills.join('')}</div>`:''}${fFoot}</div>`;
+    const glrResolvedHtml=glrActive
+      ?`<div style="margin-top:8px"><div style="color:var(--good);font-weight:650;font-size:12px">✅ 집중 렌즈 판정 근거${(Array.isArray(glr.reviewer_models)&&glr.reviewer_models.length)?' ('+esc(glr.reviewer_models.join(', '))+')':''}</div>${renderGapLensOutcomesHtml(glr,false)}</div>`
+      :(canFocusRerevBanner
+        ?`<div class="cd-gap-actions" style="border-top:1px solid var(--line);padding-top:7px;margin-top:8px"><span>전체 PR 재스캔 대신 위 대상 쟁점 <b>${focusTotal}건</b>만 심층(deep) 타 계열 모델로 워크트리 끝까지 추적해 차단 여부를 확정합니다.</span><button type="button" class="tfocus-btn" style="border-color:rgba(167,139,250,.55);color:#c4b5fd" onclick="startGapLensRereview(event,${Number(card.id)},${Number(d.id||0)},${focusTotal})">🎯 대상 쟁점만 집중 재리뷰 (${focusTotal}건)</button></div>`
+        :'');
+    const subLead=glrActive
+      ?'집중 렌즈 재리뷰에서 대상 쟁점을 워크트리 코드로 재검증한 결과, 머지 차단 사유까지는 아닌 것으로 확정되었습니다.'
+      :(rec.summary||'');
+    const pgSumHtml=pgInfo.summary
+      ?(glrActive?`<div style="margin-top:6px;font-size:11.5px;color:var(--muted)"><b>이전 대조 요약 (재검토 전)</b>: ${esc(pgInfo.summary)}</div>`:`<div><b>요약 근거</b>: ${esc(pgInfo.summary)}</div>`)
+      :'';
+    out+=`<div class="cd-gap-sum${glrActive?' is-clean':sumCls}"><div class="cd-gap-decision ${glrActive?'act-keep':decCls}">${glrActive?'✅':decIcon} 결론: ${esc(glrActive?'집중 렌즈 재검토 완료 (비차단 확정 · 승인 가능)':(rec.label||''))}</div><div class="cd-gap-sub">${esc(subLead)}</div>${glrResolvedHtml}${pgSumHtml}${pills.length?`<div class="cd-gap-pills">${pills.join('')}</div>`:''}${fFoot}</div>`;
   }else if(modeMismatch){
     out+=`<div class="cd-warnbox" style="margin-top:0;margin-bottom:10px"><b>ℹ️ 경량 요약 캐시 표시 중</b> — 이전 리뷰 단계에서 생성된 요약입니다. 우측 상단 <b>✨ 통과 간극 대조</b>를 눌러 PR diff · 원장 · 계약 기준 비교를 실행하세요.</div>`;
   }
@@ -6671,12 +7047,12 @@ function renderDigestPanel(card,data){
     needs_check:['🟠 코드 확인 필요','#fbbf24','gv-needs'],
   };
   const gdReasonLabel={
-    no_matching_ledger_finding:'일치하는 로컬 원장 항목이 없어 보수 하향됨',
-    diff_unavailable:'PR diff를 가져오지 못해 보수 하향됨',
-    affected_files_omitted_from_diff:'대상 파일이 diff 예산에서 생략되어 보수 하향됨',
-    all_code_citations_invalid:'제출된 코드 출처(파일·행)가 현재 HEAD에서 검증되지 않아 보수 하향됨',
-    no_verified_code_citation:'서버 검증된 실제 코드 출처가 없어 보수 하향됨',
-    no_code_evidence:'구체적 코드 근거가 제시되지 않아 보수 하향됨',
+    no_matching_ledger_finding:'일치하는 로컬 원장 항목이 없어 확인 필요로 조정됨',
+    diff_unavailable:'PR 변경 내용을 가져오지 못해 확인 필요로 조정됨',
+    affected_files_omitted_from_diff:'대상 파일이 변경 요약 예산에서 생략되어 확인 필요로 조정됨',
+    all_code_citations_invalid:'제출된 코드 출처(파일·행)가 현재 커밋에서 검증되지 않아 확인 필요로 조정됨',
+    no_verified_code_citation:'서버 검증된 실제 코드 출처가 없어 확인 필요로 조정됨',
+    no_code_evidence:'구체적 코드 근거가 제시되지 않아 확인 필요로 조정됨',
   };
   if(groups.length){
     // 접힘 UI — 제목·태그만 보이고, 펼치면 핵심 문제·해소 조건·근거·원문을 본다.
@@ -6688,7 +7064,7 @@ function renderDigestPanel(card,data){
       const gm=(isPassGapResult&&g.gap_verdict)?(gvMeta[g.gap_verdict]||gvMeta.needs_check):null;
       const tags=[];
       if(gm){
-        tags.push(`<span class="sevtag" style="${pill(gm[1])}" title="${escA(g.gap_verdict_downgraded?(gdReasonLabel[g.gap_downgrade_reason]||'보수 하향됨'):'내 리뷰 통과 간극 판정')}">${gm[0]}${g.gap_verdict_downgraded?' (보수 하향)':''}</span>`);
+        tags.push(`<span class="sevtag" style="${pill(gm[1])}" title="${escA(g.gap_verdict_downgraded?(gdReasonLabel[g.gap_downgrade_reason]||'확인 필요로 조정됨'):'내 리뷰 통과 간극 판정')}">${gm[0]}${g.gap_verdict_downgraded?' (확인 전환)':''}</span>`);
         const pBadge=renderProvenanceBadge(g.provenance);
         if(pBadge)tags.push(pBadge);
       }
@@ -6698,7 +7074,7 @@ function renderDigestPanel(card,data){
         else if(g.timing_vs_review==='before_review')tags.push(`<span class="sevtag" style="${pill('#9fabbe')}" title="내 리뷰 완료 시각 이전에 이미 작성되어 있던 코멘트">내 리뷰 이전 작성</span>`);
       }
       tags.push(`<span class="sevtag" style="${pill('#9fabbe')}">${esc(g.category_label||g.category||'기타')}</span>`);
-      tags.push(`<span class="sevtag" style="${pill(em[1])}" title="${escA(g.evidence_downgraded?'서버 근거 상한에 따라 보수 하향됨: '+(g.downgrade_reasons||[]).join(', '):'근거 강도')}">${em[0]}${g.evidence_downgraded?' (보수 하향)':''}</span>`);
+      tags.push(`<span class="sevtag" style="${pill(em[1])}" title="${escA(g.evidence_downgraded?'근거 부족으로 확인 필요로 조정됨: '+(g.downgrade_reasons||[]).join(', '):'근거 강도')}">${em[0]}${g.evidence_downgraded?' (확인 전환)':''}</span>`);
       if((g.distinct_reviewers||0)>=2)
         tags.push(`<span class="sevtag" style="${pill('#a78bfa')}">🔗 리뷰어 ${Number(g.distinct_reviewers)}명 공통 지적</span>`);
       else if((g.source_count||0)>=2)
@@ -6725,11 +7101,18 @@ function renderDigestPanel(card,data){
 
       let gapBoxHtml='';
       if(gm){
+        const rfStKo={posted:'게시됨',confirmed:'확정',unresolved:'미해결',resolved:'해결됨',dismissed:'제외·수용',deferred:'추후 반영',rejected:'오탐 제외',dismiss_pending:'수용 대기',defer_pending:'추후 반영 대기',pending_verify:'검증 대기'};
+        const rfBlKo={blocking:'차단',non_blocking:'비차단',nit:'참고'};
         const relChips=(Array.isArray(g.related_findings)?g.related_findings:[]).map(rf=>{
-          return `<span class="cd-src" title="${escA((rf.file||'')+(rf.line?':'+rf.line:'')+' · '+(rf.title||''))}">원장 #${Number(rf.id)} (${esc(rf.status||'')}${rf.blocking_level&&rf.blocking_level!=='blocking'?'/'+esc(rf.blocking_level):''})</span>`;
+          const stTxt=rfStKo[rf.status]||rf.status||'';
+          const blTxt=(rf.blocking_level&&rf.blocking_level!=='blocking')?(' · '+(rfBlKo[rf.blocking_level]||rf.blocking_level)):'';
+          return `<span class="cd-src" title="${escA((rf.file||'')+(rf.line?':'+rf.line:'')+' · '+(rf.title||''))}">원장 #${Number(rf.id)} (${esc(stTxt)}${esc(blTxt)})</span>`;
         }).join('');
-        const canReRev=Boolean(g.gap_verdict==='likely_missed_blocker'&&card.kind==='approve'&&['approve_blocked','done'].includes(card.status));
-        const downNote=g.gap_verdict_downgraded?`<span style="font-size:11px;font-weight:500;color:var(--warn)">${esc(gdReasonLabel[g.gap_downgrade_reason]||'보수 하향됨')}</span>`:'';
+        const glrG=card&&card.foreign_gap&&card.foreign_gap.gap_lens_resolution;
+        const glrActiveG=Boolean(glrG&&glrG.active&&!data.stale_head&&!data.stale_activity);
+        const focusCntG=Number((pgInfo&&pgInfo.verdict_counts&&pgInfo.verdict_counts.likely_missed_blocker)||0)+Number((pgInfo&&pgInfo.verdict_counts&&pgInfo.verdict_counts.needs_check)||0);
+        const canReRev=Boolean(!glrActiveG&&!data.stale_head&&['likely_missed_blocker','needs_check'].includes(g.gap_verdict)&&card.kind==='approve'&&['approve_blocked','done'].includes(card.status));
+        const downNote=g.gap_verdict_downgraded?`<span style="font-size:11px;font-weight:500;color:var(--warn)">${esc(gdReasonLabel[g.gap_downgrade_reason]||'확인 필요로 조정됨')}</span>`:'';
         const gActFallback={
           likely_missed_blocker:'권장: 승인 보류 · 차단 전환 검토',
           contract_non_blocking:'권장: 내 통과 판단 유지 (우리 기준 비차단)',
@@ -6745,7 +7128,7 @@ function renderDigestPanel(card,data){
           ${citesHtml&&g.gap_code_evidence?`<div class="cd-evnote">요약 근거: ${esc(g.gap_code_evidence)}</div>`:''}
           ${g.next_check_point?`<div class="cd-gap-check"><b>확인 포인트:</b> ${esc(g.next_check_point)}</div>`:''}
           ${relChips?`<div class="cd-gap-ledger">${relChips}</div>`:''}
-          ${canReRev?`<div class="cd-gap-actions"><span>읽기 전용 분석입니다 — 직접 확인 후 필요 시 현재 head를 다시 리뷰하세요.</span><button type="button" class="tfocus-btn" onclick="reReview(event,${Number(card.id)},'${escA(card.kind||'')}','${escA(card.status||'')}')">🔄 재 리뷰</button></div>`:''}
+          ${canReRev?`<div class="cd-gap-actions"><span>읽기 전용 분석입니다 — 이 쟁점들만 워크트리 끝까지 정밀 추적해 차단/비차단을 확정할 수 있습니다.</span><button type="button" class="tfocus-btn" style="border-color:rgba(167,139,250,.55);color:#c4b5fd" onclick="startGapLensRereview(event,${Number(card.id)},${Number(d.id||0)},${Math.max(1,focusCntG)})">🎯 쟁점 집중 재리뷰</button></div>`:''}
         </div>`;
       }
 
@@ -6939,19 +7322,19 @@ function relaxAiRecommend(disp,verdict,req){
     if(declineLike)return ['#fb7185',`🛑 권장 행동: 거절 (유지) — ${act==='pause_pr'?'자동 리뷰를 계속합니다':'수렴 모드 없이 리뷰를 계속합니다'}`];
     return unsure;
   }
-  if(disp==='request_evidence')return ['#fbbf24','🛑 권장 행동: 거절 (지적 유지 · 추가 근거 요청) — 아래 초안으로 근거를 요청한 뒤 재판정'];
+  if(disp==='request_evidence')return ['#fbbf24','🛑 권장 행동: 거절 (지적 유지 · 추가 확인 요청) — 아래 초안으로 확인 질문을 남긴 뒤 재판정'];
   if(disp==='keep_blocking'||(!disp&&verdict==='decline'))return ['#fb7185','🛑 권장 행동: 거절 (지적 유지 · 수정 필요)'];
   if(disp==='dismiss_false_positive'){
     if(act==='dismiss')return ['#34d399','✅ 권장 행동: 수락 (지적 철회) — 결함 전제가 반증됨'];
-    if(act==='defer')return ['#fbbf24','✅ AI는 지적 철회(오탐 종료)를 권고 — 현재 요청은 후속 이관(defer)이므로 수락하면 후속 이슈·기한이 남습니다. 이관이 필요 없다면 거절 후 지적 처분에서 오탐 종료로 결정하세요'];
+    if(act==='defer')return ['#fbbf24','✅ AI는 지적 철회(오탐으로 닫기)를 권고 — 현재 요청은 추후 반영(defer)이므로 수락하면 후속 이슈·기한이 남습니다. 추후 반영이 필요 없다면 거절 후 검토 결정에서 오탐으로 닫기를 선택하세요'];
     return unsure;
   }
   if(disp==='accept_defer'){
-    if(act==='defer')return ['#4ade80','📌 권장 행동: 수락 (후속 이관) — 후속 이슈·기한 확인 후 차단 해제'];
-    if(act==='dismiss')return ['#fbbf24','📌 AI는 후속 이관(defer)을 권고 — 현재 요청은 지적 철회(dismiss)이므로 바로 수락하지 말고 거절 후 후속 이슈·기한을 요청하세요'];
+    if(act==='defer')return ['#4ade80','📌 권장 행동: 수락 (추후 반영) — 후속 이슈·기한 확인 후 차단 해제'];
+    if(act==='dismiss')return ['#fbbf24','📌 AI는 추후 반영(defer)을 권고 — 현재 요청은 지적 철회(dismiss)이므로 바로 수락하지 말고 거절 후 후속 이슈·기한을 요청하세요'];
     return unsure;
   }
-  if(!disp&&verdict==='accept'&&(act==='dismiss'||act==='defer'))return ['#4ade80',act==='defer'?'✅ 권장 행동: 수락 (후속 이관)':'✅ 권장 행동: 수락 (지적 철회)'];
+  if(!disp&&verdict==='accept'&&(act==='dismiss'||act==='defer'))return ['#4ade80',act==='defer'?'✅ 권장 행동: 수락 (추후 반영)':'✅ 권장 행동: 수락 (지적 철회)'];
   return unsure;
 }
 function renderRelaxAiReviewHtml(reqId,rv,req){
@@ -6981,9 +7364,9 @@ function renderRelaxAiReviewHtml(reqId,rv,req){
     const disp=res.disposition||rv.disposition||'';
     const dispMeta={
       keep_blocking:['v-decline','#fb7185','🚫','차단 유지'],
-      accept_defer:['v-accept','#4ade80','📌','후속 이관 수락'],
-      request_evidence:['v-needs','#fbbf24','❓','증거 요청'],
-      dismiss_false_positive:['v-accept','#34d399','✅','오탐 종료'],
+      accept_defer:['v-accept','#4ade80','📌','추후 반영 수락'],
+      request_evidence:['v-needs','#fbbf24','❓','추가 확인 요청'],
+      dismiss_false_positive:['v-accept','#34d399','✅','오탐으로 닫기'],
     }[disp];
     const vCls=dispMeta?dispMeta[0]:(res.verdict==='accept'?'v-accept':(res.verdict==='decline'?'v-decline':'v-needs'));
     const vCol=dispMeta?dispMeta[1]:(res.verdict==='accept'?'#4ade80':(res.verdict==='decline'?'#fb7185':'#fbbf24'));
@@ -6992,9 +7375,9 @@ function renderRelaxAiReviewHtml(reqId,rv,req){
     const defSt=res.defect_status||rv.defect_status||'';
     const defCol=defSt==='confirmed'?'#fb7185':(defSt==='refuted'?'#34d399':'#9fabbe');
     const defLbl=res.defect_status_label||rv.defect_status_label||'';
-    const defPill=defLbl?` <span class="stag" style="${pill(defCol)}" title="결함 유무(머지 차단 처분과 분리)">${esc(defLbl)}</span>`:'';
+    const defPill=defLbl?` <span class="stag" style="${pill(defCol)}" title="결함 유무(머지 차단 결정과 분리)">${esc(defLbl)}</span>`:'';
     const meta=[rv.model||rv.engine,rv.effort].filter(Boolean).join(' · ');
-    const stMap={supported:['✓ 작성자 주장 확인','#4ade80','작성자 주장이 코드·근거와 일치함'],partial:['△ 부분 확인','#fbbf24','작성자 주장의 일부만 확인됨'],refuted:['✕ 작성자 주장 반박','#fb7185','작성자 주장이 코드·근거와 불일치하거나 반박됨'],unverified:['? 미확인','#9fabbe','제공된 diff·근거만으로 단정 불가']};
+    const stMap={supported:['✓ 작성자 주장 확인','#4ade80','작성자 주장이 코드·근거와 일치함'],partial:['△ 부분 확인','#fbbf24','작성자 주장의 일부만 확인됨'],refuted:['✕ 코드와 불일치','#fb7185','작성자 주장이 코드·근거와 일치하지 않음'],unverified:['? 미확인','#9fabbe','제공된 변경 내용·근거만으로 단정 불가']};
     const checks=Array.isArray(res.checks)?res.checks:[];
     const checkHtml=checks.length?`<ul class="rlx-ai-checks">${checks.map(ch=>{
       const sm=stMap[ch.status]||stMap.unverified;
@@ -7124,8 +7507,8 @@ function renderRelaxPanel(card,data){
 
   const cardCls=inGateGroup?'finding':'msec-box';
   const cardStyle=inGateGroup?'border-left-color:#fbbf24':'margin-bottom:8px;border-left:3px solid #fbbf24';
-  const reqActMap={dismiss:'지적 철회',defer:'추후 반영(이관)',converge_only:'수렴 모드',pause_pr:'자동 리뷰 중단'};
-  const acceptBtnMap={dismiss:'수락 (지적 철회)',defer:'수락 (후속 이관)',converge_only:'수락 (수렴 모드)',pause_pr:'수락 (리뷰 중단)'};
+  const reqActMap={dismiss:'지적 철회',defer:'추후 반영',converge_only:'수렴 모드',pause_pr:'자동 리뷰 중단'};
+  const acceptBtnMap={dismiss:'수락 (지적 철회)',defer:'수락 (추후 반영)',converge_only:'수락 (수렴 모드)',pause_pr:'수락 (리뷰 중단)'};
   const renderPendingCard=(r,compact)=>{
     const ageMin=Math.floor((r.age_seconds||0)/60);
     const ageTxt=ageMin>=1440?`${Math.floor(ageMin/1440)}일 ${Math.floor((ageMin%1440)/60)}시간 경과`:ageMin>=60?`${Math.floor(ageMin/60)}시간 ${ageMin%60}분 경과`:`${ageMin}분 경과`;
@@ -7815,17 +8198,17 @@ function renderFindingReviewHtml(fid,rv,isForeign,isGate){
     const scPill=scLbl?` <span class="stag" style="${pill(scCol)}">${esc(scLbl)}</span>`:'';
     const provPill=res.provenance?(' '+renderProvenanceBadge(res.provenance)):'';
     const frvDownReason={
-      no_checks:'검증 체크가 없어 보수 하향됨',
-      unverified_evidence:'미확인(unverified) 근거가 남아 보수 하향됨',
-      all_code_citations_invalid:'제출된 코드 출처가 현재 HEAD에서 검증되지 않아 보수 하향됨',
-      no_verified_code_citation:'서버 검증된 실제 코드 출처가 없어 보수 하향됨',
+      no_checks:'검증 체크가 없어 확인 필요로 조정됨',
+      unverified_evidence:'미확인 근거가 남아 확인 필요로 조정됨',
+      all_code_citations_invalid:'제출된 코드 출처가 현재 커밋에서 검증되지 않아 확인 필요로 조정됨',
+      no_verified_code_citation:'서버 검증된 실제 코드 출처가 없어 확인 필요로 조정됨',
     }[res.evidence_downgrade_reason||'']||'';
-    const downWarn=res.evidence_downgraded&&frvDownReason?`<div class="rlx-ai-risks" style="margin:4px 0">🛡️ <b>보수 하향(안전장치):</b> ${esc(frvDownReason)}</div>`:'';
+    const downWarn=res.evidence_downgraded&&frvDownReason?`<div class="rlx-ai-risks" style="margin:4px 0">🛡️ <b>자동 확인 전환 (근거 부족):</b> ${esc(frvDownReason)}</div>`:'';
     const citesHtml=renderCodeCitationsHtml(res.code_citations,res.rejected_citation_count);
     const meta=[rv.model||rv.engine,rv.effort,res.reused_from_id?`캐시 #${Number(res.reused_from_id)}`:''].filter(Boolean).join(' · ');
     const isStale=Boolean(rv.stale);
     const staleWarn=isStale?`<div class="rlx-ai-risks" style="margin-bottom:6px">⚠️ PR 커밋이 변경되어 오래된 검증 결과입니다 — 다시 검증하세요</div>`:'';
-    let recCol='#fbbf24',recTxt='❓ 참고: 추가 확인 필요 — diff만으로 동작 원인을 단정할 수 없어 아래 핵심 질문 확인 후 결정하세요';
+    let recCol='#fbbf24',recTxt='❓ 참고: 추가 확인 필요 — 변경 내용만으로 동작 원인을 단정할 수 없어 아래 핵심 질문 확인 후 결정하세요';
     if(bv==='keep_blocking'){
       recCol='#fb7185';
       recTxt=isGate
@@ -7838,14 +8221,14 @@ function renderFindingReviewHtml(fid,rv,isForeign,isGate){
       recTxt=isGate
         ?'✅ 제안: 답변 수용 권장 — 작성자 맥락대로 코드 흐름상 정상 동작하며 기존 차단 사유가 재현되지 않습니다'
         :(isForeign
-          ?'✅ 제안: 로컬 차단 해제(수용) 권장 — 코드 흐름상 기존 차단 사유가 재현되지 않습니다'
+          ?'✅ 제안: 내 승인 보류 해제 권장 — 코드 흐름상 기존 차단 사유가 재현되지 않습니다'
           :'✅ 제안: 의견 철회 권장 — 코드 흐름상 기존 차단 사유가 재현되지 않습니다');
     }else if(bv==='downgrade_non_blocking'){
       recCol='#fbbf24';
       recTxt=isGate
-        ?'🟡 제안: 답변 수용(이월·비차단) 권장 — 기본 흐름은 정상 동작하며 머지를 막을 수준은 아닙니다'
+        ?'🟡 제안: 답변 수용(추후 반영·비차단) 권장 — 기본 흐름은 정상 동작하며 머지를 막을 수준은 아닙니다'
         :(isForeign
-          ?'🟡 제안: 로컬 차단 해제(수용) 검토 — 기본 흐름은 정상 동작하며 머지 차단 사유로 과도합니다'
+          ?'🟡 제안: 내 승인 보류 해제 검토 — 기본 흐름은 정상 동작하며 머지 차단 사유로 과도합니다'
           :'🟡 제안: 의견 철회 또는 비차단 전환 검토 — 기본 흐름은 정상 동작하며 머지 차단 사유로 과도합니다');
     }
     const recHtml=isStale?'':`<div class="rlx-ai-rec" style="margin:6px 0 4px;padding:5px 9px;border-radius:6px;background:rgba(255,255,255,.04);border-left:3px solid ${recCol};font-size:12px;font-weight:650">${esc(recTxt)}</div>`;
@@ -7870,7 +8253,7 @@ function renderFindingReviewHtml(fid,rv,isForeign,isGate){
         ${meta?`<span style="font-size:11px;color:var(--muted)">${esc(meta)}</span>`:''}
       </div>
       ${recHtml}${downWarn}${ctxHtml}${ratHtml}${citesHtml}${qHtml}${checkHtml}${riskHtml}${srcFilesHtml}
-      <div class="rlx-ai-foot"><span>${esc(scopeTxt)}</span><button type="button" class="rlx-ai-apply" title="동일 입력 캐시를 무시하고 LLM으로 새로 재검토합니다" onclick="startFindingReview(${Number(fid)},true)">⚡ 강제 재검토</button></div>
+      <div class="rlx-ai-foot"><span>${esc(scopeTxt)}</span><button type="button" class="rlx-ai-apply" title="이전 캐시를 쓰지 않고 LLM으로 새로 재검토합니다" onclick="startFindingReview(${Number(fid)},true)">🔄 새로 재검토</button></div>
     </div>`;
   }
   return '';
@@ -7951,16 +8334,16 @@ function renderFindingDispositionBadge(d,fid){
   if(!d)return '';
   const m={
     keep_blocking:['#fb7185','🚫','차단 유지'],
-    request_evidence:['#fbbf24','❓','증거 요청'],
-    downgrade_non_blocking:['#fbbf24','🟡','비차단 강등'],
+    request_evidence:['#fbbf24','❓','추가 확인 요청'],
+    downgrade_non_blocking:['#fbbf24','🟡','비차단 전환'],
     out_of_scope:['#38bdf8','🔀','PR 범위 벗어남'],
-    accept_defer:['#4ade80','📌','후속 이관 수락'],
-    dismiss_false_positive:['#34d399','✅','오탐 종료'],
+    accept_defer:['#4ade80','📌','추후 반영 수락'],
+    dismiss_false_positive:['#34d399','✅','오탐으로 닫기'],
   }[d.disposition]||['#9fabbe','⚖️',d.disposition_label||d.disposition];
   const defCol=d.defect_status==='confirmed'?'#fb7185':(d.defect_status==='refuted'?'#34d399':'#9fabbe');
   const bits=[];
   if(d.decision_question)bits.push(`<div><b>❓ 판정을 바꿀 질문:</b> ${esc(d.decision_question)}${d.verification_method?' <span style="color:var(--muted)">(확인: '+esc(d.verification_method)+')</span>':''}</div>`);
-  if(d.follow_up_ref||d.follow_up_due)bits.push(`<div><b>📌 후속 이관:</b> ${esc(d.follow_up_ref||'-')}${d.follow_up_due?' · 기한 '+esc(d.follow_up_due):''}</div>`);
+  if(d.follow_up_ref||d.follow_up_due)bits.push(`<div><b>📌 추후 반영:</b> ${esc(d.follow_up_ref||'-')}${d.follow_up_due?' · 기한 '+esc(d.follow_up_due):''}</div>`);
   if(d.reason)bits.push(`<div style="color:var(--muted)">${esc(d.reason)}</div>`);
   const targetFid=Number(fid||d.finding_id||0);
   const tsTxt=fmtRelaxEpoch(d.created_at);
@@ -7984,21 +8367,21 @@ function renderFindingDispositionDrawer(f,c){
   const defDisp=cur.disposition||'keep_blocking';
   const defSt=cur.defect_status||'confirmed';
   return `<details class="disp-drawer">
-    <summary>⚖️ 처분 기록 (차단 유지 · 증거 요청 · 비차단 강등 · PR 범위 벗어남 · 후속 이관 · 오탐 종료)</summary>
+    <summary>⚖️ 검토 결정 기록 (차단 유지 · 추가 확인 요청 · 비차단 전환 · PR 범위 벗어남 · 추후 반영 · 오탐으로 닫기)</summary>
     <div class="disp-form" id="dispForm_${fid}">
       <div class="disp-grid">
         <select class="disp-inp" id="dispType_${fid}" onchange="onDispTypeChange(${fid})">
           <option value="keep_blocking"${defDisp==='keep_blocking'?' selected':''}>🚫 차단 유지 (머지 차단 유지)</option>
-          <option value="request_evidence"${defDisp==='request_evidence'?' selected':''}>❓ 증거 요청 (차단 유지·질문 1개)</option>
-          <option value="downgrade_non_blocking"${defDisp==='downgrade_non_blocking'?' selected':''}>🟡 비차단 강등 (차단→비차단 전환·차단 해제)</option>
-          <option value="out_of_scope"${defDisp==='out_of_scope'?' selected':''}>🔀 PR 범위 벗어남 (범위 밖·차단 해제)</option>
-          <option value="accept_defer"${defDisp==='accept_defer'?' selected':''}>📌 후속 이관 수락 (사유만 필수)</option>
-          <option value="dismiss_false_positive"${defDisp==='dismiss_false_positive'?' selected':''}>✅ 오탐 종료 (결함 반박·해제)</option>
+          <option value="request_evidence"${defDisp==='request_evidence'?' selected':''}>❓ 추가 확인 요청 (차단 유지·질문 1개)</option>
+          <option value="downgrade_non_blocking"${defDisp==='downgrade_non_blocking'?' selected':''}>🟡 비차단 전환 (차단→비차단·보류 해제)</option>
+          <option value="out_of_scope"${defDisp==='out_of_scope'?' selected':''}>🔀 PR 범위 벗어남 (범위 밖·보류 해제)</option>
+          <option value="accept_defer"${defDisp==='accept_defer'?' selected':''}>📌 추후 반영 수락 (사유만 필수)</option>
+          <option value="dismiss_false_positive"${defDisp==='dismiss_false_positive'?' selected':''}>✅ 오탐으로 닫기 (문제 없음 확인·해제)</option>
         </select>
         <select class="disp-inp" id="dispDefect_${fid}" title="결함 존재 여부(머지 차단과 분리)">
-          <option value="confirmed"${defSt==='confirmed'?' selected':''}>결함 존재 (confirmed)</option>
-          <option value="unverified"${defSt==='unverified'?' selected':''}>결함 미확인 (unverified)</option>
-          <option value="refuted"${defSt==='refuted'?' selected':''}>결함 반박됨 (refuted)</option>
+          <option value="confirmed"${defSt==='confirmed'?' selected':''}>결함 존재</option>
+          <option value="unverified"${defSt==='unverified'?' selected':''}>결함 미확인</option>
+          <option value="refuted"${defSt==='refuted'?' selected':''}>문제 없음 확인</option>
         </select>
       </div>
       <div id="dispEvFields_${fid}"${defDisp==='request_evidence'?'':' hidden'}>
@@ -8011,11 +8394,11 @@ function renderFindingDispositionDrawer(f,c){
           <input class="disp-inp" id="dispFuDue_${fid}" type="text" placeholder="기한/마일스톤 예: 2026-12-20 (선택)" value="${escA(cur.follow_up_due||'')}" oninput="updateDispPreview(${fid})">
         </div>
       </div>
-      <input class="disp-inp" id="dispReason_${fid}" type="text" placeholder="${defDisp==='request_evidence'?'추가 메모 (선택)':'판단 근거 / 이관·반박 사유 (필수)'}" value="${escA(cur.reason||'')}" oninput="updateDispPreview(${fid})">
-      <div id="dispHfWarn_${fid}" class="disp-warn" hidden>🛡️ 보안·계정격리·데이터안전(Hard-Floor) 지적을 해제/이관하려 합니다. 반박 근거와 리스크를 반드시 재확인하세요.</div>
+      <input class="disp-inp" id="dispReason_${fid}" type="text" placeholder="${defDisp==='request_evidence'?'추가 메모 (선택)':'판단 근거 / 전환·보류 해제 사유 (필수)'}" value="${escA(cur.reason||'')}" oninput="updateDispPreview(${fid})">
+      <div id="dispHfWarn_${fid}" class="disp-warn" hidden>🛡️ 보안·계정격리·데이터안전(Hard-Floor) 항목의 차단을 해제하려 합니다. 판단 근거와 리스크를 반드시 재확인하세요.</div>
       <div class="disp-post-opts">
         <label>
-          <input type="checkbox" id="dispPost_${fid}" onchange="onDispPostChange(${fid})"> 💬 GitHub PR에 처분 댓글 게시
+          <input type="checkbox" id="dispPost_${fid}" onchange="onDispPostChange(${fid})"> 💬 GitHub PR에 검토 결과 댓글 게시
         </label>
         <label id="dispRevSumWrap_${fid}" class="disp-post-sub" hidden>
           <input type="checkbox" id="dispRevSum_${fid}" onchange="this.dataset.userTouched='1';updateDispPreview(${fid})"> 🧭 작성자 맥락 재검증 결과 요약 포함 <span id="dispRevSumHint_${fid}" style="color:var(--muted)"></span>
@@ -8026,7 +8409,7 @@ function renderFindingDispositionDrawer(f,c){
         <label style="font-size:11.5px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer">
           <input type="checkbox" id="dispHf_${fid}"${cur.hard_floor_flag?' checked':''} onchange="onDispTypeChange(${fid})"> 🛡️ Hard-Floor (보안·계정격리·데이터안전)
         </label>
-        <button type="button" class="rlx-btn rlx-btn-review" id="dispSubmitBtn_${fid}" onclick="submitFindingDisposition(${fid},this)">⚖️ 처분 저장</button>
+        <button type="button" class="rlx-btn rlx-btn-review" id="dispSubmitBtn_${fid}" onclick="submitFindingDisposition(${fid},this)">⚖️ 결정 저장</button>
       </div>
     </div>
   </details>`;
@@ -8064,7 +8447,7 @@ function onDispPostChange(fid){
   const postEl=document.getElementById('dispPost_'+fid);
   const btn=document.getElementById('dispSubmitBtn_'+fid);
   const wantPost=Boolean(postEl&&postEl.checked);
-  if(btn)btn.textContent=wantPost?'💬 처분 저장 · 댓글 게시':'⚖️ 처분 저장';
+  if(btn)btn.textContent=wantPost?'💬 결정 저장 · 댓글 게시':'⚖️ 결정 저장';
   syncDispReviewOption(fid);
   updateDispPreview(fid);
 }
@@ -8083,7 +8466,7 @@ function _syncDispReasonPlaceholder(fid){
   }else if(v==='request_evidence'){
     rEl.placeholder='추가 메모 (선택)';
   }else{
-    rEl.placeholder='판단 근거 / 이관·반박 사유 (필수)';
+    rEl.placeholder='판단 근거 / 전환·보류 해제 사유 (필수)';
   }
 }
 function updateDispPreview(fid){
@@ -8092,8 +8475,8 @@ function updateDispPreview(fid){
   const prevEl=document.getElementById('dispPreview_'+fid);
   if(!prevEl)return;
   if(!postEl||!postEl.checked){prevEl.hidden=true;return;}
-  const dispLabels={keep_blocking:'차단 유지',request_evidence:'증거 요청',downgrade_non_blocking:'비차단 강등',out_of_scope:'PR 범위 벗어남',accept_defer:'후속 이관 수락',dismiss_false_positive:'오탐 종료'};
-  const defLabels={confirmed:'결함 존재',unverified:'미확인',refuted:'결함 반박됨'};
+  const dispLabels={keep_blocking:'차단 유지',request_evidence:'추가 확인 요청',downgrade_non_blocking:'비차단 전환',out_of_scope:'PR 범위 벗어남',accept_defer:'추후 반영 수락',dismiss_false_positive:'오탐으로 닫기'};
+  const defLabels={confirmed:'결함 존재',unverified:'미확인',refuted:'문제 없음 확인'};
   const disp=(document.getElementById('dispType_'+fid)||{}).value||'keep_blocking';
   const def=(document.getElementById('dispDefect_'+fid)||{}).value||'unverified';
   const reason=((document.getElementById('dispReason_'+fid)||{}).value||'').trim();
@@ -8103,9 +8486,9 @@ function updateDispPreview(fid){
   const ver=((document.getElementById('dispVer_'+fid)||{}).value||'').trim();
   const sumEl=document.getElementById('dispRevSum_'+fid);
   const rv=_readyFindingReviewFor(fid);
-  const lines=[`[게시 미리보기]`, `- 처분 결과: ${dispLabels[disp]||disp} (${defLabels[def]||def})`];
+  const lines=[`[게시 미리보기]`, `- 결정: ${dispLabels[disp]||disp} (${defLabels[def]||def})`];
   if(reason)lines.push(`- 사유: ${reason}`);
-  if(disp==='accept_defer'&&(fuRef||fuDue))lines.push(`- 후속 이관: ${fuRef||'미지정'}${fuDue?' (기한: '+fuDue+')':''}`);
+  if(disp==='accept_defer'&&(fuRef||fuDue))lines.push(`- 추후 반영: ${fuRef||'미지정'}${fuDue?' (기한: '+fuDue+')':''}`);
   if(disp==='request_evidence'&&q)lines.push(`- 확인 요청 질문: ${q}`);
   if(ver)lines.push(`- 확인 방법: ${ver}`);
   if(sumEl&&sumEl.checked&&rv&&rv.result){
@@ -8153,32 +8536,32 @@ async function submitFindingDisposition(fid,btn){
   const post_comment=Boolean((document.getElementById('dispPost_'+fid)||{}).checked);
   const sumEl=document.getElementById('dispRevSum_'+fid);
   const include_review_summary=Boolean(post_comment&&sumEl&&!sumEl.disabled&&sumEl.checked);
-  if(disposition==='request_evidence'&&!decision_question){showToast('증거 요청 시 판정을 바꿀 핵심 질문 1개를 입력하세요',false);return;}
+  if(disposition==='request_evidence'&&!decision_question){showToast('추가 확인 요청 시 판정을 바꿀 핵심 질문 1개를 입력하세요',false);return;}
   if(disposition==='accept_defer'&&!reason&&!include_review_summary){
-    showToast('후속 이관 사유를 입력하거나 재검증 결과 요약을 포함하세요',false);return;
+    showToast('추후 반영 사유를 입력하거나 재검증 결과 요약을 포함하세요',false);return;
   }
   if(['keep_blocking','dismiss_false_positive','downgrade_non_blocking','out_of_scope'].includes(disposition)&&!reason&&!include_review_summary){showToast('판단 근거 또는 사유를 입력하거나 재검증 결과 요약을 포함하세요',false);return;}
   if(post_comment){
-    const sumMsg=include_review_summary?'(작성자 맥락 재검증 결과 요약 포함)':'(처분 내용만)';
-    if(!confirm(`처분을 저장하고 GitHub PR에 댓글${sumMsg}을 실제로 게시할까요?`))return;
+    const sumMsg=include_review_summary?'(작성자 맥락 재검증 결과 요약 포함)':'(검토 결정 내용만)';
+    if(!confirm(`검토 결정을 저장하고 GitHub PR에 댓글${sumMsg}을 실제로 게시할까요?`))return;
   }
   if(btn)btn.disabled=true;
   try{
     const r=await fetch('/api/finding-disposition',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
       body:JSON.stringify({finding_id:fid,disposition,defect_status,reason,follow_up_ref,follow_up_due,decision_question,verification_method,hard_floor_flag,post_comment,include_review_summary,force_publish_dryrun:post_comment})});
     const j=await r.json();
-    if(!j.ok){showToast('처분 저장 실패: '+esc(j.error||j.reason||'unknown'),false);return;}
+    if(!j.ok){showToast('결정 저장 실패: '+esc(j.error||j.reason||'unknown'),false);return;}
     if(post_comment){
       if(j.comment_posted){
-        showToast(`처분 저장 및 GitHub 댓글 게시 완료${j.review_summary_included?' (재검증 요약 포함)':''}`,false);
+        showToast(`검토 결정 저장 및 GitHub 댓글 게시 완료${j.review_summary_included?' (재검증 요약 포함)':''}`,false);
       }else{
-        showToast(`처분은 저장됐으나 댓글 게시 실패 (${esc(j.comment_error||'unknown')})`,false);
+        showToast(`검토 결정은 저장됐으나 댓글 게시 실패 (${esc(j.comment_error||'unknown')})`,false);
       }
     }else{
-      showToast(`처분 기록 완료: ${j.disposition_label||disposition}`,false);
+      showToast(`검토 결정 기록 완료: ${j.disposition_label||disposition}`,false);
     }
     await load();
-  }catch(e){showToast('처분 저장 중 오류가 발생했습니다',false);}
+  }catch(e){showToast('검토 결정 저장 중 오류가 발생했습니다',false);}
   finally{if(btn)btn.disabled=false;}
 }
 function renderForeignReleaseDrawer(f,c){
@@ -8186,14 +8569,29 @@ function renderForeignReleaseDrawer(f,c){
   const acked=Boolean(f.foreign_ack_posted);
   const revName=String(f.foreign_reviewer||'').replace(/^@+/,'').replace(/`/g,'');
   const fUrl=(typeof f.foreign_comment_url==='string'&&/^https:\\/\\/github\\.com\\//.test(f.foreign_comment_url))?f.foreign_comment_url:'';
+  const qUrl=(typeof f.foreign_question_comment_url==='string'&&/^https:\\/\\/github\\.com\\//.test(f.foreign_question_comment_url))?f.foreign_question_comment_url:'';
+  const qHead=String(f.foreign_question_head_sha||'');
+  const qSameHead=Boolean(qUrl&&qHead&&qHead===(c.head_sha||''));
   const ackBadge=acked?` <span class="stag" style="${pill('#38bdf8')}">참조 댓글 게시됨 · 공유 권장</span>`:'';
+  const qBadge=qSameHead?` <span class="stag" style="${pill('#a78bfa')}">질문 댓글 게시됨</span>`:'';
   return `<details class="disp-drawer" id="frelDrawer_${fid}" ontoggle="if(this.open)syncForeignReleaseReviewOption(${fid})">
-    <summary>🔓 로컬 차단 해제 · PR 근거 공유${ackBadge}</summary>
-    <div class="disp-form" id="frelForm_${fid}" data-card-id="${escA(String(c.id))}" data-head="${escA(c.head_sha||'')}" data-status="${escA(f.status||'')}" data-cid="${escA(f.comment_id==null?'':String(f.comment_id))}" data-updated="${escA(f.updated_at==null?'':String(f.updated_at))}" data-title="${escA(f.title||'')}" data-file="${escA(f.file||'')}" data-line="${escA(f.line==null?'':String(f.line))}" data-reviewer="${escA(revName)}" data-furl="${escA(fUrl)}">
+    <summary>🔓 로컬 차단 해제 · PR 근거 공유<span id="frelVerdictBadge_${fid}"></span>${ackBadge}${qBadge}</summary>
+    <div class="disp-form" id="frelForm_${fid}" data-card-id="${escA(String(c.id))}" data-head="${escA(c.head_sha||'')}" data-status="${escA(f.status||'')}" data-cid="${escA(f.comment_id==null?'':String(f.comment_id))}" data-updated="${escA(f.updated_at==null?'':String(f.updated_at))}" data-title="${escA(f.title||'')}" data-file="${escA(f.file||'')}" data-line="${escA(f.line==null?'':String(f.line))}" data-reviewer="${escA(revName)}" data-furl="${escA(fUrl)}" data-acked="${acked?'1':'0'}" data-qurl="${escA(qUrl)}" data-qhead="${escA(qHead)}">
+      <select class="disp-inp" id="frelMode_${fid}" onchange="this.dataset.userTouched='1';onForeignReleaseModeChange(${fid})">
+        <option value="hold_question">❓ 보류 유지 · 추가 확인 질문만 PR 공유 (차단 유지)</option>
+        <option value="release_needs_check">🔓 보류 해제 · 판단 유보(추가 확인 필요) 위임 공유</option>
+        <option value="release_non_blocking" id="frelOptNb_${fid}" selected>🔓 보류 해제 · 비차단 의견 (또는 로컬만 해제)</option>
+      </select>
+      <div id="frelEvFields_${fid}" hidden>
+        <input class="disp-inp" id="frelQ_${fid}" type="text" placeholder="추가 확인 질문 — 판정을 바꿀 핵심 질문" oninput="this.dataset.userTouched='1';updateForeignReleasePreview(${fid})" style="margin-bottom:5px">
+        <input class="disp-inp" id="frelVer_${fid}" type="text" placeholder="확인 방법 — 코드·테스트 확인 절차 (선택)" oninput="this.dataset.userTouched='1';updateForeignReleasePreview(${fid})">
+      </div>
       <input class="disp-inp" id="frelReason_${fid}" type="text" placeholder="판단 근거 입력 (예: 가드 확인됨 · 제 기준 비차단 의견)" oninput="updateForeignReleasePreview(${fid})">
+      <div id="frelWarn_${fid}" class="disp-warn" hidden></div>
+      <div id="frelQPostedNote_${fid}" class="disp-warn-amber" hidden></div>
       <div class="disp-post-opts">
         <label>
-          <input type="checkbox" id="frelPost_${fid}"${acked?' checked':''} onchange="onForeignReleasePostChange(${fid})"> 💬 GitHub PR에 내 보류 해제 및 코드 근거 공유
+          <input type="checkbox" id="frelPost_${fid}"${acked?' checked':''} onchange="this.dataset.userTouched='1';onForeignReleasePostChange(${fid})"> <span id="frelPostLbl_${fid}">💬 GitHub PR에 내 보류 해제 및 코드 근거 공유</span>
         </label>
         <label id="frelRevSumWrap_${fid}" class="disp-post-sub"${acked?'':' hidden'}>
           <input type="checkbox" id="frelRevSum_${fid}" onchange="this.dataset.userTouched='1';updateForeignReleasePreview(${fid})"> 🧭 코드 흐름 재검토 결과 요약 포함 <span id="frelRevSumHint_${fid}" style="color:var(--muted)"></span>
@@ -8201,74 +8599,246 @@ function renderForeignReleaseDrawer(f,c){
         <div id="frelPreview_${fid}" class="disp-preview" hidden></div>
       </div>
       <div class="disp-foot">
-        <span style="font-size:11px;color:var(--muted)">원 지적은 원 리뷰어 판단에 맡기고 내 승인 보류만 해제합니다</span>
+        <span id="frelFootHint_${fid}" style="font-size:11px;color:var(--muted)">원 지적은 원 리뷰어 판단에 맡기고 내 승인 보류만 해제합니다</span>
         <button type="button" class="rlx-btn btn-withdraw" id="frelSubmitBtn_${fid}" onclick="submitForeignRelease(${fid},this)">${acked?'💬 로컬 해제 · PR 근거 공유':'🔓 로컬 차단 해제'}</button>
       </div>
     </div>
   </details>`;
 }
+function _effectiveForeignCommentMode(mode,bv){
+  if(mode==='hold_question')return 'hold_question';
+  if(mode==='release_needs_check')return 'release_needs_check';
+  if(bv==='keep_blocking')return 'release_override';
+  return 'release_non_blocking';
+}
+function _foreignReviewVerdict(rv){
+  if(!rv||!rv.result)return '';
+  return String(rv.result.blocking_verdict||rv.verdict||'').trim().toLowerCase();
+}
 function syncForeignReleaseReviewOption(fid){
+  const form=document.getElementById('frelForm_'+fid);
+  const modeEl=document.getElementById('frelMode_'+fid);
+  const optNbEl=document.getElementById('frelOptNb_'+fid);
+  const badgeEl=document.getElementById('frelVerdictBadge_'+fid);
+  const qEl=document.getElementById('frelQ_'+fid);
+  const verEl=document.getElementById('frelVer_'+fid);
   const postEl=document.getElementById('frelPost_'+fid);
   const wrapEl=document.getElementById('frelRevSumWrap_'+fid);
   const sumEl=document.getElementById('frelRevSum_'+fid);
   const hintEl=document.getElementById('frelRevSumHint_'+fid);
   if(!wrapEl||!sumEl)return;
   const rv=_readyFindingReviewFor(fid);
+  const bv=_foreignReviewVerdict(rv);
+  if(badgeEl){
+    const bMeta={
+      needs_check:['#fbbf24','❓ 추가 확인 필요'],
+      keep_blocking:['#fb7185','🚫 차단 유지 권장'],
+      downgrade_non_blocking:['#fbbf24','🟡 비차단·해제 권장'],
+      false_positive:['#34d399','✅ 오탐·해제 권장'],
+    }[bv]||null;
+    badgeEl.innerHTML=bMeta?` <span class="stag" style="${pill(bMeta[0])}">${bMeta[1]}</span>`:'';
+  }
+  if(optNbEl){
+    optNbEl.textContent=bv==='keep_blocking'
+      ?'🔓 보류 해제 · 재검토 예외 해제 (사유 필수)'
+      :'🔓 보류 해제 · 비차단 의견 (또는 로컬만 해제)';
+  }
+  if(modeEl&&!modeEl.dataset.userTouched){
+    modeEl.value=(bv==='needs_check')?'hold_question':'release_non_blocking';
+  }
+  if(rv&&rv.result){
+    const rvId=String(rv.id||'');
+    if(qEl&&(!qEl.dataset.userTouched||(qEl.dataset.rvId&&qEl.dataset.rvId!==rvId&&!qEl.value.trim()))){
+      qEl.value=String(rv.result.decision_question||'').trim();
+      qEl.dataset.rvId=rvId;
+    }
+    if(verEl&&(!verEl.dataset.userTouched||(verEl.dataset.rvId&&verEl.dataset.rvId!==rvId&&!verEl.value.trim()))){
+      verEl.value=String(rv.result.verification_method||'').trim();
+      verEl.dataset.rvId=rvId;
+    }
+  }
+  const mode=modeEl?modeEl.value:'release_non_blocking';
+  const acked=Boolean(form&&form.dataset&&form.dataset.acked==='1');
+  if(postEl){
+    if(mode==='hold_question'){
+      postEl.checked=true;
+      postEl.disabled=true;
+    }else{
+      postEl.disabled=false;
+      if(!postEl.dataset.userTouched){
+        postEl.checked=(acked||mode==='release_needs_check');
+      }
+    }
+  }
   const wantPost=Boolean(postEl&&postEl.checked);
   if(!wantPost){
     wrapEl.hidden=true;
-    updateForeignReleasePreview(fid);
-    return;
-  }
-  wrapEl.hidden=false;
-  if(rv){
-    sumEl.disabled=false;
-    if(!sumEl.dataset.userTouched)sumEl.checked=true;
-    if(hintEl)hintEl.textContent=rv.stale?'(이전 커밋 재검토 결과)':'';
   }else{
-    sumEl.disabled=true;
-    sumEl.checked=false;
-    if(hintEl)hintEl.textContent='(먼저 아래 코드 흐름 재검토를 실행하면 포함할 수 있습니다)';
+    wrapEl.hidden=false;
+    if(rv){
+      sumEl.disabled=false;
+      if(!sumEl.dataset.userTouched)sumEl.checked=true;
+      if(hintEl)hintEl.textContent=rv.stale?'(이전 커밋 재검토 결과)':'';
+    }else{
+      sumEl.disabled=true;
+      sumEl.checked=false;
+      if(hintEl)hintEl.textContent='(먼저 아래 코드 흐름 재검토를 실행하면 포함할 수 있습니다)';
+    }
   }
+  _syncForeignReleaseChrome(fid);
   updateForeignReleasePreview(fid);
 }
-function onForeignReleasePostChange(fid){
+function _syncForeignReleaseChrome(fid){
+  const form=document.getElementById('frelForm_'+fid);
+  const modeEl=document.getElementById('frelMode_'+fid);
+  const evEl=document.getElementById('frelEvFields_'+fid);
   const postEl=document.getElementById('frelPost_'+fid);
+  const postLbl=document.getElementById('frelPostLbl_'+fid);
+  const hintEl=document.getElementById('frelFootHint_'+fid);
   const btn=document.getElementById('frelSubmitBtn_'+fid);
+  const warnEl=document.getElementById('frelWarn_'+fid);
+  const qNoteEl=document.getElementById('frelQPostedNote_'+fid);
+  const rv=_readyFindingReviewFor(fid);
+  const bv=_foreignReviewVerdict(rv);
+  const mode=modeEl?modeEl.value:'release_non_blocking';
+  const effMode=_effectiveForeignCommentMode(mode,bv);
   const wantPost=Boolean(postEl&&postEl.checked);
-  if(btn)btn.textContent=wantPost?'💬 로컬 해제 · PR 근거 공유':'🔓 로컬 차단 해제';
+  const d=(form&&form.dataset)||{};
+  const qSameHead=Boolean(d.qurl&&d.qhead&&d.qhead===(d.head||''));
+  if(evEl)evEl.hidden=!(mode==='hold_question'||mode==='release_needs_check');
+  if(postLbl){
+    postLbl.textContent=mode==='hold_question'
+      ?'💬 GitHub PR에 추가 확인 질문 댓글 게시 (내 승인 보류는 유지)'
+      :(mode==='release_needs_check'
+        ?'💬 GitHub PR에 판단 유보(추가 확인 필요) · 중복 보류 해제 공유'
+        :'💬 GitHub PR에 내 보류 해제 및 코드 근거 공유');
+  }
+  if(hintEl){
+    hintEl.textContent=mode==='hold_question'
+      ?'로컬 승인 차단은 유지하고 작성자·원 리뷰어에게 확인 질문만 공유합니다'
+      :(mode==='release_needs_check'
+        ?'판단을 단정하지 않고 원 리뷰어 확인에 위임하며 내 승인 보류만 해제합니다'
+        :'원 지적은 원 리뷰어 판단에 맡기고 내 승인 보류만 해제합니다');
+  }
+  if(btn){
+    btn.classList.remove('btn-withdraw','rlx-btn-review');
+    if(mode==='hold_question'){
+      btn.classList.add('rlx-btn-review');
+      btn.textContent='❓ 확인 질문 댓글 게시 (보류 유지)';
+      btn.disabled=qSameHead;
+    }else{
+      btn.classList.add('btn-withdraw');
+      btn.disabled=false;
+      btn.textContent=wantPost
+        ?(mode==='release_needs_check'?'💬 보류 해제 · 판단 유보 공유':'💬 로컬 해제 · PR 근거 공유')
+        :'🔓 로컬 차단 해제';
+    }
+  }
+  if(qNoteEl){
+    if(mode==='hold_question'&&qSameHead){
+      qNoteEl.innerHTML=`ℹ️ 현재 커밋에 이미 <a href="${escA(d.qurl)}" target="_blank" rel="noopener">확인 질문 댓글 ↗</a>을 게시했습니다. 답변 확인 후 위 선택을 보류 해제로 바꾸거나 새 커밋에서 다시 질문할 수 있습니다.`;
+      qNoteEl.hidden=false;
+    }else{
+      qNoteEl.hidden=true;
+    }
+  }
+  if(warnEl){
+    const downgraded=Boolean(rv&&rv.result&&rv.result.evidence_downgraded);
+    if(effMode==='release_override'){
+      warnEl.className='disp-warn';
+      warnEl.textContent='🛑 코드 흐름 재검토 결과는 차단 유지 권장입니다. 그래도 보류를 해제·공유하려면 운영자 판단 근거를 직접 입력하세요.';
+      warnEl.hidden=false;
+    }else if(mode==='release_non_blocking'&&bv==='needs_check'){
+      warnEl.className='disp-warn-amber';
+      warnEl.textContent='⚠️ 재검토 판정이 추가 확인 필요입니다. 직접 확인해 비차단으로 단정할 때만 이 모드를 쓰고, 미확인이면 위에서 보류 유지·질문 공유 또는 판단 유보 위임을 선택하세요.';
+      warnEl.hidden=false;
+    }else if((mode==='hold_question'||mode==='release_needs_check')&&downgraded){
+      warnEl.className='disp-warn-amber';
+      warnEl.textContent='🛡️ 미확인 근거로 확인 필요 상태로 조정된 결과입니다. 댓글 요약에 판정 주의 안내가 자동 포함되며, 위 확인 질문을 구체화해 게시할 수 있습니다.';
+      warnEl.hidden=false;
+    }else{
+      warnEl.hidden=true;
+    }
+  }
+}
+function onForeignReleaseModeChange(fid){
+  syncForeignReleaseReviewOption(fid);
+}
+function onForeignReleasePostChange(fid){
   syncForeignReleaseReviewOption(fid);
 }
 function updateForeignReleasePreview(fid){
   const form=document.getElementById('frelForm_'+fid);
+  const modeEl=document.getElementById('frelMode_'+fid);
   const postEl=document.getElementById('frelPost_'+fid);
   const prevEl=document.getElementById('frelPreview_'+fid);
   const rEl=document.getElementById('frelReason_'+fid);
+  const qEl=document.getElementById('frelQ_'+fid);
+  const verEl=document.getElementById('frelVer_'+fid);
   const sumEl=document.getElementById('frelRevSum_'+fid);
   const rv=_readyFindingReviewFor(fid);
+  const bv=_foreignReviewVerdict(rv);
+  const mode=modeEl?modeEl.value:'release_non_blocking';
+  const effMode=_effectiveForeignCommentMode(mode,bv);
   const hasSum=Boolean(postEl&&postEl.checked&&sumEl&&!sumEl.disabled&&sumEl.checked&&rv&&rv.result);
   if(rEl){
-    rEl.placeholder=hasSum?'추가 메모 (선택 — 코드 흐름 재검토 요약으로 대체됨)':'판단 근거 입력 (PR 공유 시 필수)';
+    if(effMode==='release_override'){
+      rEl.placeholder='운영자 판단 근거 입력 (차단 유지 판정 예외 해제·PR 공유 시 필수)';
+    }else if(mode==='hold_question'||mode==='release_needs_check'){
+      rEl.placeholder='추가 메모 (선택 — 위 확인 질문·재검토 요약과 함께 공유)';
+    }else{
+      rEl.placeholder=hasSum?'추가 메모 (선택 — 코드 흐름 재검토 요약으로 대체됨)':'판단 근거 입력 (PR 공유 시 필수)';
+    }
   }
   if(!prevEl)return;
   if(!postEl||!postEl.checked){prevEl.hidden=true;return;}
   const d=(form&&form.dataset)||{};
   const revRef=d.reviewer?('`'+d.reviewer+'` 의 '):'타 리뷰어의 ';
+  const headBit=(d.head||'').slice(0,10)?('`'+d.head.slice(0,10)+'` 기준 '):'';
   const reason=((rEl&&rEl.value)||'').trim();
+  const qTxt=((qEl&&qEl.value)||'').trim()||(hasSum?String(rv.result.decision_question||'').trim():'');
+  const verTxt=((verEl&&verEl.value)||'').trim()||(hasSum?String(rv.result.verification_method||'').trim():'');
   const loc=d.file?(' (`'+d.file+(d.line?':'+d.line:'')+'`)'):'';
-  const lines=[
-    '[게시 미리보기]',
-    `🤖 ${(d.head||'').slice(0,10)?'`'+(d.head||'').slice(0,10)+'` 기준 ':''}앞서 참조했던 ${revRef}지적에 대해 코드 흐름을 재검토한 결과, 제 기준에서는 머지 차단 사유까지는 아니라고 판단해 제 쪽 승인 보류를 해제(비차단 의견) 합니다.`,
-    `- 대상 항목: ${d.title||'(제목 없음)'}${loc}`,
-  ];
-  if(reason)lines.push(`- 판단 근거: ${reason}`);
-  lines.push('- 참고: 원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다.');
+  let lead='',noteLine='';
+  if(effMode==='hold_question'){
+    lead=`🤖 ${headBit}앞서 참조했던 ${revRef}지적에 대해 코드 흐름을 재검토했으나, 현재 제공된 코드 맥락만으로 차단 여부를 단정하기 어려워 추가 확인을 요청합니다(판단 유보 · 제 쪽 승인 보류 유지).`;
+    noteLine='- 참고: 원 지적의 최종 수정·해소 판단은 원 리뷰어를 따르며, 추가 확인 전까지 제 쪽 승인 보류를 유지합니다.';
+  }else if(effMode==='release_needs_check'){
+    lead=`🤖 ${headBit}앞서 참조했던 ${revRef}지적에 대해 코드 흐름을 재검토했으나, 현재 제공된 코드 맥락만으로 차단 여부를 단정하기 어려워 추가 확인이 필요합니다(판단 유보). 최종 확인·해소는 원 리뷰어 판단에 위임하고 제 쪽 중복 승인 보류만 해제합니다.`;
+    noteLine='- 참고: 판단을 단정하지 않고 위임하는 공유이며, 원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다.';
+  }else if(effMode==='release_override'){
+    lead=`🤖 ${headBit}앞서 참조했던 ${revRef}지적에 대해 자동 코드 흐름 재검토에서는 차단 유지 의견이 제시되었으나, 운영자 검토 결과 아래 사유로 제 쪽 승인 보류만 해제합니다.`;
+    noteLine='- 참고: 원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다.';
+  }else{
+    lead=`🤖 ${headBit}앞서 참조했던 ${revRef}지적에 대해 코드 흐름을 재검토한 결과, 제 기준에서는 머지 차단 사유까지는 아니라고 판단해 제 쪽 승인 보류를 해제(비차단 의견) 합니다.`;
+    noteLine='- 참고: 원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다.';
+  }
+  const lines=['[게시 미리보기]',lead,`- 대상 항목: ${d.title||'(제목 없음)'}${loc}`];
+  if(effMode==='hold_question'||effMode==='release_needs_check'){
+    if(qTxt)lines.push(`- 추가 확인 질문: ${qTxt}`);
+    if(verTxt)lines.push(`- 확인 방법: ${verTxt}`);
+  }
+  if(reason)lines.push(`- ${(effMode==='hold_question'||effMode==='release_needs_check')?'추가 메모':'판단 근거'}: ${reason}`);
+  lines.push(noteLine);
   if(hasSum){
     const r=rv.result;
-    lines.push('', `> 코드 흐름 재검토 요약${r.repro_status_label?' ('+r.repro_status_label+')':''}`);
+    const bvLbl={needs_check:'추가 확인 필요',keep_blocking:'차단 유지 권장',downgrade_non_blocking:'비차단·해제 권장',false_positive:'오탐·해제 권장'}[bv]||'';
+    const hdrParts=[];
+    if(bvLbl&&(effMode==='hold_question'||effMode==='release_needs_check'||effMode==='release_override'||bv==='needs_check'||bv==='keep_blocking'))hdrParts.push(bvLbl);
+    if(r.evidence_downgraded)hdrParts.push('자동 확인 전환');
+    if(r.repro_status_label)hdrParts.push(r.repro_status_label);
+    lines.push('', `> 코드 흐름 재검토 요약${hdrParts.length?' ('+hdrParts.join(' · ')+')':''}`);
+    if(r.evidence_downgraded){
+      const dgMap={no_checks:'검증 체크가 없어 확인 필요로 조정됨',unverified_evidence:'미확인 근거가 남아 확인 필요로 조정됨',all_code_citations_invalid:'제출된 코드 출처가 현재 커밋에서 검증되지 않아 확인 필요로 조정됨',no_verified_code_citation:'서버 검증된 실제 코드 출처가 없어 확인 필요로 조정됨'};
+      lines.push(`> - 판정 주의 (자동 확인 전환): ${dgMap[r.evidence_downgrade_reason||'']||'근거 부족으로 확인 필요로 조정됨'} — 서버가 자동으로 '추가 확인 필요'로 조정했습니다(아래 요약 원문은 조정 전 초안일 수 있음).`);
+    }
     if(r.summary)lines.push(`> - 결론: ${r.summary}`);
     if(r.author_context_analysis)lines.push(`> - 동작 원인 분석: ${r.author_context_analysis}`);
     if(r.blocking_rationale)lines.push(`> - 판단 사유: ${r.blocking_rationale}`);
+    if(effMode!=='hold_question'&&effMode!=='release_needs_check'){
+      if(r.decision_question)lines.push(`> - 추가 확인 질문: ${r.decision_question}`);
+      if(r.verification_method)lines.push(`> - 확인 방법: ${r.verification_method}`);
+    }
   }
   prevEl.textContent=lines.join('\\n');
   prevEl.hidden=false;
@@ -8277,23 +8847,64 @@ async function submitForeignRelease(fid,btn){
   const form=document.getElementById('frelForm_'+fid);
   if(!form)return;
   const d=form.dataset||{};
+  const mode=(document.getElementById('frelMode_'+fid)||{}).value||'release_non_blocking';
+  const rv=_readyFindingReviewFor(fid);
+  const bv=_foreignReviewVerdict(rv);
+  const effMode=_effectiveForeignCommentMode(mode,bv);
   const reason=((document.getElementById('frelReason_'+fid)||{}).value||'').trim();
-  const post_comment=Boolean((document.getElementById('frelPost_'+fid)||{}).checked);
+  const decision_question=((document.getElementById('frelQ_'+fid)||{}).value||'').trim();
+  const verification_method=((document.getElementById('frelVer_'+fid)||{}).value||'').trim();
+  const post_comment=(effMode==='hold_question')?true:Boolean((document.getElementById('frelPost_'+fid)||{}).checked);
   const sumEl=document.getElementById('frelRevSum_'+fid);
-  const include_review_summary=Boolean(post_comment&&sumEl&&!sumEl.disabled&&sumEl.checked&&_readyFindingReviewFor(fid));
-  if(post_comment&&!reason&&!include_review_summary){
-    showToast('PR 공유 댓글을 올리려면 판단 근거를 입력하거나 코드 흐름 재검토 요약을 포함하세요',false);
-    return;
+  const include_review_summary=Boolean(post_comment&&sumEl&&!sumEl.disabled&&sumEl.checked&&rv);
+  if(effMode==='hold_question'){
+    if(d.qurl&&d.qhead&&d.qhead===(d.head||'')){
+      showToast('현재 커밋에 이미 확인 질문 댓글을 게시했습니다',false);
+      return;
+    }
+    if(!decision_question&&!reason&&!include_review_summary){
+      showToast('추가 확인 질문·메모를 입력하거나 코드 흐름 재검토 요약을 포함하세요',false);
+      return;
+    }
+    const q=`내 승인 보류는 그대로 유지하고, GitHub PR에 추가 확인 질문 댓글${include_review_summary?' (재검토 요약 포함)':''}을 실제로 게시할까요?\\n원 리뷰어의 GitHub 스레드와 이 인스턴스의 승인 차단은 유지됩니다.`;
+    if(!confirm(q))return;
+  }else{
+    if(post_comment&&effMode==='release_override'&&!reason){
+      showToast('재검토 판정이 차단 유지입니다. PR에 공유하려면 운영자 판단 근거를 직접 입력하세요',false);
+      return;
+    }
+    if(post_comment&&effMode==='release_needs_check'&&!decision_question&&!reason&&!include_review_summary){
+      showToast('추가 확인 질문·메모를 입력하거나 코드 흐름 재검토 요약을 포함하세요',false);
+      return;
+    }
+    if(post_comment&&effMode==='release_non_blocking'&&!reason&&!include_review_summary){
+      showToast('PR 공유 댓글을 올리려면 판단 근거를 입력하거나 코드 흐름 재검토 요약을 포함하세요',false);
+      return;
+    }
+    let q='';
+    if(post_comment){
+      if(effMode==='release_override'){
+        q=`🛑 재검토 판정이 차단 유지 권장입니다.\\n그래도 로컬 승인 보류를 해제하고, 운영자 예외 판단 댓글${include_review_summary?' (재검토 요약 포함)':''}을 GitHub PR에 게시할까요?\\n원 리뷰어의 GitHub 스레드는 그대로 남습니다.`;
+      }else if(effMode==='release_needs_check'){
+        q=`타 리뷰어 차단 지적의 로컬 승인 보류를 해제하고, GitHub PR에 판단 유보(추가 확인 필요 · 원 리뷰어 위임) 댓글${include_review_summary?' (재검토 요약 포함)':''}을 실제로 게시할까요?\\n원 리뷰어의 GitHub 스레드는 그대로 남습니다.`;
+      }else{
+        const warnPfx=(bv==='needs_check')?'⚠️ 재검토 판정이 추가 확인 필요이지만 비차단 의견으로 공유합니다.\\n\\n':'';
+        q=`${warnPfx}타 리뷰어 차단 지적의 로컬 승인 보류를 해제하고, GitHub PR에 보류 해제 및 근거 댓글${include_review_summary?' (재검토 요약 포함)':''}을 실제로 게시할까요?\\n원 리뷰어의 GitHub 스레드는 그대로 남습니다.`;
+      }
+    }else{
+      const warnPfx=(bv==='keep_blocking')?'🛑 주의: 최신 코드 흐름 재검토 판정은 차단 유지 필요입니다.\\n\\n':(bv==='needs_check'?'❓ 참고: 최신 코드 흐름 재검토 판정은 추가 확인 필요입니다.\\n\\n':'');
+      q=`${warnPfx}다른 리뷰어가 올린 이 차단 지적을 로컬에서 수용(해제)할까요?\\n코드 수정 확인이 아니라, 이 Lookout 인스턴스의 승인 차단에서만 제외합니다.`;
+    }
+    if(!confirm(q))return;
   }
-  const q=post_comment
-    ?`타 리뷰어 차단 지적의 로컬 승인 보류를 해제하고, GitHub PR에 보류 해제 및 근거 댓글${include_review_summary?' (재검토 요약 포함)':''}을 실제로 게시할까요?\\n원 리뷰어의 GitHub 스레드는 그대로 남습니다.`
-    :'다른 리뷰어가 올린 이 차단 지적을 로컬에서 수용(해제)할까요?\\n코드 수정 확인이 아니라, 이 Lookout 인스턴스의 승인 차단에서만 제외합니다.';
-  if(!confirm(q))return;
   const payload={
-    action:'operator_dismiss',
+    action:effMode==='hold_question'?'foreign_share_question':'operator_dismiss',
     finding_id:Number(fid),
     post_comment,
+    comment_mode:effMode,
     reason,
+    decision_question:(effMode==='hold_question'||effMode==='release_needs_check')?decision_question:'',
+    verification_method:(effMode==='hold_question'||effMode==='release_needs_check')?verification_method:'',
     include_review_summary,
     force_publish_dryrun:post_comment,
   };
@@ -8303,24 +8914,36 @@ async function submitForeignRelease(fid,btn){
   if(d.cid!==undefined)payload.expected_comment_id=d.cid;
   if(d.updated!==undefined&&d.updated!=='')payload.expected_updated_at=Number(d.updated);
   if(btn)btn.disabled=true;
+  let postedHoldQ=false;
   try{
     const r=await fetch('/api/finding-action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(payload)});
     const j=await r.json();
     if(!j.ok){
-      const REJ={head_moved:'PR에 새 커밋이 올라와 처리하지 않았습니다 — 새 리뷰 카드에서 다시 확인하세요',newer_attempt:'같은 PR의 더 새 리뷰가 있어 처리하지 않았습니다',finding_changed:'그 사이 지적 상태가 바뀌어 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',card_changed:'그 사이 카드 상태가 바뀌어 처리하지 않았습니다',card_not_commented:'피드백 완료 카드에서만 처리할 수 있습니다',card_required:'대상 리뷰 카드를 확인할 수 없어 처리하지 않았습니다 — 새로 고침 후 다시 시도하세요',card_mismatch:'대상 리뷰 카드가 이 지적과 맞지 않아 처리하지 않았습니다',not_on_board:'이 카드에서 처리할 수 있는 지적이 아니어서 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',head_mismatch:'화면의 커밋과 카드의 커밋이 달라 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',pr_view_failed:'PR 상태를 확인할 수 없어 처리하지 않았습니다',pr_not_open:'열린(비draft) PR이 아니라 처리하지 않았습니다'};
-      showToast(REJ[j.reason]||'로컬 해제할 수 없습니다',false);
+      const REJ={head_moved:'PR에 새 커밋이 올라와 처리하지 않았습니다 — 새 리뷰 카드에서 다시 확인하세요',newer_attempt:'같은 PR의 더 새 리뷰가 있어 처리하지 않았습니다',finding_changed:'그 사이 지적 상태가 바뀌어 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',card_changed:'그 사이 카드 상태가 바뀌어 처리하지 않았습니다',card_not_commented:'피드백 완료 카드에서만 처리할 수 있습니다',card_required:'대상 리뷰 카드를 확인할 수 없어 처리하지 않았습니다 — 새로 고침 후 다시 시도하세요',card_mismatch:'대상 리뷰 카드가 이 지적과 맞지 않아 처리하지 않았습니다',not_on_board:'이 카드에서 처리할 수 있는 지적이 아니어서 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',head_mismatch:'화면의 커밋과 카드의 커밋이 달라 처리하지 않았습니다 — 새로 고침 후 다시 확인하세요',pr_view_failed:'PR 상태를 확인할 수 없어 처리하지 않았습니다',pr_not_open:'열린(비draft) PR이 아니라 처리하지 않았습니다',reason_required:'차단 유지 판정 예외 해제·공유 시 운영자 판단 근거를 직접 입력하세요',not_foreign_finding:'타 리뷰어 중복 지적에만 사용할 수 있습니다',bad_comment_mode:'잘못된 공유 모드입니다'};
+      showToast(REJ[j.reason]||'요청을 처리할 수 없습니다',false);
+      return;
+    }
+    if(effMode==='hold_question'){
+      if(j.comment_posted){
+        postedHoldQ=true;
+        showToast(`추가 확인 질문 댓글 게시 완료 — 내 승인 보류는 유지됩니다${j.review_summary_included?' (재검토 요약 포함)':''}`,false);
+        closeM();
+        load();
+      }else{
+        showToast(`확인 질문 댓글 미게시 (${esc(j.comment_error||'unknown')})`,false);
+      }
       return;
     }
     let msg=j.transitioned?'로컬 해제됨 — 모든 차단 해소, LGTM/승인 단계로 이동합니다 ✅':'타 리뷰어 차단을 로컬에서 해제했습니다';
     if(post_comment){
-      if(j.comment_posted)msg+=` · PR 근거 공유 댓글 게시 완료${j.review_summary_included?' (재검토 요약 포함)':''}`;
+      if(j.comment_posted)msg+=` · PR 공유 댓글 게시 완료${j.review_summary_included?' (재검토 요약 포함)':''}`;
       else msg+=` · 단, 공유 댓글 미게시 (${esc(j.comment_error||'unknown')})`;
     }
     showToast(msg,!!j.transitioned);
     closeM();
     load();
-  }catch(e){showToast('로컬 차단 해제 요청 중 오류가 발생했습니다',false);}
-  finally{if(btn)btn.disabled=false;}
+  }catch(e){showToast('요청 처리 중 오류가 발생했습니다',false);}
+  finally{if(btn&&!postedHoldQ)btn.disabled=false;}
 }
 async function relaxPublishReply(reqId){
   if(!confirm('저장된 완화 응답 댓글을 GitHub PR에 실제로 게시할까요?'))return;
@@ -8807,22 +9430,87 @@ async function diagnosticAction(d,action,data){
 }
 function closeM(){clearDigestTimer();window._DIGEST_AUTO_EXPAND_CARD_ID=null;clearRelaxReviewTimer();if(typeof closeGuidelinesModal==='function')closeGuidelinesModal();window._OPEN_DIGEST_CARD=null;window._OPEN_DIGEST_ID=null;window._OPEN_RELAX_CARD=null;closeDiag();closeSplitMenu();document.getElementById('ov').classList.remove('show')}
 document.getElementById('ov').onclick=e=>{if(e.target.id==='ov')closeM()};
-const ACT_MSG={start:'대기열에 등록됨 — 곧 리뷰를 시작합니다 ⏳',rereview:'재 리뷰 대기열에 등록됨 — 곧 분석을 시작합니다 🔄',unblock:'승인 요청 확인 중 ✅',ignore:'목록에서 제외됨',stop:'리뷰 중단됨 🛑',drain_coverage:'미검토 파일 소진 리뷰 대기열 등록 🔍',override_partial_review:'부분검토 차단 해제(waiver) 처리됨 🔓',override_sync_human_check:'Sync 사람확인 완료 처리됨 ✅'};
-async function act(e,action,id,engine,tier){e.stopPropagation();
+const ACT_MSG={start:'대기열에 등록됨 — 곧 리뷰를 시작합니다 ⏳',rereview:'재 리뷰 대기열에 등록됨 — 곧 분석을 시작합니다 🔄',gap_lens_rereview:'대상 쟁점 집중 렌즈 재리뷰 대기열 등록됨 — 곧 정밀 추적을 시작합니다 🎯',unblock:'승인 요청 확인 중 ✅',ignore:'목록에서 제외됨',stop:'리뷰 중단됨 🛑',drain_coverage:'남은 파일 이어서 리뷰 대기열 등록 🔍',override_partial_review:'부분검토 통과 처리됨 🔓',override_sync_human_check:'동기화 사람확인 완료 처리됨 ✅'};
+function buildApprovePerspectiveDraft(c){
+  const fg=(c&&c.foreign_gap)||{};
+  const glr=fg.gap_lens_resolution||{};
+  const outcomes=Array.isArray(glr.outcomes)?glr.outcomes:[];
+  const lines=['- **참고 검증 관점** (이슈 여부 확인 참고 · 수정 전 검토 제안):'];
+  if(outcomes.length){
+    outcomes.slice(0,2).forEach(o=>{
+      const loc=o.file?(o.line?`${o.file}:${o.line}`:o.file):'';
+      const why=String(o.rationale||o.title||'').replace(/@([A-Za-z0-9_-]+)/g,'`$1`').trim();
+      if(loc&&why)lines.push(`  - \`${loc}\` — ${why}`);
+      else if(why)lines.push(`  - ${why}`);
+      const chk=String(o.residual_check||'').replace(/@([A-Za-z0-9_-]+)/g,'`$1`').trim();
+      if(chk)lines.push(`  - 확인해 볼 점: ${chk}`);
+    });
+  }else{
+    lines.push('  - `파일:행` — 제 기준 검토에서 확인한 기존 가드·정상 흐름 근거를 1줄로 적어주세요.');
+    lines.push('  - 확인해 볼 점: 수정 전에 위 경로가 실제로 도달하는지 함께 확인해 보시면 불필요한 회귀를 줄이는 데 도움이 될 것 같습니다.');
+  }
+  lines.push('  - 제 기준에서는 위 관점으로 승인했으며, 실제 이슈 여부와 최종 반영 판단은 작성자·원 리뷰어 확인에 맡깁니다.');
+  return lines.join('\\n');
+}
+function mergeApproveBodyWithNote(baseBody,note){
+  const clean=String(note||'').trim().replace(/(?<![\\w`])@([A-Za-z0-9](?:[A-Za-z0-9_-]{0,38}))/g,'`$1`');
+  if(!clean)return baseBody||'';
+  const base=String(baseBody||'');
+  const sigIdx=base.lastIndexOf('\\n<sub>');
+  if(sigIdx>0)return base.slice(0,sigIdx)+'\\n\\n'+clean+base.slice(sigIdx);
+  return base+(base?'\\n\\n':'')+clean;
+}
+function toggleApproveNoteBox(cardId){
+  const chk=document.getElementById('apNoteChk_'+cardId);
+  const ed=document.getElementById('apNoteEditor_'+cardId);
+  if(ed)ed.hidden=!(chk&&chk.checked);
+  updateApprovePreview(cardId);
+}
+function updateApprovePreview(cardId){
+  const chk=document.getElementById('apNoteChk_'+cardId);
+  const txt=document.getElementById('apNoteTxt_'+cardId);
+  const box=document.getElementById('apPreviewBody_'+cardId);
+  const wrap=document.getElementById('apPreviewWrap_'+cardId);
+  if(!box)return;
+  const note=(chk&&chk.checked&&txt)?txt.value:'';
+  const merged=mergeApproveBodyWithNote(window._OPEN_APPROVE_BASE_BODY||'',note);
+  box.innerHTML=renderMiniMd(merged);
+  if(wrap&&chk&&chk.checked)wrap.classList.add('open');
+}
+async function act(e,action,id,engine,tier,digestId){e.stopPropagation();
+  if(action==='start'){
+    const startCard=(window._OPEN_DIGEST_CARD&&window._OPEN_DIGEST_CARD.id===id)
+      ?window._OPEN_DIGEST_CARD
+      :(Array.isArray(DATA)?DATA.find(x=>x&&x.id===id):null);
+    const smsg=buildStartConfirmMsg(startCard);
+    if(smsg&&!confirm(smsg))return;
+  }
+  let approveNote=null;
   if(action==='unblock'){
     const targetCard=(window._OPEN_DIGEST_CARD&&window._OPEN_DIGEST_CARD.id===id)
       ?window._OPEN_DIGEST_CARD
       :(Array.isArray(DATA)?DATA.find(x=>x&&x.id===id):null);
+    const chk=document.getElementById('apNoteChk_'+id);
+    const txt=document.getElementById('apNoteTxt_'+id);
+    if(chk&&chk.checked&&txt&&txt.value.trim())approveNote=txt.value.trim();
+    else approveNote='';
     const cmsg=buildApproveConfirmMsg(targetCard);
     if(cmsg&&!confirm(cmsg))return;
   }
   showToast(ACT_MSG[action]||'처리됨', action!=='ignore');
   let j={};
-  try{const body=engine?{action,card_id:id,engine}:{action,card_id:id};if(engine&&tier)body.model_tier=tier;const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(body)});j=await r.json();}catch(err){}
+  try{
+    const body=engine?{action,card_id:id,engine}:{action,card_id:id};
+    if(engine&&tier)body.model_tier=tier;
+    if(digestId!=null&&Number(digestId)>0)body.digest_id=Number(digestId);
+    if(action==='unblock'&&approveNote!==null)body.approve_note=approveNote;
+    const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(body)});
+    j=await r.json();
+  }catch(err){}
   if(action==='unblock'&&j&&j.ok===false)
     showToast(j.reason?'승인 보류 — '+esc(j.reason)+(j.review_restored?' · 리뷰 카드로 돌아갔습니다':' · 승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다'):'승인할 수 없습니다 — 게이트 상태를 확인하세요',false);
-  if(['start','rereview','drain_coverage','override_partial_review','override_sync_human_check'].includes(action)&&j&&j.ok===false)
-    showToast(action==='rereview'||action==='drain_coverage'?'요청을 시작할 수 없습니다 — PR/head 상태를 확인하세요':action==='start'?'시작할 수 없습니다 — '+(engine?engReason(engine)||'엔진 상태 확인':'엔진 상태 확인'):'상태를 변경할 수 없습니다 — 카드 상태를 확인하세요',false);
+  if(['start','rereview','gap_lens_rereview','drain_coverage','override_partial_review','override_sync_human_check'].includes(action)&&j&&j.ok===false)
+    showToast(action==='gap_lens_rereview'?'집중 렌즈 재리뷰를 시작할 수 없습니다 — 최신 통과 간극 대조의 대상 쟁점·PR 상태를 확인하세요':(action==='rereview'||action==='drain_coverage'?'요청을 시작할 수 없습니다 — PR/head 상태를 확인하세요':action==='start'?'시작할 수 없습니다 — '+(engine?engReason(engine)||'엔진 상태 확인':'엔진 상태 확인'):'상태를 변경할 수 없습니다 — 카드 상태를 확인하세요'),false);
   closeM();load();}
 function showToast(msg,spin){
   let t=document.getElementById('toast');
@@ -8832,20 +9520,37 @@ function showToast(msg,spin){
   window._tt=setTimeout(()=>t.classList.remove('show'),2600);
 }
 function stopReview(e,id){e.stopPropagation();
-  if(confirm('이 리뷰를 강제 중단할까요? (진행 중인 분석을 종료하고 목록에서 제외)'))act(e,'stop',id);}
+  if(confirm('진행 중인 리뷰를 중단할까요? (분석을 종료하고 목록에서 제외합니다)'))act(e,'stop',id);}
+function startGapLensRereview(e,id,digestId,count){e.stopPropagation();
+  const n=Math.max(1,Number(count||1));
+  const msg=`PR 전체를 다시 훑지 않고, 통과 간극의 대상 쟁점 ${n}건만 집중 렌즈(심층 · 타 계열 우선)로 워크트리 끝까지 정밀 재검토할까요?\\n\\n- 차단 확정 시: 타 리뷰어 원 댓글 링크 참조 안내 후 피드백 완료로 전환\\n- 비차단·오탐 확정 시: 현재 커밋에서 집중 재검토 완료로 종결 (승인 대기 루프 종료)`;
+  if(confirm(msg))act(e,'gap_lens_rereview',id,null,null,digestId);}
 function reReview(e,id,kind,status){e.stopPropagation();
+  if(kind==='approve'&&['approve_blocked','done'].includes(status)){
+    const cObj=(window._OPEN_DIGEST_CARD&&window._OPEN_DIGEST_CARD.id===id)
+      ?window._OPEN_DIGEST_CARD
+      :(Array.isArray(DATA)?DATA.find(x=>x&&x.id===id):null);
+    const fg=cObj&&cObj.foreign_gap;
+    const pgd=fg&&fg.pass_gap_digest;
+    const glrActive=Boolean(fg&&fg.gap_lens_resolution&&fg.gap_lens_resolution.active);
+    const focusN=(pgd&&!pgd.stale_head&&!pgd.stale_activity)?(Number(pgd.missed_count||0)+Number(pgd.needs_check_count||0)):0;
+    if(!glrActive&&focusN>0){
+      const promptFocus=`최신 통과 간극 대조에 미해결 대상 쟁점 ${focusN}건이 있습니다.\\n\\n[확인] 🎯 대상 쟁점 ${focusN}건만 집중 렌즈 재리뷰 (권장 — 심층 타 계열 우선)\\n[취소] 다음 창에서 전체 PR 재리뷰 선택`;
+      if(confirm(promptFocus)){act(e,'gap_lens_rereview',id,null,null,pgd.id||0);return;}
+    }
+  }
   const msg=(kind==='review'&&status==='commented')
     ?'커밋 변경 없이 현재 head를 다시 리뷰할까요?\\n피드백 완료 상태의 재리뷰 결과는 GitHub에 자동 게시되지 않고 dry-run 초안으로 저장됩니다. 확인 후 "💬 dry-run 게시"로 올릴 수 있습니다.'
     :'커밋 변경 없이 현재 head를 다시 리뷰할까요? 기존 승인 대기 게이트는 취소됩니다.';
   if(confirm(msg))act(e,'rereview',id);}
 function ignoreCard(e,id){e.stopPropagation();
-  if(confirm('이 PR을 목록에서 제외할까요? (리뷰하지 않음)'))act(e,'ignore',id);}
+  if(confirm('현재 커밋을 목록에서 숨길까요?\\n(리뷰하지 않으며, 작성자가 새 커밋을 push하면 자동으로 다시 나타납니다.)'))act(e,'ignore',id);}
 function publishDryRun(e,id){e.stopPropagation();
   if(confirm('dry-run 댓글을 실제 GitHub PR 댓글로 게시할까요?'))act(e,'publish_dryrun',id);}
 function drainCoverage(e,id,engine){e.stopPropagation();
-  if(confirm('남은 미검토 프로덕션 파일에 대해 소진(drain) 리뷰를 실행할까요?'))act(e,'drain_coverage',id,engine);}
+  if(confirm('남은 미검토 프로덕션 파일을 이어서 리뷰할까요?'))act(e,'drain_coverage',id,engine);}
 function overridePartialReview(e,id){e.stopPropagation();
-  if(confirm('현재 미검토 프로덕션 파일들을 이 해시 기준으로 면제(waive)하고 부분검토 LGTM 차단을 해제할까요?'))act(e,'override_partial_review',id);}
+  if(confirm('현재 미검토 프로덕션 파일들의 검토를 생략하고 부분검토 통과 처리할까요?'))act(e,'override_partial_review',id);}
 function overrideSyncCheck(e,id){e.stopPropagation();
   if(confirm('이 sync/릴리즈 PR의 사람 확인을 완료하고 LGTM 차단을 해제할까요?'))act(e,'override_sync_human_check',id);}
 // F9: finding 결정 버튼은 인라인 onclick 문자열 대신 data-* 속성 + 위임 리스너로 연결한다.
@@ -8860,8 +9565,10 @@ document.addEventListener('click',e=>{
 });
 async function acceptAuthorDecision(e,id,action,cardId,head,status,foreign,cid,updated){e.stopPropagation();
   const isWdr=action==='operator_dismiss';
+  const fBv=foreign?_foreignReviewVerdict(_readyFindingReviewFor(id)):'';
+  const fWarn=fBv==='keep_blocking'?'🛑 주의: 최신 코드 흐름 재검토 판정은 차단 유지 필요입니다.\\n\\n':(fBv==='needs_check'?'❓ 참고: 최신 코드 흐름 재검토 판정은 추가 확인 필요입니다.\\n\\n':'');
   const q=foreign
-    ?'다른 리뷰어가 올린 이 차단 지적을 로컬에서 수용(해제)할까요?\\n코드 수정 확인이 아니라, 이 Lookout 인스턴스의 승인 차단에서만 제외합니다. 원 리뷰어의 GitHub 스레드는 그대로 남습니다.'
+    ?`${fWarn}다른 리뷰어가 올린 이 차단 지적을 로컬에서 수용(해제)할까요?\\n코드 수정 확인이 아니라, 이 Lookout 인스턴스의 승인 차단에서만 제외합니다. 원 리뷰어의 GitHub 스레드는 그대로 남습니다.`
     :(isWdr?'이 의견을 철회할까요? 철회된 의견은 더 이상 머지(LGTM)를 막지 않습니다.':'작성자의 답변을 수용할까요? 이 코멘트는 더 이상 머지(LGTM)를 막지 않습니다.');
   if(!confirm(q))return;
   const payload={action,finding_id:id};
@@ -9255,7 +9962,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/action":
             self._send(200, json.dumps(do_action_detail(
                 data.get("action"), int(data.get("card_id", 0)), data.get("engine"),
-                model_tier=data.get("model_tier")), ensure_ascii=False))
+                model_tier=data.get("model_tier"), digest_id=data.get("digest_id"),
+                approve_note=data.get("approve_note")), ensure_ascii=False))
             return
         elif self.path == "/api/finding-action":
             self._send(200, json.dumps(_finding_action_from_post(data)))

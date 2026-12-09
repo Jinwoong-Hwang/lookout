@@ -1664,11 +1664,11 @@ out.prConvergeKeep=renderRelaxAiReviewHtml(1,rv('keep_blocking'),req('pr','conve
 out.stale=renderRelaxAiReviewHtml(1,rv('accept_defer',true),req('finding','dismiss'));
 process.stdout.write(JSON.stringify(out));
 """)
-        self.assertIn("AI는 후속 이관(defer)을 권고 — 현재 요청은 지적 철회(dismiss)이므로 바로 수락하지 말고", out["dismissDefer"])
+        self.assertIn("AI는 추후 반영(defer)을 권고 — 현재 요청은 지적 철회(dismiss)이므로 바로 수락하지 말고", out["dismissDefer"])
         self.assertNotIn("권장 행동: 수락", out["dismissDefer"])
         self.assertIn("권장 행동: 수락 (지적 철회)", out["dismissDismiss"])
-        self.assertIn("권장 행동: 수락 (후속 이관)", out["deferDefer"])
-        self.assertIn("현재 요청은 후속 이관(defer)", out["deferDismiss"])
+        self.assertIn("권장 행동: 수락 (추후 반영)", out["deferDefer"])
+        self.assertIn("현재 요청은 추후 반영(defer)", out["deferDismiss"])
         self.assertNotIn("권장 행동: 수락", out["deferDismiss"])
         self.assertIn("권장 행동: 거절 (지적 유지", out["deferKeep"])
         self.assertIn("권장 행동: 수락 (리뷰 중단)", out["prPauseAccept"])
@@ -1677,7 +1677,7 @@ process.stdout.write(JSON.stringify(out));
         self.assertNotIn("권장 행동", out["stale"])
         self.assertNotIn("AI는", out["stale"])
         # 실제 버튼: 요청 action 그대로 수락을 보낸다(배너가 다른 처분을 실행하지 않는다)
-        self.assertIn("acceptBtnMap={dismiss:'수락 (지적 철회)',defer:'수락 (후속 이관)'", dashboard.HTML)
+        self.assertIn("acceptBtnMap={dismiss:'수락 (지적 철회)',defer:'수락 (추후 반영)'", dashboard.HTML)
         self.assertIn("relaxDecide(${r.id},'accept','${escA(r.requested_action)}'", dashboard.HTML)
         self.assertIn("renderRelaxAiReviewHtml(r.id,rv,r)", dashboard.HTML)
 
@@ -2376,7 +2376,7 @@ process.stdout.write(JSON.stringify({case1, case2, case3}));
         self.assertIn("'superseded'", dashboard.HTML)
         self.assertIn("r.requested_action==='none'", dashboard.HTML)
         self.assertIn("중복 요청", dashboard.HTML)
-        self.assertIn("작성자 주장 반박", dashboard.HTML)
+        self.assertIn("코드와 불일치", dashboard.HTML)
         self.assertIn("검토 근거:", dashboard.HTML)
 
 

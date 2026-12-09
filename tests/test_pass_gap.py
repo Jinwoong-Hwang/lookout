@@ -559,6 +559,20 @@ console.log('PASS_GAP_JS_OK');
         self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
         self.assertIn("PASS_GAP_JS_OK", proc.stdout)
 
+    def test_max_concurrent_digests_default_bounds_and_settings_ui(self):
+        from unittest import mock as _mock
+        from src import settings
+
+        self.assertEqual(settings.SCHEMA["max_concurrent_digests"], ("int", (1, 5)))
+        with _mock.patch.dict(config.CFG, {"max_concurrent_digests": 3}):
+            self.assertEqual(settings.effective(self.c, "max_concurrent_digests"), 3)
+        settings.apply_updates(self.c, {"max_concurrent_digests": 5})
+        self.assertEqual(settings.effective(self.c, "max_concurrent_digests"), 5)
+        with self.assertRaises(ValueError):
+            settings.apply_updates(self.c, {"max_concurrent_digests": 6})
+        self.assertIn("max_concurrent_digests", dashboard.HTML)
+        self.assertIn("요약 · 통과 간극 대조 동시 실행", dashboard.HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

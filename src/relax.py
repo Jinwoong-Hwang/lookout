@@ -44,7 +44,7 @@ ACTION_LABELS = {
     "dismiss": "의견 철회",
     "converge_only": "수렴 모드(신규 탐색 중단)",
     "pause_pr": "PR 자동 리뷰 일시 중단",
-    "defer": "후속 이관(추후 반영)",
+    "defer": "추후 반영",
     "none": "유지(거절)",
 }
 VALID_FINDING_STATUSES = frozenset({
@@ -1883,16 +1883,16 @@ VALID_DISPOSITIONS = frozenset({
 })
 DISPOSITION_LABELS = {
     "keep_blocking": "차단 유지",
-    "request_evidence": "증거 요청",
-    "downgrade_non_blocking": "비차단 강등",
+    "request_evidence": "추가 확인 요청",
+    "downgrade_non_blocking": "비차단 전환",
     "out_of_scope": "PR 범위 벗어남",
-    "accept_defer": "후속 이관 수락",
-    "dismiss_false_positive": "오탐 종료",
+    "accept_defer": "추후 반영 수락",
+    "dismiss_false_positive": "오탐으로 닫기",
 }
 VALID_DEFECT_STATUSES = frozenset({"confirmed", "refuted", "unverified"})
 DEFECT_STATUS_LABELS = {
     "confirmed": "결함 존재",
-    "refuted": "결함 반박됨",
+    "refuted": "문제 없음 확인",
     "unverified": "미확인",
 }
 
@@ -2027,7 +2027,7 @@ def _build_disposition_comment_body(
     head_short = (head_sha or "")[:10]
     mention = f"@{author_login} " if author_login else ""
     head_bit = f"`{head_short}` 기준 " if head_short else ""
-    lines = [f"🤖 {mention}{head_bit}리뷰 처분 안내입니다.", ""]
+    lines = [f"🤖 {mention}{head_bit}리뷰 검토 결과 안내입니다.", ""]
 
     title = str(finding["title"] or "").strip() if finding is not None else ""
     fpath = str(finding["file"] or "").strip() if finding is not None else ""
@@ -2037,13 +2037,13 @@ def _build_disposition_comment_body(
         lines.append(f"- **대상 항목**: {title or '(제목 없음)'}{loc}")
     disp_lbl = DISPOSITION_LABELS.get(disposition, disposition)
     def_lbl = DEFECT_STATUS_LABELS.get(defect_status, defect_status)
-    lines.append(f"- **처분 결과**: **{disp_lbl}** ({def_lbl})")
+    lines.append(f"- **결정**: **{disp_lbl}** ({def_lbl})")
     if reason:
         lines.append(f"- **사유**: {reason}")
     if disposition == "accept_defer" and (follow_up_ref or follow_up_due):
         due_txt = f" (기한: {follow_up_due})" if follow_up_due else ""
         ref_txt = follow_up_ref or "미지정"
-        lines.append(f"- **후속 이관**: {ref_txt}{due_txt}")
+        lines.append(f"- **추후 반영**: {ref_txt}{due_txt}")
     if disposition == "request_evidence" and decision_question:
         lines.append(f"- **확인 요청 질문**: {decision_question}")
     if verification_method:
@@ -2277,7 +2277,7 @@ def record_finding_disposition(
                         finding=fresh_f,
                         card=target_card,
                         action="operator_defer",
-                        evidence_label=f"후속 이관 수락: {reason_s}",
+                        evidence_label=f"추후 반영 수락: {reason_s}",
                         decision_kind="deferred",
                         follow_up_text=fu_txt,
                         enforce_board_membership=False,
@@ -2298,7 +2298,7 @@ def record_finding_disposition(
                         finding=fresh_f,
                         card=target_card,
                         action="operator_dismiss",
-                        evidence_label=f"오탐 종료: {reason_s}",
+                        evidence_label=f"오탐으로 닫기: {reason_s}",
                         decision_kind="disputed_guard",
                         enforce_board_membership=False,
                     )
@@ -2399,9 +2399,66 @@ def record_finding_disposition(
     }
 
 
+FOREIGN_COMMENT_MODES = frozenset({
+    "release_non_blocking",
+    "release_needs_check",
+    "release_override",
+    "hold_question",
+})
+_FOREIGN_DOWNGRADE_REASONS = {
+    "no_checks": "검증 체크가 없어 확인 필요로 조정됨",
+    "unverified_evidence": "미확인 근거가 남아 확인 필요로 조정됨",
+    "all_code_citations_invalid": "제출된 코드 출처가 현재 HEAD에서 검증되지 않아 확인 필요로 조정됨",
+    "no_verified_code_citation": "서버 검증된 실제 코드 출처가 없어 확인 필요로 조정됨",
+}
+_FOREIGN_VERDICT_LABELS = {
+    "needs_check": "추가 확인 필요",
+    "keep_blocking": "차단 유지 권장",
+    "downgrade_non_blocking": "비차단·해제 권장",
+    "false_positive": "오탐·해제 권장",
+}
+
+
 def _foreign_release_marker(fp: str) -> str:
     tok = commenter._foreign_fp_token(fp)
     return f"<!-- hermes:foreign-release={tok} -->" if tok else ""
+
+
+def _foreign_question_marker(fp: str) -> str:
+    tok = commenter._foreign_fp_token(fp)
+    return f"<!-- hermes:foreign-question={tok} -->" if tok else ""
+
+
+def resolve_foreign_comment_mode(
+    requested_mode: str = "auto",
+    review_res: dict | None = None,
+) -> str:
+    """Resolve the comment tone/mode for a foreign blocker share comment.
+
+    - Explicit valid modes (`release_non_blocking`, `release_needs_check`,
+      `release_override`, `hold_question`) are respected as requested.
+    - `auto` derives the mode from `review_res.blocking_verdict` so a `needs_check`
+      or `keep_blocking` review is never mislabeled as a non-blocking opinion.
+    """
+    req = str(requested_mode or "auto").strip().lower()
+    if req in FOREIGN_COMMENT_MODES:
+        return req
+    bv = str((review_res or {}).get("blocking_verdict") or "").strip().lower()
+    if bv == "needs_check":
+        return "release_needs_check"
+    if bv == "keep_blocking":
+        return "release_override"
+    return "release_non_blocking"
+
+
+def _parse_review_result_json(review_row: Any) -> dict | None:
+    if review_row is None or not review_row["result_json"]:
+        return None
+    try:
+        parsed = json.loads(review_row["result_json"])
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def build_foreign_release_comment_body(
@@ -2412,12 +2469,24 @@ def build_foreign_release_comment_body(
     head_sha: str,
     review_row: Any = None,
     nonce: str,
+    comment_mode: str = "auto",
+    decision_question: str = "",
+    verification_method: str = "",
 ) -> tuple[str, bool]:
-    """Build a polite Korean GitHub PR comment releasing only our own approval hold on a foreign blocker.
+    """Build a polite Korean GitHub PR comment for a foreign blocker share/question.
 
-    Never `@mentions` the original reviewer (uses backticks) and explicitly defers final resolution
-    to the original reviewer. Ends with `<!-- hermes:foreign-release=... -->` and
-    `<!-- hermes:relax-post=... -->` so Lookout's own parsers ignore it.
+    Supports verdict-aligned modes:
+    - `release_non_blocking`: releases only our approval hold as a non-blocking opinion.
+    - `release_needs_check`: releases our duplicate approval hold while deferring judgment
+      (explicitly marked as needs-check / uncertain — never mislabeled as non-blocking).
+    - `release_override`: releases our approval hold with explicit operator rationale even
+      though automated re-review recommended keeping the block.
+    - `hold_question`: keeps our approval hold and shares the verification question/method.
+
+    Never `@mentions` the original reviewer (uses backticks) and explicitly defers final
+    resolution to the original reviewer. Ends with `<!-- hermes:foreign-release=... -->`
+    (or `<!-- hermes:foreign-question=... -->`) and `<!-- hermes:relax-post=... -->` so
+    Lookout's own parsers ignore it.
     """
     head_short = (head_sha or "")[:10]
     author_clean = str(author_login or "").strip().lstrip("@")
@@ -2437,13 +2506,43 @@ def build_foreign_release_comment_body(
     rev_ref = f"`{foreign_rev}` 의 " if foreign_rev else "타 리뷰어의 "
     link_ref = f"[지적]({foreign_url})" if foreign_url else "지적"
 
-    lines = [
-        (
+    res = _parse_review_result_json(review_row)
+    mode = resolve_foreign_comment_mode(comment_mode, res)
+
+    if mode == "hold_question":
+        lead = (
+            f"🤖 {mention}{head_bit}앞서 참조했던 {rev_ref}{link_ref}에 대해 코드 흐름을 재검토했으나, "
+            "현재 제공된 코드 맥락만으로 차단 여부를 단정하기 어려워 "
+            "**추가 확인을 요청합니다(판단 유보 · 제 쪽 승인 보류 유지)**."
+        )
+        note_line = (
+            "- **참고**: 원 지적의 최종 수정·해소 판단은 원 리뷰어를 따르며, "
+            "추가 확인 전까지 제 쪽 승인 보류를 유지합니다."
+        )
+    elif mode == "release_needs_check":
+        lead = (
+            f"🤖 {mention}{head_bit}앞서 참조했던 {rev_ref}{link_ref}에 대해 코드 흐름을 재검토했으나, "
+            "현재 제공된 코드 맥락만으로 차단 여부를 단정하기 어려워 **추가 확인이 필요합니다(판단 유보)**. "
+            "최종 확인·해소는 원 리뷰어 판단에 위임하고 **제 쪽 중복 승인 보류만 해제**합니다."
+        )
+        note_line = (
+            "- **참고**: 판단을 단정하지 않고 위임하는 공유이며, "
+            "원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다."
+        )
+    elif mode == "release_override":
+        lead = (
+            f"🤖 {mention}{head_bit}앞서 참조했던 {rev_ref}{link_ref}에 대해 자동 코드 흐름 재검토에서는 "
+            "**차단 유지** 의견이 제시되었으나, 운영자 검토 결과 아래 사유로 **제 쪽 승인 보류만 해제**합니다."
+        )
+        note_line = "- **참고**: 원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다."
+    else:
+        lead = (
             f"🤖 {mention}{head_bit}앞서 참조했던 {rev_ref}{link_ref}에 대해 코드 흐름을 재검토한 결과, "
             "제 기준에서는 머지 차단 사유까지는 아니라고 판단해 **제 쪽 승인 보류를 해제(비차단 의견)** 합니다."
-        ),
-        "",
-    ]
+        )
+        note_line = "- **참고**: 원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다."
+
+    lines = [lead, ""]
 
     title = str(finding["title"] or "").strip() if finding is not None else ""
     fpath = str(finding["file"] or "").strip() if finding is not None else ""
@@ -2451,51 +2550,84 @@ def build_foreign_release_comment_body(
     loc = f" (`{fpath}{':' + fline if fline else ''}`)" if fpath else ""
     if title or loc:
         lines.append(f"- **대상 항목**: {title or '(제목 없음)'}{loc}")
+
+    q_clean = str(decision_question or "").strip()
+    ver_clean = str(verification_method or "").strip()
+    if mode in ("hold_question", "release_needs_check"):
+        if not q_clean and res is not None:
+            q_clean = str(res.get("decision_question") or "").strip()
+        if not ver_clean and res is not None:
+            ver_clean = str(res.get("verification_method") or "").strip()
+        if q_clean:
+            lines.append(f"- **추가 확인 질문**: {q_clean}")
+        if ver_clean:
+            lines.append(f"- **확인 방법**: {ver_clean}")
+
     reason_clean = str(reason or "").strip()
     if reason_clean:
-        lines.append(f"- **판단 근거**: {reason_clean}")
-    lines.append("- **참고**: 원 지적의 최종 수정·해소 여부는 원 리뷰어 판단을 따릅니다.")
+        reason_lbl = "추가 메모" if mode in ("hold_question", "release_needs_check") else "판단 근거"
+        lines.append(f"- **{reason_lbl}**: {reason_clean}")
+    lines.append(note_line)
 
     review_included = False
-    if review_row is not None and review_row["result_json"]:
-        try:
-            res = json.loads(review_row["result_json"])
-        except ValueError:
-            res = None
-        if isinstance(res, dict):
-            repro_lbl = str(res.get("repro_status_label") or "").strip()
-            rv_head = str(review_row["head_sha"] or "")
-            stale_note = (
-                f" · 이전 커밋 `{rv_head[:10]}` 기준"
-                if rv_head and head_sha and rv_head != head_sha
-                else ""
+    if res is not None:
+        bv = str(res.get("blocking_verdict") or "").strip().lower()
+        bv_lbl = _FOREIGN_VERDICT_LABELS.get(bv, "")
+        repro_lbl = str(res.get("repro_status_label") or "").strip()
+        rv_head = str(review_row["head_sha"] or "") if review_row is not None else ""
+        stale_note = (
+            f"이전 커밋 `{rv_head[:10]}` 기준"
+            if rv_head and head_sha and rv_head != head_sha
+            else ""
+        )
+        hdr_parts: list[str] = []
+        if bv_lbl and (mode in ("hold_question", "release_needs_check", "release_override") or bv in ("needs_check", "keep_blocking")):
+            hdr_parts.append(bv_lbl)
+        if res.get("evidence_downgraded"):
+            hdr_parts.append("자동 확인 전환")
+        if repro_lbl:
+            hdr_parts.append(repro_lbl)
+        if stale_note:
+            hdr_parts.append(stale_note)
+        hdr_extra = f" ({' · '.join(hdr_parts)})" if hdr_parts else ""
+
+        q_lines = [f"> **코드 흐름 재검토 요약**{hdr_extra}"]
+        if res.get("evidence_downgraded"):
+            dg_key = str(res.get("evidence_downgrade_reason") or "").strip()
+            dg_txt = _FOREIGN_DOWNGRADE_REASONS.get(dg_key) or "근거 부족으로 확인 필요로 조정됨"
+            q_lines.append(
+                f"> - **판정 주의 (자동 확인 전환)**: {dg_txt} — "
+                "서버가 자동으로 '추가 확인 필요'로 조정했습니다(아래 요약 원문은 조정 전 초안일 수 있음)."
             )
-            hdr_extra = (
-                f" ({repro_lbl}{stale_note})" if repro_lbl
-                else (f" ({stale_note.lstrip(' ·')})" if stale_note else "")
-            )
-            q_lines = [f"> **코드 흐름 재검토 요약**{hdr_extra}"]
-            if res.get("summary"):
-                q_lines.append(f"> - **결론**: {str(res['summary']).strip()}")
-            if res.get("author_context_analysis"):
-                q_lines.append(f"> - **동작 원인 분석**: {str(res['author_context_analysis']).strip()}")
-            if res.get("blocking_rationale"):
-                q_lines.append(f"> - **판단 사유**: {str(res['blocking_rationale']).strip()}")
-            eng = str(review_row["engine"] or "").strip()
-            mod = str(review_row["model"] or "").strip()
-            eff = str(review_row["effort"] or "").strip()
-            model_str = f"{eng}/{mod}" if (eng and mod) else (mod or eng)
-            if eff and model_str:
-                model_str = f"{model_str} ({eff})"
-            if model_str:
-                q_lines.append(f"> <sub>검증 모델: {model_str} · 정적 코드 흐름 기준</sub>")
-            if len(q_lines) > 1:
-                lines.append("")
-                lines.extend(q_lines)
-                review_included = True
+        if res.get("summary"):
+            q_lines.append(f"> - **결론**: {str(res['summary']).strip()}")
+        if res.get("author_context_analysis"):
+            q_lines.append(f"> - **동작 원인 분석**: {str(res['author_context_analysis']).strip()}")
+        if res.get("blocking_rationale"):
+            q_lines.append(f"> - **판단 사유**: {str(res['blocking_rationale']).strip()}")
+        if mode not in ("hold_question", "release_needs_check"):
+            rv_q = str(res.get("decision_question") or "").strip()
+            rv_v = str(res.get("verification_method") or "").strip()
+            if rv_q:
+                q_lines.append(f"> - **추가 확인 질문**: {rv_q}")
+            if rv_v:
+                q_lines.append(f"> - **확인 방법**: {rv_v}")
+        eng = str(review_row["engine"] or "").strip() if review_row is not None else ""
+        mod = str(review_row["model"] or "").strip() if review_row is not None else ""
+        eff = str(review_row["effort"] or "").strip() if review_row is not None else ""
+        model_str = f"{eng}/{mod}" if (eng and mod) else (mod or eng)
+        if eff and model_str:
+            model_str = f"{model_str} ({eff})"
+        if model_str:
+            q_lines.append(f"> <sub>검증 모델: {model_str} · 정적 코드 흐름 기준</sub>")
+        if len(q_lines) > 1:
+            lines.append("")
+            lines.extend(q_lines)
+            review_included = True
 
     lines.append("")
-    fp_marker = _foreign_release_marker(str(finding["fp"] or "")) if finding is not None else ""
+    fp_val = str(finding["fp"] or "") if finding is not None else ""
+    fp_marker = _foreign_question_marker(fp_val) if mode == "hold_question" else _foreign_release_marker(fp_val)
     if fp_marker:
         lines.append(fp_marker)
     lines.append(_relax_post_marker(nonce))
@@ -2510,10 +2642,19 @@ def post_foreign_release_comment(
     reason: str = "",
     include_review_summary: bool = False,
     force_publish_dryrun: bool = False,
+    comment_mode: str = "auto",
+    decision_question: str = "",
+    verification_method: str = "",
 ) -> dict:
-    """Publish a PR comment sharing our approval-hold release & code re-review evidence for a foreign blocker.
+    """Publish a PR comment sharing our stance & code re-review evidence for a foreign blocker.
 
-    Must be called AFTER the local dismiss transaction has committed (no DB lock during network I/O).
+    - For release modes (`release_non_blocking`, `release_needs_check`, `release_override`),
+      must be called AFTER the local dismiss transaction has committed (no DB lock during network I/O).
+      Idempotency is tracked via `findings.decision_comment_id`.
+    - For `hold_question`, keeps our local approval hold untouched and tracks same-commit idempotency
+      via `findings.body` JSON (`foreign_question_comment_url` / `foreign_question_head_sha`) so a
+      later hold-release share comment can still be posted independently.
+
     Enforces `ui_post_pause`, `dry_run_comments`, secret redaction, and duplicate-post idempotency.
     """
     fid = int(finding["id"])
@@ -2529,19 +2670,44 @@ def post_foreign_release_comment(
         card_meta = {}
     author_login = str((card_meta or {}).get("author") or "")
 
-    # Idempotency: if a release share comment was already posted for this finding, do not post twice.
-    cur_f = c.execute("SELECT decision_comment_id FROM findings WHERE id=?", (fid,)).fetchone()
-    existing_url = str((cur_f["decision_comment_id"] if cur_f else "") or "").strip()
-    if re.match(r"^https://github\.com/\S+$", existing_url):
-        return {
-            "comment_posted": False,
-            "comment_url": existing_url,
-            "comment_error": "already_posted",
-            "review_summary_included": False,
-        }
+    req_mode = str(comment_mode or "auto").strip().lower()
+    is_hold_question = req_mode == "hold_question"
+
+    # Idempotency check
+    cur_f = c.execute("SELECT decision_comment_id, body FROM findings WHERE id=?", (fid,)).fetchone()
+    if is_hold_question:
+        try:
+            cur_detail = json.loads(cur_f["body"]) if (cur_f and cur_f["body"]) else {}
+        except (ValueError, TypeError):
+            cur_detail = {}
+        if not isinstance(cur_detail, dict):
+            cur_detail = {}
+        existing_q_url = str(cur_detail.get("foreign_question_comment_url") or "").strip()
+        existing_q_head = str(cur_detail.get("foreign_question_head_sha") or "").strip()
+        if re.match(r"^https://github\.com/\S+$", existing_q_url) and existing_q_head == head_sha:
+            return {
+                "comment_posted": False,
+                "comment_url": existing_q_url,
+                "comment_error": "already_posted",
+                "comment_mode": "hold_question",
+                "review_summary_included": False,
+            }
+    else:
+        existing_url = str((cur_f["decision_comment_id"] if cur_f else "") or "").strip()
+        if re.match(r"^https://github\.com/\S+$", existing_url):
+            return {
+                "comment_posted": False,
+                "comment_url": existing_url,
+                "comment_error": "already_posted",
+                "comment_mode": req_mode if req_mode in FOREIGN_COMMENT_MODES else "auto",
+                "review_summary_included": False,
+            }
 
     user_reason = str(reason or "").strip()[:500]
+    user_q = str(decision_question or "").strip()[:500]
+    user_ver = str(verification_method or "").strip()[:500]
     review_row = None
+    rv_parsed: dict | None = None
     review_fallback_reason = ""
     if include_review_summary:
         try:
@@ -2553,33 +2719,54 @@ def post_foreign_release_comment(
             ).fetchone()
         except sqlite3.OperationalError:
             review_row = None
-        if review_row is not None and review_row["result_json"]:
-            try:
-                rv_parsed = json.loads(review_row["result_json"])
-            except ValueError:
-                rv_parsed = None
-            if isinstance(rv_parsed, dict):
-                review_fallback_reason = str(
-                    rv_parsed.get("summary")
-                    or rv_parsed.get("blocking_rationale")
-                    or rv_parsed.get("author_context_analysis")
-                    or ""
-                ).strip()[:500]
+        rv_parsed = _parse_review_result_json(review_row)
+        if rv_parsed is not None:
+            review_fallback_reason = str(
+                rv_parsed.get("summary")
+                or rv_parsed.get("blocking_rationale")
+                or rv_parsed.get("author_context_analysis")
+                or rv_parsed.get("decision_question")
+                or ""
+            ).strip()[:500]
 
-    effective_reason = user_reason or review_fallback_reason
-    if not effective_reason and review_row is None:
+    resolved_mode = resolve_foreign_comment_mode(req_mode, rv_parsed)
+    effective_q = user_q or (str(rv_parsed.get("decision_question") or "").strip()[:500] if rv_parsed else "")
+    effective_ver = user_ver or (str(rv_parsed.get("verification_method") or "").strip()[:500] if rv_parsed else "")
+
+    if resolved_mode == "release_override" and not user_reason:
         return {
             "comment_posted": False,
             "comment_url": "",
             "comment_error": "reason_required",
+            "comment_mode": resolved_mode,
             "review_summary_included": False,
         }
+    if resolved_mode in ("hold_question", "release_needs_check"):
+        if not (effective_q or user_reason or review_row is not None):
+            return {
+                "comment_posted": False,
+                "comment_url": "",
+                "comment_error": "reason_required",
+                "comment_mode": resolved_mode,
+                "review_summary_included": False,
+            }
+    else:
+        effective_reason = user_reason or review_fallback_reason
+        if not effective_reason and review_row is None:
+            return {
+                "comment_posted": False,
+                "comment_url": "",
+                "comment_error": "reason_required",
+                "comment_mode": resolved_mode,
+                "review_summary_included": False,
+            }
 
     if settings.is_post_paused(c):
         return {
             "comment_posted": False,
             "comment_url": "",
             "comment_error": "post_paused",
+            "comment_mode": resolved_mode,
             "review_summary_included": False,
         }
     if bool(CFG.get("dry_run_comments")) and not force_publish_dryrun:
@@ -2587,54 +2774,84 @@ def post_foreign_release_comment(
             "comment_posted": False,
             "comment_url": "",
             "comment_error": "dry_run_active",
+            "comment_mode": resolved_mode,
             "review_summary_included": False,
         }
 
     nonce = secrets.token_hex(8)
+    body_reason = user_reason
+    if not body_reason and review_row is None and resolved_mode == "release_non_blocking":
+        body_reason = review_fallback_reason
     body, review_included = build_foreign_release_comment_body(
         finding=finding,
-        reason=user_reason if review_row is not None else effective_reason,
+        reason=body_reason,
         author_login=author_login,
         head_sha=head_sha,
         review_row=review_row,
         nonce=nonce,
+        comment_mode=resolved_mode,
+        decision_question=effective_q if resolved_mode in ("hold_question", "release_needs_check") else "",
+        verification_method=effective_ver if resolved_mode in ("hold_question", "release_needs_check") else "",
     )
     if comment_digest.has_secret(body):
         return {
             "comment_posted": False,
             "comment_url": "",
             "comment_error": "secret_detected",
+            "comment_mode": resolved_mode,
             "review_summary_included": False,
         }
 
+    ev_ok = "foreign_question_comment_posted" if resolved_mode == "hold_question" else "foreign_release_comment_posted"
+    ev_fail = "foreign_question_comment_failed" if resolved_mode == "hold_question" else "foreign_release_comment_failed"
     try:
         posted = ghclient.pr_comment(repo, pr, body, timeout=30)
         comment_url = _comment_url(repo, pr, posted)
         if not comment_url:
             raise ValueError("unconfirmed_comment_url")
-        c.execute(
-            "UPDATE findings SET decision_comment_id=?, updated_at=? WHERE id=?",
-            (comment_url, db.now(), fid),
-        )
-        db.log_event(c, "foreign_release_comment_posted", f"relax:{repo}#{pr}", {
+        if resolved_mode == "hold_question":
+            latest = c.execute("SELECT body FROM findings WHERE id=?", (fid,)).fetchone()
+            try:
+                latest_detail = json.loads(latest["body"]) if (latest and latest["body"]) else {}
+            except (ValueError, TypeError):
+                latest_detail = {}
+            if not isinstance(latest_detail, dict):
+                latest_detail = {}
+            latest_detail["foreign_question_comment_url"] = comment_url
+            latest_detail["foreign_question_head_sha"] = head_sha
+            c.execute(
+                "UPDATE findings SET body=?, updated_at=? WHERE id=?",
+                (json.dumps(latest_detail, ensure_ascii=False), db.now(), fid),
+            )
+        else:
+            c.execute(
+                "UPDATE findings SET decision_comment_id=?, updated_at=? WHERE id=?",
+                (comment_url, db.now(), fid),
+            )
+        db.log_event(c, ev_ok, f"relax:{repo}#{pr}", {
             "finding_id": fid,
             "comment_url": comment_url,
+            "comment_mode": resolved_mode,
+            "head_sha": head_sha,
             "review_summary_included": review_included,
         })
         return {
             "comment_posted": True,
             "comment_url": comment_url,
             "comment_error": "",
+            "comment_mode": resolved_mode,
             "review_summary_included": review_included,
         }
     except Exception as exc:  # noqa: BLE001
-        db.log_event(c, "foreign_release_comment_failed", f"relax:{repo}#{pr}", {
+        db.log_event(c, ev_fail, f"relax:{repo}#{pr}", {
             "finding_id": fid,
+            "comment_mode": resolved_mode,
             "error": str(exc)[:200],
         })
         return {
             "comment_posted": False,
             "comment_url": "",
             "comment_error": "post_failed",
+            "comment_mode": resolved_mode,
             "review_summary_included": False,
         }

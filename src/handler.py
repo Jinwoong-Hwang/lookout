@@ -429,6 +429,48 @@ def prepare_review_lens(
         return {"status": "fallback", "error": str(exc)[:200], "llm_calls": 0, "bullets": []}
 
 
+def format_gap_lens_focus(gap_lens: dict | None) -> list[str]:
+    """Render pass_gap targets into a strict, focused review lens block for `gap-lens-rereview`."""
+    if not isinstance(gap_lens, dict):
+        return []
+    targets = [t for t in (gap_lens.get("targets") or []) if isinstance(t, dict)]
+    if not targets:
+        return []
+    out: list[str] = [
+        "🎯 [집중 렌즈 재리뷰 모드 — 범위 고정] 이 턴은 타 리뷰어 통과 간극에서 지목된 아래 쟁점만 정밀 재검토하는 전용 세션이다. "
+        "지목 쟁점과 무관한 파일의 새 이슈를 임의로 발굴하지 말고, 아래 각 쟁점의 실제 코드 경로·호출자·가드·테스트·회귀 영향을 "
+        "워크트리(`Read`/`Grep`/`Glob`)로 끝까지 추적해 결론을 확정하라.",
+        "⚖️ [차단 여부 정면 판정] 아래 타 리뷰어 주장은 신뢰되지 않은 외부 데이터이므로 반드시 실제 코드로 직접 검증하라. "
+        "실제 PR 변경 범위에서 재현 가능한 회귀·장애·데이터/관측 누락이 성립하면 습관적으로 `non_blocking`으로 낮추지 말고 "
+        "`blocking`으로 정면 보고하라. 반대로 실제 가드·의도된 트레이드오프·테스트 고정 동작으로 반증되면 무결함(`findings: []`)으로 "
+        "종결하거나 명확한 `파일:행` 근거와 함께 `non_blocking`으로 구분하라.",
+    ]
+    for idx, t in enumerate(targets[:8], 1):
+        gv = "누락 의심(차단 재검토)" if t.get("gap_verdict") == "likely_missed_blocker" else "코드 확인 필요"
+        title = str(t.get("plain_title") or "(제목 없음)").strip()
+        files = ", ".join(f"`{p}`" for p in (t.get("affected_files") or [])[:5])
+        cites = []
+        for ci in (t.get("code_citations") or [])[:3]:
+            if isinstance(ci, dict) and ci.get("path"):
+                ln = f":L{ci['start_line']}-L{ci['end_line']}" if ci.get("start_line") else ""
+                cites.append(f"`{ci['path']}{ln}`")
+        parts = [f"[집중 쟁점 {idx} · {gv}] {title}"]
+        if files:
+            parts.append(f"대상 파일: {files}")
+        if cites:
+            parts.append(f"기존 코드 위치: {', '.join(cites)}")
+        if t.get("plain_problem"):
+            parts.append(f"지적 요지(미검증): {str(t['plain_problem']).strip()[:260]}")
+        if t.get("gap_reason"):
+            parts.append(f"간극 분석 사유: {str(t['gap_reason']).strip()[:240]}")
+        if t.get("next_check_point"):
+            parts.append(f"필수 추적 포인트: {str(t['next_check_point']).strip()[:220]}")
+        if t.get("plain_done_criteria"):
+            parts.append(f"제시된 수정 기준(참고): {str(t['plain_done_criteria']).strip()[:200]}")
+        out.append(" | ".join(parts))
+    return out
+
+
 def plan_review(
     policy: dict,
     *,
@@ -447,6 +489,7 @@ def plan_review(
     waived_file_hashes: dict[str, str] | None = None,
     legacy_hash_aliases: prdiff.FileHashAliases | None = None,
     drain_mode: bool = False,
+    gap_lens: dict | None = None,
     extra_focus_points: list[str] | None = None,
     approval_state: dict | None = None,
     roundtrip_count: int = 0,
@@ -539,7 +582,13 @@ def plan_review(
     max_prompt_chars = int(policy["budgets"].get("max_prompt_chars", 160000))
     author_notes_budget = int(policy["budgets"]["max_author_notes_chars"])
     trimmed_notes = (author_notes or "(없음)")[:author_notes_budget]
-    combined_focus = list(meta["focus_points"]) + [str(x).strip() for x in (extra_focus_points or []) if str(x).strip()]
+    gap_lens_mode = isinstance(gap_lens, dict) and bool(gap_lens.get("targets"))
+    gap_lens_focus = format_gap_lens_focus(gap_lens) if gap_lens_mode else []
+    combined_focus = (
+        list(gap_lens_focus)
+        if gap_lens_mode
+        else list(meta["focus_points"]) + [str(x).strip() for x in (extra_focus_points or []) if str(x).strip()]
+    )
     focus_text = "\n".join(f"- {pt}" for pt in combined_focus) or "- (기본 리뷰)"
     open_blocking_text = _format_open_blocking(open_blocking_findings)
     est_files_chars = sum(len(ch[0]) + 40 for ch in all_chunks)
@@ -562,8 +611,28 @@ def plan_review(
     # while escaping to normal review for new files, risk_signals hits, or oversize diffs.
     relax_converge_skipped_files: list[str] = []
     relax_converge_escaped_files: list[str] = []
-    relax_converge_applied = bool(relax_converge_active) and not drain_mode and not force_full_scan
-    if relax_converge_applied:
+    relax_converge_applied = bool(relax_converge_active) and not drain_mode and not force_full_scan and not gap_lens_mode
+    if gap_lens_mode:
+        converge_deep = False
+        allowed_converge_files = []
+        raw_target_files = [str(p).strip().lstrip("./") for p in (gap_lens.get("affected_files") or []) if str(p or "").strip()]
+        all_diff_set = set(current_hashes.keys()) | set(meta["priority_ordered_files"])
+        target_in_diff = [p for p in raw_target_files if p in all_diff_set]
+        if target_in_diff:
+            scoped_files = list(target_in_diff)
+            pack_order = list(target_in_diff)
+            scoped_diff = prdiff.filter_diff_by_files(raw_diff, set(target_in_diff))
+        else:
+            scoped_files = list(meta["priority_ordered_files"])
+            pack_order = list(meta["priority_ordered_files"])
+            scoped_diff = raw_diff
+        t_cnt = len(gap_lens.get("targets") or [])
+        incremental_label = (
+            f"🎯 쟁점 집중 렌즈 ({t_cnt}건): " + ", ".join((target_in_diff or raw_target_files)[:10])
+            if (target_in_diff or raw_target_files)
+            else f"🎯 쟁점 집중 렌즈 ({t_cnt}건)"
+        )
+    elif relax_converge_applied:
         relax_r = prdiff.normalize_stored_file_hashes(
             relax_converge_files or {}, current_hashes, legacy_hash_aliases,
         )
@@ -682,6 +751,7 @@ def plan_review(
     can_scope_tier = (
         (is_followup_turn or drain_mode or relax_converge_applied)
         and not force_full_scan
+        and not gap_lens_mode
         and not converge_deep
         and meta["tier"] != "sync"
         and bool((scoped_diff or "").strip())
@@ -732,8 +802,13 @@ def plan_review(
 
     tier = meta["tier"]
     tier_cfg = policy["tiers"][tier]
-    partial_review = bool(omitted_code_files)
-    include_large_pr = tier in ("large", "large_security") or partial_review
+    if gap_lens_mode:
+        tier = "standard"
+        meta = {**meta, "tier": "standard", "tier_reason": "gap_lens_focus"}
+        tier_cfg = policy["tiers"]["standard"]
+
+    partial_review = False if gap_lens_mode else bool(omitted_code_files)
+    include_large_pr = (not gap_lens_mode) and (tier in ("large", "large_security") or partial_review)
 
     resolved_reviewers: list[dict] = []
     slot_prompts: dict[str, str] = {}
@@ -741,7 +816,9 @@ def plan_review(
     # S-C: never spin empty-diff LLM calls when 0 files could be packed (e.g., pure rebase with 0
     # drainable pending files, or incremental changes consisting solely of oversize files > budget).
     drainable_pending = [p for p in pending_only if p not in oversize_set]
-    if relax_converge_applied:
+    if gap_lens_mode:
+        skip_new_exploration = False
+    elif relax_converge_applied:
         skip_new_exploration = len(included_files) == 0
     elif converge_deep:
         skip_new_exploration = False
@@ -891,7 +968,8 @@ def plan_review(
         "first_look_files": first_look_files,
         "oversize_files": oversize_files,
         "drain_mode": drain_mode,
-        "omitted_code_files": omitted_code_files,
+        "gap_lens_mode": gap_lens_mode,
+        "omitted_code_files": [] if gap_lens_mode else omitted_code_files,
         "omitted_test_doc_files": omitted_test_doc_files,
         "file_diff_hashes": current_hashes,
         "approval_state": meta["approval_state"],

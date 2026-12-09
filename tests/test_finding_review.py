@@ -268,7 +268,7 @@ class FindingReviewTest(unittest.TestCase):
         self.assertIn("repro_in_code_flow", dashboard.HTML)
         self.assertIn("startFindingReview(", dashboard.HTML)
         self.assertIn("renderFindingReviews(", dashboard.HTML)
-        self.assertIn("로컬 차단 해제(수용) 검토", dashboard.HTML)
+        self.assertIn("내 승인 보류 해제 검토", dashboard.HTML)
 
     def test_author_context_steelman_collection_and_validation(self):
         f_gate = self._add_finding("gate-author-ctx", status="defer_pending", file="src/view.tsx")
@@ -407,7 +407,7 @@ class FindingReviewTest(unittest.TestCase):
         self.assertIn("#issuecomment-99999", res_pub["comment_url"])
         self.assertEqual(len(posted_bodies), 1)
         body = posted_bodies[0]
-        self.assertIn("오탐 종료", body)
+        self.assertIn("오탐으로 닫기", body)
         self.assertIn("작성자 맥락 · 코드 흐름 검증 요약", body)
         self.assertIn("guardHelper.ts의 mounted 체크", body)
         self.assertTrue(ghclient.is_relax_reply_comment(body))
@@ -608,7 +608,7 @@ class FindingReviewTest(unittest.TestCase):
         self.assertTrue(res1["ok"], res1)
         self.assertTrue(res1["comment_posted"])
         self.assertTrue(res3["ok"], res3)
-        self.assertNotIn("- **후속 이관**:", posted_bodies[0])
+        self.assertNotIn("- **추후 반영**:", posted_bodies[0])
         row_f1 = self.c.execute("SELECT status, decision_follow_up FROM findings WHERE id=?", (f1["id"],)).fetchone()
         self.assertEqual(row_f1["status"], "deferred")
         self.assertFalse(row_f1["decision_follow_up"])
@@ -827,13 +827,13 @@ class FindingReviewTest(unittest.TestCase):
                 force_publish_dryrun=True,
             )
             self.assertTrue(r1["ok"], r1)
-            self.assertEqual(r1["disposition_label"], "비차단 강등")
+            self.assertEqual(r1["disposition_label"], "비차단 전환")
             self.assertFalse(r1["transitioned"])
             row1 = self.c.execute("SELECT status, blocking_level, body FROM findings WHERE id=?", (f_down["id"],)).fetchone()
             self.assertEqual(row1["status"], "posted")
             self.assertEqual(row1["blocking_level"], "non_blocking")
             self.assertEqual(json.loads(row1["body"])["demote_category"], "operator_downgrade")
-            self.assertIn("**비차단 강등**", posted_bodies[0])
+            self.assertIn("**비차단 전환**", posted_bodies[0])
 
             # 2) out_of_scope -> status='dismissed' (accepted_exception), last blocker clears -> transitions to lgtm!
             r2 = relax.record_finding_disposition(

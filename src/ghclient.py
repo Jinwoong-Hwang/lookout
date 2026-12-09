@@ -135,7 +135,7 @@ def _run(args, check=True, input_text=None, timeout=None):
 
 def pr_view(repo: str, pr: int, *, timeout=None) -> dict:
     """Authoritative fresh head/base/state. Never trust webhook payload head."""
-    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,reviewDecision,reviews,statusCheckRollup,files"
+    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,mergeStateStatus,reviewDecision,reviews,statusCheckRollup,files,createdAt,updatedAt,commits"
     proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields],
                 **({"timeout": timeout} if timeout is not None else {}))
     return json.loads(proc.stdout)
@@ -382,8 +382,8 @@ def pr_states(refs: list[tuple[str, int]], batch_size: int = 75) -> dict:
                 pr_fields.append(
                     f"{alias}: pullRequest(number: {pr}) "
                     "{ number state headRefOid isDraft baseRefName mergeable mergeStateStatus reviewDecision "
-                    "author { login } changedFiles "
-                    "commits(last: 1) { totalCount nodes { commit { statusCheckRollup { state } } } } "
+                    "createdAt updatedAt author { login } changedFiles "
+                    "commits(last: 1) { totalCount nodes { commit { committedDate authoredDate statusCheckRollup { state } } } } "
                     "comments(last: 1) { totalCount nodes { databaseId updatedAt } } reviews(first: 1) { totalCount } }"
                 )
             fields.append(
@@ -514,6 +514,37 @@ def merge_status_from_pr_info(info: dict | None) -> dict | None:
         "checks_state": checks_state,
         "is_draft": is_draft,
         "base_ref": base_ref,
+        "synced_at": int(time.time()),
+    }
+
+
+def pr_activity_from_pr_info(info: dict | None) -> dict | None:
+    """Normalize PR creation/activity/last-commit timestamps from GraphQL `pr_states` or `gh pr view`.
+
+    Returns None when the payload lacks timestamp fields (e.g. minimal test stubs -> fail-open).
+    """
+    if not isinstance(info, dict):
+        return None
+    pr_created_at = str(info.get("createdAt") or "").strip()
+    pr_updated_at = str(info.get("updatedAt") or "").strip()
+    last_commit_at = ""
+    commits = info.get("commits")
+    if isinstance(commits, dict):
+        nodes = commits.get("nodes") or []
+        if nodes and isinstance(nodes[-1], dict):
+            cm = nodes[-1].get("commit") or {}
+            if isinstance(cm, dict):
+                last_commit_at = str(cm.get("committedDate") or cm.get("authoredDate") or "").strip()
+    elif isinstance(commits, list) and commits:
+        last_cm = commits[-1]
+        if isinstance(last_cm, dict):
+            last_commit_at = str(last_cm.get("committedDate") or last_cm.get("authoredDate") or "").strip()
+    if not (pr_created_at or pr_updated_at or last_commit_at):
+        return None
+    return {
+        "pr_created_at": pr_created_at,
+        "pr_updated_at": pr_updated_at,
+        "last_commit_at": last_commit_at,
         "synced_at": int(time.time()),
     }
 

@@ -55,6 +55,10 @@ READONLY_DENY = (
     "command(tail --follow)",
     # 위험 옵션이 있는 탐색·유틸·git 명령 (명시적 deny → TOOL_ERROR 후 grep/git ls-files로 폴백)
     "command(rg)",
+    "command(fd)",
+    "command(ag)",
+    "command(egrep)",
+    "command(fgrep)",
     "command(find)",
     "command(file)",
     "command(sort)",
@@ -62,10 +66,22 @@ READONLY_DENY = (
     "command(tree)",
     "command(sed)",
     "command(awk)",
+    "command(bat)",
+    "command(less)",
+    "command(more)",
+    "command(readlink)",
+    "command(realpath)",
+    "command(true)",
+    "command(false)",
+    "command(git -C)",
     "command(git grep)",
     "command(git diff)",
     "command(git log)",
     "command(git show)",
+    "command(git rev-parse)",
+    "command(git cat-file)",
+    "command(git merge-base)",
+    "command(git check-ignore)",
     "command(git status)",
     "command(git blame)",
     "command(git branch)",
@@ -212,7 +228,11 @@ def _readonly_settings(target_dir: str | None, *, input_only=False) -> str:
         read_rules = []
         deny.append("read_file(*)")
     if input_only:
-        deny.append("command(*)")
+        # agy는 command(...)에 토큰 프리픽스 매칭을 사용하므로, allow에서 빠진
+        # READONLY_COMMAND_ALLOW 12종과 command(git)도 명시적으로 deny해야 ask 턴 중단을 막는다.
+        for rule in (*READONLY_COMMAND_ALLOW, "command(git)", "command(*)"):
+            if rule not in deny:
+                deny.append(rule)
     return json.dumps(
         {
             "agentMode": "plan",

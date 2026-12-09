@@ -350,6 +350,70 @@ VALID_DECISION_KINDS = (
 )
 
 
+_CLOSURE_TOOL_LINE_KO = (
+    "현재 동작과 수정 여부는 워크트리의 파일·호출자·가드를 `Read`/`Grep`/`Glob`으로 직접 확인한다. "
+    "이전 동작 비교가 필요하고 Merge base에 SHA가 있으면 `git show <merge-base>:<path>`로 원문을 연다."
+)
+_CLOSURE_INPUT_ONLY_LINE_KO = (
+    "이 실행은 읽기 전용 도구(`Read`/`Grep`/`Glob`/`Bash`/`git`)가 비활성화된 입력 전용(input-only) 판정이다. "
+    "도구를 호출하거나 `<invoke>`·`<parameter>` XML을 출력하지 말고, 아래 제공된 Diff와 백엔드 검증 회신만으로 "
+    'JSON 객체 하나만 반환한다. Diff 밖 파일 확인이 필수라 단정할 수 없으면 `"status": "unresolved"`로 보수 판정한다.'
+)
+_CLOSURE_TOOL_LINE_EN_RE = re.compile(
+    r"Use\s+Read/Grep/Glob\s+to\s+check\s+the\s+actual\s+current\s+code,\s+and\s+read\s+the\s+PR\s+conversation\."
+)
+_CLOSURE_INPUT_ONLY_LINE_EN = (
+    "This call runs in input-only mode with all tools disabled. "
+    "Do NOT invoke tools or emit <invoke>/<parameter> XML. Judge solely from the provided diff and replies "
+    'and output a single JSON object (return "status": "unresolved" if unprovided files are required).'
+)
+_PSEUDO_TOOL_XML_RE = re.compile(r"<\s*(?:invoke|parameter|function_calls|tool_call)\b", re.I)
+_AGY_COMMAND_PERM_RE = re.compile(
+    r'required the ["\']?command["\']? permission|tool permission auto-denied',
+    re.I,
+)
+_CLOSURE_AGY_TOOL_LINE_KO = (
+    "현재 동작과 수정 여부는 워크트리의 파일을 `read_file` 도구와 아래 현재 Diff로 직접 확인한다. "
+    "쉘 명령(`git show`, `git diff`, 파이프·리다이렉션 등)은 헤드리스 환경에서 권한 중단될 수 있으므로 실행하지 않는다."
+)
+
+
+def _adapt_closure_prompt_for_input_only(prompt: str) -> str:
+    """Replace tool-usage directives when running closure with `input_only=True` (`--tools ""`)."""
+    out = str(prompt or "")
+    replaced = False
+    if _CLOSURE_TOOL_LINE_KO in out:
+        out = out.replace(_CLOSURE_TOOL_LINE_KO, _CLOSURE_INPUT_ONLY_LINE_KO)
+        replaced = True
+    out2, n_en = _CLOSURE_TOOL_LINE_EN_RE.subn(_CLOSURE_INPUT_ONLY_LINE_EN, out)
+    if n_en:
+        out = out2
+        replaced = True
+    if not replaced:
+        out = f"[실행 제약 — 입력 전용(input-only)] {_CLOSURE_INPUT_ONLY_LINE_KO}\n\n{out}"
+    return out
+
+
+def _adapt_closure_prompt_for_agy(prompt: str) -> str:
+    """Steer headless `agy` closure away from shell commands (`git show`, etc.) that trigger ask-aborts."""
+    out = str(prompt or "")
+    if _CLOSURE_TOOL_LINE_KO in out:
+        return out.replace(_CLOSURE_TOOL_LINE_KO, _CLOSURE_AGY_TOOL_LINE_KO)
+    return out
+
+
+def _is_pseudo_tool_call_error(exc: BaseException) -> bool:
+    """Detect non-JSON output where an input-only model emitted raw tool-call XML (e.g. `<invoke>`)."""
+    msg = str(exc or "")
+    return bool(_PSEUDO_TOOL_XML_RE.search(msg))
+
+
+def _is_agy_command_permission_error(exc: BaseException) -> bool:
+    """Detect headless `agy` turn abort caused by an unlisted shell command hitting `ask`."""
+    msg = str(exc or "")
+    return bool(_AGY_COMMAND_PERM_RE.search(msg))
+
+
 def _run_closure(c, card, priors, diff, engine, wt, policy,
                  author: dict, all_replies: list[dict], plan=None, opts=None,
                  *, hybrid: bool = False, file_hashes: dict[str, str] | None = None,
@@ -392,7 +456,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
         if extra_assignees else author_login
     )
 
-    closure_jobs: list[tuple[dict, list[dict], str, dict]] = []
+    closure_jobs: list[tuple[dict, list[dict], str, dict, str]] = []
     closure_snap: dict[int, object] = {}
     from . import relax_infer  # lazy: relax_infer → relax → commenter/approver
     for pf in priors:
@@ -460,35 +524,69 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
                 PLAN_JSON=doc_planner.dumps(plan or {}),
             )
         call_opts = dict(opts)
-        # 비차단 closure는 대상 파일 diff가 온전히 포함된 경우에만 worktree 툴 탐색 없이 input_only=True로 빠르게 판정
+        full_prompt = cprompt
+        # 비차단 closure는 대상 파일 diff가 온전히 포함된 경우에만 worktree 툴 탐색 없이 input_only=True로 빠르게 판정.
+        # --tools "" 상태에서 Read/Grep/Glob 지시가 남으면 Claude가 생 `<invoke>` XML을 텍스트로 출력하므로 프롬프트도 맞춘다.
         if (hybrid or is_doc) and is_non_blocking and target_diff_ok:
             call_opts["input_only"] = True
-        closure_jobs.append((pf, replies, cprompt, call_opts))
+            cprompt = _adapt_closure_prompt_for_input_only(cprompt)
+        elif hybrid and engine == "agy":
+            cprompt = _adapt_closure_prompt_for_agy(cprompt)
+        closure_jobs.append((pf, replies, cprompt, call_opts, full_prompt))
         # 설계 v2 M6: LLM 호출 직전의 행 버전 — 호출 중 운영자 결정이 먼저 오면 결과를 폐기한다.
         snap_row = c.execute("SELECT updated_at FROM findings WHERE id=?", (pf["id"],)).fetchone()
         closure_snap[int(pf["id"])] = snap_row["updated_at"] if snap_row else None
 
     abort_ev = threading.Event()
 
-    def _exec_closure_call(cprompt: str, call_opts: dict):
+    def _exec_closure_call(cprompt: str, full_prompt: str, call_opts: dict):
         if hybrid and abort_ev.is_set():
-            return None, RuntimeError("closure aborted after prior error")
+            return None, RuntimeError("closure aborted after prior error"), ""
+        retried_with_tools = ""
         try:
             with engines.llm_call_slot():
                 if hybrid and abort_ev.is_set():
-                    return None, RuntimeError("closure aborted after prior error")
-                return engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt, **call_opts), None
+                    return None, RuntimeError("closure aborted after prior error"), ""
+                try:
+                    return engines.run_json(cprompt, engine=engine, cwd=wt, add_dir=wt, **call_opts), None, ""
+                except Exception as first_exc:  # noqa: BLE001
+                    if call_opts.get("input_only") and wt and _is_pseudo_tool_call_error(first_exc):
+                        if hybrid and abort_ev.is_set():
+                            return None, RuntimeError("closure aborted after prior error"), ""
+                        retried_with_tools = "input_only_to_tools"
+                        fb_opts = dict(call_opts)
+                        fb_opts["input_only"] = False
+                        return (
+                            engines.run_json(full_prompt, engine=engine, cwd=wt, add_dir=wt, **fb_opts),
+                            None,
+                            retried_with_tools,
+                        )
+                    if engine == "agy" and not call_opts.get("input_only") and _is_agy_command_permission_error(first_exc):
+                        if hybrid and abort_ev.is_set():
+                            return None, RuntimeError("closure aborted after prior error"), ""
+                        retried_with_tools = "agy_command_to_input_only"
+                        fb_opts = dict(call_opts)
+                        fb_opts["input_only"] = True
+                        return (
+                            engines.run_json(
+                                _adapt_closure_prompt_for_input_only(full_prompt),
+                                engine=engine, cwd=wt, add_dir=wt, **fb_opts,
+                            ),
+                            None,
+                            retried_with_tools,
+                        )
+                    raise
         except Exception as exc:  # noqa: BLE001
             if hybrid:
                 abort_ev.set()
-            return None, exc
+            return None, exc, retried_with_tools
 
     max_workers = min(len(closure_jobs), max(1, engines._LLM_LIMITER._limit())) if closure_jobs else 1
     if len(closure_jobs) <= 1 or max_workers <= 1:
-        job_results = [_exec_closure_call(cp, co) for _, _, cp, co in closure_jobs]
+        job_results = [_exec_closure_call(cp, fp_txt, co) for _, _, cp, co, fp_txt in closure_jobs]
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(_exec_closure_call, cp, co) for _, _, cp, co in closure_jobs]
+            futs = [pool.submit(_exec_closure_call, cp, fp_txt, co) for _, _, cp, co, fp_txt in closure_jobs]
             job_results = []
             for f in futs:
                 res = f.result()
@@ -522,8 +620,18 @@ def _apply_closure_verdict(c, card, job, result, *, closure_snap, head, hybrid, 
                            newest_reply, judged, superseded) -> BaseException | None:
     """One finding's closure result, inside the caller's `immediate_tx`. Returns an exception to raise after commit."""
     from . import relax_infer  # lazy: relax_infer → relax → commenter/approver
-    pf, replies, _cprompt, _call_opts = job
-    verdict, err = result
+    pf, replies = job[0], job[1]
+    verdict, err = result[0], result[1]
+    fallback_mode = str(result[2]) if len(result) > 2 and result[2] else ""
+    if fallback_mode:
+        ev_type = (
+            "finding_closure_agy_command_fallback"
+            if fallback_mode == "agy_command_to_input_only"
+            else "finding_closure_input_only_fallback"
+        )
+        db.log_event(c, ev_type, card["key"], {
+            "fp": pf["fp"], "engine": engine, "mode": fallback_mode, "recovered": err is None,
+        })
     cur_row = c.execute("SELECT updated_at FROM findings WHERE id=?", (pf["id"],)).fetchone()
     card_row = c.execute("SELECT head_sha FROM cards WHERE id=?", (card["id"],)).fetchone()
     if (cur_row is None or cur_row["updated_at"] != closure_snap.get(int(pf["id"]))
@@ -830,12 +938,18 @@ def _process_hybrid(c, card, repo_policy: dict):
     )
     force_full_scan = meta.get("source") in ("manual-rereview", "rereview")
     drain_mode = meta.get("source") == "coverage-drain"
+    gap_lens = (
+        meta.get("gap_lens")
+        if (meta.get("source") == "gap-lens-rereview" and isinstance(meta.get("gap_lens"), dict))
+        else None
+    )
+    gap_lens_mode = bool(gap_lens and gap_lens.get("targets"))
 
-    # S-E: Review Lens is strictly 1st-turn only (not prev_hashes, not drain_mode).
+    # S-E: Review Lens is strictly 1st-turn only (not prev_hashes, not drain_mode, not gap_lens_mode).
     # Follow-up turns reuse cached lens in context.md only (0 LLM calls, never injected into follow-up focus).
     review_lens = {"status": "skipped", "llm_calls": 0, "bullets": []}
     is_first_turn = not bool(prev_hashes)
-    if CFG.get("enable_review_lens", True) and not drain_mode:
+    if CFG.get("enable_review_lens", True) and not drain_mode and not gap_lens_mode:
         if is_first_turn:
             pr_body_text = next(
                 (str(r.get("body") or "") for r in (author_replies or []) if r.get("source") == "body"),
@@ -925,6 +1039,8 @@ def _process_hybrid(c, card, repo_policy: dict):
                 return list(pinned["reviewers"])
         picked = engines.auto_reviewers_for_tier(
             c, gpolicy, tier_name, commit_state=True, repo_policy=repo_policy,
+            prefer_exclude=(set(gap_lens.get("exclude_engines") or []) if gap_lens_mode else None),
+            force_model_axis=("deep" if gap_lens_mode else ""),
         )
         if picked:
             meta["pinned_auto_slots"] = {"tier": tier_name, "reviewers": picked}
@@ -951,6 +1067,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         waived_file_hashes=waived_hashes,
         legacy_hash_aliases=legacy_hash_aliases,
         drain_mode=drain_mode,
+        gap_lens=gap_lens,
         extra_focus_points=lens_focus_bullets,
         approval_state=approval_state,
         roundtrip_count=roundtrip_count,
@@ -1369,10 +1486,29 @@ def _process_hybrid(c, card, repo_policy: dict):
             c, card["key"],
             file_diff_hashes=current_hashes,
             included_file_hashes=plan.get("included_file_hashes") or {},
-            merge_coverage=not bool(plan.get("skip_new_exploration")),
+            merge_coverage=(not bool(plan.get("skip_new_exploration")) and not gap_lens_mode),
             blocking_posted=False, manifest_path=mpath, status="completed",
         )
         review_store.project_state_md(c, repo, pr)
+        if gap_lens_mode:
+            from . import health
+            glr = health.build_gap_lens_resolution(
+                c, refreshed, meta, outcome=("blocked" if blockers else "cleared"),
+            )
+            if glr:
+                meta["gap_lens_resolution"] = glr
+                _save_payload(c, card["id"], meta)
+                db.log_event(
+                    c,
+                    "gap_lens_blocked" if blockers else "gap_lens_cleared",
+                    card["key"],
+                    {
+                        "digest_id": glr.get("digest_id"),
+                        "target_count": glr.get("target_count"),
+                        "outcome": glr.get("status"),
+                        "reviewer_models": glr.get("reviewer_models"),
+                    },
+                )
         if blockers:
             db.set_status_if_active(c, card["id"], "commented")
             db.log_event(c, "hybrid_review_blocked_lgtm", card["key"], {"blockers": blockers})

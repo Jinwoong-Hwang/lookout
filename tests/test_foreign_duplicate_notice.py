@@ -345,6 +345,249 @@ class ForeignDuplicateNoticeTest(unittest.TestCase):
             r_dup = relax.post_foreign_release_comment(self.c, finding=f_row, card=card, reason="중복 시도", force_publish_dryrun=True)
         self.assertEqual((r_dup["comment_posted"], r_dup["comment_error"], r_dup["comment_url"]), (False, "already_posted", existing_url))
 
+    def test_foreign_needs_check_hold_question_then_deferred_release_comment(self):
+        """Option A: needs_check posts hold_question keeping local hold, prevents same-commit dup,
+        and still allows a later deferred release share comment without '비차단 의견'."""
+        card = self._make_card(HEAD1, pipeline="hybrid", profile_type="code", status="commented")
+        f_foreign = self._add_finding(
+            card, "foreign-nc-1",
+            title="발송 시 마감(E-PP-003) 뒤 상세 재조회가 c175를 중복 전송합니다",
+            file="apps/CeoWeb/write/page.tsx", line="207-213",
+        )
+        foreign_url = f"https://github.com/{REPO}/pull/{PR}#issuecomment-7469166890"
+        body_json = json.loads(f_foreign["body"])
+        body_json["foreign_reviewer"] = "@jejette"
+        body_json["foreign_comment_url"] = foreign_url
+        self.c.execute(
+            "UPDATE findings SET status='unresolved', comment_id='exists', body=? WHERE id=?",
+            (json.dumps(body_json, ensure_ascii=False), f_foreign["id"]),
+        )
+        rv_result = {
+            "blocking_verdict": "needs_check",
+            "repro_status_label": "코드 흐름상 재현됨",
+            "evidence_downgraded": False,
+            "summary": "E-PP-003 분기는 마감 기록이 빠져 있어 재조회 빈도에 따라 판정이 갈립니다.",
+            "author_context_analysis": "작성자 회신에는 해당 중복 경로 언급이 없습니다.",
+            "blocking_rationale": "refreshList가 detail을 무효화하는지에 따라 차단 여부가 갈립니다.",
+            "decision_question": "refreshList(133-181행)가 ceoEstimateRequestDetail 쿼리도 무효화합니까?",
+            "verification_method": "write/page.tsx 133-181행의 invalidate 대상 queryKey를 확인합니다.",
+        }
+        self.c.execute(
+            """INSERT INTO pr_finding_reviews
+               (finding_id, repo, pr_number, head_sha, status, engine, model, effort, result_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'ready', 'claude', 'claude-opus-5-5', 'medium', ?, ?, ?)""",
+            (f_foreign["id"], REPO, PR, HEAD1, json.dumps(rv_result, ensure_ascii=False), db.now(), db.now()),
+        )
+        self.c.commit()
+
+        posted_bodies: list[str] = []
+        q_url = f"https://github.com/{REPO}/pull/{PR}#issuecomment-111222"
+        rel_url = f"https://github.com/{REPO}/pull/{PR}#issuecomment-333444"
+
+        # 1) Hold & share question via _finding_action_from_post
+        with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": HEAD1}), \
+             mock.patch.object(ghclient, "pr_comment", side_effect=lambda r, p, b, timeout=30: (posted_bodies.append(b) or q_url)), \
+             mock.patch.object(dashboard, "_kick_fast_stages") as kick_mock:
+            res_q = dashboard._finding_action_from_post({
+                "action": "foreign_share_question",
+                "finding_id": f_foreign["id"],
+                "card_id": card["id"],
+                "head_sha": HEAD1,
+                "post_comment": True,
+                "comment_mode": "hold_question",
+                "include_review_summary": True,
+                "force_publish_dryrun": True,
+            })
+
+        self.assertTrue(res_q["ok"], res_q)
+        self.assertFalse(res_q["transitioned"])
+        self.assertEqual(res_q["remaining_foreign_blocking"], 1)
+        self.assertTrue(res_q["comment_posted"])
+        self.assertEqual(res_q["comment_url"], q_url)
+        self.assertEqual(res_q["comment_mode"], "hold_question")
+        self.assertTrue(res_q["review_summary_included"])
+        kick_mock.assert_not_called()
+
+        q_body = posted_bodies[0]
+        self.assertIn("추가 확인을 요청합니다(판단 유보 · 제 쪽 승인 보류 유지)", q_body)
+        self.assertNotIn("비차단 의견", q_body)
+        self.assertIn("`jejette` 의 [지적](", q_body)
+        self.assertNotIn("@jejette", q_body)
+        self.assertIn("- **추가 확인 질문**: refreshList(133-181행)가 ceoEstimateRequestDetail 쿼리도 무효화합니까?", q_body)
+        self.assertIn("- **확인 방법**: write/page.tsx 133-181행의 invalidate 대상 queryKey를 확인합니다.", q_body)
+        self.assertIn("추가 확인 필요 · 코드 흐름상 재현됨", q_body)
+        self.assertIn("<!-- hermes:foreign-question=", q_body)
+        self.assertNotIn("<!-- hermes:foreign-release=", q_body)
+        self.assertTrue(ghclient.is_relax_comment(q_body))
+
+        row_after_q = self.c.execute("SELECT status, decision_comment_id, body FROM findings WHERE id=?", (f_foreign["id"],)).fetchone()
+        self.assertEqual(row_after_q["status"], "unresolved")
+        self.assertIsNone(row_after_q["decision_comment_id"])
+        saved_meta = json.loads(row_after_q["body"])
+        self.assertEqual(saved_meta["foreign_question_comment_url"], q_url)
+        self.assertEqual(saved_meta["foreign_question_head_sha"], HEAD1)
+
+        # build_board surfaces question URL/head for open card link
+        board = dashboard.build_board()
+        bf = next(x for x in next(c for c in board if c["id"] == card["id"])["findings"] if x["id"] == f_foreign["id"])
+        self.assertEqual(bf["foreign_question_comment_url"], q_url)
+        self.assertEqual(bf["foreign_question_head_sha"], HEAD1)
+
+        # 2) Same-commit duplicate question comment is rejected idempotently (0 gh calls)
+        with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": HEAD1}), \
+             mock.patch.object(ghclient, "pr_comment", side_effect=AssertionError("must not post duplicate question")):
+            res_dup = dashboard.do_finding_action_detail(
+                "foreign_share_question", f_foreign["id"], card_id=card["id"], head_sha=HEAD1,
+                post_comment=True, include_review_summary=True, force_publish_dryrun=True,
+            )
+        self.assertTrue(res_dup["ok"])
+        self.assertFalse(res_dup["comment_posted"])
+        self.assertEqual(res_dup["comment_error"], "already_posted")
+        self.assertEqual(res_dup["comment_url"], q_url)
+
+        # 3) Later local release with comment_mode='auto' still posts & resolves to release_needs_check
+        with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": HEAD1}), \
+             mock.patch.object(ghclient, "pr_comment", side_effect=lambda r, p, b, timeout=30: (posted_bodies.append(b) or rel_url)), \
+             mock.patch.object(dashboard, "_kick_fast_stages"):
+            res_rel = dashboard.do_finding_action_detail(
+                "operator_dismiss", f_foreign["id"], card_id=card["id"], head_sha=HEAD1,
+                post_comment=True, include_review_summary=True, force_publish_dryrun=True,
+            )
+        self.assertTrue(res_rel["ok"], res_rel)
+        self.assertTrue(res_rel["transitioned"])
+        self.assertTrue(res_rel["comment_posted"])
+        self.assertEqual(res_rel["comment_url"], rel_url)
+        self.assertEqual(res_rel["comment_mode"], "release_needs_check")
+        rel_body = posted_bodies[1]
+        self.assertIn("추가 확인이 필요합니다(판단 유보)", rel_body)
+        self.assertIn("제 쪽 중복 승인 보류만 해제", rel_body)
+        self.assertNotIn("비차단 의견", rel_body)
+        self.assertIn("- **추가 확인 질문**: refreshList(133-181행)", rel_body)
+        self.assertIn("<!-- hermes:foreign-release=", rel_body)
+        self.assertTrue(ghclient.is_relax_comment(rel_body))
+
+        row_after_rel = self.c.execute("SELECT status, decision_comment_id FROM findings WHERE id=?", (f_foreign["id"],)).fetchone()
+        self.assertEqual(row_after_rel["status"], "dismissed")
+        self.assertEqual(row_after_rel["decision_comment_id"], rel_url)
+
+    def test_foreign_evidence_downgraded_and_keep_blocking_override_guards(self):
+        """evidence_downgraded adds conservative caution note; custom question overrides fallback;
+        keep_blocking override requires explicit operator reason BEFORE dismissing."""
+        from src import relax
+
+        card = self._make_card(HEAD1, pipeline="hybrid", profile_type="code", status="commented")
+        f_dg = self._add_finding(card, "foreign-dg-1", title="직접 URL 진입 c175", file="page.tsx", line="207")
+        f_kb = self._add_finding(card, "foreign-kb-1", title="실제 재현 차단 결함", file="modal.tsx", line="152")
+        f_own = self._add_finding(card, "own-f-1", title="내 지적", file="own.ts", line="10")
+        self.c.execute("UPDATE findings SET status='unresolved', comment_id='exists' WHERE id IN (?, ?)", (f_dg["id"], f_kb["id"]))
+        self.c.execute("UPDATE findings SET status='posted', comment_id='https://github.com/o/r/pull/1#r1' WHERE id=?", (f_own["id"],))
+        self.c.execute(
+            """INSERT INTO pr_finding_reviews
+               (finding_id, repo, pr_number, head_sha, status, engine, model, effort, result_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'ready', 'claude', 'claude-opus-5-5', 'medium', ?, ?, ?)""",
+            (f_dg["id"], REPO, PR, HEAD1, json.dumps({
+                "blocking_verdict": "needs_check",
+                "repro_status_label": "흐름 단정 불가",
+                "evidence_downgraded": True,
+                "evidence_downgrade_reason": "unverified_evidence",
+                "summary": "초안 요약",
+                "decision_question": "미확인(unverified) 기본 질문",
+            }, ensure_ascii=False), db.now(), db.now()),
+        )
+        self.c.execute(
+            """INSERT INTO pr_finding_reviews
+               (finding_id, repo, pr_number, head_sha, status, engine, model, effort, result_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'ready', 'claude', 'claude-opus-5-5', 'medium', ?, ?, ?)""",
+            (f_kb["id"], REPO, PR, HEAD1, json.dumps({
+                "blocking_verdict": "keep_blocking",
+                "repro_status_label": "코드 흐름상 재현됨",
+                "summary": "stale refetch 시 영구 잠금이 재현됩니다.",
+            }, ensure_ascii=False), db.now(), db.now()),
+        )
+        self.c.commit()
+
+        # 1) Downgraded needs_check adds caution & lets caller override generic question
+        f_dg_row = self.c.execute("SELECT * FROM findings WHERE id=?", (f_dg["id"],)).fetchone()
+        rv_dg = self.c.execute("SELECT * FROM pr_finding_reviews WHERE finding_id=?", (f_dg["id"],)).fetchone()
+        dg_body, included = relax.build_foreign_release_comment_body(
+            finding=f_dg_row, reason="", author_login="alice", head_sha=HEAD1,
+            review_row=rv_dg, nonce="abcd1234efgh", comment_mode="hold_question",
+            decision_question="알림톡 딥링크로 기발송+마감 URL에 직접 진입하는 경로가 존재합니까?",
+            verification_method="알림톡 템플릿 URL 분기를 확인합니다.",
+        )
+        self.assertTrue(included)
+        self.assertIn("추가 확인 필요 · 자동 확인 전환 · 흐름 단정 불가", dg_body)
+        self.assertIn("판정 주의 (자동 확인 전환)", dg_body)
+        self.assertIn("미확인 근거가 남아 확인 필요로 조정됨", dg_body)
+        self.assertIn("알림톡 딥링크로 기발송+마감 URL에 직접 진입", dg_body)
+        self.assertNotIn("미확인(unverified) 기본 질문", dg_body)
+
+        # 2) New commit allows fresh question comment after earlier HEAD1 question
+        d_dg = json.loads(f_dg_row["body"])
+        d_dg["foreign_question_comment_url"] = f"https://github.com/{REPO}/pull/{PR}#issuecomment-old1"
+        d_dg["foreign_question_head_sha"] = HEAD1
+        self.c.execute("UPDATE findings SET body=? WHERE id=?", (json.dumps(d_dg, ensure_ascii=False), f_dg["id"]))
+        card2 = self._make_card(HEAD2, pipeline="hybrid", profile_type="code", status="commented")
+        with mock.patch.object(ghclient, "pr_comment", return_value=f"https://github.com/{REPO}/pull/{PR}#issuecomment-new2"):
+            r_new = relax.post_foreign_release_comment(
+                self.c, finding=f_dg_row, card=card2, comment_mode="hold_question",
+                decision_question="새 커밋 기준 재질문", force_publish_dryrun=True,
+            )
+        self.assertTrue(r_new["comment_posted"])
+
+        # Remove card2 so card (HEAD1) stays latest active review for the remaining action guard checks
+        self.c.execute("DELETE FROM cards WHERE id=?", (card2["id"],))
+        self.c.commit()
+
+        # 3) Mismatched action/mode guards
+        bad_mode = dashboard.do_finding_action_detail(
+            "operator_dismiss", f_kb["id"], card_id=card["id"], head_sha=HEAD1,
+            post_comment=True, comment_mode="hold_question",
+        )
+        self.assertEqual((bad_mode["ok"], bad_mode["reason"]), (False, "bad_comment_mode"))
+
+        not_foreign = dashboard.do_finding_action_detail(
+            "foreign_share_question", f_own["id"], card_id=card["id"], head_sha=HEAD1,
+            post_comment=True, decision_question="질문",
+        )
+        self.assertEqual((not_foreign["ok"], not_foreign["reason"]), (False, "not_foreign_finding"))
+
+        # 4) keep_blocking auto/override with empty reason rejected BEFORE dismissing locally
+        with mock.patch.object(ghclient, "pr_view", side_effect=AssertionError("must reject before pr_view")), \
+             mock.patch.object(ghclient, "pr_comment", side_effect=AssertionError("must not post")):
+            kb_empty = dashboard.do_finding_action_detail(
+                "operator_dismiss", f_kb["id"], card_id=card["id"], head_sha=HEAD1,
+                post_comment=True, reason="", include_review_summary=True, force_publish_dryrun=True,
+            )
+        self.assertEqual((kb_empty["ok"], kb_empty["reason"]), (False, "reason_required"))
+        self.assertEqual(
+            self.c.execute("SELECT status FROM findings WHERE id=?", (f_kb["id"],)).fetchone()["status"],
+            "unresolved",
+        )
+
+        # 5) keep_blocking override with explicit operator reason succeeds with honest override copy
+        kb_bodies: list[str] = []
+        kb_url = f"https://github.com/{REPO}/pull/{PR}#issuecomment-777888"
+        with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": HEAD1}), \
+             mock.patch.object(ghclient, "pr_comment", side_effect=lambda r, p, b, timeout=30: (kb_bodies.append(b) or kb_url)), \
+             mock.patch.object(dashboard, "_kick_fast_stages"):
+            kb_ok = dashboard.do_finding_action_detail(
+                "operator_dismiss", f_kb["id"], card_id=card["id"], head_sha=HEAD1,
+                post_comment=True, reason="백엔드 플래그 비활성 상태로 금주 배포 영향 없음 확인",
+                include_review_summary=True, force_publish_dryrun=True,
+            )
+        self.assertTrue(kb_ok["ok"], kb_ok)
+        self.assertTrue(kb_ok["comment_posted"])
+        self.assertEqual(kb_ok["comment_mode"], "release_override")
+        self.assertIn("자동 코드 흐름 재검토에서는 **차단 유지** 의견이 제시되었으나", kb_bodies[0])
+        self.assertIn("백엔드 플래그 비활성 상태", kb_bodies[0])
+        self.assertNotIn("비차단 의견", kb_bodies[0])
+
+        # UI wiring sanity check
+        html = dashboard.HTML
+        for tok in ("frelMode_", "foreign_share_question", "_effectiveForeignCommentMode", "확인 질문 댓글 ↗", "판정 주의 (자동 확인 전환)"):
+            self.assertIn(tok, html)
+
 
 if __name__ == "__main__":
     unittest.main()

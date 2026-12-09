@@ -1260,6 +1260,8 @@ def auto_reviewers_for_tier(
     repo_policy: dict | None = None,
     codex_models_fn=None,
     agy_models_fn=None,
+    prefer_exclude: set[str] | None = None,
+    force_model_axis: str = "",
 ) -> list[dict]:
     """Build tier reviewer slot configs strictly from registered + ready (+ repo-allowed) engines.
 
@@ -1284,7 +1286,11 @@ def auto_reviewers_for_tier(
         stage_state = _load_rr_state(c, db.AUTO_STAGE_RR_STATE)
         stage_touched = False
 
-        primary_eng, review_state = swrr_pick(weights, review_state)
+        excl = {str(x).strip().lower() for x in (prefer_exclude or ()) if str(x).strip()}
+        primary_pool = {e: w for e, w in weights.items() if e not in excl} if excl else weights
+        if not primary_pool:
+            primary_pool = weights
+        primary_eng, review_state = swrr_pick(primary_pool, review_state)
         if primary_eng:
             picked = {primary_eng}
             picked_specs.append((base_slots[0], primary_eng, "primary"))
@@ -1319,11 +1325,12 @@ def auto_reviewers_for_tier(
 
     # N3: resolve model/effort (which may read files / run agy models) AFTER releasing write tx
     out: list[dict] = []
+    forced_axis = str(force_model_axis or "").strip().lower()
     for spec, eng, default_role in picked_specs:
         role = spec.get("role", default_role)
         slot_opts = resolve_auto_slot(
             c, eng, tier=tier, role=role, use_advanced=(role == "audit"),
-            model_axis=spec.get("model_axis") or "",
+            model_axis=(forced_axis or spec.get("model_axis") or ""),
             codex_models_fn=codex_models_fn, agy_models_fn=agy_models_fn,
         )
         entry = {

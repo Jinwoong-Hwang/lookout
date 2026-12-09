@@ -869,7 +869,7 @@ class CommentDigestTest(unittest.TestCase):
         self.assertGreaterEqual(html.count("renderDigestHostHtml(c)"), 3)  # def + triage + .modal-detail
         self.assertGreaterEqual(html.count("clearDigestTimer();"), 3)
         self.assertIn("최신화", html)
-        self.assertIn("강제 재요약", html)
+        self.assertIn("새로 요약", html)
         self.assertIn("원문 앞부분 발췌(인용 미검증):", html)
         self.assertNotIn("'AI 요약: '", html)
         self.assertNotIn("제외된 코멘트 보기", html)

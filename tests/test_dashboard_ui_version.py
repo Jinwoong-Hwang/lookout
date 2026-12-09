@@ -75,6 +75,41 @@ class UiVersionTest(unittest.TestCase):
         self.assertEqual(card["hybrid_tier"], "light")
         self.assertEqual(card["hybrid_tier_reason"], "light(types=['test_only'],lines=20,files=1)")
 
+        node = shutil.which("node")
+        if node:
+            import subprocess
+            from tests.test_advanced_models import _js_fn
+            html = dashboard.HTML
+            consts = html[html.index("const TIER_AXIS_LABEL="):html.index("function formatTierLabelJS(")]
+            js_code = (
+                consts
+                + "\n" + _js_fn(html, "formatTierLabelJS")
+                + "\n" + _js_fn(html, "_fmtReasonParamsJS")
+                + "\n" + _js_fn(html, "formatTierReasonJS")
+                + """
+const cases = [
+  ['gap_lens_focus', '쟁점 집중 렌즈'],
+  ['scoped:default_standard', '증분 범위 · 기본 표준'],
+  ['scoped:uncertain->standard', '증분 범위 · 분류 미확정→표준'],
+  ["scoped:light(types=['test_only'],lines=20,files=1)", '증분 범위 · 경량 대상 (테스트 전용 · 20줄 · 1파일)'],
+  ['large_or_omitted+risk(auth_token_boundary)', '대형/생략 + 인증·토큰·세션 경계'],
+  ['converge_deep(rt=2,open_blocking=1)', '심층 수렴 (왕복 2회 · 미해결 차단 1건)'],
+  ['sync_pattern(branch:release/1.0)', '동기화 PR (브랜치: release/1.0)'],
+];
+for (const [inp, exp] of cases) {
+  const got = formatTierReasonJS(inp);
+  if (got !== exp) {
+    console.error('MISMATCH', inp, 'got=', got, 'exp=', exp);
+    process.exit(1);
+  }
+}
+console.log('TIER_REASON_KO_OK');
+"""
+            )
+            proc = subprocess.run([node, "-e", js_code], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            self.assertIn("TIER_REASON_KO_OK", proc.stdout)
+
     def test_detail_modal_unifies_findings_ledger_and_separates_digest_brief(self):
         import json
         import subprocess

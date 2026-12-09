@@ -53,14 +53,14 @@ VALID_DISPOSITIONS = frozenset({
 })
 DISPOSITION_LABELS = {
     "keep_blocking": "차단 유지",
-    "accept_defer": "후속 이관 수락",
-    "request_evidence": "증거 요청",
-    "dismiss_false_positive": "오탐 종료",
+    "accept_defer": "추후 반영 수락",
+    "request_evidence": "추가 확인 요청",
+    "dismiss_false_positive": "오탐으로 닫기",
 }
 VALID_DEFECT_STATUSES = frozenset({"confirmed", "refuted", "unverified"})
 DEFECT_STATUS_LABELS = {
     "confirmed": "결함 존재",
-    "refuted": "결함 반박됨",
+    "refuted": "문제 없음 확인",
     "unverified": "미확인",
 }
 _DISPOSITION_TO_VERDICT = {

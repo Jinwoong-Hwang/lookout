@@ -9,6 +9,35 @@ import json
 from . import commenter, db, feedback, ghclient, health, profiles, relax, router, worktree
 
 
+def _sync_card_live_meta(c, card, info: dict | None):
+    """Persist normalized `merge_status` and `pr_activity` into card payload without bumping `cards.updated_at`."""
+    ms = ghclient.merge_status_from_pr_info(info)
+    act = ghclient.pr_activity_from_pr_info(info)
+    if not ms and not act:
+        return
+    row = c.execute("SELECT payload FROM cards WHERE id=?", (card["id"],)).fetchone()
+    try:
+        cur = json.loads(row["payload"]) if row and row["payload"] else {}
+        if not isinstance(cur, dict):
+            cur = {}
+    except ValueError:
+        cur = {}
+    changed = False
+    if ms:
+        prev_ms = cur.get("merge_status") if isinstance(cur.get("merge_status"), dict) else {}
+        if {k: v for k, v in prev_ms.items() if k != "synced_at"} != {k: v for k, v in ms.items() if k != "synced_at"} or "merge_status" not in cur:
+            changed = True
+        cur["merge_status"] = ms
+    if act:
+        prev_act = cur.get("pr_activity") if isinstance(cur.get("pr_activity"), dict) else {}
+        if {k: v for k, v in prev_act.items() if k != "synced_at"} != {k: v for k, v in act.items() if k != "synced_at"} or "pr_activity" not in cur:
+            changed = True
+        cur["pr_activity"] = act
+    if changed or (ms and card["status"] == "done"):
+        c.execute("UPDATE cards SET payload=? WHERE id=?",
+                  (json.dumps(cur, ensure_ascii=False), card["id"]))
+
+
 def _supersede_running_attempt(c, card_key: str):
     c.execute(
         "UPDATE review_attempts SET status='superseded', updated_at=?"
@@ -68,6 +97,7 @@ def process_commented(c, card, info=None):
                      {"old": card["head_sha"], "new": info.get("headRefOid")})
     else:
         health.observe_scalar_state(c, card["repo"], card["pr_number"], info)
+        health.observe_live_pr_meta(c, card["repo"], card["pr_number"], card["head_sha"] or "", info)
 
 
 def process_active_stale(c, card, info=None):
@@ -131,15 +161,18 @@ def process_approve_stale(c, card, info=None):
                       "state": info.get("state")})
     else:
         health.observe_scalar_state(c, card["repo"], card["pr_number"], info)
+        health.observe_live_pr_meta(c, card["repo"], card["pr_number"], card["head_sha"] or "", info)
 
 
 def process_triage(c, card, info=None):
-    """Drop a waiting (un-started) card if its head is no longer current."""
+    """Drop a waiting (un-started) card if its head is no longer current; otherwise sync live conflict/age metadata."""
     info = info or ghclient.pr_view(card["repo"], card["pr_number"])
     if info.get("state") != "OPEN" or info["headRefOid"] != card["head_sha"]:
         db.set_status(c, card["id"], "archived")
         db.log_event(c, "triage_superseded", card["key"],
                      {"old": card["head_sha"], "new": info.get("headRefOid")})
+    else:
+        _sync_card_live_meta(c, card, info)
 
 
 def process_done(c, card, info=None):
@@ -157,16 +190,4 @@ def process_done(c, card, info=None):
         db.log_event(c, "done_superseded", card["key"],
                      {"old": card["head_sha"], "new": cur_head})
         return
-    ms = ghclient.merge_status_from_pr_info(info)
-    if ms:
-        row = c.execute("SELECT payload FROM cards WHERE id=?", (card["id"],)).fetchone()
-        try:
-            cur = json.loads(row["payload"]) if row and row["payload"] else {}
-            if not isinstance(cur, dict):
-                cur = {}
-        except ValueError:
-            cur = {}
-        cur["merge_status"] = ms
-        # Preserve cards.updated_at (represents approval/done time) while refreshing live merge status
-        c.execute("UPDATE cards SET payload=? WHERE id=?",
-                  (json.dumps(cur, ensure_ascii=False), card["id"]))
+    _sync_card_live_meta(c, card, info)

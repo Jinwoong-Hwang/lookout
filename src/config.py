@@ -167,10 +167,13 @@ def load():
     cfg["risk_filter_thresholds"] = {**RISK_FILTER_DEFAULTS, **cfg.get("risk_filter_thresholds", {})}
     cfg.setdefault("max_concurrent_diagnostics", 3)
     cfg.setdefault("diagnostic_lease_seconds", 2100)
-    cfg.setdefault("max_concurrent_digests", 1)
+    cfg.setdefault("max_concurrent_digests", 3)
     cfg.setdefault("comment_digest_lease_seconds", 900)
     cfg.setdefault("max_concurrent_relax_infer", 1)
     cfg.setdefault("relax_infer_lease_seconds", 600)
+    cfg.setdefault("stale_pr_days", 14)
+    cfg.setdefault("dormant_pr_days", 30)
+    cfg.setdefault("hold_auto_review_stale_conflict", True)
     return cfg
 
 

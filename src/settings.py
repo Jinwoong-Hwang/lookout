@@ -24,7 +24,7 @@ RISK_MIN_KEYS = (
 SCHEMA = {
     "ui_post_pause": ("bool", None),
     "max_concurrent_diagnostics": ("int", (1, 3)),
-    "max_concurrent_digests": ("int", (1, 3)),
+    "max_concurrent_digests": ("int", (1, 5)),
     "max_concurrent_relax_infer": ("int", (1, 3)),
     "notify_enabled": ("bool", None),
     "diagnostic_default_engine": ("enum", VALID_DIAG_ENGINES),
@@ -35,6 +35,9 @@ SCHEMA = {
     "min_file_churn": ("int", (1, 50)),
     "min_churn_turns": ("int", (1, 50)),
     "min_large_files": ("int", (1, 500)),
+    "stale_pr_days": ("int", (1, 180)),
+    "dormant_pr_days": ("int", (7, 365)),
+    "hold_auto_review_stale_conflict": ("bool", None),
 }
 
 
@@ -49,10 +52,10 @@ def default_value(key: str):
         return max(1, min(3, v))
     if key == "max_concurrent_digests":
         try:
-            v = int(config.CFG.get("max_concurrent_digests", 1))
+            v = int(config.CFG.get("max_concurrent_digests", 3))
         except (TypeError, ValueError):
-            v = 1
-        return max(1, min(3, v))
+            v = 3
+        return max(1, min(5, v))
     if key == "max_concurrent_relax_infer":
         try:
             v = int(config.CFG.get("max_concurrent_relax_infer", 1))
@@ -66,6 +69,20 @@ def default_value(key: str):
         return v if v in VALID_DIAG_ENGINES else ""
     if key == "diagnostic_use_advanced_default":
         return bool(config.CFG.get("diagnostic_use_advanced_default", True))
+    if key == "stale_pr_days":
+        try:
+            v = int(config.CFG.get("stale_pr_days", 14))
+        except (TypeError, ValueError):
+            v = 14
+        return max(1, min(180, v))
+    if key == "dormant_pr_days":
+        try:
+            v = int(config.CFG.get("dormant_pr_days", 30))
+        except (TypeError, ValueError):
+            v = 30
+        return max(7, min(365, v))
+    if key == "hold_auto_review_stale_conflict":
+        return bool(config.CFG.get("hold_auto_review_stale_conflict", True))
     if key in RISK_MIN_KEYS:
         base = config.CFG.get("risk_filter_thresholds") or config.RISK_FILTER_DEFAULTS
         fallback = config.RISK_FILTER_DEFAULTS[key]

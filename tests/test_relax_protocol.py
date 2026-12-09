@@ -1425,7 +1425,7 @@ class RelaxProtocolPhase1Test(unittest.TestCase):
             "scoped_files": ["src/a.py"],
         }, ctx_ok)
         self.assertEqual(v_defer["disposition"], "accept_defer")
-        self.assertEqual(v_defer["disposition_label"], "후속 이관 수락")
+        self.assertEqual(v_defer["disposition_label"], "추후 반영 수락")
         self.assertEqual(v_defer["defect_status"], "confirmed")
         self.assertEqual(v_defer["defect_status_label"], "결함 존재")
         self.assertEqual(v_defer["verdict"], "accept")
@@ -1675,6 +1675,176 @@ class RelaxProtocolPhase1Test(unittest.TestCase):
         legacy = commenter.render_bundle([AUTHOR_LOGIN], [], model_signature=sig)
         self.assertIn(sig, legacy)
         self.assertNotIn("<sub>", commenter.render_bundle([AUTHOR_LOGIN], []))
+
+    def test_non_blocking_closure_input_only_prompt_adaptation_fallback_and_single_line_err(self):
+        """Regression (#10577/#1299/#1349/#9965): input_only closure adapts tool directive,
+        retries once with tools enabled if Claude emits raw `<invoke>` XML, and formats
+        claude_runner parse errors as a single line so _last_error_line() stays readable."""
+        from src import claude_runner, reviewer
+
+        # 1) Single-line parse errors (no trailing `<parameter nam` truncation)
+        xml_leak = (
+            '\n<invoke name="Grep">\n'
+            '<parameter name="pattern">useRefetch</parameter>\n'
+            '<parameter name="path">queries.ts</parameter>\n'
+            '<parameter nam'
+        )
+        with self.assertRaises(claude_runner.ClaudeError) as cm_parse:
+            claude_runner.parse_json(xml_leak)
+        self.assertNotIn("\n", str(cm_parse.exception))
+        self.assertIn("could not parse JSON from claude reply:", str(cm_parse.exception))
+        self.assertIn('<invoke name="Grep">', str(cm_parse.exception))
+
+        with self.assertRaises(claude_runner.ClaudeError) as cm_obj:
+            claude_runner.parse_obj("[\n  1,\n  2\n]")
+        self.assertNotIn("\n", str(cm_obj.exception))
+        self.assertIn("expected a JSON object", str(cm_obj.exception))
+
+        # 2) Prompt adaptation handles wrapped English closure.md & custom templates
+        en_tpl = "before. Use Read/Grep/Glob to check the actual current\ncode, and read the PR conversation. after."
+        en_out = reviewer._adapt_closure_prompt_for_input_only(en_tpl)
+        self.assertNotIn("Use Read/Grep/Glob", en_out)
+        self.assertIn("all tools disabled", en_out)
+        custom_out = reviewer._adapt_closure_prompt_for_input_only("custom closure template")
+        self.assertTrue(custom_out.startswith("[실행 제약 — 입력 전용(input-only)]"))
+
+        # 3) Live _run_closure: non_blocking runs input_only=True with adapted prompt, falls back once on <invoke>
+        cid = db.upsert_card(self.c, keys.review_key(REPO, PR, HEAD1), "review", REPO, PR, "reviewing", head_sha=HEAD1)
+        fp = keys.finding_fp(REPO, PR, "src/popup.ts", "12", "late-popup")
+        db.upsert_finding(
+            self.c, cid, REPO, PR, HEAD1, fp, "비차단 지적",
+            json.dumps({"problem": "5초 초과 시 미갱신"}), "src/popup.ts", "12", "medium", "high",
+            status="posted", blocking_level="non_blocking",
+        )
+        diff_txt = "diff --git a/src/popup.ts b/src/popup.ts\n--- a/src/popup.ts\n+++ b/src/popup.ts\n@@ -10,3 +10,4 @@\n+const ok = true;\n"
+        card_row = self.c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+        priors = self.c.execute("SELECT * FROM findings WHERE fp=?", (fp,)).fetchall()
+        fid = priors[0]["id"]
+
+        sample_replies = [{"id": "issue:99", "source": "issue", "created_at": "2026-12-09T04:00:00Z", "body": "수정했습니다"}]
+        calls: list[tuple[str, dict]] = []
+        def _fake_fallback(prompt, **kw):
+            calls.append((prompt, dict(kw)))
+            if len(calls) == 1:
+                raise claude_runner.ClaudeError(
+                    'could not parse JSON from claude reply: <invoke name="Grep"> <parameter name="pattern">x</parameter>'
+                )
+            return {"status": "resolved", "evidence": "src/popup.ts:11"}
+
+        with patch.object(reviewer.engines, "run_json", side_effect=_fake_fallback), \
+             patch.object(reviewer.worktree, "local_file_diff", return_value=None):
+            judged = reviewer._run_closure(
+                self.c, card_row, priors, diff_txt, "claude", "/tmp/fake-wt",
+                {"profile_type": "code"},
+                {"login": AUTHOR_LOGIN, "assignees": []}, sample_replies,
+                hybrid=True, opts={"model": "m", "effort": "medium"},
+            )
+        self.assertIn(fp, judged)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0][1].get("input_only"))
+        self.assertIn("입력 전용(input-only)", calls[0][0])
+        self.assertNotIn("으로 직접 확인한다", calls[0][0])
+        self.assertFalse(calls[1][1].get("input_only"))
+        self.assertIn("`Read`/`Grep`/`Glob`으로 직접 확인한다", calls[1][0])
+        self.assertEqual(
+            self.c.execute("SELECT status FROM findings WHERE id=?", (fid,)).fetchone()["status"],
+            "resolved",
+        )
+        fb_ev = self.c.execute(
+            "SELECT detail FROM events WHERE type='finding_closure_input_only_fallback' AND key=?",
+            (card_row["key"],),
+        ).fetchone()
+        self.assertIsNotNone(fb_ev)
+        self.assertTrue(json.loads(fb_ev["detail"])["recovered"])
+
+        # 4) Non-XML error must NOT retry with tools
+        fp2 = keys.finding_fp(REPO, PR, "src/popup.ts", "20", "non-xml-err")
+        db.upsert_finding(
+            self.c, cid, REPO, PR, HEAD1, fp2, "비차단 지적2",
+            json.dumps({"problem": "p2"}), "src/popup.ts", "20", "low", "medium",
+            status="posted", blocking_level="non_blocking",
+        )
+        priors2 = self.c.execute("SELECT * FROM findings WHERE fp=?", (fp2,)).fetchall()
+        err_calls = []
+        def _fake_timeout(prompt, **kw):
+            err_calls.append(kw)
+            raise claude_runner.ClaudeError("claude failed (rc=1): rate limited")
+
+        with patch.object(reviewer.engines, "run_json", side_effect=_fake_timeout), \
+             patch.object(reviewer.worktree, "local_file_diff", return_value=None):
+            with self.assertRaises(reviewer.engines.StageEngineError):
+                reviewer._run_closure(
+                    self.c, card_row, priors2, diff_txt, "claude", "/tmp/fake-wt",
+                    {"profile_type": "code"},
+                    {"login": AUTHOR_LOGIN, "assignees": []}, sample_replies,
+                    hybrid=True, opts={"model": "m", "effort": "medium"},
+                )
+        self.assertEqual(len(err_calls), 1)
+
+        # 5) When wt is None, <invoke> error must NOT attempt tool-mode retry
+        no_wt_calls = []
+        def _fake_xml_no_wt(prompt, **kw):
+            no_wt_calls.append(kw)
+            raise claude_runner.ClaudeError('could not parse JSON from claude reply: <invoke name="Read">')
+
+        with patch.object(reviewer.engines, "run_json", side_effect=_fake_xml_no_wt), \
+             patch.object(reviewer.worktree, "local_file_diff", return_value=None):
+            with self.assertRaises(reviewer.engines.StageEngineError):
+                reviewer._run_closure(
+                    self.c, card_row, priors2, diff_txt, "claude", None,
+                    {"profile_type": "code"},
+                    {"login": AUTHOR_LOGIN, "assignees": []}, sample_replies,
+                    hybrid=True, opts={"model": "m", "effort": "medium"},
+                )
+        self.assertEqual(len(no_wt_calls), 1)
+
+        # 6) agy blocking closure steers away from `git show` AND recovers via 1x input_only fallback
+        # when headless agy aborts with `required the "command" permission`
+        from src import agy_runner
+        fp_agy = keys.finding_fp(REPO, PR, "src/popup.ts", "30", "agy-cmd-perm")
+        db.upsert_finding(
+            self.c, cid, REPO, PR, HEAD1, fp_agy, "차단 지적 (agy)",
+            json.dumps({"problem": "p3"}), "src/popup.ts", "30", "high", "high",
+            status="posted", blocking_level="blocking",
+        )
+        priors_agy = self.c.execute("SELECT * FROM findings WHERE fp=?", (fp_agy,)).fetchall()
+        fid_agy = priors_agy[0]["id"]
+        agy_calls: list[tuple[str, dict]] = []
+
+        def _fake_agy_cmd_perm(prompt, **kw):
+            agy_calls.append((prompt, dict(kw)))
+            if len(agy_calls) == 1:
+                raise agy_runner.AgyError(
+                    'agy returned no response: jetski: no output produced — a tool required the "command" '
+                    'permission that headless mode cannot prompt for, so it was auto-denied.'
+                )
+            return {"status": "unresolved", "evidence": "src/popup.ts:30"}
+
+        with patch.object(reviewer.engines, "run_json", side_effect=_fake_agy_cmd_perm), \
+             patch.object(reviewer.worktree, "local_file_diff", return_value=None):
+            judged_agy = reviewer._run_closure(
+                self.c, card_row, priors_agy, diff_txt, "agy", "/tmp/fake-wt",
+                {"profile_type": "code"},
+                {"login": AUTHOR_LOGIN, "assignees": []}, sample_replies,
+                hybrid=True, opts={"model": "gemini-4-neon-high", "effort": "high"},
+            )
+        self.assertIn(fp_agy, judged_agy)
+        self.assertEqual(len(agy_calls), 2)
+        self.assertFalse(agy_calls[0][1].get("input_only"))
+        self.assertIn("`read_file` 도구와 아래 현재 Diff", agy_calls[0][0])
+        self.assertNotIn("`git show <merge-base>:<path>`로 원문을 연다", agy_calls[0][0])
+        self.assertTrue(agy_calls[1][1].get("input_only"))
+        self.assertIn("입력 전용(input-only)", agy_calls[1][0])
+        self.assertEqual(
+            self.c.execute("SELECT status FROM findings WHERE id=?", (fid_agy,)).fetchone()["status"],
+            "unresolved",
+        )
+        agy_ev = self.c.execute(
+            "SELECT detail FROM events WHERE type='finding_closure_agy_command_fallback' AND key=?",
+            (card_row["key"],),
+        ).fetchone()
+        self.assertIsNotNone(agy_ev)
+        self.assertTrue(json.loads(agy_ev["detail"])["recovered"])
 
 
 if __name__ == "__main__":

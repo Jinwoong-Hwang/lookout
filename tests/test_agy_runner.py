@@ -98,6 +98,8 @@ class AgyRunnerTest(unittest.TestCase):
             self.assertIn(allowed, perms["allow"])
         for unsafe in ("command(rg)", "command(find)", "command(file)", "command(git grep)",
                        "command(git diff)", "command(git log)", "command(git show)",
+                       "command(git -C)", "command(git rev-parse)", "command(git cat-file)",
+                       "command(egrep)", "command(fd)", "command(less)", "command(readlink)",
                        "command(python3)", "command(sh)", "command(bash)", "command(node)",
                        "command(cd)", "command(jq)", "command(xargs)", "command(echo)",
                        "command(basename)", "command(dirname)",
@@ -109,6 +111,15 @@ class AgyRunnerTest(unittest.TestCase):
             self.assertIn(denied, perms["deny"])
         self.assertNotIn("unsandboxed(*)", perms["deny"])
         self.assertFalse(set(perms["allow"]) & set(perms["deny"]))
+
+        # input_only=True must remove all READONLY_COMMAND_ALLOW from allow AND explicitly deny them
+        # (so agy token-prefix matching never falls through to headless `ask` turn abort).
+        io_settings = json.loads(agy_runner._readonly_settings("/tmp/wt", input_only=True))
+        io_perms = io_settings["permissions"]
+        for cmd_rule in (*agy_runner.READONLY_COMMAND_ALLOW, "command(git)", "command(*)"):
+            self.assertNotIn(cmd_rule, io_perms["allow"])
+            self.assertIn(cmd_rule, io_perms["deny"])
+        self.assertFalse(set(io_perms["allow"]) & set(io_perms["deny"]))
 
     def test_readonly_settings_none_target_fails_closed_and_rejects_globs(self):
         settings = json.loads(agy_runner._readonly_settings(None))

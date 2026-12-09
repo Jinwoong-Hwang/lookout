@@ -254,7 +254,7 @@ def _block(idx: int, f, numbered: bool) -> str:
         dcat = detail.get("demote_category") or "verified"
         dev = detail.get("demote_evidence") or ""
         ev_s = f" (`{dev}`)" if dev else ""
-        parts += ["", f"> 검증 강등 근거 (`{dcat}`{ev_s}): {str(detail['demote_reason']).strip()}"]
+        parts += ["", f"> 비차단 전환 사유 (`{dcat}`{ev_s}): {str(detail['demote_reason']).strip()}"]
     impact = (detail.get("impact") or "").strip()
     if impact:
         parts += ["", "**영향**", impact]
@@ -1266,7 +1266,7 @@ def _hybrid_non_blocking_item(f, repo: str, head_sha: str) -> str:
         dcat = detail.get("demote_category") or "verified"
         dev = detail.get("demote_evidence") or ""
         ev_s = f", `{dev}`" if dev else ""
-        demote_note = f" *(강등 근거: `{dcat}`{ev_s} — {_one_line(str(detail['demote_reason']), limit=140)})*"
+        demote_note = f" *(비차단 전환 사유: `{dcat}`{ev_s} — {_one_line(str(detail['demote_reason']), limit=140)})*"
     reopen_note = " *(🔁 완화 수락 후 재발 — 변경된 hunk 근거)*" if detail.get("reopened_after_relax") else ""
     body = f": {summary}" if summary else ""
     return f"- **{label} {title}** ({loc_link}){body}{reopen_note}{demote_note}\n{_marker(f['fp'])}"
@@ -1512,9 +1512,10 @@ def _hybrid_terminal(c, card, repo_policy: dict, *, blocking_posted: bool, pr_in
             manifest_payload["counts"] = meta["hybrid_synthesis_counts"]
         mpath = review_store.finalize_turn_manifest(repo, pr, int(seq), manifest_payload)
 
+    is_gap_lens = meta.get("source") == "gap-lens-rereview" and isinstance(meta.get("gap_lens"), dict)
     db.complete_attempt(
         c, card["key"], file_diff_hashes=hashes, included_file_hashes=inc_hashes,
-        merge_coverage=not bool(meta.get("skip_new_exploration")),
+        merge_coverage=(not bool(meta.get("skip_new_exploration")) and not is_gap_lens),
         blocking_posted=blocking_posted,
         manifest_path=mpath or "", status="completed",
     )
@@ -1533,6 +1534,25 @@ def _hybrid_terminal(c, card, repo_policy: dict, *, blocking_posted: bool, pr_in
         stale_head = True
 
     blockers = db.lgtm_blockers(c, refreshed, stale_head=stale_head)
+    if is_gap_lens and not stale_head:
+        from . import health
+        glr = health.build_gap_lens_resolution(
+            c, refreshed, meta, outcome=("blocked" if blockers else "cleared"),
+        )
+        if glr:
+            meta["gap_lens_resolution"] = glr
+            c.execute("UPDATE cards SET payload=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), card["id"]))
+            db.log_event(
+                c,
+                "gap_lens_blocked" if blockers else "gap_lens_cleared",
+                card["key"],
+                {
+                    "digest_id": glr.get("digest_id"),
+                    "target_count": glr.get("target_count"),
+                    "outcome": glr.get("status"),
+                    "reviewer_models": glr.get("reviewer_models"),
+                },
+            )
     if not blockers:
         terminal = repo_policy["no_finding_terminal"]
         db.set_status(c, card["id"], terminal)

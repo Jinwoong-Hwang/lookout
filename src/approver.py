@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import fcntl
 import json
 import os
+import re
 import threading
 
 from . import commenter, db, ghclient, keys, notify, profiles, router, settings
@@ -523,6 +524,9 @@ def _build_hybrid_approve_body(c, card) -> str:
             lines.append(f"- **[비차단] PR 규모 안내**: {clean_notice}\n{commenter.LARGE_PR_NOTICE_MARKER}")
     for f in deferred_nb:
         lines.append(commenter._hybrid_non_blocking_item(f, repo, head))
+    op_note = sanitize_approve_note(meta.get("operator_approve_note") or "")
+    if op_note:
+        lines += ["", op_note]
     sig_meta = meta
     sig_card = card
     if not (sig_meta.get("hybrid_reviewer_models") or sig_meta.get("verify_model")):
@@ -539,6 +543,29 @@ def _build_hybrid_approve_body(c, card) -> str:
     if sig_line:
         lines += ["", sig_line]
     return "\n".join(lines)
+
+
+_AT_MENTION_RE = re.compile(r"(?<![\w`])@([A-Za-z0-9](?:[A-Za-z0-9_-]{0,38}))")
+MAX_APPROVE_NOTE_CHARS = 1200
+
+
+def sanitize_approve_note(raw: str | None) -> str:
+    """Clean an optional operator verification perspective note for the LGTM approval body.
+
+    - Neutralizes `@login` mentions into backticked `login` so foreign reviewers are never pinged.
+    - Redacts secrets via `comment_digest.redact_secrets` and caps length to MAX_APPROVE_NOTE_CHARS.
+    """
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = _AT_MENTION_RE.sub(r"`\1`", text)
+    try:
+        from . import comment_digest
+        text = comment_digest.redact_secrets(text, limit=MAX_APPROVE_NOTE_CHARS)
+    except Exception:  # noqa: BLE001
+        text = text[:MAX_APPROVE_NOTE_CHARS]
+    return text.strip()
 
 
 def _archive_older_done_cards(c, repo: str, pr: int, keep_card_id: int):
@@ -603,7 +630,17 @@ def preview_approve_body(c, card) -> str:
     base = "🤖 LGTM — Lookout 자동 리뷰 통과 후 검수자 승인."
     st = db.get_pr_review_state(c, card["repo"], card["pr_number"]) or {}
     rline = _active_relax_approve_line(c, card["repo"], card["pr_number"], st)
-    return f"{base}\n{rline}" if rline else base
+    parts = [base]
+    if rline:
+        parts.append(rline)
+    try:
+        raw_meta = json.loads(card["payload"]) if card["payload"] else {}
+    except (ValueError, TypeError):
+        raw_meta = {}
+    op_note = sanitize_approve_note((raw_meta or {}).get("operator_approve_note") if isinstance(raw_meta, dict) else "")
+    if op_note:
+        parts.append("\n" + op_note)
+    return "\n".join(parts)
 
 
 def create_gate(c, review_card):

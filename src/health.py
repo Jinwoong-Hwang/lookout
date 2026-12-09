@@ -70,6 +70,37 @@ def observe_scalar_state(c, repo, pr, info):
         """, (repo, pr, head, *counts, deadline))
 
 
+def observe_live_pr_meta(c, repo: str, pr: int, head: str, info: dict | None):
+    """Store live `merge_status`/`pr_activity` in `pr_health_signals.metrics_json` without touching `cards` or `dirty`."""
+    if not isinstance(info, dict) or info.get("state") != "OPEN" or not head:
+        return
+    has_merge_signal = any(k in info and info.get(k) for k in ("mergeable", "mergeStateStatus"))
+    ms = ghclient.merge_status_from_pr_info(info) if has_merge_signal else None
+    act = ghclient.pr_activity_from_pr_info(info)
+    if not ms and not act:
+        return
+    row = get(c, repo, pr)
+    if row is None or row["head_sha"] != head:
+        return
+    meta = _object(row["metrics_json"])
+    changed = False
+    if ms:
+        prev_ms = meta.get("live_merge_status") if isinstance(meta.get("live_merge_status"), dict) else {}
+        if {k: v for k, v in prev_ms.items() if k != "synced_at"} != {k: v for k, v in ms.items() if k != "synced_at"}:
+            meta["live_merge_status"] = ms
+            changed = True
+    if act:
+        prev_act = meta.get("live_pr_activity") if isinstance(meta.get("live_pr_activity"), dict) else {}
+        if {k: v for k, v in prev_act.items() if k != "synced_at"} != {k: v for k, v in act.items() if k != "synced_at"}:
+            meta["live_pr_activity"] = act
+            changed = True
+    if changed:
+        c.execute(
+            "UPDATE pr_health_signals SET metrics_json=? WHERE repo=? AND pr_number=? AND head_sha=?",
+            (json.dumps(meta, ensure_ascii=False), repo, pr, head),
+        )
+
+
 def _timeout(deadline, limit):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -512,9 +543,13 @@ def _refresh(c):
             )
             non_merge = sum(len(commit.get("parents") or []) <= 1 for commit in commits)
             churn, merge_base = _churn(repo, (info.get("base") or {}).get("sha"), head, deadline)
+            prev_meta = _object(row["metrics_json"])
             meta = {"sampled": sampled, "sampled_commits": len(commits), "merge_base": merge_base,
                     "activity_counts": {source: len(items) for source, items in entries.items()},
                     "foreign_activity": foreign_activity}
+            for keep_k in ("live_merge_status", "live_pr_activity"):
+                if isinstance(prev_meta.get(keep_k), dict):
+                    meta[keep_k] = prev_meta[keep_k]
         except _BudgetExhausted:
             break
         except Exception as exc:
@@ -678,6 +713,104 @@ def epoch_to_iso_utc(ts: float | None) -> str:
     return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _parse_iso_utc(raw: str | None) -> float | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def evaluate_triage_hold(
+    merge_status: dict | None,
+    pr_activity: dict | None,
+    *,
+    stale_days: int = 14,
+    dormant_days: int = 30,
+    now_ts: float | None = None,
+) -> dict:
+    """Deterministic, fail-open evaluator for stale (`last_commit_at`) & conflicting PRs.
+
+    - Only `mergeable == CONFLICTING` or `merge_state == DIRTY` counts as a conflict
+      (`BEHIND`, `UNKNOWN`, and missing metadata are NOT conflicts).
+    - Missing `last_commit_at` stays `age_tier='unknown'` (fail-open: never hidden).
+    """
+    ms = merge_status if isinstance(merge_status, dict) else {}
+    act = pr_activity if isinstance(pr_activity, dict) else {}
+    stale_d = max(1, int(stale_days))
+    dormant_d = max(stale_d, int(dormant_days))
+    now = float(time.time() if now_ts is None else now_ts)
+
+    mergeable = str(ms.get("mergeable") or "").strip().upper()
+    merge_state = str(ms.get("merge_state") or "").strip().upper()
+    base_ref = str(ms.get("base_ref") or "").strip()
+    is_conflict = (mergeable == "CONFLICTING") or (merge_state == "DIRTY")
+    is_behind = (merge_state == "BEHIND") and not is_conflict
+
+    pr_created_at = str(act.get("pr_created_at") or "").strip()
+    pr_updated_at = str(act.get("pr_updated_at") or "").strip()
+    last_commit_at = str(act.get("last_commit_at") or "").strip()
+    commit_ts = _parse_iso_utc(last_commit_at)
+    age_days: int | None = None
+    if commit_ts is not None:
+        age_days = max(0, int((now - commit_ts) // 86400))
+
+    if age_days is None:
+        age_tier = "unknown"
+    elif age_days >= dormant_d:
+        age_tier = "dormant"
+    elif age_days >= stale_d:
+        age_tier = "stale"
+    elif age_days >= 7:
+        age_tier = "aging"
+    else:
+        age_tier = "active"
+
+    reasons: list[str] = []
+    if is_conflict:
+        reasons.append("conflict")
+    if age_tier == "dormant":
+        reasons.append("dormant")
+    elif age_tier == "stale":
+        reasons.append("stale")
+
+    if is_conflict and age_tier not in ("stale", "dormant"):
+        sort_rank = 0
+    elif age_tier == "stale" and is_conflict:
+        sort_rank = 1
+    elif age_tier == "stale":
+        sort_rank = 2
+    elif age_tier == "dormant" and is_conflict:
+        sort_rank = 3
+    elif age_tier == "dormant":
+        sort_rank = 4
+    else:
+        sort_rank = 9
+
+    return {
+        "is_held": bool(reasons),
+        "reasons": reasons,
+        "is_conflict": is_conflict,
+        "is_behind": is_behind,
+        "base_ref": base_ref,
+        "age_days": age_days,
+        "age_tier": age_tier,
+        "stale_days": stale_d,
+        "dormant_days": dormant_d,
+        "hold_sort_rank": sort_rank,
+        "pr_created_at": pr_created_at,
+        "pr_updated_at": pr_updated_at,
+        "last_commit_at": last_commit_at,
+    }
+
+
 def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | None = None) -> dict | None:
     """0-LLM, 0-API Stage 1 signal for approve_blocked/done cards showing foreign comments vs our review."""
     if card is None or card["status"] not in GAP_SIGNAL_STATUSES:
@@ -758,6 +891,52 @@ def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | 
         if not stale_head and not stale_act and missed_n == 0 and needs_n == 0:
             verified_clean = True
 
+    # Focused gap-lens termination record (Q4): when a gap-lens rereview on this exact head
+    # concluded with 0 blockers (non_blocking/rejected) and no new foreign comments arrived since,
+    # break the approve_blocked <-> hold_and_recheck loop cleanly.
+    gap_lens_res_out = None
+    try:
+        card_payload = _object(card["payload"])
+    except Exception:  # noqa: BLE001
+        card_payload = {}
+    raw_glr = card_payload.get("gap_lens_resolution") if isinstance(card_payload, dict) else None
+    if isinstance(raw_glr, dict) and raw_glr.get("status") == "cleared":
+        res_head = str(raw_glr.get("head_sha") or "")
+        res_at = raw_glr.get("resolved_at")
+        res_iso = epoch_to_iso_utc(float(res_at)) if res_at else ""
+        cur_cm = current["comments_total"] if current is not None else None
+        cur_rv = current["reviews_total"] if current is not None else None
+        glr_stale_head = bool(card["head_sha"] and res_head != card["head_sha"])
+        glr_stale_act = bool(
+            (cur_cm is not None and raw_glr.get("comments_total") is not None and int(cur_cm) > int(raw_glr["comments_total"]))
+            or (cur_rv is not None and raw_glr.get("reviews_total") is not None and int(cur_rv) > int(raw_glr["reviews_total"]))
+            or (latest_at and res_iso and latest_at > res_iso)
+        )
+        glr_active = bool(not glr_stale_head and not glr_stale_act)
+        raw_outcomes = raw_glr.get("outcomes")
+        if not isinstance(raw_outcomes, list) and raw_glr.get("review_card_id"):
+            try:
+                raw_outcomes = _collect_gap_lens_outcomes(c, int(raw_glr["review_card_id"]))
+            except Exception:  # noqa: BLE001
+                raw_outcomes = []
+        gap_lens_res_out = {
+            "status": "cleared",
+            "active": glr_active,
+            "stale_head": glr_stale_head,
+            "stale_activity": glr_stale_act,
+            "digest_id": raw_glr.get("digest_id"),
+            "target_count": int(raw_glr.get("target_count") or 0),
+            "target_titles": list(raw_glr.get("target_titles") or [])[:5],
+            "resolved_at": res_at,
+            "review_card_id": raw_glr.get("review_card_id"),
+            "reviewer_models": list(raw_glr.get("reviewer_models") or [])[:4],
+            "non_blocking_count": int(raw_glr.get("non_blocking_count") or 0),
+            "rejected_count": int(raw_glr.get("rejected_count") or 0),
+            "outcomes": list(raw_outcomes or [])[:6],
+        }
+        if glr_active:
+            verified_clean = True
+
     needs_confirm = bool(
         card["status"] == "approve_blocked"
         and has_signal
@@ -779,4 +958,152 @@ def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | 
         "changes_requested_reviewers": cr_reviewers,
         "latest_at": latest_at,
         "pass_gap_digest": gap_digest_summary,
+        "gap_lens_resolution": gap_lens_res_out,
+    }
+
+
+_NB_RATIONALE_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:\*\*)?(?:비차단(?:으로\s*판정한)?\s*(?:이유|사유|근거|판단)|강등\s*(?:이유|사유|근거))(?:\*\*)?\s*[:：]\s*(.+)$"
+)
+_DEMOTE_CAT_KO = {
+    "platform_runtime_assumption": "플랫폼·런타임 미확인 전제",
+    "base_unexpanded": "기존 동작 · 범위 미확대",
+    "debug_or_test_only_caller": "디버그·테스트 전용 호출자",
+    "documented_intended_tradeoff": "문서화된 의도적 트레이드오프",
+    "verified": "검증 확인",
+}
+
+
+def _extract_gap_lens_rationale(body: dict, *, status: str, verify_reason: str = "") -> str:
+    """Extract a concise Korean explanation of why a focused gap-lens finding was non-blocking/rejected."""
+    demote_reason = str(body.get("demote_reason") or "").strip()
+    if demote_reason:
+        cat = str(body.get("demote_category") or "").strip()
+        cat_ko = _DEMOTE_CAT_KO.get(cat, "")
+        txt = f"[{cat_ko}] {demote_reason}" if cat_ko else demote_reason
+        return " ".join(txt.split())[:360]
+
+    if status == "rejected" and verify_reason:
+        return " ".join(str(verify_reason).split())[:360]
+
+    problem = str(body.get("problem") or "").strip()
+    for line in problem.splitlines():
+        m = _NB_RATIONALE_RE.match(line.strip())
+        if m and m.group(1).strip():
+            return " ".join(m.group(1).strip().split())[:360]
+
+    if verify_reason:
+        return " ".join(str(verify_reason).split())[:360]
+    if problem:
+        return " ".join(problem.split())[:260]
+    return ""
+
+
+def _collect_gap_lens_outcomes(c, review_card_id: int, card_key: str = "") -> list[dict]:
+    """Collect per-finding rationale summaries produced by a `gap-lens-rereview` review card."""
+    if not review_card_id:
+        return []
+    key = card_key
+    if not key:
+        crow = c.execute("SELECT key FROM cards WHERE id=?", (int(review_card_id),)).fetchone()
+        key = str(crow["key"] or "") if crow else ""
+    verify_reasons: dict[str, str] = {}
+    if key:
+        try:
+            vevs = c.execute(
+                "SELECT detail FROM events WHERE key=? AND type='finding_verified' ORDER BY id ASC",
+                (key,),
+            ).fetchall()
+            for ev in vevs:
+                d = _object(ev["detail"])
+                fp = str(d.get("fp") or "")
+                rsn = str(d.get("reason") or "").strip()
+                if fp and rsn:
+                    verify_reasons[fp] = rsn
+        except Exception:  # noqa: BLE001
+            pass
+    rows = c.execute(
+        """SELECT id, fp, title, file, line, status, COALESCE(blocking_level, 'blocking') AS bl, body
+           FROM findings WHERE card_id=? ORDER BY id ASC""",
+        (int(review_card_id),),
+    ).fetchall()
+    out: list[dict] = []
+    for r in rows[:6]:
+        b = _object(r["body"])
+        st = str(r["status"] or "")
+        bl = str(r["bl"] or "blocking")
+        outcome = "rejected" if st == "rejected" else ("non_blocking" if bl != "blocking" else "blocking")
+        rationale = _extract_gap_lens_rationale(b, status=st, verify_reason=verify_reasons.get(str(r["fp"] or ""), ""))
+        unverified = b.get("unverified_assumptions")
+        residual = ""
+        if isinstance(unverified, list) and unverified:
+            residual = " ".join(str(unverified[0] or "").split())[:220]
+        out.append({
+            "finding_id": int(r["id"]),
+            "title": str(r["title"] or "")[:160],
+            "file": str(r["file"] or ""),
+            "line": str(r["line"] or ""),
+            "outcome": outcome,
+            "demote_category": str(b.get("demote_category") or ""),
+            "rationale": rationale,
+            "residual_check": residual,
+            "foreign_reviewer": str(b.get("foreign_reviewer") or ""),
+        })
+    return out
+
+
+def build_gap_lens_resolution(c, card, meta: dict, *, outcome: str) -> dict | None:
+    """Build a loop-terminating resolution summary for a completed `gap-lens-rereview` card."""
+    if not isinstance(meta, dict) or meta.get("source") != "gap-lens-rereview":
+        return None
+    gl = meta.get("gap_lens")
+    if not isinstance(gl, dict) or not gl.get("targets"):
+        return None
+    repo, pr, head = card["repo"], card["pr_number"], card["head_sha"] or ""
+    comments_total = gl.get("comments_total")
+    reviews_total = gl.get("reviews_total")
+    try:
+        hrow = c.execute(
+            "SELECT comments_total, reviews_total, head_sha FROM pr_health_signals WHERE repo=? AND pr_number=?",
+            (repo, pr),
+        ).fetchone()
+        if hrow is not None and (hrow["head_sha"] or "") == head:
+            if hrow["comments_total"] is not None:
+                comments_total = max(int(comments_total or 0), int(hrow["comments_total"]))
+            if hrow["reviews_total"] is not None:
+                reviews_total = max(int(reviews_total or 0), int(hrow["reviews_total"]))
+    except Exception:  # noqa: BLE001
+        pass
+    rows = c.execute(
+        "SELECT status, COALESCE(blocking_level, 'blocking') AS bl FROM findings WHERE card_id=?",
+        (card["id"],),
+    ).fetchall()
+    nb_n = sum(1 for r in rows if r["status"] in ("posted", "confirmed", "unresolved") and r["bl"] != "blocking")
+    rej_n = sum(1 for r in rows if r["status"] == "rejected")
+    outcomes = _collect_gap_lens_outcomes(c, int(card["id"]), str(card["key"] or ""))
+    models: list[str] = []
+    for m in (meta.get("hybrid_reviewer_models") or []):
+        if isinstance(m, dict):
+            eng = str(m.get("engine") or "").strip()
+            mod = str(m.get("model") or "").strip()
+            eff = str(m.get("effort") or "").strip()
+            s = f"{eng}/{mod}" if (eng and mod) else (mod or eng)
+            if eff and s:
+                s = f"{s} ({eff})"
+            if s and s not in models:
+                models.append(s)
+    return {
+        "status": "cleared" if outcome == "cleared" else "blocked",
+        "head_sha": head,
+        "digest_id": gl.get("digest_id"),
+        "comments_total": comments_total,
+        "reviews_total": reviews_total,
+        "target_count": len(gl.get("targets") or []),
+        "target_titles": [str(t.get("plain_title") or "")[:120] for t in (gl.get("targets") or [])[:5]],
+        "resolved_at": int(db.now()),
+        "review_card_id": int(card["id"]),
+        "reviewer_models": models[:4],
+        "non_blocking_count": nb_n,
+        "rejected_count": rej_n,
+        "outcomes": outcomes,
     }

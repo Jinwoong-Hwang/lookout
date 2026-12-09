@@ -26,6 +26,11 @@ class ClaudeError(RuntimeError):
     pass
 
 
+def _one_line_preview(text: str, limit: int) -> str:
+    """Collapse newlines/runs of whitespace so single-line error summaries stay readable."""
+    return " ".join(str(text or "").split())[:limit]
+
+
 def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
         model: str = None, effort: str = None, input_only: bool = False) -> str:
     """Run claude headless, return the assistant's final text (the `result`).
@@ -69,7 +74,7 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
                 pass
             if not err_detail:
                 err_detail = proc.stdout.strip()[-500:]
-        raise ClaudeError(f"claude failed (rc={proc.returncode}): {err_detail}")
+        raise ClaudeError(f"claude failed (rc={proc.returncode}): {_one_line_preview(err_detail, 500)}")
     try:
         env = json.loads(proc.stdout)
         return env.get("result", proc.stdout)
@@ -87,7 +92,7 @@ def parse_obj(text: str) -> dict:
     if isinstance(out, list):
         out = next((x for x in out if isinstance(x, dict)), None)
     if not isinstance(out, dict):
-        raise ClaudeError(f"expected a JSON object, got {type(out).__name__}: {text[:200]}")
+        raise ClaudeError(f"expected a JSON object, got {type(out).__name__}: {_one_line_preview(text, 200)}")
     return out
 
 
@@ -136,4 +141,4 @@ def parse_json(text: str):
                         except json.JSONDecodeError:
                             break
             start = t.find(opener, start + 1)
-    raise ClaudeError(f"could not parse JSON from claude reply: {text[:300]}")
+    raise ClaudeError(f"could not parse JSON from claude reply: {_one_line_preview(text, 300)}")
