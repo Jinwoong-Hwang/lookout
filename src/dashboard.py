@@ -196,7 +196,8 @@ def build_board():
                         if tok:
                             toks.add(tok)
             for r in c.execute(
-                """SELECT id, repo, pr_number, title, file, line, status,
+                """SELECT id, card_id, repo, pr_number, head_sha, title, file, line, status,
+                          blocking_level, comment_id, updated_at,
                           decision_kind, decision_evidence, decision_follow_up, decision_comment_id
                    FROM findings
                    WHERE status IN ('dismissed', 'deferred', 'resolved')
@@ -208,7 +209,7 @@ def build_board():
                 if r["status"] == "dismissed":
                     sp = dismissed_split_by_pr.setdefault(k, [0, 0, 0])
                     ev_s = (r["decision_evidence"] or "").strip()
-                    if ev_s == "operator override" or ev_s.startswith(("relax_request:", "self_relax:")):
+                    if ev_s in ("operator override", approver.NON_BLOCKING_DELETE_EVIDENCE) or ev_s.startswith(("relax_request:", "self_relax:")):
                         sp[1] += 1
                     elif ev_s == approver.LOCAL_ACCEPT_EVIDENCE:
                         sp[2] += 1
@@ -218,10 +219,15 @@ def build_board():
                 if len(bucket) < 20:
                     bucket.append({
                         "id": int(r["id"]),
+                        "card_id": int(r["card_id"]) if r["card_id"] is not None else None,
+                        "head_sha": r["head_sha"] or "",
                         "title": r["title"] or "",
                         "file": r["file"] or "",
                         "line": r["line"] or "",
                         "status": r["status"] or "",
+                        "blocking_level": (r["blocking_level"] if "blocking_level" in r.keys() else None) or "",
+                        "comment_id": r["comment_id"],
+                        "updated_at": r["updated_at"],
                         "decision_kind": r["decision_kind"] or "",
                         "decision_evidence": (r["decision_evidence"] or "")[:240],
                         "decision_follow_up": (r["decision_follow_up"] or "")[:160],
@@ -233,15 +239,8 @@ def build_board():
                 meta = json.loads(meta)
             findings = []
             f_rows = db.findings_for_card(c, card["id"])
-            if not f_rows and card["kind"] == "approve" and card["head_sha"]:
-                f_rows = c.execute(
-                    """SELECT * FROM findings
-                       WHERE repo=? AND pr_number=? AND head_sha=?
-                         AND status IN ('confirmed', 'posted')
-                         AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
-                       ORDER BY id""",
-                    (card["repo"], card["pr_number"], card["head_sha"]),
-                ).fetchall()
+            if not f_rows and card["kind"] == "approve":
+                f_rows = _approve_card_non_blocking_findings(c, card, meta)
             pr_key0 = (card["repo"], card["pr_number"])
             if card["kind"] == "review" and newest_review_by_pr.get(pr_key0) == card["id"]:
                 seen_ids = {int(f["id"]) for f in f_rows}
@@ -264,11 +263,13 @@ def build_board():
                 detail = json.loads(f["body"]) if f["body"] else {}
                 findings.append({
                     "card_id": f["card_id"],
+                    "head_sha": f["head_sha"] or "",
                     "foreign": f["comment_id"] == "exists",
                     "id": f["id"], "status": f["status"], "severity": f["severity"],
                     "confidence": f["confidence"], "file": f["file"], "line": f["line"],
                     "title": f["title"], "problem": detail.get("problem", ""),
                     "fix": detail.get("fix", ""),
+                    "exit_criteria": detail.get("exit_criteria") or "",
                     "blocking_level": (f["blocking_level"] if "blocking_level" in f.keys() else None) or "",
                     "decision_kind": (f["decision_kind"] if "decision_kind" in f.keys() else None) or "",
                     "demoted_from": detail.get("demoted_from") or "",
@@ -952,6 +953,398 @@ def do_action(action, card_id, engine=None, model_tier=None, *, digest_id=None, 
 _ACTIVE_OR_NEWER_REVIEW = ("intake", "triage", "reviewing", "verifying", "commenting", "commented", "lgtm")
 
 
+def _approve_card_non_blocking_findings(c, card, meta: dict | None = None) -> list:
+    """approve 카드에 표시되는 비차단·참고(non_blocking/nit) 지적 집합(deferred + same-head confirmed/posted)."""
+    rows: list = []
+    seen: set[int] = set()
+    if isinstance(meta, dict) and "deferred_finding_ids" in meta:
+        ids = [int(x) for x in (meta.get("deferred_finding_ids") or []) if str(x).isdigit()]
+        if ids:
+            ph = ",".join("?" for _ in ids)
+            for r in c.execute(
+                f"""SELECT * FROM findings
+                    WHERE id IN ({ph}) AND repo=? AND pr_number=?
+                      AND status IN ('confirmed', 'posted')
+                      AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
+                    ORDER BY id""",
+                (*ids, card["repo"], card["pr_number"]),
+            ).fetchall():
+                seen.add(int(r["id"]))
+                rows.append(r)
+    if card["head_sha"]:
+        for r in c.execute(
+            """SELECT * FROM findings
+               WHERE repo=? AND pr_number=? AND head_sha=?
+                 AND status IN ('confirmed', 'posted')
+                 AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
+               ORDER BY id""",
+            (card["repo"], card["pr_number"], card["head_sha"]),
+        ).fetchall():
+            if int(r["id"]) not in seen:
+                seen.add(int(r["id"]))
+                rows.append(r)
+    rows.sort(key=lambda r: int(r["id"]))
+    return rows
+
+
+def _dismiss_non_blocking_finding(
+    finding_id,
+    card_id=None,
+    head_sha=None,
+    expected_status=None,
+    expected_comment_id=None,
+    expected_updated_at=None,
+) -> dict:
+    """운영자가 비차단·참고(non_blocking/nit) 지적을 대시보드에서 삭제(제외)한다.
+
+    - blocking / NULL(레거시 blocking) 지적은 거부한다(`not_non_blocking`).
+    - approve(approve_blocked) · review(commented/lgtm/done) 카드에 실제 표시 중인 열린 비차단
+      지적(`confirmed`/`posted`/`unresolved`)만 처리하며, GitHub 네트워크 호출·LGTM 전이를 일으키지 않는다.
+    - status='dismissed' + NON_BLOCKING_DELETE_EVIDENCE 로 기록하고, approve 카드의 deferred_finding_ids
+      에서 해당 id 를 제거해 승인 예정 댓글·DRYRUN 게시·목록에서 즉시 제외한다.
+    """
+    allowed_statuses = {"confirmed", "posted", "unresolved"}
+    with db.connect() as c:
+        finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+        if not finding:
+            return {"ok": False, "reason": "finding_state"}
+        bl = (finding["blocking_level"] if "blocking_level" in finding.keys() else None) or ""
+        if bl.strip().lower() not in {"non_blocking", "nit"}:
+            return {"ok": False, "reason": "not_non_blocking"}
+        if finding["status"] not in allowed_statuses:
+            return {"ok": False, "reason": "finding_state"}
+        if expected_status and finding["status"] != expected_status:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_comment_id is not None and (finding["comment_id"] or "") != expected_comment_id:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_updated_at is not None:
+            try:
+                if float(finding["updated_at"]) != float(expected_updated_at):
+                    return {"ok": False, "reason": "finding_changed"}
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "finding_changed"}
+
+        repo, pr = finding["repo"], int(finding["pr_number"])
+        if card_id:
+            card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+            if not card or card["repo"] != repo or int(card["pr_number"]) != pr:
+                return {"ok": False, "reason": "card_mismatch"}
+        else:
+            card = c.execute("SELECT * FROM cards WHERE id=?", (finding["card_id"],)).fetchone()
+            if not card:
+                return {"ok": False, "reason": "card_required"}
+        if card["kind"] == "approve":
+            if card["status"] != "approve_blocked":
+                return {"ok": False, "reason": "card_not_editable"}
+        elif card["kind"] == "review":
+            if card["status"] not in ("commented", "lgtm", "done"):
+                return {"ok": False, "reason": "card_not_editable"}
+        else:
+            return {"ok": False, "reason": "card_mismatch"}
+        if head_sha is not None and (card["head_sha"] or "") != str(head_sha):
+            return {"ok": False, "reason": "head_mismatch"}
+
+        was_posted = db.is_my_post(finding["comment_id"])
+        foreign = (finding["comment_id"] or "") == "exists"
+        try:
+            with db.immediate_tx(c):
+                cur_card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if (
+                    not cur_card
+                    or cur_card["status"] != card["status"]
+                    or (cur_card["head_sha"] or "") != (card["head_sha"] or "")
+                ):
+                    return {"ok": False, "reason": "card_changed"}
+                cur_f = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+                if not cur_f or cur_f["status"] not in allowed_statuses:
+                    return {"ok": False, "reason": "finding_changed"}
+                cur_bl = (cur_f["blocking_level"] if "blocking_level" in cur_f.keys() else None) or ""
+                if cur_bl.strip().lower() not in {"non_blocking", "nit"}:
+                    return {"ok": False, "reason": "not_non_blocking"}
+                if int(finding_id) in db.in_flight_pending_finding_ids(c, repo, pr):
+                    return {"ok": False, "reason": "finding_in_flight"}
+                try:
+                    cur_meta = json.loads(cur_card["payload"]) if cur_card["payload"] else {}
+                    if not isinstance(cur_meta, dict):
+                        cur_meta = {}
+                except ValueError:
+                    cur_meta = {}
+                if cur_card["kind"] == "approve":
+                    shown_ids = {int(r["id"]) for r in _approve_card_non_blocking_findings(c, cur_card, cur_meta)}
+                    if int(finding_id) not in shown_ids:
+                        return {"ok": False, "reason": "not_on_board"}
+                else:
+                    if int(cur_f["card_id"]) != int(cur_card["id"]):
+                        return {"ok": False, "reason": "not_on_board"}
+
+                dec_file_hash = None
+                att_row = c.execute(
+                    """SELECT file_diff_hashes FROM review_attempts
+                       WHERE repo=? AND pr_number=? AND head_sha=? AND status='completed'
+                       ORDER BY seq DESC LIMIT 1""",
+                    (repo, pr, cur_card["head_sha"] or ""),
+                ).fetchone()
+                if att_row and att_row["file_diff_hashes"]:
+                    try:
+                        dec_file_hash = json.loads(att_row["file_diff_hashes"]).get(cur_f["file"])
+                    except ValueError:
+                        dec_file_hash = None
+                if not dec_file_hash:
+                    pr_st = db.get_pr_review_state(c, repo, pr) or {}
+                    dec_file_hash = (pr_st.get("last_file_diff_hashes") or {}).get(cur_f["file"])
+
+                ts = db.now()
+                upd = c.execute(
+                    """UPDATE findings SET status='dismissed', decision_head=?, decision_comment_id='',
+                         decision_evidence=?, decision_follow_up=NULL,
+                         decision_file_hash=COALESCE(?, decision_file_hash),
+                         decision_kind='dismissed', updated_at=?
+                       WHERE id=? AND status=? AND COALESCE(comment_id,'')=? AND updated_at=?""",
+                    (
+                        cur_card["head_sha"] or "",
+                        approver.NON_BLOCKING_DELETE_EVIDENCE,
+                        dec_file_hash,
+                        ts,
+                        int(finding_id),
+                        finding["status"],
+                        finding["comment_id"] or "",
+                        finding["updated_at"],
+                    ),
+                )
+                if upd.rowcount != 1:
+                    return {"ok": False, "reason": "finding_changed"}
+
+                if cur_card["kind"] == "approve" and "deferred_finding_ids" in cur_meta:
+                    raw_ids = cur_meta.get("deferred_finding_ids")
+                    if isinstance(raw_ids, list):
+                        new_ids = [x for x in raw_ids if not (str(x).isdigit() and int(x) == int(finding_id))]
+                        if len(new_ids) != len(raw_ids):
+                            cur_meta = {**cur_meta, "deferred_finding_ids": new_ids}
+                            c.execute(
+                                "UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                                (json.dumps(cur_meta, ensure_ascii=False), ts, cur_card["id"]),
+                            )
+
+                db.log_event(c, "operator_non_blocking_deleted", cur_card["key"], {
+                    "finding_id": int(finding_id),
+                    "source_card_id": int(cur_f["card_id"]),
+                    "blocking_level": cur_bl.strip().lower(),
+                    "was_posted": was_posted,
+                    "foreign": foreign,
+                })
+                if cur_card["kind"] == "approve":
+                    remaining_nb = len(_approve_card_non_blocking_findings(c, cur_card, cur_meta))
+                else:
+                    remaining_nb = int(c.execute(
+                        """SELECT COUNT(*) n FROM findings
+                           WHERE card_id=? AND status IN ('confirmed','posted','unresolved')
+                             AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')""",
+                        (cur_card["id"],),
+                    ).fetchone()["n"])
+        except sqlite3.OperationalError:
+            return {"ok": False, "reason": "database_locked"}
+
+        if profiles.pipeline_of(cur_card) == "hybrid":
+            try:
+                review_store.project_state_md(c, repo, pr)
+            except Exception:  # noqa: BLE001 - best-effort projection
+                pass
+
+    return {
+        "ok": True,
+        "transitioned": False,
+        "card_id": int(card["id"]),
+        "remaining_blockers": [],
+        "remaining_open_blocking": 0,
+        "remaining_foreign_blocking": 0,
+        "remaining_pending_blocking": 0,
+        "remaining_non_blocking": remaining_nb,
+        "was_posted": was_posted,
+        "stale_head": False,
+    }
+
+
+def _restore_finding(
+    finding_id,
+    card_id=None,
+    head_sha=None,
+    expected_status=None,
+    expected_comment_id=None,
+    expected_updated_at=None,
+) -> dict:
+    """철회·삭제된(`status='dismissed'`) 지적을 다시 활성 상태(`confirmed`/`posted`)로 되돌린다.
+
+    - 비차단(`non_blocking`/`nit`): `approve_blocked` 카드의 `deferred_finding_ids`에 다시 추가해
+      승인 예정 댓글·목록에 복원한다(GitHub 호출 없음).
+    - 차단(`blocking`/NULL): 복원 후 대상이 `approve_blocked` 게이트이면 `approver._hold_for_blockers`로
+      게이트를 닫고 근거 리뷰 카드를 `commented`로 되살린다. `review`/`lgtm`이면 `commented`로 되돌린다.
+    """
+    with db.connect() as c:
+        finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+        if not finding or finding["status"] != "dismissed":
+            return {"ok": False, "reason": "finding_state"}
+        if expected_status and finding["status"] != expected_status:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_comment_id is not None and (finding["comment_id"] or "") != expected_comment_id:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_updated_at is not None:
+            try:
+                if float(finding["updated_at"]) != float(expected_updated_at):
+                    return {"ok": False, "reason": "finding_changed"}
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "finding_changed"}
+
+        repo, pr = finding["repo"], int(finding["pr_number"])
+        if card_id:
+            card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+            if not card or card["repo"] != repo or int(card["pr_number"]) != pr:
+                return {"ok": False, "reason": "card_mismatch"}
+        else:
+            card = c.execute("SELECT * FROM cards WHERE id=?", (finding["card_id"],)).fetchone()
+            if not card:
+                return {"ok": False, "reason": "card_required"}
+        if card["kind"] == "approve":
+            if card["status"] != "approve_blocked":
+                return {"ok": False, "reason": "card_not_editable"}
+        elif card["kind"] == "review":
+            if card["status"] not in ("commented", "lgtm", "done"):
+                return {"ok": False, "reason": "card_not_editable"}
+        else:
+            return {"ok": False, "reason": "card_mismatch"}
+        if head_sha is not None and (card["head_sha"] or "") != str(head_sha):
+            return {"ok": False, "reason": "head_mismatch"}
+
+        bl0 = (finding["blocking_level"] if "blocking_level" in finding.keys() else None) or ""
+        is_nb0 = bl0.strip().lower() in {"non_blocking", "nit"}
+        if card["kind"] == "review" and card["status"] == "done" and not is_nb0:
+            return {"ok": False, "reason": "card_not_editable"}
+
+        card_reopened = False
+        revived_card_id = None
+        gate_closed = False
+        src_review_id = None
+        try:
+            with db.immediate_tx(c):
+                cur_card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if (
+                    not cur_card
+                    or cur_card["status"] != card["status"]
+                    or (cur_card["head_sha"] or "") != (card["head_sha"] or "")
+                ):
+                    return {"ok": False, "reason": "card_changed"}
+                cur_f = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+                if not cur_f or cur_f["status"] != "dismissed":
+                    return {"ok": False, "reason": "finding_changed"}
+                if int(finding_id) in db.in_flight_pending_finding_ids(c, repo, pr):
+                    return {"ok": False, "reason": "finding_in_flight"}
+
+                cur_bl = (cur_f["blocking_level"] if "blocking_level" in cur_f.keys() else None) or ""
+                is_nb = cur_bl.strip().lower() in {"non_blocking", "nit"}
+                if cur_card["kind"] == "review" and cur_card["status"] == "done" and not is_nb:
+                    return {"ok": False, "reason": "card_not_editable"}
+
+                src_review = approver.gate_source_review(c, cur_card) if cur_card["kind"] == "approve" else None
+                src_review_id = int(src_review["id"]) if src_review is not None else None
+                same_head = bool(cur_card["head_sha"]) and (cur_f["head_sha"] or "") == (cur_card["head_sha"] or "")
+                same_card = int(cur_f["card_id"]) == int(cur_card["id"])
+                same_src = src_review_id is not None and int(cur_f["card_id"]) == src_review_id
+                cid_val = (cur_f["comment_id"] or "").strip()
+                if is_nb:
+                    allowed_scope = (same_head or same_src) if cur_card["kind"] == "approve" else same_card
+                else:
+                    allowed_scope = (
+                        same_head or same_card or same_src
+                        or cid_val == "exists" or db.is_my_post(cid_val)
+                    )
+                if not allowed_scope:
+                    return {"ok": False, "reason": "not_on_board"}
+
+                restored_status = "posted" if cid_val else "confirmed"
+                prev_ev = (cur_f["decision_evidence"] or "").strip()
+                ts = db.now()
+                upd = c.execute(
+                    """UPDATE findings SET status=?, decision_head=NULL, decision_comment_id=NULL,
+                         decision_evidence=NULL, decision_follow_up=NULL,
+                         decision_file_hash=NULL, decision_kind=NULL, updated_at=?
+                       WHERE id=? AND status='dismissed' AND COALESCE(comment_id,'')=? AND updated_at=?""",
+                    (restored_status, ts, int(finding_id), finding["comment_id"] or "", finding["updated_at"]),
+                )
+                if upd.rowcount != 1:
+                    return {"ok": False, "reason": "finding_changed"}
+
+                try:
+                    cur_meta = json.loads(cur_card["payload"]) if cur_card["payload"] else {}
+                    if not isinstance(cur_meta, dict):
+                        cur_meta = {}
+                except ValueError:
+                    cur_meta = {}
+
+                if is_nb and cur_card["kind"] == "approve" and restored_status == "confirmed":
+                    raw_ids = cur_meta.get("deferred_finding_ids")
+                    if isinstance(raw_ids, list):
+                        merged_ids = sorted({int(x) for x in raw_ids if str(x).isdigit()} | {int(finding_id)})
+                        if merged_ids != raw_ids:
+                            cur_meta = {**cur_meta, "deferred_finding_ids": merged_ids}
+                            c.execute(
+                                "UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                                (json.dumps(cur_meta, ensure_ascii=False), ts, cur_card["id"]),
+                            )
+
+                if not is_nb and cur_card["kind"] == "review" and cur_card["status"] == "lgtm":
+                    cas_reopen = c.execute(
+                        "UPDATE cards SET status='commented', updated_at=? WHERE id=? AND status='lgtm'",
+                        (ts, cur_card["id"]),
+                    )
+                    card_reopened = cas_reopen.rowcount == 1
+
+                db.log_event(c, "operator_finding_restored", cur_card["key"], {
+                    "finding_id": int(finding_id),
+                    "source_card_id": int(cur_f["card_id"]),
+                    "restored_status": restored_status,
+                    "blocking_level": cur_bl.strip().lower() or "blocking",
+                    "previous_evidence": prev_ev[:200],
+                    "card_reopened": card_reopened,
+                })
+        except sqlite3.OperationalError:
+            return {"ok": False, "reason": "database_locked"}
+
+        remaining_blockers: list[str] = []
+        if not is_nb and cur_card["kind"] == "approve":
+            blockers = approver.current_blockers(c, cur_card)
+            if blockers:
+                outcome: dict = {}
+                remaining_blockers = approver._hold_for_blockers(
+                    c, cur_card, approver.gate_source_review(c, cur_card),
+                    blockers, "operator_restore_recheck", outcome=outcome,
+                )
+                gate_closed = bool(outcome.get("gate_closed"))
+                if outcome.get("review_restored") and src_review_id is not None:
+                    revived_card_id = src_review_id
+        elif not is_nb and cur_card["kind"] == "review":
+            fresh_card = c.execute("SELECT * FROM cards WHERE id=?", (cur_card["id"],)).fetchone()
+            if fresh_card is not None:
+                remaining_blockers = list(db.lgtm_blockers(c, fresh_card))
+
+        if profiles.pipeline_of(cur_card) == "hybrid":
+            try:
+                review_store.project_state_md(c, repo, pr)
+            except Exception:  # noqa: BLE001 - best-effort projection
+                pass
+
+    return {
+        "ok": True,
+        "transitioned": False,
+        "restored_status": restored_status,
+        "is_non_blocking": is_nb,
+        "card_id": int(cur_card["id"]),
+        "revived_card_id": revived_card_id,
+        "gate_closed": gate_closed,
+        "card_reopened": card_reopened,
+        "remaining_blockers": remaining_blockers,
+        "stale_head": False,
+    }
+
+
 def _resolve_action_card(c, finding, card_id=None):
     """finding 결정을 기록할 '현재' review 카드(M2).
 
@@ -1002,6 +1395,24 @@ def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, ex
     F6: head_sha 는 접두가 아니라 전체 SHA 일치만 받는다. finding 버전(status·comment_id·updated_at)은
     화면이 보낸 값(없으면 원격 조회 전에 읽은 값)과 tx 안에서 조건부 UPDATE 로 다시 대조한다.
     """
+    if action == "dismiss_non_blocking":
+        return _dismiss_non_blocking_finding(
+            finding_id,
+            card_id=card_id,
+            head_sha=head_sha,
+            expected_status=expected_status,
+            expected_comment_id=expected_comment_id,
+            expected_updated_at=expected_updated_at,
+        )
+    if action == "restore_finding":
+        return _restore_finding(
+            finding_id,
+            card_id=card_id,
+            head_sha=head_sha,
+            expected_status=expected_status,
+            expected_comment_id=expected_comment_id,
+            expected_updated_at=expected_updated_at,
+        )
     if action not in {"accept_author_decision", "operator_dismiss", "foreign_share_question"}:
         return {"ok": False, "reason": "bad_action"}
     allowed = ({"dismiss_pending", "defer_pending"} if action == "accept_author_decision"

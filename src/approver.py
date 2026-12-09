@@ -133,6 +133,9 @@ HOLD_HEADING_TAIL = "기준 승인 보류 — 잔여 차단 조건 해소 전에
 # 'operator override'(내 의견 철회)·작성자 결정과 구분해 이력·승인 본문에 다르게 표기한다(S1).
 LOCAL_ACCEPT_EVIDENCE = "operator local accept (foreign)"
 
+# 운영자가 비차단·참고(non_blocking/nit) 지적을 대시보드에서 삭제(제외)했을 때 decision_evidence 에 남기는 값.
+NON_BLOCKING_DELETE_EVIDENCE = "operator removed non-blocking"
+
 BLOCKER_LABELS = db.BLOCKER_LABELS
 
 
