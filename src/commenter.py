@@ -1535,15 +1535,9 @@ def _hybrid_terminal(c, card, repo_policy: dict, *, blocking_posted: bool, pr_in
 
     blockers = db.lgtm_blockers(c, refreshed, stale_head=stale_head)
     if is_gap_lens and not stale_head:
-        try:
-            from . import health
-        except ImportError:
-            health = None
-        glr = (
-            health.build_gap_lens_resolution(
-                c, refreshed, meta, outcome=("blocked" if blockers else "cleared"),
-            )
-            if health is not None else None
+        from . import health
+        glr = health.build_gap_lens_resolution(
+            c, refreshed, meta, outcome=("blocked" if blockers else "cleared"),
         )
         if glr:
             meta["gap_lens_resolution"] = glr

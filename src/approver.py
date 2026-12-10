@@ -566,8 +566,8 @@ def sanitize_approve_note(raw: str | None) -> str:
     try:
         from . import comment_digest
         text = comment_digest.redact_secrets(text, limit=MAX_APPROVE_NOTE_CHARS)
-    except Exception:  # noqa: BLE001
-        text = text[:MAX_APPROVE_NOTE_CHARS]
+    except Exception:  # noqa: BLE001 - fail-closed: never emit unredacted note if secret redaction fails
+        return ""
     return text.strip()
 
 

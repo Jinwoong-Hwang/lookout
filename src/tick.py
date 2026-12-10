@@ -20,11 +20,7 @@ import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 
 from . import (approver, commenter, config, db, engines, feedback, ghclient, guideline_store, guidelines,
-               handler, model_catalog, monitor, notify, poller, reviewer, router, verifier, worktree)
-try:
-    from . import health
-except ImportError:
-    health = None
+               handler, health, model_catalog, monitor, notify, poller, reviewer, router, verifier, worktree)
 
 CFG = config.CFG
 LOG = logging.getLogger(__name__)
@@ -414,7 +410,7 @@ def run_fast_once(*, include_poll: bool = True, include_monitor: bool = True,
         except Exception:
             LOG.exception("relax_infer dispatch failed")
 
-    if include_health and health is not None:
+    if include_health:
         try:
             health.refresh_dirty_batch()
         except Exception:
