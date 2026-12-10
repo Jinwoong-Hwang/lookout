@@ -1,0 +1,62 @@
+name: "✨ 기능 제안 / 구조 변경"
+description: "새 기능, 기본 동작·UI·DB·CLI 변경, 큰 리팩토링을 제안하고 구현 전 합의합니다."
+title: "[제안] "
+labels:
+  - "enhancement"
+  - "needs-triage"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        새 기능이나 기본 동작·UI·DB·보안 경계 변경은 **이슈에서 먼저 합의(`accepted` 라벨)한 뒤 구현 PR을 진행**합니다.
+        채택 후 구현에 착수하실 때는 중복 작업을 막기 위해 `Assignee`를 본인으로 지정해 주세요. (자세한 내용은 `CONTRIBUTING.md` 참고)
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "해결하려는 문제 / 배경"
+      description: "현재 어떤 불편이나 한계가 있어서 이 변경이 필요한지 설명해 주세요."
+      placeholder: "예: 현재 ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "제안 내용"
+      description: "원하는 동작이나 설계 방향을 구체적으로 적어주세요."
+      placeholder: "예: ... 기능을 추가하고, 대시보드/CLI에서 ... 방식으로 동작하게 합니다."
+    validations:
+      required: true
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: "기존 동작·설정·보안·업그레이드 영향"
+      description: "기존 사용자 기본 동작에 영향이 있는지, opt-in 설정이 필요한지, DB 마이그레이션/`update.sh`/보안 경계 영향이 있는지 적어주세요."
+      placeholder: |
+        - 기존 기본 동작 영향: 없음 / 있음(...)
+        - config / DB / update.sh 영향: ...
+        - 보안·로컬 경계(외부 CDN, 네트워크 등): ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: split_plan
+    attributes:
+      label: "PR 분할 계획 (변경 규모가 클 경우)"
+      description: "변경이 여러 모듈에 걸치거나 크다면 논리 단위 PR 분할 계획을 적어주세요."
+      placeholder: |
+        - PR 1: ...
+        - PR 2: ...
+
+  - type: dropdown
+    id: implement_plan
+    attributes:
+      label: "구현 의사"
+      options:
+        - "채택(accepted)되면 직접 구현 PR을 올릴 예정입니다"
+        - "다른 공동작업자가 맡아도 좋습니다"
+        - "아이디어 제안만 합니다"
+    validations:
+      required: true
