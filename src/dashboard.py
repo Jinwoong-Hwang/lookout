@@ -4056,6 +4056,8 @@ def _fast_sync_once():
 
 
 def _start_fast_sync_loop(stop_event: threading.Event | None = None):
+    if not CFG.get("fast_sync_enabled", True):
+        return None
     interval = max(5, int(CFG.get("fast_sync_interval_seconds", 30)))
     ev = stop_event or threading.Event()
 
@@ -4071,14 +4073,16 @@ def _start_fast_sync_loop(stop_event: threading.Event | None = None):
     return t
 
 
-def main():
+def main(*, start_fast_sync: bool | None = None):
     db.init()
-    with db.connect() as c:
-        diagnostic.recover_orphans(c)
-        comment_digest.recover_orphans(c)
-        relax_review.recover_orphans(c)
-        finding_review.recover_orphans(c)
-    _start_fast_sync_loop()
+    run_fast_sync = bool(CFG.get("fast_sync_enabled", True)) if start_fast_sync is None else bool(start_fast_sync)
+    if run_fast_sync:
+        with db.connect() as c:
+            diagnostic.recover_orphans(c)
+            comment_digest.recover_orphans(c)
+            relax_review.recover_orphans(c)
+            finding_review.recover_orphans(c)
+        _start_fast_sync_loop()
     server = ThreadingHTTPServer((DASHBOARD_HOST, PORT), Handler)
     print(f"[dashboard] http://{DASHBOARD_HOST}:{PORT}")
     server.serve_forever()

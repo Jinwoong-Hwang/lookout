@@ -478,6 +478,33 @@ class UpstreamPR13FixesTest(_IsolatedDbMixin, unittest.TestCase):
         self.assertNotIn("fonts.googleapis.com", html)
         self.assertNotIn("fonts.gstatic.com", html)
 
+    # ── PR #18 review: fast_sync_enabled=False disables background loop & run-demo disables it ─
+    def test_pr18_fast_sync_disabled_flag_and_run_demo_no_background_loop(self):
+        old_fs = config.CFG.get("fast_sync_enabled")
+        try:
+            config.CFG["fast_sync_enabled"] = False
+            self.assertIsNone(dashboard._start_fast_sync_loop())
+
+            fake_srv = mock.MagicMock()
+            with mock.patch.object(dashboard, "ThreadingHTTPServer", return_value=fake_srv), \
+                 mock.patch.object(dashboard, "_start_fast_sync_loop") as m_loop, \
+                 mock.patch.object(dashboard.diagnostic, "recover_orphans") as m_diag_rec:
+                dashboard.main()
+            m_loop.assert_not_called()
+            m_diag_rec.assert_not_called()
+            fake_srv.serve_forever.assert_called_once()
+        finally:
+            if old_fs is None:
+                config.CFG.pop("fast_sync_enabled", None)
+            else:
+                config.CFG["fast_sync_enabled"] = old_fs
+
+        demo_py = os.path.join(config.HERMES_HOME, "run-demo.py")
+        with open(demo_py, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('fast_sync_enabled', src)
+        self.assertIn('start_fast_sync=False', src)
+
 
 if __name__ == "__main__":
     unittest.main()
