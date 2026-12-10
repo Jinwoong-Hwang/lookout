@@ -42,10 +42,76 @@ def is_quota_error(text: str) -> bool:
     return any(m in t for m in _QUOTA_MARKERS)
 
 
+_NON_QUOTA_ERROR_PREFIXES = (
+    "could not parse json",
+    "expected a json object",
+    "invalid reviewer json",
+)
+
+
+def is_engine_quota_exception(exc: Exception) -> bool:
+    """Return True only for genuine LLM CLI quota/rate-limit exceptions.
+
+    Excludes JSON parse/schema errors (whose messages quote model output that may
+    incidentally mention 'rate limit' or 'quota') and GitHub API (`GhError`) failures.
+    """
+    cur: Exception | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (claude_runner.ClaudeParseError, ValueError, TypeError, KeyError, json.JSONDecodeError)):
+            return False
+        if type(cur).__name__ == "GhError":
+            return False
+        cur = getattr(cur, "cause", None) or getattr(cur, "__cause__", None)
+    msg = str(exc or "").strip().lower()
+    if any(p in msg for p in _NON_QUOTA_ERROR_PREFIXES):
+        return False
+    return is_quota_error(msg)
+
+
 def quota_retry_hint(text: str) -> str:
     """엔진이 알려주는 재시도 시각(예: "try again at 8:25 PM")을 그대로 뽑아온다."""
     m = re.search(r"try again (?:at|after|in) ([^.\n|]{1,40})", text or "", re.I)
     return m.group(1).strip() if m else ""
+
+
+DEFAULT_QUOTA_COOLDOWN_SEC = 1800
+MIN_QUOTA_COOLDOWN_SEC = 60
+MAX_QUOTA_COOLDOWN_SEC = 21600
+
+
+def _cooldown_meta_key(engine: str) -> str:
+    return f"engine_quota_cooldown:{engine}"
+
+
+def mark_engine_cooldown(c, engine: str, error_text: str = "", *, seconds: int = DEFAULT_QUOTA_COOLDOWN_SEC) -> float:
+    """Record a bounded temporary quota cooldown timestamp for an LLM engine."""
+    if engine not in ENGINES:
+        return 0.0
+    dur = max(MIN_QUOTA_COOLDOWN_SEC, min(MAX_QUOTA_COOLDOWN_SEC, int(seconds or DEFAULT_QUOTA_COOLDOWN_SEC)))
+    until = db.now() + dur
+    db.set_meta(c, _cooldown_meta_key(engine), str(until))
+    return until
+
+
+def engine_cooldown_until(c, engine: str) -> float:
+    if engine not in ENGINES:
+        return 0.0
+    try:
+        until = float(db.get_meta(c, _cooldown_meta_key(engine), "0") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return until if until > db.now() else 0.0
+
+
+def is_engine_cooling(c, engine: str) -> bool:
+    return engine_cooldown_until(c, engine) > 0.0
+
+
+def clear_engine_cooldown(c, engine: str) -> None:
+    if engine in ENGINES:
+        c.execute("DELETE FROM meta WHERE k=?", (_cooldown_meta_key(engine),))
 
 
 def run(prompt: str, engine: str = "claude", **kw) -> str:

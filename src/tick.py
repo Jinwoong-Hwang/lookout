@@ -46,6 +46,7 @@ def _maybe_poll():
 
 MAX_CONCURRENT = max(1, int(CFG.get("max_concurrent_reviews", 3)))
 RETRYABLE_STAGES = {"reviewer", "verifier", "commenter", "approver", "create_gate"}
+LLM_QUOTA_STAGES = {"reviewer", "verifier"}
 TERMINAL_STATUSES = {"done", "archived", "failed"}
 
 
@@ -86,9 +87,10 @@ def _quota_notify_due(c, engine: str) -> bool:
 
 def _requeue_quota(c, card, label, msg):
     """엔진 토큰/쿼터 소진 — 실패가 아니라 '지금은 못 돎'. 재시도 예산을 태우지 않고
-    대기목록(triage)으로 되돌리고 사람에게 알린다."""
+    대기목록(triage)으로 되돌리고 사람에게 알리며, 해당 엔진을 임시 쿨다운한다."""
     engine = card["engine"] or "claude"
     hint = engines.quota_retry_hint(msg)
+    engines.mark_engine_cooldown(c, engine, msg)
     db.set_status(c, card["id"], "triage")
     db.log_event(c, "review_quota_paused", card["key"],
                  {"stage": label, "engine": engine, "retry_at": hint, "error": msg[:300]})
@@ -110,7 +112,13 @@ def _process_one(fn, card, label, kwargs=None):
         with db.connect() as c:
             # 쿼터 소진은 결함이 아니므로 stage_error로 세지 않는다 — 세면 3번 만에
             # 카드가 failed로 죽고, 쿼터가 풀려도 아무도 다시 돌리지 않는다.
-            if label in RETRYABLE_STAGES and engines.is_quota_error(str(exc)):
+            # 단, LLM 단계(reviewer/verifier)의 실제 LLM 쿼터 오류에만 적용하고
+            # GitHub API rate limit(GhError)이나 JSON 파싱 실패는 제외한다.
+            is_gh_err = (
+                isinstance(exc, ghclient.GhError)
+                or isinstance(getattr(exc, "__cause__", None), ghclient.GhError)
+            )
+            if label in LLM_QUOTA_STAGES and not is_gh_err and engines.is_engine_quota_exception(exc):
                 _requeue_quota(c, card, label, str(exc))
                 return
             db.log_event(c, "stage_error", card["key"],

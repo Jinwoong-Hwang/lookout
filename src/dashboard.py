@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (commenter, config, db, engines, feedback, ghclient, poller, profiles,
-               recap, router, worktree)
+               recap, router, settings, worktree)
 from .config import CFG
 
 
@@ -383,8 +383,55 @@ def refresh_poll(scope: str = "review"):
     return {"added": max(0, after - before), "total": after}
 
 
+def _host_allowed(client_ip_obj, host: str) -> bool:
+    """Validate Host header to block DNS rebinding on local dashboard endpoints."""
+    if not isinstance(host, str) or not host.strip():
+        return False
+    try:
+        parsed = urlparse(f"http://{host.strip()}")
+    except ValueError:
+        return False
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return False
+    allowed = {"127.0.0.1", "localhost", "::1"}
+    cfg_host = str(CFG.get("dashboard_host") or "").strip().lower()
+    if cfg_host and cfg_host not in ("0.0.0.0", "::", "*"):
+        allowed.add(cfg_host)
+    for extra in CFG.get("dashboard_allowed_hosts") or ():
+        if isinstance(extra, str) and extra.strip():
+            allowed.add(extra.strip().lower())
+    if hostname in allowed:
+        return True
+    try:
+        host_ip = ipaddress.ip_address(hostname)
+        if getattr(host_ip, "ipv4_mapped", None):
+            host_ip = host_ip.ipv4_mapped
+        return host_ip.is_loopback if client_ip_obj.is_loopback else any(host_ip in net for net in WRITE_NETWORKS)
+    except ValueError:
+        pass
+    # Loopback clients must never accept arbitrary external domains (DNS rebinding).
+    if client_ip_obj.is_loopback:
+        return False
+    # Explicit LAN clients may use dotless LAN hostnames or mDNS `.local`.
+    return "." not in hostname or hostname.endswith(".local")
+
+
+def _api_host_allowed(client_ip: str, origin: str, host: str) -> bool:
+    """Block DNS rebinding and cross-origin reads across all GET /api/* routes."""
+    try:
+        ip = ipaddress.ip_address(client_ip)
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+    except ValueError:
+        return False
+    if host and not _host_allowed(ip, host):
+        return False
+    return not origin or (bool(host) and urlparse(origin).netloc == host)
+
+
 def mutation_allowed(client_ip: str, action_header: str, origin: str, host: str) -> bool:
-    """Writes are local-operator only; custom header blocks browser CSRF."""
+    """Writes are local-operator only; Host allowlist + custom header block CSRF/DNS rebinding."""
     try:
         ip = ipaddress.ip_address(client_ip)
         if getattr(ip, "ipv4_mapped", None):
@@ -393,7 +440,29 @@ def mutation_allowed(client_ip: str, action_header: str, origin: str, host: str)
         return False
     if not any(ip in network for network in WRITE_NETWORKS) or action_header != "1":
         return False
-    return not origin or urlparse(origin).netloc == host
+    if host and not _host_allowed(ip, host):
+        return False
+    return not origin or (bool(host) and urlparse(origin).netloc == host)
+
+
+def build_settings() -> dict:
+    with db.connect() as c:
+        return settings.snapshot(c)
+
+
+def do_settings(data: dict) -> tuple[int, dict]:
+    if not isinstance(data, dict):
+        return 400, {"ok": False, "error": "invalid_request"}
+    with db.connect() as c:
+        try:
+            if data.get("reset"):
+                snap = settings.reset(c, data.get("keys"))
+            else:
+                updates = data.get("updates") if isinstance(data.get("updates"), dict) else data
+                snap = settings.apply_updates(c, updates)
+        except ValueError as e:
+            return 400, {"ok": False, "error": str(e)}
+    return 200, {"ok": True, **snap}
 
 
 def build_mentions():
@@ -1723,6 +1792,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         params = parse_qs(parsed.query)
+        if path.startswith("/api/"):
+            if not _api_host_allowed(self.client_address[0], self.headers.get("Origin", ""),
+                                     self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
         if path == "/" or path.startswith("/index"):
             html = (HTML.replace("__LANES__", json.dumps(LANES, ensure_ascii=False))
                     .replace("__UI_VERSION__", UI_VERSION))
@@ -1759,6 +1833,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(engines.availability(), ensure_ascii=False))
         elif path == "/api/review-defaults":
             self._send(200, json.dumps(build_review_defaults(), ensure_ascii=False))
+        elif path == "/api/settings":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            self._send(200, json.dumps(build_settings(), ensure_ascii=False))
         elif path == "/api/recap":
             self._send(200, json.dumps(build_recap(), ensure_ascii=False))
         else:
@@ -1770,8 +1850,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers.get("Origin", ""), self.headers.get("Host", "")):
             self._send(403, '{"ok":false}')
             return
+        config.reload_if_changed()
         n = int(self.headers.get("Content-Length", 0))
         data = json.loads(self.rfile.read(n) or "{}")
+        if self.path == "/api/settings":
+            code, payload = do_settings(data)
+            self._send(code, json.dumps(payload, ensure_ascii=False))
+            return
         if self.path == "/api/refresh":
             self._send(200, json.dumps(refresh_poll(data.get("scope", "review"))))
             return

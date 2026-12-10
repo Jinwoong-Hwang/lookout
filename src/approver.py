@@ -4,7 +4,7 @@ An approve card is created BLOCKED. It does nothing until the operator unblocks
 it (`hermes unblock <id>`), which flips it to 'approving'. Even then, approval
 only fires after re-resolving head + checks. Approval is NEVER automatic.
 """
-from . import db, ghclient, keys, notify, profiles, router
+from . import db, ghclient, keys, notify, profiles, router, settings
 from .config import CFG
 
 
@@ -129,6 +129,10 @@ def process_gate(c, card):
         db.log_event(c, "approve_checks_failing_proceed", card["key"],
                      {"note": "CI 실패하지만 사람이 승인 결정 → 진행"})
 
+    if settings.is_post_paused(c):
+        db.set_status(c, card["id"], "approve_blocked", blocked=1)
+        db.log_event(c, "approve_held_post_paused", card["key"])
+        return
     body = "🤖 LGTM — Lookout 자동 리뷰 통과 후 검수자 승인."
     if CFG["dry_run_approve"]:
         db.log_event(c, "approve_dryrun", card["key"], {"would_approve": True})
