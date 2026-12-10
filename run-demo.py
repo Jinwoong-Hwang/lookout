@@ -10,7 +10,8 @@ import sys
 from src import config
 
 config.CFG["dashboard_port"] = int(sys.argv[1]) if len(sys.argv) > 1 else 8799
+config.CFG["fast_sync_enabled"] = False
 
 from src import dashboard  # noqa: E402  (포트를 덮은 뒤에 import해야 반영된다)
 
-dashboard.main()
+dashboard.main(start_fast_sync=False)
