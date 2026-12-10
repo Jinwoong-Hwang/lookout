@@ -43,8 +43,7 @@ class UiVersionTest(unittest.TestCase):
 
     def test_version_follows_the_page_code(self):
         self.assertEqual(len(dashboard.UI_VERSION), 12)
-        import hashlib
-        self.assertEqual(dashboard.UI_VERSION, hashlib.sha1(dashboard.HTML.encode()).hexdigest()[:12])
+        self.assertEqual(dashboard.UI_VERSION, dashboard._compute_ui_version())
 
 
 if __name__ == "__main__":
