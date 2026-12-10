@@ -63,6 +63,9 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertEqual(args[args.index("--input-format") + 1], "stream-json")
         self.assertIn("--output-format", args)
         self.assertEqual(args[args.index("--output-format") + 1], "stream-json")
+        self.assertIn("--print-timeout", args)
+        self.assertEqual(args[args.index("--print-timeout") + 1], f"{agy_runner.RUN_TIMEOUT}s")
+        self.assertEqual(kw["timeout"], agy_runner.RUN_TIMEOUT + 15)
         self.assertIn("--disable-slash-commands", args)
         self.assertIn("--add-dir", args)
         self.assertEqual(args[args.index("--add-dir") + 1], "/tmp/org__repo__pr1__abcdef1234")
@@ -70,6 +73,12 @@ class AgyRunnerTest(unittest.TestCase):
         # 실행 환경 규칙(sandbox 밖 실행 · 서브에이전트 금지)이 프롬프트 앞에 붙는다
         self.assertEqual(sent, {"event": "user", "message": {"content": agy_runner.RULES + BIG}})
         self.assertNotIn("--conversation", args)
+
+        # Explicit timeout syncs --print-timeout and gives subprocess.run +15s grace
+        agy_runner.run("short", cwd="/tmp/wt", timeout=180)
+        args2, kw2 = self.calls[-1]
+        self.assertEqual(args2[args2.index("--print-timeout") + 1], "180s")
+        self.assertEqual(kw2["timeout"], 195)
 
     def test_readonly_settings_lock_presets_scope_read_and_deny_unsafe(self):
         agy_runner.run("review this", cwd="/tmp/wt")
@@ -92,6 +101,8 @@ class AgyRunnerTest(unittest.TestCase):
             self.assertIn(allowed, perms["allow"])
         for unsafe in ("command(rg)", "command(find)", "command(file)", "command(git grep)",
                        "command(git diff)", "command(git log)", "command(git show)",
+                       "command(git -C)", "command(git rev-parse)", "command(git cat-file)",
+                       "command(egrep)", "command(fd)", "command(less)", "command(readlink)",
                        "command(python3)", "command(sh)", "command(bash)", "command(node)",
                        "command(cd)", "command(jq)", "command(xargs)", "command(echo)",
                        "command(basename)", "command(dirname)",
@@ -103,6 +114,15 @@ class AgyRunnerTest(unittest.TestCase):
             self.assertIn(denied, perms["deny"])
         self.assertNotIn("unsandboxed(*)", perms["deny"])
         self.assertFalse(set(perms["allow"]) & set(perms["deny"]))
+
+        # input_only=True must remove all READONLY_COMMAND_ALLOW from allow AND explicitly deny them
+        # (so agy token-prefix matching never falls through to headless `ask` turn abort).
+        io_settings = json.loads(agy_runner._readonly_settings("/tmp/wt", input_only=True))
+        io_perms = io_settings["permissions"]
+        for cmd_rule in (*agy_runner.READONLY_COMMAND_ALLOW, "command(git)", "command(*)"):
+            self.assertNotIn(cmd_rule, io_perms["allow"])
+            self.assertIn(cmd_rule, io_perms["deny"])
+        self.assertFalse(set(io_perms["allow"]) & set(io_perms["deny"]))
 
     def test_readonly_settings_none_target_fails_closed_and_rejects_globs(self):
         settings = json.loads(agy_runner._readonly_settings(None))
@@ -201,10 +221,18 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertEqual(agy_runner.run("hi", cwd="/tmp/wt"), '{"lgtm": true}')
 
     def test_model_and_effort_options(self):
-        agy_runner.run("hi", cwd="/tmp/wt", model="gemini-4-neon-high", effort="xhigh")
+        agy_runner.run("hi", cwd="/tmp/wt", model="gemini-x", effort="xhigh")
         args, _ = self.calls[-1]
-        self.assertEqual(args[args.index("--model") + 1], "gemini-4-neon-high")
+        self.assertEqual(args[args.index("--model") + 1], "gemini-x")
         self.assertEqual(args[args.index("--effort") + 1], "xhigh")
+
+        # 접미사가 effort 인 모델에는 --effort 를 붙이지 않는다(넘긴 값 · config agy_effort 모두)
+        for eff in ("xhigh", None, ""):
+            with mock.patch.object(agy_runner, "EFFORT", "xhigh"):
+                agy_runner.run("hi", cwd="/tmp/wt", model="gemini-4-carbon-high", effort=eff)
+            argv, _ = self.calls[-1]
+            self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-carbon-high")
+            self.assertNotIn("--effort", argv, eff)
 
         with mock.patch.object(agy_runner, "EFFORT", "high"):
             agy_runner.run("hi", cwd="/tmp/wt", effort="")

@@ -8,12 +8,96 @@ import json
 import logging
 import re
 import subprocess
+import time
 
 from . import config
 
 GH = config.resolve_bin(config.CFG["gh_bin"])
 LOG = logging.getLogger(__name__)
+DIAGNOSTIC_MARKER_PREFIX = "<!-- hermes:diagnostic "
+_DIAGNOSTIC_MARKER = re.compile(r"<!-- hermes:diagnostic [^<>\r\n]+ -->")
+
+
+def is_diagnostic_comment(body: str, login: str = "", my_login: str = "") -> bool:
+    if login and my_login and login.casefold() != my_login.casefold():
+        return False
+    lines = (body or "").rstrip().splitlines()
+    return bool(lines and _DIAGNOSTIC_MARKER.fullmatch(lines[-1].strip()))
+
+
 FP_MARKER = "<!-- hermes:fp="
+_PRIOR_OPEN_MARKER = re.compile(r"<!-- hermes:prior-open [^<>\r\n]+ -->")
+RELAX_POST_MARKER_PREFIX = "<!-- hermes:relax-post="
+_RELAX_POST_MARKER_RE = re.compile(r"<!-- hermes:relax-post=[A-Za-z0-9_-]{8,64} -->")
+RELAX_TOKEN_RE = re.compile(r"\[lookout:relax[ \t]+([^\]\r\n]+)\](?!:)")
+RELAX_REPLY_TOKEN_RE = re.compile(r"\[lookout:relax-reply[ \t]+([^\]\r\n]+)\](?!:)")
+_RELAX_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_UNCLOSED_HTML_COMMENT_RE = re.compile(r"<!--.*$", re.S)
+_LINK_REF_DEF_RE = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]*\S")
+
+
+def strip_ignored_markdown(text: str) -> str:
+    """Strip HTML comments (closed or unclosed), link reference defs, fenced/indented code blocks, quotes, and invisible chars.
+
+    Inline backtick spans (e.g. `` `[lookout:relax ...]` ``) are intentionally preserved (M3/S6/SF-2).
+    """
+    raw = _HTML_COMMENT_RE.sub("", text or "")
+    raw = _UNCLOSED_HTML_COMMENT_RE.sub("", raw)
+    raw = _RELAX_INVISIBLE_RE.sub("", raw)
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in raw.splitlines():
+        if fence_char:
+            m_close = re.match(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$", line)
+            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                fence_char = ""
+                fence_len = 0
+            continue
+        m_open = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
+        if m_open:
+            fence_char = m_open.group(1)[0]
+            fence_len = len(m_open.group(1))
+            continue
+        # 4-space or tab indented code block
+        if line.startswith("    ") or line.startswith("\t"):
+            continue
+        # Any depth of markdown quote (> , >> , > > , etc.)
+        if re.match(r"^[ ]{0,3}>", line):
+            continue
+        # SF-2: CommonMark link reference definitions ([label]: url) are invisible on GitHub
+        if _LINK_REF_DEF_RE.match(line):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def is_relax_reply_comment(body: str) -> bool:
+    """True when a comment is a Lookout relax reply (token or trailing post nonce marker)."""
+    text = body or ""
+    lines = text.rstrip().splitlines()
+    if lines and _RELAX_POST_MARKER_RE.fullmatch(lines[-1].strip()):
+        return True
+    cleaned = strip_ignored_markdown(text)
+    return bool(RELAX_REPLY_TOKEN_RE.search(cleaned))
+
+
+def is_relax_request_comment(body: str) -> bool:
+    """True when a comment contains an active (non-quoted, non-fenced, non-HTML-comment) relax token."""
+    cleaned = strip_ignored_markdown(body or "")
+    return bool(RELAX_TOKEN_RE.search(cleaned))
+
+
+def is_relax_comment(body: str) -> bool:
+    """True for either a relax request or a relax reply comment (M5 isolation)."""
+    return is_relax_reply_comment(body) or is_relax_request_comment(body)
+
+
+def is_bot_body(body: str) -> bool:
+    """True when a comment body carries any Lookout review/reminder marker."""
+    text = body or ""
+    return FP_MARKER in text or bool(_PRIOR_OPEN_MARKER.search(text))
 # PR 본문이 길면(설계 문서째 붙는 PR이 있다) 대화 예산을 혼자 다 먹는다.
 PR_BODY_CHARS = 8000
 # closure 프롬프트에 실어 보낼 작성자 회신 수 상한(본문은 별도로 항상 포함)
@@ -25,8 +109,11 @@ AUTHOR_REPLY_CHARS = 40000
 # 대화의 71%를 먹었는데, 순서대로 버리면 값싼 지적 목록이 먼저 밀려난다.
 MAX_DROPPABLE_PART = 6000
 # 봇 코멘트 안에서 지적 제목 줄을 고를 때 건너뛸 소제목(commenter._block 의 라벨)
-_BLOCK_LABELS = {"문제", "제안", "영향", "결정 필요"}
+_BLOCK_LABELS = {"문제", "제안", "영향", "결정 필요", "결정", "수정", "근거"}
 _HEADING = re.compile(r"^(?:\d+\.\s+)?\*\*(.+?)\*\*\s*$", re.M)
+_SUMMARY_HEADING = re.compile(r"^<summary>(.+?)</summary>\s*$", re.M)
+_TITLE_PREFIX_RE = re.compile(r"^(?:\d+\.\s*)?(?:[🔴🟡🔵]\s*)?(?:\[[^\]]*\]\s*)*")
+_TITLE_SUFFIX_RE = re.compile(r"\s+[—–-]\s*상세 보기\s*$")
 
 
 class GhError(RuntimeError):
@@ -38,18 +125,212 @@ class DiffTooLarge(GhError):
     local `git diff` in the cached clone."""
 
 
-def _run(args, check=True):
-    proc = subprocess.run([GH, *args], capture_output=True, text=True, env=config.subprocess_env())
+def _run(args, check=True, input_text=None, timeout=None):
+    proc = subprocess.run([GH, *args], capture_output=True, text=True, env=config.subprocess_env(),
+                          input=input_text, timeout=timeout)
     if check and proc.returncode != 0:
         raise GhError(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc
 
 
-def pr_view(repo: str, pr: int) -> dict:
+def pr_view(repo: str, pr: int, *, timeout=None) -> dict:
     """Authoritative fresh head/base/state. Never trust webhook payload head."""
-    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,reviewDecision,statusCheckRollup"
+    fields = "number,headRefOid,baseRefName,headRefName,state,isDraft,title,author,assignees,url,mergeable,mergeStateStatus,reviewDecision,reviews,statusCheckRollup,files,createdAt,updatedAt,commits"
+    proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields],
+                **({"timeout": timeout} if timeout is not None else {}))
+    return json.loads(proc.stdout)
+
+
+def pr_brief(repo: str, pr: int) -> dict:
+    """0-LLM triage briefing snapshot from GitHub (body, commits, size, files)."""
+    fields = "number,title,body,url,headRefOid,baseRefName,headRefName,additions,deletions,changedFiles,commits,files,isDraft,state"
     proc = _run(["pr", "view", str(pr), "--repo", repo, "--json", fields])
     return json.loads(proc.stdout)
+
+
+def issue_comment_body(repo: str, comment_id: str) -> str:
+    """Fetch a single GitHub issue comment body by numeric comment ID (0-LLM)."""
+    cid = str(comment_id or "").strip()
+    if not cid.isdigit():
+        return ""
+    proc = _run(["api", f"repos/{repo}/issues/comments/{cid}", "--jq", ".body"])
+    return (proc.stdout or "").strip()
+
+
+def issue_comment(repo: str, comment_id: str, *, timeout=None) -> dict | None:
+    """One issue comment in the `issue_comments` shape, or None when GitHub says it no longer exists."""
+    cid = str(comment_id or "").strip()
+    if not cid.isdigit():
+        return None
+    try:
+        proc = _run([
+            "api", f"repos/{repo}/issues/comments/{cid}",
+            "-H", "Accept: application/vnd.github+json",
+            "-q", "{id, html_url, body, created_at, updated_at, user: .user.login, "
+                  "user_id: (.user.id|tostring), user_type: (.user.type // \"\")}",
+        ], **({"timeout": timeout} if timeout is not None else {}))
+    except GhError as exc:
+        if "404" in str(exc) or "Not Found" in str(exc):
+            return None
+        raise
+    return json.loads(proc.stdout)
+
+
+def compare_commits(repo: str, base_sha: str, head_sha: str) -> dict:
+    """0-LLM GitHub compare between a previously reviewed head and the current head."""
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return {}
+    proc = _run(["api", f"repos/{repo}/compare/{base_sha}...{head_sha}"])
+    raw = json.loads(proc.stdout or "{}")
+    commits = []
+    for c in (raw.get("commits") or [])[:20]:
+        cm = c.get("commit") or {}
+        msg = (cm.get("message") or "").splitlines()
+        title = msg[0].strip() if msg else ""
+        author = ((c.get("author") or {}).get("login")
+                  or (cm.get("author") or {}).get("name") or "")
+        commits.append({
+            "sha": str(c.get("sha") or "")[:10],
+            "title": title[:160],
+            "author": author,
+        })
+    files_raw = raw.get("files") or []
+    files = []
+    total_add = 0
+    total_del = 0
+    for f in files_raw:
+        add = int(f.get("additions") or 0)
+        dlt = int(f.get("deletions") or 0)
+        total_add += add
+        total_del += dlt
+        if len(files) < 20:
+            files.append({
+                "path": f.get("filename") or "",
+                "status": f.get("status") or "",
+                "additions": add,
+                "deletions": dlt,
+            })
+    return {
+        "ahead_by": int(raw.get("ahead_by") or len(commits)),
+        "commits": commits,
+        "total_files": len(files_raw),
+        "total_additions": total_add,
+        "total_deletions": total_del,
+        "files": files,
+        "html_url": raw.get("html_url") or f"https://github.com/{repo}/compare/{base_sha[:10]}...{head_sha[:10]}",
+    }
+
+
+def compare_changed_paths(repo: str, base_sha: str, head_sha: str) -> dict:
+    """Stale-head 판정용 엄격 비교(표시용 compare_commits 와 별개, Astra M6).
+
+    반환: {"status": GitHub compare status ("ahead"/"behind"/"diverged"/"identical"/""),
+           "complete": 응답 files 필드가 존재하고 모든 항목에 filename 이 있는가,
+           "file_count": files 길이(필드 누락 시 None),
+           "paths": 변경 경로 + rename 이전 경로(previous_filename) 집합}
+    조회·파싱 실패는 GhError 로 올린다 — 호출자는 이를 '무관 증명 실패'로 다룬다.
+    GitHub compare 는 변경 파일을 첫 페이지에만, 최대 300개까지 돌려준다.
+    """
+    if not base_sha or not head_sha:
+        raise GhError("compare_changed_paths: missing sha")
+    proc = _run(["api", f"repos/{repo}/compare/{base_sha}...{head_sha}"])
+    try:
+        raw = json.loads(proc.stdout or "")
+    except ValueError as e:
+        raise GhError(f"compare_changed_paths: invalid JSON: {e}") from e
+    if not isinstance(raw, dict):
+        raise GhError("compare_changed_paths: unexpected payload")
+    files = raw.get("files")
+    if not isinstance(files, list):
+        return {"status": str(raw.get("status") or ""), "complete": False,
+                "file_count": None, "paths": set()}
+    paths: set[str] = set()
+    complete = True
+    for f in files:
+        name = f.get("filename") if isinstance(f, dict) else None
+        if not name:
+            complete = False
+            continue
+        paths.add(str(name))
+        prev = f.get("previous_filename")
+        if prev:
+            paths.add(str(prev))
+        elif f.get("status") == "renamed":
+            # Astra F7: rename 인데 이전 경로가 없으면 옛 이름에 걸린 지적과의 교집합을 증명할 수 없다.
+            complete = False
+    return {"status": str(raw.get("status") or ""), "complete": complete,
+            "file_count": len(files), "paths": paths}
+
+
+def approval_state_from_pr_view(info: dict | None, *, my_login_fn=None) -> dict:
+    """Derive deterministic R5 approval_state from a `pr_view` payload (M4).
+
+    Never invokes network calls when no APPROVED reviews exist.
+    """
+    if not isinstance(info, dict):
+        return {
+            "my_approved": False,
+            "other_approved": False,
+            "revoked": False,
+            "approved_head_sha": "",
+            "fetch_failed": True,
+        }
+    reviews = info.get("reviews")
+    if not isinstance(reviews, list):
+        reviews = []
+    decision = str(info.get("reviewDecision") or "").strip().upper()
+
+    # Track latest decisive review state per reviewer login (chronological order from GitHub)
+    latest_by_reviewer: dict[str, tuple[str, str]] = {}
+    for rev in reviews:
+        if not isinstance(rev, dict):
+            continue
+        state = str(rev.get("state") or "").strip().upper()
+        if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            continue
+        login = str(((rev.get("author") or {}).get("login") if isinstance(rev.get("author"), dict) else "") or "").strip().lower()
+        if not login:
+            continue
+        commit = rev.get("commit")
+        oid = str(commit.get("oid") or "") if isinstance(commit, dict) else ""
+        latest_by_reviewer[login] = (state, oid)
+
+    active_approvals = [(login, oid) for login, (st, oid) in latest_by_reviewer.items() if st == "APPROVED"]
+    has_changes_requested = any(st == "CHANGES_REQUESTED" for st, _ in latest_by_reviewer.values())
+    revoked = (
+        (decision == "CHANGES_REQUESTED")
+        or has_changes_requested
+        or (not active_approvals and any(st == "DISMISSED" for st, _ in latest_by_reviewer.values()))
+    )
+
+    my_approved = False
+    other_approved = False
+    approved_head_sha = ""
+    if active_approvals:
+        me = ""
+        try:
+            fn = my_login_fn or my_login
+            me = (fn() or "").strip().lower()
+        except Exception:  # noqa: BLE001
+            me = ""
+        for login, oid in active_approvals:
+            if me and login == me:
+                my_approved = True
+            else:
+                other_approved = True
+            if oid:
+                approved_head_sha = oid
+    elif decision == "APPROVED":
+        # reviewDecision says APPROVED even if reviews array wasn't provided (e.g. minimal mock)
+        other_approved = True
+
+    return {
+        "my_approved": my_approved,
+        "other_approved": other_approved,
+        "revoked": revoked,
+        "approved_head_sha": approved_head_sha,
+        "fetch_failed": False,
+    }
 
 
 def normalize_logins(items) -> list[str]:
@@ -103,7 +384,10 @@ def pr_states(refs: list[tuple[str, int]], batch_size: int = 75) -> dict:
                 aliases[(f"r{repo_idx}", alias)] = (repo, pr)
                 pr_fields.append(
                     f"{alias}: pullRequest(number: {pr}) "
-                    "{ number state headRefOid author { login } }"
+                    "{ number state headRefOid isDraft baseRefName mergeable mergeStateStatus reviewDecision "
+                    "createdAt updatedAt author { login } changedFiles "
+                    "commits(last: 1) { totalCount nodes { commit { committedDate authoredDate statusCheckRollup { state } } } } "
+                    "comments(last: 1) { totalCount nodes { databaseId updatedAt } } reviews(first: 1) { totalCount } }"
                 )
             fields.append(
                 f"r{repo_idx}: repository(owner: {json.dumps(owner)}, "
@@ -128,11 +412,144 @@ def pr_states(refs: list[tuple[str, int]], batch_size: int = 75) -> dict:
         data = payload.get("data") or {}
         for (repo_alias, pr_alias), ref in aliases.items():
             info = (data.get(repo_alias) or {}).get(pr_alias)
-            if info is not None:
+            if info and info.get("state") and info.get("headRefOid"):
                 out[ref] = info
     if errors and not out:
         raise errors[0]
     return out
+
+
+def merge_status_from_pr_info(info: dict | None) -> dict | None:
+    """Normalize merge readiness fields from either GraphQL `pr_states` or `gh pr view`.
+
+    Returns None when the payload lacks merge/check fields (e.g. minimal test stubs).
+    """
+    if not isinstance(info, dict):
+        return None
+    has_any = any(
+        k in info for k in ("mergeable", "mergeStateStatus", "reviewDecision", "statusCheckRollup", "commits")
+    )
+    if not has_any:
+        return None
+
+    mergeable = str(info.get("mergeable") or "").strip().upper()
+    merge_state = str(info.get("mergeStateStatus") or "").strip().upper()
+    review_decision = str(info.get("reviewDecision") or "").strip().upper()
+    is_draft = bool(info.get("isDraft"))
+    base_ref = str(info.get("baseRefName") or "").strip()
+
+    checks_state = "NONE"
+    # 1. GraphQL pr_states shape: commits.nodes[0].commit.statusCheckRollup.state
+    commits = info.get("commits")
+    if isinstance(commits, dict):
+        nodes = commits.get("nodes") or []
+        if nodes and isinstance(nodes[0], dict):
+            rollup = ((nodes[0].get("commit") or {}).get("statusCheckRollup") or {})
+            st = str(rollup.get("state") or "").strip().upper()
+            if st == "SUCCESS":
+                checks_state = "SUCCESS"
+            elif st in ("FAILURE", "ERROR"):
+                checks_state = "FAILURE"
+            elif st in ("PENDING", "EXPECTED"):
+                checks_state = "PENDING"
+            else:
+                checks_state = "NONE"
+    # 2. gh pr view shape: statusCheckRollup = [...]
+    elif isinstance(info.get("statusCheckRollup"), list):
+        rollup = info.get("statusCheckRollup") or []
+        if rollup:
+            fail_set = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+            ok_set = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+            has_fail = False
+            has_pending = False
+            for ch in rollup:
+                if not isinstance(ch, dict):
+                    continue
+                status = str(ch.get("status") or "").strip().upper()
+                conclusion = str(ch.get("conclusion") or "").strip().upper()
+                state = str(ch.get("state") or "").strip().upper()
+                if conclusion in fail_set or state in fail_set:
+                    has_fail = True
+                elif (status and status != "COMPLETED") or state in ("PENDING", "EXPECTED") or (
+                    conclusion and conclusion not in ok_set
+                ):
+                    has_pending = True
+            if has_fail:
+                checks_state = "FAILURE"
+            elif has_pending:
+                checks_state = "PENDING"
+            else:
+                checks_state = "SUCCESS"
+
+    reasons: list[str] = []
+    if is_draft or merge_state == "DRAFT":
+        reasons.append("draft")
+    if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+        reasons.append("conflict")
+    if review_decision == "CHANGES_REQUESTED":
+        reasons.append("changes_requested")
+    if checks_state == "FAILURE":
+        reasons.append("ci_failed")
+    elif checks_state == "PENDING":
+        reasons.append("ci_pending")
+    if review_decision == "REVIEW_REQUIRED":
+        reasons.append("review_required")
+    if merge_state == "BEHIND":
+        reasons.append("behind")
+    if merge_state == "BLOCKED" and not reasons:
+        reasons.append("blocked")
+
+    if reasons:
+        readiness = reasons[0]
+    elif mergeable == "MERGEABLE" and checks_state in ("SUCCESS", "NONE"):
+        readiness = "ready"
+    elif mergeable == "UNKNOWN" or not mergeable:
+        readiness = "unknown"
+    else:
+        readiness = "ready"
+
+    return {
+        "readiness": readiness,
+        "reasons": reasons,
+        "mergeable": mergeable,
+        "merge_state": merge_state,
+        "review_decision": review_decision,
+        "checks_state": checks_state,
+        "is_draft": is_draft,
+        "base_ref": base_ref,
+        "synced_at": int(time.time()),
+    }
+
+
+def pr_activity_from_pr_info(info: dict | None) -> dict | None:
+    """Normalize PR creation/activity/last-commit timestamps from GraphQL `pr_states` or `gh pr view`.
+
+    Returns None when the payload lacks timestamp fields (e.g. minimal test stubs -> fail-open).
+    """
+    if not isinstance(info, dict):
+        return None
+    pr_created_at = str(info.get("createdAt") or "").strip()
+    pr_updated_at = str(info.get("updatedAt") or "").strip()
+    last_commit_at = ""
+    commits = info.get("commits")
+    if isinstance(commits, dict):
+        nodes = commits.get("nodes") or []
+        if nodes and isinstance(nodes[-1], dict):
+            cm = nodes[-1].get("commit") or {}
+            if isinstance(cm, dict):
+                last_commit_at = str(cm.get("committedDate") or cm.get("authoredDate") or "").strip()
+    elif isinstance(commits, list) and commits:
+        last_cm = commits[-1]
+        if isinstance(last_cm, dict):
+            last_commit_at = str(last_cm.get("committedDate") or last_cm.get("authoredDate") or "").strip()
+    if not (pr_created_at or pr_updated_at or last_commit_at):
+        return None
+    return {
+        "pr_created_at": pr_created_at,
+        "pr_updated_at": pr_updated_at,
+        "last_commit_at": last_commit_at,
+        "synced_at": int(time.time()),
+    }
 
 
 def issue_list(repo: str, assignee: str = None, title_prefixes=None,
@@ -220,18 +637,20 @@ def pr_changed_files(repo: str, pr: int) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def pr_comment(repo: str, pr: int, body: str) -> str:
-    proc = _run(["pr", "comment", str(pr), "--repo", repo, "--body", body])
+def pr_comment(repo: str, pr: int, body: str, *, timeout=60) -> str:
+    proc = _run(["pr", "comment", str(pr), "--repo", repo, "--body", body],
+                **({"timeout": timeout} if timeout is not None else {}))
     return proc.stdout.strip()
 
 
 _MY_LOGIN = None
 
 
-def my_login() -> str:
+def my_login(*, timeout=None) -> str:
     global _MY_LOGIN
-    if _MY_LOGIN is None:
-        proc = _run(["api", "user", "-q", ".login"], check=False)
+    if _MY_LOGIN is None or timeout is not None:
+        proc = _run(["api", "user", "-q", ".login"], check=False,
+                    **({"timeout": timeout} if timeout is not None else {}))
         login = proc.stdout.strip() if proc.returncode == 0 else ""
         if login:
             _MY_LOGIN = login
@@ -273,16 +692,28 @@ def my_approved(repo: str, pr: int, head_sha: str = None) -> bool:
     return not head_sha or latest.get("commit_id") == head_sha
 
 
-def pr_approve(repo: str, pr: int, body: str) -> str:
+def pr_approve(repo: str, pr: int, body: str, commit_id: str | None = None) -> str:
+    """PR 승인. commit_id 가 있으면 REST reviews API 로 그 커밋에 서버 측 바인딩한다(Astra r2 M2).
+
+    `gh pr review --approve` 는 대상 커밋을 지정할 수 없어 전송 시점의 최신 커밋에 승인이 붙는다.
+    commit_id 가 없으면 기존 동작(하위 호환). 반환: CLI/API 표준 출력(REST 는 review JSON).
+    """
+    if commit_id:
+        payload = json.dumps({"event": "APPROVE", "commit_id": commit_id, "body": body}, ensure_ascii=False)
+        proc = _run(["api", "--method", "POST", f"repos/{repo}/pulls/{int(pr)}/reviews", "--input", "-"],
+                    input_text=payload)
+        return proc.stdout.strip()
     proc = _run(["pr", "review", str(pr), "--repo", repo, "--approve", "--body", body])
     return proc.stdout.strip()
 
 
 def _finding_title(segment: str, fallback: str) -> str:
-    for candidate in _HEADING.findall(segment):
-        title = candidate.strip()
-        if title and title not in _BLOCK_LABELS:
-            return title
+    for pattern in (_HEADING, _SUMMARY_HEADING):
+        for candidate in pattern.findall(segment):
+            title = _TITLE_PREFIX_RE.sub("", candidate.strip())
+            title = _TITLE_SUFFIX_RE.sub("", title).strip()
+            if title and title not in _BLOCK_LABELS:
+                return title
     return fallback
 
 
@@ -351,7 +782,7 @@ def _clip_body(body: str, limit: int = PR_BODY_CHARS) -> str:
 
 def _droppable(login: str, author: str, body: str) -> bool:
     """예산이 모자랄 때 먼저 버려도 되는 글 — 작성자가 손으로 쓴 글만 지킨다."""
-    return not (login and login == author and FP_MARKER not in body)
+    return not (login and login == author and not is_bot_body(body))
 
 
 def _fit_conversation(parts: list, limit_chars: int) -> str:
@@ -408,12 +839,14 @@ def pr_conversation(repo: str, pr: int, limit_chars: int = 24000) -> str:
             for cm in (data.get("comments") or []):
                 a = (cm.get("author") or {}).get("login", "?")
                 text = (cm.get("body") or "").strip()
-                if not text:
+                if not text or is_diagnostic_comment(text, a, _MY_LOGIN or "") or is_relax_comment(text):
                     continue
                 if FP_MARKER in text:
                     text = compact_findings(a, text)
                     if text:
                         parts.append((True, text))
+                    continue
+                if _PRIOR_OPEN_MARKER.search(text):
                     continue
                 parts.append((_droppable(a, author, text), f"[{a}] {text}"))
         except json.JSONDecodeError:
@@ -433,10 +866,14 @@ def pr_conversation(repo: str, pr: int, limit_chars: int = 24000) -> str:
             if not body:
                 continue
             login = d.get("login", "?")
+            if is_diagnostic_comment(body, login, _MY_LOGIN or "") or is_relax_comment(body):
+                continue
             if FP_MARKER in body:  # 인라인도 봇 지적이면 같은 규칙으로 줄인다
                 compact = compact_findings(login, body)
                 if compact:
                     parts.append((True, compact))
+                continue
+            if _PRIOR_OPEN_MARKER.search(body):
                 continue
             parts.append((
                 _droppable(login, author, body),
@@ -449,7 +886,7 @@ def list_review_comments(repo: str, pr: int) -> list:
     """Existing bot comments — used for idempotency marker checks."""
     proc = _run([
         "api", f"repos/{repo}/issues/{pr}/comments",
-        "--paginate", "-q", ".[] | {id, body}",
+        "--paginate", "-q", ".[] | {id, body, login: .user.login, html_url}",
     ], check=False)
     if proc.returncode != 0:
         return []
@@ -461,13 +898,34 @@ def list_review_comments(repo: str, pr: int) -> list:
     return out
 
 
+def list_review_comments_strict(repo: str, pr: int, *, timeout=None) -> list:
+    """list_review_comments 와 같지만 조회 실패를 GhError 로 올린다(빈 목록과 구분 — 재게시 판단용)."""
+    proc = _run([
+        "api", f"repos/{repo}/issues/{pr}/comments",
+        "--paginate", "-q", ".[] | {id, body, login: .user.login, html_url}",
+    ], **({"timeout": timeout} if timeout is not None else {}))
+    out = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line:
+            try:
+                item = json.loads(line)
+                if not isinstance(item, dict):
+                    raise ValueError("expected a comment object")
+                out.append(item)
+            except ValueError as e:
+                raise GhError(f"list_review_comments_strict: invalid JSON: {e}") from e
+    return out
+
+
 def issue_comments(repo: str, pr: int) -> list:
-    """Issue comments for feedback snapshots."""
+    """Issue comments for feedback snapshots and relax protocol sync."""
     proc = _run([
         "api", f"repos/{repo}/issues/{pr}/comments",
         "--paginate",
         "-H", "Accept: application/vnd.github+json",
-        "-q", ".[] | {id, html_url, body, created_at, user: .user.login}",
+        "-q", ".[] | {id, html_url, body, created_at, updated_at, user: .user.login, "
+              "user_id: (.user.id|tostring), user_type: (.user.type // \"\")}",
     ])
     out = []
     for line in proc.stdout.splitlines():
@@ -543,12 +1001,17 @@ def collect_author_replies(repo: str, pr: int, author: dict) -> list[dict]:
                 continue
             text = (d.get("body") or "").strip()
             cid = str(d.get("author_id") or "")
-            if not text or FP_MARKER in text or not cid or cid not in allowed:
+            if not text or is_bot_body(text) or not cid or cid not in allowed:
+                continue
+            if source == "issue" and (
+                is_diagnostic_comment(text, d.get("login") or allowed[cid], _MY_LOGIN or "")
+                or is_relax_comment(text)
+            ):
                 continue
             out.append(_author_record(source, d.get("id"), allowed[cid],
                                       d.get("created_at", ""), d.get(url_key, ""), text))
 
-    q = ("{id, author_id: (.user.id|tostring), created_at, body, html_url}")
+    q = "{id, author_id: (.user.id|tostring), login: .user.login, created_at, body, html_url}"
     take("issue", ["api", f"repos/{repo}/issues/{pr}/comments", "--paginate", "-q", f".[] | {q}"])
     take("review", ["api", f"repos/{repo}/pulls/{pr}/reviews", "--paginate",
                     "-q", ".[] | {id, author_id: (.user.id|tostring), "

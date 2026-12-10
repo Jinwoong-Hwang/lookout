@@ -32,7 +32,7 @@ CFG = config.CFG
 AGY = config.resolve_bin(CFG.get("agy_bin") or "agy")
 MODEL = CFG.get("agy_model")    # None -> agy default
 EFFORT = CFG.get("agy_effort")  # low|medium|high|xhigh|max, None -> agy default
-RUN_TIMEOUT = int(CFG.get("agy_timeout") or 1800)
+RUN_TIMEOUT = int(CFG.get("agy_timeout") or 600)
 
 # agy는 모델에 별도 Grep/Glob 도구 대신 read_file + run_command를 노출하고,
 # command(...) 규칙은 토큰 프리픽스 매칭을 사용한다(파이프된 각 명령도 개별 검사,
@@ -67,6 +67,10 @@ READONLY_DENY = (
     "command(tail --follow)",
     # 위험 옵션이 있는 탐색·유틸·git 명령 (명시적 deny → TOOL_ERROR 후 grep/git ls-files로 폴백)
     "command(rg)",
+    "command(fd)",
+    "command(ag)",
+    "command(egrep)",
+    "command(fgrep)",
     "command(find)",
     "command(file)",
     "command(sort)",
@@ -74,10 +78,22 @@ READONLY_DENY = (
     "command(tree)",
     "command(sed)",
     "command(awk)",
+    "command(bat)",
+    "command(less)",
+    "command(more)",
+    "command(readlink)",
+    "command(realpath)",
+    "command(true)",
+    "command(false)",
+    "command(git -C)",
     "command(git grep)",
     "command(git diff)",
     "command(git log)",
     "command(git show)",
+    "command(git rev-parse)",
+    "command(git cat-file)",
+    "command(git merge-base)",
+    "command(git check-ignore)",
     "command(git status)",
     "command(git blame)",
     "command(git branch)",
@@ -205,7 +221,7 @@ def _worktree_git_read_dirs(wt_real: str) -> list[str]:
     return [d for d in dirs if not any(ch in _INVALID_PATH_CHARS for ch in d)]
 
 
-def _readonly_settings(target_dir: str | None) -> str:
+def _readonly_settings(target_dir: str | None, *, input_only=False) -> str:
     """Build session-only `--settings` JSON with `read_file` scoped to target_dir.
 
     `--sandbox` populates its OS Seatbelt read allowlist from `read_file(...)`
@@ -223,6 +239,12 @@ def _readonly_settings(target_dir: str | None) -> str:
     else:
         read_rules = []
         deny.append("read_file(*)")
+    if input_only:
+        # agy는 command(...)에 토큰 프리픽스 매칭을 사용하므로, allow에서 빠진
+        # READONLY_COMMAND_ALLOW 12종과 command(git)도 명시적으로 deny해야 ask 턴 중단을 막는다.
+        for rule in (*READONLY_COMMAND_ALLOW, "command(git)", "command(*)"):
+            if rule not in deny:
+                deny.append(rule)
     return json.dumps(
         {
             "agentMode": "plan",
@@ -231,7 +253,7 @@ def _readonly_settings(target_dir: str | None) -> str:
             "toolPermission": "proceed-in-sandbox",
             "allowNonWorkspaceAccess": False,
             "permissions": {
-                "allow": [*read_rules, *READONLY_COMMAND_ALLOW],
+                "allow": read_rules if input_only else [*read_rules, *READONLY_COMMAND_ALLOW],
                 "deny": deny,
             },
         },
@@ -449,7 +471,8 @@ def _turn(args: list, message: str, conversation: str, cwd, timeout) -> tuple:
 
 
 def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
-        model: str = None, effort: str = None, expect_json: bool = False, check=None) -> str:
+        model: str = None, effort: str = None, input_only: bool = False,
+        expect_json: bool = False, check=None) -> str:
     """Run agy headless in read-only mode, returning the assistant's final text.
 
     승인을 못 받아 멈췄거나(AgyStopped), expect_json 인데 JSON 객체가 아니거나 check(호출부 형식 검증)에
@@ -458,18 +481,28 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
     # worktree.kill_review_process()는 argv의 worktree 경로(`<slug>__pr<pr>__`)로
     # 프로세스를 찾으므로 --add-dir에 작업 디렉토리를 항상 실어준다.
     target_dir = add_dir or cwd
+    eff_timeout = max(1, int(timeout or RUN_TIMEOUT))
     args = [
         AGY,
         "--sandbox",
         "--input-format", "stream-json",
         "--output-format", "stream-json",
+        "--print-timeout", f"{eff_timeout}s",
         "--disable-slash-commands",
-        "--settings", _readonly_settings(target_dir),
+        "--settings", _readonly_settings(target_dir, input_only=input_only),
     ]
     mdl = MODEL if model is None else model
     if mdl:
+        # 알려진 계열의 계약 밖 접미사(이전 카드의 gemini-4-neon-low 등)는 가장 가까운 허용 모델로 —
+        # 순환 import 를 피해 여기서 가져온다.
+        from . import engines
+        mdl = engines.enforce_agy_model(mdl)
         args += ["--model", mdl]
     eff = EFFORT if effort is None else effort
+    # 접미사가 effort 를 정하는 모델(gemini-4-*-high 등)에는 --effort 를 붙이지 않는다 —
+    # config 의 agy_effort(예: xhigh)가 되살아나 접미사 계약을 깨는 것을 막는다.
+    if mdl and mdl.endswith(("-low", "-medium", "-high", "-xhigh", "-max")):
+        eff = ""
     if eff:
         args += ["--effort", eff]
     if target_dir:
@@ -479,7 +512,7 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
     for followup in range(MAX_FOLLOWUPS + 1):
         last = followup == MAX_FOLLOWUPS
         try:
-            text, conversation = _turn(args, message, conversation, cwd, timeout)
+            text, conversation = _turn(args, message, conversation, cwd, eff_timeout + 15)
         except AgyStopped as e:
             if last or not e.conversation_id:
                 raise

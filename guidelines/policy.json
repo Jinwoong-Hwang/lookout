@@ -1,0 +1,315 @@
+{
+  "version": 1,
+  "profile_scope": ["code"],
+  "budgets": {
+    "max_prompt_chars": 160000,
+    "max_diff_chars": 120000,
+    "max_author_notes_chars": 24000,
+    "max_domain_guidelines": 3,
+    "max_findings": 8,
+    "max_non_blocking_findings": 3,
+    "max_nit_findings": 0
+  },
+  "large_pr": {
+    "max_changed_lines": 1000,
+    "max_changed_files": 20
+  },
+  "exclude_globs": [
+    "*.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "Podfile.lock",
+    "*.snap",
+    "*.generated.*",
+    "*.min.js",
+    "*.min.css",
+    "dist/**",
+    "build/**"
+  ],
+  "coverage_exempt_globs": [
+    "**/tests/**",
+    "**/__tests__/**",
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/*_test.go",
+    "docs/**",
+    "*.md",
+    "*.mdx"
+  ],
+  "sync_patterns": {
+    "branch_regex": [
+      "^(?:deploy|release)/",
+      "^(?:sync|merge)/"
+    ],
+    "title_regex": [
+      "^Merge (?:branch|pull request|remote-tracking) ",
+      "^chore\\(sync\\):",
+      "^\\[sync\\]"
+    ]
+  },
+  "types": {
+    "text_only": {
+      "guideline": "10-domains/text-and-docs.md",
+      "path_globs": [
+        "**/*.md",
+        "**/*.mdx",
+        "**/*.txt",
+        "**/locale/**/*.json",
+        "**/locales/**/*.json",
+        "**/i18n/**/*.json"
+      ],
+      "title_prefix": ["docs:", "copy:", "i18n:"],
+      "added_line_regex": []
+    },
+    "test_only": {
+      "guideline": "10-domains/test-verification.md",
+      "path_globs": [
+        "**/tests/**",
+        "**/__tests__/**",
+        "**/fixtures/**",
+        "**/*.test.*",
+        "**/*.spec.*",
+        "**/test_*.py",
+        "**/*_test.py",
+        "**/*_test.go"
+      ],
+      "title_prefix": ["test:"],
+      "added_line_regex": []
+    },
+    "security_auth": {
+      "guideline": "10-domains/security-auth-env.md",
+      "path_globs": [
+        "**/auth/**",
+        "**/session/**",
+        "**/security/**",
+        "**/permission/**",
+        "**/token/**",
+        "**/.env*",
+        "**/*pipeline*.yml",
+        "**/*pipeline*.yaml",
+        "**/.github/workflows/**"
+      ],
+      "title_prefix": ["security:", "auth:"],
+      "added_line_regex": [
+        "\\b(?:Authorization|Bearer|refreshToken|accessToken|cookie|csrf|jwt|oauth|redirectUrl|dangerouslySetInnerHTML|eval\\()\\b|(?:status(?:Code)?\\s*===?\\s*(?:401|403)|HTTP[_ ]?(?:401|403))"
+      ]
+    },
+    "logic_state_async": {
+      "guideline": "10-domains/logic-state-async.md",
+      "path_globs": [
+        "**/hooks/**",
+        "**/store/**",
+        "**/stores/**",
+        "**/state/**",
+        "**/api/**",
+        "**/services/**",
+        "**/queries/**"
+      ],
+      "title_prefix": ["feat:", "fix:"],
+      "added_line_regex": [
+        "\\b(?:useEffect|useCallback|Promise\\.all|async\\s+function|await\\s+|setTimeout|setInterval|AbortController|retry|queue|flush)\\b"
+      ]
+    },
+    "ui_a11y_compat": {
+      "guideline": "10-domains/ui-a11y-compat.md",
+      "path_globs": [
+        "**/components/**",
+        "**/screens/**",
+        "**/pages/**",
+        "**/views/**",
+        "**/webview/**",
+        "**/*.tsx",
+        "**/*.jsx",
+        "**/*.css",
+        "**/*.scss"
+      ],
+      "title_prefix": ["ui:", "style:", "a11y:"],
+      "added_line_regex": [
+        "\\b(?:aria-|role=|tabIndex|position:\\s*absolute|overflow|WebView|BackHandler|safe-area|@media)\\b"
+      ]
+    },
+    "structure_refactor": {
+      "guideline": "10-domains/structure-refactor.md",
+      "path_globs": [
+        "**/types/**",
+        "**/contracts/**",
+        "**/shared/**",
+        "**/core/**",
+        "**/bridge/**",
+        "**/tsconfig*.json"
+      ],
+      "title_prefix": ["refactor:", "arch:"],
+      "added_line_regex": [
+        "\\bdeclare\\s+module\\b"
+      ]
+    },
+    "domain_spec": {
+      "guideline": "10-domains/domain-spec.md",
+      "path_globs": [
+        "**/policy/**",
+        "**/policies/**",
+        "**/pricing/**",
+        "**/billing/**",
+        "**/payment/**"
+      ],
+      "title_prefix": ["spec:", "policy:"],
+      "added_line_regex": []
+    }
+  },
+  "risk_signals": [
+    {
+      "id": "auth_token_boundary",
+      "path_globs": ["**/auth/**", "**/session/**", "**/token/**", "**/security/**"],
+      "added_line_regex": ["\\b(?:Authorization|Bearer|refreshToken|accessToken|jwt|cookie)\\b|(?:status(?:Code)?\\s*===?\\s*(?:401|403)|HTTP[_ ]?(?:401|403))"]
+    },
+    {
+      "id": "env_secret_ci",
+      "path_globs": ["**/.env*", "**/*pipeline*.yml", "**/*pipeline*.yaml", "**/.github/workflows/**"],
+      "added_line_regex": ["\\b(?:SECRET|TOKEN|API_KEY|PASSWORD|PRIVATE_KEY)\\b"]
+    },
+    {
+      "id": "unsafe_html_redirect",
+      "path_globs": [],
+      "added_line_regex": ["\\b(?:dangerouslySetInnerHTML|innerHTML|redirectUrl)\\b|\\beval\\s*\\(|\\bwindow\\.location(?:\\.href)?\\s*=(?!=)|\\bwindow\\.location\\.(?:assign|replace)\\s*\\("]
+    },
+    {
+      "id": "payment_permission",
+      "path_globs": ["**/payment/**", "**/billing/**", "**/permission/**"],
+      "added_line_regex": ["\\b(?:charge|refund|isAdmin|allowlist|requirePermission|hasPermission|checkAuthPermission|canApprove|approvePayment|approveOrder)\\b"]
+    }
+  ],
+  "domain_priority": [
+    "security_auth",
+    "logic_state_async",
+    "ui_a11y_compat",
+    "domain_spec",
+    "structure_refactor",
+    "test_only",
+    "text_only"
+  ],
+  "core_guidelines": [
+    "00-core/scope-and-blocking.md",
+    "00-core/dedupe-and-ledger.md",
+    "00-core/output-schema.md"
+  ],
+  "engine_guidelines": {
+    "claude": "20-engines/claude.md",
+    "codex": "20-engines/codex.md",
+    "agy": "20-engines/agy.md"
+  },
+  "portable_bundles": {
+    "skill_name": "pr-review-protocol",
+    "reviewer": [
+      "00-core/scope-and-blocking.md",
+      "00-core/verification-and-closure.md"
+    ],
+    "author": [
+      "00-core/author-response-protocol.md"
+    ],
+    "shared_verify_closure": "00-core/verification-and-closure.md"
+  },
+  "stage_guidelines": {
+    "merge": "30-stages/handler-merge.md",
+    "large_pr": "10-domains/large-pr.md",
+    "converge_output_schema": "00-core/output-schema-converge.md",
+    "verify": "30-stages/verify.md",
+    "closure": "30-stages/closure.md",
+    "review_lens": "30-stages/review-lens.md"
+  },
+  "stages": {
+    "review_lens": {
+      "model_axis": "light",
+      "role": "primary",
+      "engine": "claude",
+      "model": "claude-sonnet-5-5",
+      "effort": "low"
+    },
+    "verify": {
+      "model_axis": "advanced",
+      "role": "primary",
+      "engine": "claude",
+      "model": "claude-opus-5-5",
+      "effort": "medium"
+    },
+    "closure": {
+      "model_axis": "deep",
+      "role": "primary",
+      "engine": "claude",
+      "model": "claude-opus-5-5",
+      "effort": "medium"
+    },
+    "merge": {
+      "model_axis": "light",
+      "role": "primary",
+      "engine": "claude",
+      "model": "claude-sonnet-5-5",
+      "effort": "low"
+    }
+  },
+  "tiers": {
+    "sync": {
+      "priority": 1,
+      "mode": "human_check_only",
+      "reviewers": []
+    },
+    "large_security": {
+      "priority": 2,
+      "mode": "partial_review",
+      "reviewers": [
+        {"slot": "primary-logic", "model_axis": "base", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"slot": "adversarial-security", "model_axis": "advanced", "role": "audit", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
+      ]
+    },
+    "large": {
+      "priority": 3,
+      "mode": "partial_review",
+      "reviewers": [
+        {"slot": "primary", "model_axis": "deep", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+      ]
+    },
+    "multi_agent": {
+      "priority": 4,
+      "mode": "multi_slot",
+      "reviewers": [
+        {"slot": "primary", "model_axis": "base", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"slot": "adversarial", "model_axis": "advanced", "role": "audit", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
+      ]
+    },
+    "deep_single": {
+      "priority": 5,
+      "mode": "single_slot",
+      "reviewers": [
+        {"slot": "primary", "model_axis": "deep", "role": "primary", "engine": "claude", "model": "claude-opus-5-5", "effort": "high"}
+      ]
+    },
+    "light": {
+      "priority": 6,
+      "mode": "single_slot",
+      "max_changed_lines": 200,
+      "max_changed_files": 20,
+      "allowed_types": ["text_only", "test_only"],
+      "reviewers": [
+        {"slot": "primary", "model_axis": "light", "role": "primary", "engine": "claude", "model": "claude-sonnet-5-5", "effort": "low"}
+      ]
+    },
+    "standard": {
+      "priority": 7,
+      "mode": "single_slot",
+      "default": true,
+      "reviewers": [
+        {"slot": "primary", "model_axis": "base", "role": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+      ]
+    }
+  },
+  "comment_intros": {
+    "blocking": "이번 변경에서 머지 전 확인·수정이 필요한 차단 항목을 정리했습니다.",
+    "non_blocking_only": "LGTM with comments — 머지를 막는 차단 결함은 없고, 참고용 비차단 의견만 남깁니다.",
+    "non_blocking_held": "검토한 범위에서 신규 차단 결함은 없으며, 아래 항목은 머지 전 수정이 필수는 아닌 비차단 참고 사항입니다.",
+    "reminder": "이전 라운드에서 아직 해소되지 않은 차단 항목을 다시 확인해 주세요.",
+    "large_pr_notice": "변경 규모가 커서 핵심 파일 우선으로 부분 검토했습니다. 변경 파일이 많으면 일부 파일이 자동 리뷰 대상에서 제외될 수 있으니, 가능하면 기능 단위로 분할하거나 미검토 파일 범위를 직접 확인해 주세요.",
+    "circuit_breaker": "반복 수정 구간(Circuit Breaker): 같은 파일에서 여러 커밋에 걸쳐 차단이 반복되고 있습니다. 같은 함수를 호출하는 다른 경로와 기존 불변식을 함께 보지 않고 한 곳에만 조건을 추가하면 인접 경로에 회귀가 생길 수 있습니다. 영향 호출자·제외 범위·종료 조건을 먼저 확인하고, 미입증 전제라면 반증 가드나 증명 요청으로 답해 주세요."
+  }
+}

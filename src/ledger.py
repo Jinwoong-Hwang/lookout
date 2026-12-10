@@ -19,6 +19,7 @@ from . import ghclient
 PHRASE = {
     "resolved": "고쳐짐",
     "rejected": "검증에서 기각(오탐)",
+    "superseded": "이전 커밋에서 미게시(재확인 필요)",
     "posted": "열려 있음", "confirmed": "열려 있음", "unresolved": "열려 있음",
     "pending_verify": "검증 중",
     "dismissed": "작성자: 의도적 (수용됨)",
@@ -94,6 +95,53 @@ def author_notes(replies, budget: int = NOTES_BUDGET) -> str:
     chosen.reverse()
     return "\n\n".join(f"[{r['source']} · {r['created_at']}] {text}"
                         for r, text in chosen)
+
+
+def rows_active_for_doc(c, repo: str, pr: int, foreign=None):
+    """F10: doc 프롬프트 반복 금지 목록은 실제 게시된 열린 지적 + 적용 중인 결정 + 타 리뷰어 마커만 포함한다.
+
+    미게시 폐기(superseded)·과거 해결(resolved)·기각(rejected)은 제외해 유효한 결함 재발견을 막지 않는다.
+    """
+    mine, seen = [], set()
+    active_statuses = ("posted", "confirmed", "unresolved", "dismissed", "deferred",
+                       "dismiss_pending", "defer_pending")
+    q = ",".join("?" * len(active_statuses))
+    for f in c.execute(
+            f"""SELECT * FROM findings WHERE repo=? AND pr_number=?
+                AND status IN ({q})
+                AND TRIM(COALESCE(comment_id, '')) NOT IN ('', 'DRYRUN', 'SILENT', 'SUPERSEDED')
+                ORDER BY id""",
+            (repo, pr, *active_statuses)):
+        rule = f["fp"].rsplit(":", 1)[-1]
+        seen.add(rule)
+        mine.append({
+            "rule": rule,
+            "where": f"{(f['file'] or '?').split('/')[-1]}:{f['line'] or ''}",
+            "title": _cell(f["title"]),
+            "state": PHRASE.get(f["status"], f["status"]),
+            "note": _cell(f["decision_evidence"] or "", EVIDENCE_CHARS),
+        })
+    for x in (foreign or []):
+        if x["rule"] in seen:
+            continue
+        seen.add(x["rule"])
+        mine.append({
+            "rule": x["rule"],
+            "where": (x["where"] or "?").split("/")[-1],
+            "title": _cell(x["title"]),
+            "state": f"다른 리뷰어({x['login']}) 지적 — 상태 미상",
+            "note": "",
+        })
+    return mine
+
+
+def build_for_doc(c, repo: str, pr: int, replies) -> tuple:
+    """F10: doc 프로필용 (활성 반복 금지 원장, 작성자가 쓴 글)."""
+    try:
+        foreign = ghclient.other_bot_findings(repo, pr, ghclient.my_login())
+    except Exception:  # noqa: BLE001
+        foreign = []
+    return render(rows_active_for_doc(c, repo, pr, foreign)), author_notes(replies)
 
 
 def build(c, repo: str, pr: int, replies) -> tuple:

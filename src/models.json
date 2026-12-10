@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "engines": {
+    "claude": {
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "models": ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"],
+      "light_fallback": {"model": "claude-sonnet-5-5", "effort": "low"}
+    },
+    "codex": {
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "sol_model": "gpt-6.2-sol"
+    },
+    "agy": {
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "fallback_models": [
+        "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-xhigh",
+        "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low"
+      ],
+      "advanced_prefix": "gemini-4-carbon-",
+      "effort_suffixes": ["-low", "-medium", "-high", "-xhigh", "-max"],
+      "level_models": {
+        "neon_medium": "gemini-4-neon-medium",
+        "neon_high": "gemini-4-neon-high",
+        "neon_xhigh": "gemini-4-neon-xhigh",
+        "carbon_high": "gemini-4-carbon-high",
+        "carbon_medium": "gemini-4-carbon-medium"
+      }
+    }
+  },
+  "effort_contracts": {
+    "gpt-6.2-sol": ["low", "medium", "high", "xhigh"],
+    "gpt-6.2-astra": ["low", "medium", "high"],
+    "claude-opus-5-5": ["low", "medium", "high", "xhigh"],
+    "claude-fable-5-2": ["low", "medium", "high", "xhigh"]
+  },
+  "agy_family_contracts": {
+    "gemini-4-neon-": ["medium", "high", "xhigh"],
+    "gemini-4-carbon-": ["low", "medium", "high"]
+  }
+}

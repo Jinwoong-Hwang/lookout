@@ -50,6 +50,7 @@ class CommenterMentionTest(unittest.TestCase):
             reviewer.refresh_author_decisions,
             ghclient.pr_comment,
             ghclient.list_review_comments,
+            ghclient.list_review_comments_strict,
             ghclient.pr_view,
             ghclient.my_login,
             commenter.CFG["dry_run_comments"],
@@ -58,6 +59,7 @@ class CommenterMentionTest(unittest.TestCase):
         reviewer.refresh_author_decisions = lambda *_: None
         ghclient.pr_comment = lambda repo, pr, body: self.posted.append(body) or "url"
         ghclient.list_review_comments = lambda repo, pr: []
+        ghclient.list_review_comments_strict = lambda repo, pr, **kw: []
         ghclient.pr_view = lambda repo, pr: {"author": {"login": "designer"}, "assignees": []}
         ghclient.my_login = lambda: "bot-reviewer"
         commenter.CFG["dry_run_comments"] = False
@@ -67,6 +69,7 @@ class CommenterMentionTest(unittest.TestCase):
             reviewer.refresh_author_decisions,
             ghclient.pr_comment,
             ghclient.list_review_comments,
+            ghclient.list_review_comments_strict,
             ghclient.pr_view,
             ghclient.my_login,
             commenter.CFG["dry_run_comments"],
@@ -168,6 +171,7 @@ class CommenterMentionTest(unittest.TestCase):
     def test_publish_dryrun_mentions_latest_assignee(self):
         c = _conn()
         card_id = _card(c, author="designer", assignees=["old-fe"])
+        db.set_status(c, card_id, "commented")
         _finding(c, card_id, status="posted", comment_id="DRYRUN")
         ghclient.pr_view = lambda repo, pr: {
             "author": {"login": "designer"},

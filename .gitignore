@@ -6,6 +6,11 @@ repos/
 workspaces/
 logs/
 .replay/
+.sim/
+.eval/
+reviews/
+/custom/
+/.lookout-state/
 
 # 빌드 산출물
 macapp/Lookout.app/
