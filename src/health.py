@@ -878,17 +878,28 @@ def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | 
         counts = latest_pass_gap.get("verdict_counts") or {}
         missed_n = int(counts.get("likely_missed_blocker") or 0)
         needs_n = int(counts.get("needs_check") or 0)
+        needs_review_n = int(latest_pass_gap.get("needs_review_count") or 0)
+        unclassified_n = int(latest_pass_gap.get("unclassified_count") or 0)
         gap_digest_summary = {
             "id": latest_pass_gap.get("id"),
             "stale_head": stale_head,
             "stale_activity": stale_act,
             "missed_count": missed_n,
             "needs_check_count": needs_n,
+            "needs_review_count": needs_review_n,
+            "unclassified_count": unclassified_n,
             "non_blocking_count": int(counts.get("contract_non_blocking") or 0),
             "ledger_count": int(counts.get("already_in_ledger") or 0),
             "total_groups": int(latest_pass_gap.get("group_count") or 0),
         }
-        if not stale_head and not stale_act and missed_n == 0 and needs_n == 0:
+        if (
+            not stale_head
+            and not stale_act
+            and missed_n == 0
+            and needs_n == 0
+            and needs_review_n == 0
+            and unclassified_n == 0
+        ):
             verified_clean = True
 
     # Focused gap-lens termination record (Q4): when a gap-lens rereview on this exact head

@@ -31,7 +31,7 @@ _TYPE_ID = re.compile(r"[a-z][a-z0-9_]{1,40}")
 _TYPE_LISTS = frozenset({"path_globs", "title_prefix", "added_line_regex"})
 _REVIEW_TOKENS = frozenset({
     "REPO", "PR", "TITLE", "AUTHOR", "HEAD", "DIFF", "FILES", "PRIOR_FINDINGS", "AUTHOR_NOTES",
-    "MAX_FINDINGS", "MAX_NIT_FINDINGS", "OPEN_BLOCKING", "FOCUS_POINTS", "INCREMENTAL_FILES",
+    "MAX_FINDINGS", "MAX_NON_BLOCKING_FINDINGS", "MAX_NIT_FINDINGS", "OPEN_BLOCKING", "FOCUS_POINTS", "INCREMENTAL_FILES",
 })
 
 

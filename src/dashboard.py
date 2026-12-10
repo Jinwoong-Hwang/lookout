@@ -1899,9 +1899,30 @@ _COMMENT_BODY_CACHE: dict[tuple[str, str], str] = {}
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 
 
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _repo_is_known_for_comment_fetch(repo: str) -> bool:
+    """Allow on-demand GitHub comment fetch only for valid repo slugs configured or tracked in DB."""
+    if not _REPO_SLUG_RE.fullmatch(repo):
+        return False
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        return False
+    if repo in (CFG.get("allowlist") or ()) or repo in (CFG.get("issue_repos") or ()):
+        return True
+    try:
+        with db.connect() as c:
+            row = c.execute("SELECT 1 FROM cards WHERE repo=? LIMIT 1", (repo,)).fetchone()
+            return row is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def fetch_comment_body(repo: str, url: str) -> dict:
     """0-LLM on-demand fetch + cache for legacy `comment_posted` rows missing `body` in DB."""
-    if not repo or "/" not in repo:
+    repo = str(repo or "").strip()
+    if not _repo_is_known_for_comment_fetch(repo):
         return {"ok": False, "body": ""}
     m = re.search(r"issuecomment-(\d+)", str(url or ""))
     if not m:
@@ -2761,6 +2782,19 @@ def _host_allowed(client_ip_obj, host: str) -> bool:
     return "." not in hostname or hostname.endswith(".local")
 
 
+def _api_host_allowed(client_ip: str, origin: str, host: str) -> bool:
+    """Block DNS rebinding and cross-origin reads across all GET /api/* routes."""
+    try:
+        ip = ipaddress.ip_address(client_ip)
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+    except ValueError:
+        return False
+    if host and not _host_allowed(ip, host):
+        return False
+    return not origin or (bool(host) and urlparse(origin).netloc == host)
+
+
 def mutation_allowed(client_ip: str, action_header: str, origin: str, host: str) -> bool:
     """Writes are local-operator only; Host allowlist + custom header block CSRF/DNS rebinding."""
     try:
@@ -3328,6 +3362,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         params = parse_qs(parsed.query)
+        if path.startswith("/api/"):
+            if not _api_host_allowed(self.client_address[0], self.headers.get("Origin", ""),
+                                     self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
         if path == "/" or path.startswith("/index"):
             html = (HTML.replace("__LANES__", _json_for_script(LANES))
                     .replace("__UI_SETTINGS__", _json_for_script(build_ui_settings()))
@@ -3453,6 +3492,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
             self._send(200, json.dumps({"ok": True, "template": tpl}, ensure_ascii=False))
         elif path == "/api/triage-brief":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
             try:
                 cid = int((params.get("card_id") or ["0"])[0])
                 force = (params.get("refresh") or ["0"])[0] in ("1", "true")
@@ -3461,6 +3504,10 @@ class Handler(BaseHTTPRequestHandler):
                 brief = None
             self._send(200 if brief else 404, json.dumps(brief or {}, ensure_ascii=False))
         elif path == "/api/comment-body":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
             repo_q = (params.get("repo") or [""])[0]
             url_q = (params.get("url") or [""])[0]
             self._send(200, json.dumps(fetch_comment_body(repo_q, url_q), ensure_ascii=False))
@@ -3982,6 +4029,10 @@ class Handler(BaseHTTPRequestHandler):
 def _fast_sync_once():
     """Run one Fast Loop pass (0 LLM calls, independent of slow review tick.lock),
     then wake the Slow Loop worker if queued review cards are waiting and tick.lock is free."""
+    try:
+        config.reload_if_changed()
+    except Exception:  # noqa: BLE001
+        pass
     try:
         tick.run_fast_once(include_poll=True, include_monitor=True, blocking=False)
     except Exception:  # noqa: BLE001

@@ -121,15 +121,15 @@ class StaleConflictTriageTest(unittest.TestCase):
     def test_settings_overrides_for_stale_and_conflict_policy(self):
         self.assertEqual(settings.effective(self.c, "stale_pr_days"), 14)
         self.assertEqual(settings.effective(self.c, "dormant_pr_days"), 30)
-        self.assertTrue(settings.effective(self.c, "hold_auto_review_stale_conflict"))
+        self.assertFalse(settings.effective(self.c, "hold_auto_review_stale_conflict"))
         settings.apply_updates(self.c, {
             "stale_pr_days": 10,
             "dormant_pr_days": 21,
-            "hold_auto_review_stale_conflict": False,
+            "hold_auto_review_stale_conflict": True,
         })
         self.assertEqual(settings.effective(self.c, "stale_pr_days"), 10)
         self.assertEqual(settings.effective(self.c, "dormant_pr_days"), 21)
-        self.assertFalse(settings.effective(self.c, "hold_auto_review_stale_conflict"))
+        self.assertTrue(settings.effective(self.c, "hold_auto_review_stale_conflict"))
         with self.assertRaises(ValueError):
             settings.apply_updates(self.c, {"stale_pr_days": 0})
 
@@ -160,6 +160,7 @@ class StaleConflictTriageTest(unittest.TestCase):
         self.assertEqual(meta2["merge_status"]["mergeable"], "MERGEABLE")
 
     def test_router_holds_auto_review_when_conflicting_or_stale_and_wakes_on_clean_push(self):
+        settings.apply_updates(self.c, {"hold_auto_review_stale_conflict": True})
         db.set_auto_review(self.c, "alice", True)
         base_info = {
             "number": PR, "state": "OPEN", "isDraft": False,

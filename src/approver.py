@@ -377,7 +377,7 @@ def blocker_labels(blockers: list[str], foreign_count: int = 0) -> str:
 
 
 def _build_hybrid_approve_body(c, card) -> str:
-    """0-LLM fact-based pio-aligned LGTM / LGTM with comments approval body (preserves 🤖 prefix)."""
+    """0-LLM fact-based structured LGTM / LGTM with comments approval body (preserves 🤖 prefix)."""
     repo, pr, head = card["repo"], card["pr_number"], card["head_sha"] or ""
     try:
         meta = json.loads(card["payload"] or "{}") if card["payload"] else {}

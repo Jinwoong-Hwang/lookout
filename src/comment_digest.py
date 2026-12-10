@@ -531,6 +531,8 @@ def bulk_latest_pass_gap_digests(c, pr_keys: set[tuple[str, int]]) -> dict[tuple
         if not isinstance(result, dict) or result.get("mode") != "pass_gap":
             continue
         pg = result.get("pass_gap") if isinstance(result.get("pass_gap"), dict) else {}
+        needs_review_items = result.get("needs_review") if isinstance(result.get("needs_review"), list) else []
+        unclassified_items = result.get("unclassified") if isinstance(result.get("unclassified"), list) else []
         out[pk] = {
             "id": int(row["id"]),
             "head_sha": row["head_sha"] or "",
@@ -539,6 +541,8 @@ def bulk_latest_pass_gap_digests(c, pr_keys: set[tuple[str, int]]) -> dict[tuple
             "comments_total": row["comments_total"],
             "reviews_total": row["reviews_total"],
             "verdict_counts": dict(pg.get("verdict_counts") or {}),
+            "needs_review_count": len(needs_review_items),
+            "unclassified_count": len(unclassified_items),
         }
     return out
 

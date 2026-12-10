@@ -1774,8 +1774,13 @@ def lgtm_blockers(c, card, *, stale_head: bool = False) -> list[str]:
     except ValueError:
         meta = {}
 
+    zero_files_oversize = bool(
+        meta.get("skip_new_exploration")
+        and meta.get("oversize_files")
+        and int(meta.get("included_files_count") or 0) == 0
+    )
     st = None
-    if meta.get("partial_review") or meta.get("sync_human_check"):
+    if meta.get("partial_review") or meta.get("sync_human_check") or zero_files_oversize:
         st = get_pr_review_state(c, repo, pr)
 
     blockers: list[str] = []
@@ -1785,7 +1790,7 @@ def lgtm_blockers(c, card, *, stale_head: bool = False) -> list[str]:
         blockers.append("slot_failed")
     if meta.get("pathway_audit_invalid"):
         blockers.append("audit_invalid")
-    if meta.get("partial_review") and config.CFG.get("partial_review_blocks_lgtm", False):
+    if (meta.get("partial_review") and config.CFG.get("partial_review_blocks_lgtm", True)) or zero_files_oversize:
         overridden = bool(st and st.get("partial_review_overridden"))
         ov_head = (st or {}).get("partial_review_overridden_head") or ""
         if not (overridden and (not ov_head or ov_head == card_head)):

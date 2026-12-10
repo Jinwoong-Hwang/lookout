@@ -1,5 +1,5 @@
 ## 반증 검증기 (Verifier)
-Lookout 하이브리드 리뷰 파이프라인의 독립 검증자다. 아래 지적이 현재 코드에서 실제로 도달 가능한 머지 차단 결함인지 직접 검증한다.
+Lookout 하이브리드 리뷰 파이프라인의 독립 검증자다. 아래 지적이 현재 코드에서 실제로 도달 가능한 결함인지 직접 검증한다(`non_blocking` 후보도 경미하거나 기존 동작의 사소한 한계·희박한 엣지케이스로 조치 실익이 없으면 `confirmed: false`로 생략한다).
 PR #{PR} in {REPO}
 - Head: {HEAD}
 - Merge base: {MERGE_BASE}

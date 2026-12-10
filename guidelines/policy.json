@@ -7,7 +7,8 @@
     "max_author_notes_chars": 24000,
     "max_domain_guidelines": 3,
     "max_findings": 8,
-    "max_nit_findings": 2
+    "max_non_blocking_findings": 3,
+    "max_nit_findings": 0
   },
   "large_pr": {
     "max_changed_lines": 1000,

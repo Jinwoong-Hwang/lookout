@@ -726,7 +726,9 @@ def _post_locked(c, diag_id, body, confirmed_remote_head, force_publish_dryrun):
     modes = {policy.get("comment_policy") for policy in policies}
     if "silent" in modes:
         return hold("silent")
-    if (CFG["dry_run_comments"] or settings.is_post_paused(c) or "dry_run" in modes) and not force_publish_dryrun:
+    if settings.is_post_paused(c):
+        return hold("post_paused")
+    if (CFG["dry_run_comments"] or "dry_run" in modes) and not force_publish_dryrun:
         return hold("dry_run_active")
     try:
         login = ghclient.my_login(timeout=15)

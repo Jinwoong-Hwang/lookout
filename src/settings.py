@@ -82,7 +82,7 @@ def default_value(key: str):
             v = 30
         return max(7, min(365, v))
     if key == "hold_auto_review_stale_conflict":
-        return bool(config.CFG.get("hold_auto_review_stale_conflict", True))
+        return bool(config.CFG.get("hold_auto_review_stale_conflict", False))
     if key in RISK_MIN_KEYS:
         base = config.CFG.get("risk_filter_thresholds") or config.RISK_FILTER_DEFAULTS
         fallback = config.RISK_FILTER_DEFAULTS[key]

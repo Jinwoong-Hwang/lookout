@@ -95,6 +95,7 @@ def _maybe_poll():
 MAX_CONCURRENT = max(1, int(CFG.get("max_concurrent_reviews", 3)))
 SLOT_POLL_INTERVAL = 2.0  # 빈 워커 슬롯이 있을 때 새 intake/verifying 카드를 수거하는 최대 대기 시간(초)
 RETRYABLE_STAGES = {"reviewer", "verifier", "commenter", "approver", "create_gate"}
+LLM_QUOTA_STAGES = {"reviewer", "verifier"}
 TERMINAL_STATUSES = {"done", "archived", "failed"}
 
 
@@ -188,13 +189,24 @@ def _process_one(fn, card, label, kwargs=None):
                 if isinstance(exc, (handler.SlotExecutionError, engines.StageEngineError))
                 else None
             )
+            is_gh_err = (
+                isinstance(exc, ghclient.GhError)
+                or isinstance(getattr(exc, "__cause__", None), ghclient.GhError)
+            )
             is_quota = (
-                (isinstance(exc, handler.SlotExecutionError) and exc.is_quota)
-                or engines.is_quota_error(str(exc))
+                label in LLM_QUOTA_STAGES
+                and not is_gh_err
+                and (
+                    (isinstance(exc, handler.SlotExecutionError) and exc.is_quota)
+                    or (
+                        not isinstance(exc, handler.SlotExecutionError)
+                        and engines.is_engine_quota_exception(exc)
+                    )
+                )
             )
             # 쿼터 소진은 결함이 아니므로 stage_error로 세지 않는다 — 세면 3번 만에
             # 카드가 failed로 죽고, 쿼터가 풀려도 아무도 다시 돌리지 않는다.
-            if label in RETRYABLE_STAGES and is_quota:
+            if is_quota:
                 _requeue_quota(c, card, label, str(exc), engine_override=slot_eng)
                 return
             if label in RETRYABLE_STAGES:

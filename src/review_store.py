@@ -1,4 +1,4 @@
-"""pio-style local PR review folder store (`reviews/<owner>/<repo>/<pr>/`).
+"""Structured local PR review folder store (`reviews/<owner>/<repo>/<pr>/`).
 
 Authority boundary (M1):
   - SQLite is the single source of truth for operational state, findings lifecycle,
@@ -30,7 +30,8 @@ _GUIDELINES_HASH_RE = re.compile(r"[0-9a-f]{64}")
 def reviews_root(root: str | None = None) -> str:
     if root:
         return root
-    return config.path(config.CFG.get("reviews_dir", "reviews"))
+    raw = str(config.CFG.get("reviews_dir") or "").strip()
+    return config.path(raw or "reviews")
 
 
 def _safe_part(value: str) -> str:

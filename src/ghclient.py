@@ -296,8 +296,11 @@ def approval_state_from_pr_view(info: dict | None, *, my_login_fn=None) -> dict:
         latest_by_reviewer[login] = (state, oid)
 
     active_approvals = [(login, oid) for login, (st, oid) in latest_by_reviewer.items() if st == "APPROVED"]
-    revoked = (decision == "CHANGES_REQUESTED") or (
-        not active_approvals and any(st in ("DISMISSED", "CHANGES_REQUESTED") for st, _ in latest_by_reviewer.values())
+    has_changes_requested = any(st == "CHANGES_REQUESTED" for st, _ in latest_by_reviewer.values())
+    revoked = (
+        (decision == "CHANGES_REQUESTED")
+        or has_changes_requested
+        or (not active_approvals and any(st == "DISMISSED" for st, _ in latest_by_reviewer.values()))
     )
 
     my_approved = False

@@ -989,8 +989,9 @@ class HybridRegressionsTest(unittest.TestCase):
             {**base, "rule": "has-assump", "unverified_assumptions": ["iOS NSE IPC 지연 가정"]},
             {**base, "rule": "verified-ok"},
         ]
+        policy_nb4 = {**policy, "budgets": {**policy["budgets"], "max_non_blocking_findings": 4}}
         syn = handler.synthesize_review(
-            policy, plan, {"primary": {"findings": cands}, "adversarial": {"findings": []}},
+            policy_nb4, plan, {"primary": {"findings": cands}, "adversarial": {"findings": []}},
             raw_diff=CODE_DIFF_A,
         )
         levels = {f["rule"]: f["blocking_level"] for f in syn["findings"]}
@@ -1004,48 +1005,56 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertIn("R4b_non_code_verified_evidence", reasons)
         self.assertIn("R4b_unverified_assumptions", reasons)
 
-        # R6b: verifier 3-way demotes blocking -> non_blocking -> LGTM with comments!
+        # R6b: when opt-in allow_verifier_demote=True, verifier 3-way demotes blocking -> non_blocking -> LGTM with comments
         repo, pr, h1 = "zigbang/ceo-client", 621, "2" * 40
-        with db.connect() as c:
-            card = self._create_card(c, repo, pr, h1)
-            verify_prompts = []
+        old_allow_demote = config.CFG.get("allow_verifier_demote")
+        config.CFG["allow_verifier_demote"] = True
+        try:
+            with db.connect() as c:
+                card = self._create_card(c, repo, pr, h1)
+                verify_prompts = []
 
-            def fake_llm(prompt, *, engine, cwd, add_dir, model=None, effort=None):
-                if "3갈래 검증 기준" in prompt:
-                    verify_prompts.append(prompt)
-                    return {
-                        "confirmed": True,
-                        "harm_class": "functional",
-                        "demote_to": "non_blocking",
-                        "demote_category": "base_unexpanded",
-                        "demote_evidence": "src/auth/session.ts:11",
-                        "demote_reason": "base 기존 동작이며 노출 확대 근거 없음",
-                        "reason": "비차단 강등",
-                    }
-                return {"lgtm": False, "summary": "s", "findings": [{**base, "rule": "base-behavior"}]}
+                def fake_llm(prompt, *, engine, cwd, add_dir, model=None, effort=None):
+                    if "3갈래 검증 기준" in prompt:
+                        verify_prompts.append(prompt)
+                        return {
+                            "confirmed": True,
+                            "harm_class": "functional",
+                            "demote_to": "non_blocking",
+                            "demote_category": "base_unexpanded",
+                            "demote_evidence": "src/auth/session.ts:11",
+                            "demote_reason": "base 기존 동작이며 노출 확대 근거 없음",
+                            "reason": "비차단 강등",
+                        }
+                    return {"lgtm": False, "summary": "s", "findings": [{**base, "rule": "base-behavior"}]}
 
-            with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1, "headRefName": "feat/auth", "reviews": []}), \
-                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
-                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
-                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
-                 mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
-                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
-                 mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_A), \
-                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
-                 mock.patch.object(worktree, "remove_worktree"), \
-                 mock.patch.object(engines, "run_json", side_effect=fake_llm):
-                reviewer.process(c, card)
-                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
-                verifier.process(c, card)
-                self.assertEqual(len(verify_prompts), 1)
-                row = c.execute("SELECT status, blocking_level FROM findings WHERE pr_number=?", (pr,)).fetchone()
-                self.assertEqual(row["status"], "confirmed")
-                self.assertEqual(row["blocking_level"], "non_blocking")
+                with mock.patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "isDraft": False, "headRefOid": h1, "headRefName": "feat/auth", "reviews": []}), \
+                     mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                     mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                     mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                     mock.patch.object(ghclient, "list_review_comments", return_value=[]), \
+                     mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                     mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_A), \
+                     mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                     mock.patch.object(worktree, "remove_worktree"), \
+                     mock.patch.object(engines, "run_json", side_effect=fake_llm):
+                    reviewer.process(c, card)
+                    card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                    verifier.process(c, card)
+                    self.assertEqual(len(verify_prompts), 1)
+                    row = c.execute("SELECT status, blocking_level FROM findings WHERE pr_number=?", (pr,)).fetchone()
+                    self.assertEqual(row["status"], "confirmed")
+                    self.assertEqual(row["blocking_level"], "non_blocking")
 
-                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
-                commenter.process(c, card)
-                card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
-                self.assertEqual(card["status"], "lgtm")
+                    card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                    commenter.process(c, card)
+                    card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                    self.assertEqual(card["status"], "lgtm")
+        finally:
+            if old_allow_demote is None:
+                config.CFG.pop("allow_verifier_demote", None)
+            else:
+                config.CFG["allow_verifier_demote"] = old_allow_demote
 
     def test_v22_closure_decision_kind_and_patch_circuit_breaker_banner(self):
         repo, pr, h1, h2 = "zigbang/ceo-client", 622, "3" * 40, "4" * 40
@@ -1357,33 +1366,49 @@ class HybridRegressionsTest(unittest.TestCase):
         for exempt_path in ("README.md", "docs/architecture/bridge.md", "apps/TalkWebView/__tests__/a.test.mts"):
             self.assertTrue(handler._is_coverage_exempt(exempt_path, policy), exempt_path)
 
-        # B structured veto: unstructured OR high-harm+platform_runtime_assumption MUST be vetoed!
+        # B structured veto: default allow_verifier_demote=False vetoes all demotions;
+        # when opt-in allow_demote=True, unstructured OR any HIGH_HARM_CLASSES MUST be vetoed!
+        v0, r0 = verifier._evaluate_r6b_demote_veto({
+            "demote_to": "non_blocking", "demote_category": "debug_or_test_only_caller",
+            "harm_class": "functional", "demote_evidence": "src/dev/Probe.tsx:71",
+        })
+        self.assertTrue(v0)
+        self.assertEqual(r0, "R6b_veto_demote_disabled")
+
         v1, r1 = verifier._evaluate_r6b_demote_veto({
             "demote_to": "non_blocking", "demote_category": "invalid_cat",
             "harm_class": "functional", "demote_evidence": "src/a.ts:10",
-        })
+        }, allow_demote=True)
         self.assertTrue(v1)
         self.assertEqual(r1, "R6b_veto_unstructured_category")
 
         v2, r2 = verifier._evaluate_r6b_demote_veto({
             "demote_to": "non_blocking", "demote_category": "base_unexpanded",
             "harm_class": "functional", "demote_evidence": "", "demote_reason": "근거 위치 없음",
-        })
+        }, allow_demote=True)
         self.assertTrue(v2)
         self.assertEqual(r2, "R6b_veto_missing_evidence_loc")
 
         v3, r3 = verifier._evaluate_r6b_demote_veto({
             "demote_to": "non_blocking", "demote_category": "platform_runtime_assumption",
             "harm_class": "data_loss_or_duplicate", "demote_evidence": "src/a.ts:15",
-        })
+        }, allow_demote=True)
         self.assertTrue(v3)
         self.assertEqual(r3, "R6b_veto_high_harm_runtime")
 
-        # Valid debug_or_test_only_caller demotion is allowed even for high harm
-        v4, _ = verifier._evaluate_r6b_demote_veto({
+        # B10: HIGH_HARM_CLASSES are vetoed across EVERY demote_category even with allow_demote=True
+        v4_hi, r4_hi = verifier._evaluate_r6b_demote_veto({
             "demote_to": "non_blocking", "demote_category": "debug_or_test_only_caller",
             "harm_class": "data_loss_or_duplicate", "demote_evidence": "src/dev/Probe.tsx:71",
-        })
+        }, allow_demote=True)
+        self.assertTrue(v4_hi)
+        self.assertEqual(r4_hi, "R6b_veto_high_harm")
+
+        # Non-high-harm debug_or_test_only_caller demotion is allowed when opt-in allow_demote=True
+        v4, _ = verifier._evaluate_r6b_demote_veto({
+            "demote_to": "non_blocking", "demote_category": "debug_or_test_only_caller",
+            "harm_class": "functional", "demote_evidence": "src/dev/Probe.tsx:71",
+        }, allow_demote=True)
         self.assertFalse(v4)
 
         # S-3: commenter displays [비차단 · 검증된 결함] and demote reason
@@ -1494,18 +1519,18 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertEqual(res_err["bullets"], [])
 
     def test_mf1_non_sticky_r4b_demotion_and_sa_sc_sd_regressions(self):
-        # S-D: missing or off-enum harm_class MUST be vetoed!
+        # S-D: missing or off-enum harm_class MUST be vetoed even when allow_demote=True!
         vd1, rd1 = verifier._evaluate_r6b_demote_veto({
             "demote_to": "non_blocking", "demote_category": "platform_runtime_assumption",
             "harm_class": "", "demote_evidence": "src/a.ts:10",
-        })
+        }, allow_demote=True)
         self.assertTrue(vd1)
         self.assertEqual(rd1, "R6b_veto_unstructured_harm")
 
         vd2, rd2 = verifier._evaluate_r6b_demote_veto({
             "demote_to": "non_blocking", "demote_category": "platform_runtime_assumption",
             "harm_class": "security", "demote_evidence": "src/a.ts:10",
-        })
+        }, allow_demote=True)
         self.assertTrue(vd2)
         self.assertEqual(rd2, "R6b_veto_unstructured_harm")
 
@@ -2903,10 +2928,10 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertTrue(slow_entered.is_set())
         self.assertTrue(fast_reached_gate.is_set())
 
-        # 2) Large/partial review is non-blocking by default, moves to approve_blocked, and mentions scale + omitted files in Approve body
+        # 2) When partial_review_blocks_lgtm=False (opt-out), large/partial review moves to approve_blocked and mentions scale + omitted files in Approve body
         config.CFG["dry_run_comments"] = False
         config.CFG["dry_run_approve"] = False
-        config.CFG.pop("partial_review_blocks_lgtm", None)
+        config.CFG["partial_review_blocks_lgtm"] = False
         h_big = "3" * 40
         pr_info = {
             "state": "OPEN", "isDraft": False, "headRefOid": h_big, "author": {"login": "dev"},

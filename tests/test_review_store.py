@@ -139,13 +139,16 @@ class ReviewStoreAndDbContractTest(unittest.TestCase):
             )
             self.assertIn("open_blocking", db.lgtm_blockers(c, card))
 
-            # partial_review blocks only when partial_review_blocks_lgtm=True until explicit override
+            # partial_review blocks by default (partial_review_blocks_lgtm=True) until explicit override or opt-out
             db.merge_payload(c, cid, {"partial_review": True})
             card = c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
-            self.assertNotIn("partial_review", db.lgtm_blockers(c, card))
             old_flag = config.CFG.get("partial_review_blocks_lgtm")
-            config.CFG["partial_review_blocks_lgtm"] = True
             try:
+                config.CFG.pop("partial_review_blocks_lgtm", None)
+                self.assertIn("partial_review", db.lgtm_blockers(c, card))
+                config.CFG["partial_review_blocks_lgtm"] = False
+                self.assertNotIn("partial_review", db.lgtm_blockers(c, card))
+                config.CFG["partial_review_blocks_lgtm"] = True
                 self.assertIn("partial_review", db.lgtm_blockers(c, card))
                 db.set_partial_review_override(c, "zigbang/ceo-client", 9, True)
                 self.assertNotIn("partial_review", db.lgtm_blockers(c, card))

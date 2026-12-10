@@ -113,16 +113,16 @@ class HybridIntegrationTest(unittest.TestCase):
                  mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
                  mock.patch.object(worktree, "remove_worktree"), \
                  mock.patch.object(engines, "run_json", side_effect=[
-                     # Reviewer (light sonnet) returns 1 nit
+                     # Reviewer returns 1 actionable non_blocking (medium/high)
                      {"lgtm": True, "summary": "텍스트 변경", "findings": [{
                          "file": "packages/app/locale/ko/common.json", "line": "2",
-                         "rule": "minor-copy", "blocking_level": "nit",
-                         "severity": "low", "confidence": "medium",
-                         "title": "공백 정리", "evidence": '"email": "cs@zigbang.com"',
-                         "problem": "사소한 포맷", "fix": "정리하면 좋겠습니다",
+                         "rule": "minor-copy", "blocking_level": "non_blocking",
+                         "severity": "medium", "confidence": "high",
+                         "title": "치환 키 불일치", "evidence": '"email": "cs@zigbang.com"',
+                         "problem": "다국어 키 확인 필요", "fix": "키를 일치시키세요",
                      }]},
-                     # Verifier confirms the nit
-                     {"confirmed": True, "reason": "valid nit"},
+                     # Verifier confirms the non_blocking finding
+                     {"confirmed": True, "reason": "valid non_blocking"},
                  ]):
                 reviewer.process(c, card1)
                 card1 = c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone()
@@ -134,16 +134,16 @@ class HybridIntegrationTest(unittest.TestCase):
 
                 commenter.process(c, card1)
                 card1 = c.execute("SELECT * FROM cards WHERE id=?", (card1["id"],)).fetchone()
-                # LGTM with comments: nit alone does NOT block lgtm!
+                # LGTM with comments: non_blocking alone does NOT block lgtm!
                 self.assertEqual(card1["status"], "lgtm")
                 m_comment.assert_not_called()  # dry_run_comments=True -> 0 external writes
 
-                # Draft file exists and carries [nit] label
+                # Draft file exists and carries [비차단] label
                 draft_path = os.path.join(review_store.turn_dir(repo, pr, 1), "comment-draft.md")
                 self.assertTrue(os.path.isfile(draft_path))
                 with open(draft_path, encoding="utf-8") as f:
                     draft_body = f.read()
-                self.assertIn("[nit]", draft_body)
+                self.assertIn("[비차단]", draft_body)
                 self.assertIn("LGTM with comments", draft_body)
                 self.assertIn("머지를 막는 차단 결함은 없고", draft_body)
 

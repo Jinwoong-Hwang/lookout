@@ -176,8 +176,9 @@ class HandlerTest(unittest.TestCase):
             {**valid_base, "rule": "r4-med-conf", "blocking_level": "blocking", "confidence": "medium"},  # R4
             {**valid_base, "rule": "r5-approved", "blocking_level": "blocking"},  # R5 after approval
         ]
+        policy_r5 = {**self.policy, "budgets": {**self.policy["budgets"], "max_non_blocking_findings": 5}}
         syn = handler.synthesize_review(
-            self.policy, plan, {"primary": {"findings": findings}, "adversarial": {"findings": []}},
+            policy_r5, plan, {"primary": {"findings": findings}, "adversarial": {"findings": []}},
             raw_diff=AUTH_DIFF,
             post_approval_changed_files=set(),  # file not changed after approval
         )
@@ -267,12 +268,12 @@ class HandlerTest(unittest.TestCase):
         plan, _ = self._plan(AUTH_DIFF)
         f_primary = {
             "file": "src/auth/session.ts", "line": "11", "rule": "null-token",
-            "blocking_level": "non_blocking", "severity": "medium", "confidence": "medium",
+            "blocking_level": "non_blocking", "severity": "medium", "confidence": "high",
             "title": "primary", "evidence": "refreshToken()", "problem": "p", "fix": "f",
         }
         f_adv = {
             "file": "src/auth/session.ts", "line": "12", "rule": "token-empty-check",
-            "blocking_level": "non_blocking", "severity": "medium", "confidence": "medium",
+            "blocking_level": "non_blocking", "severity": "medium", "confidence": "high",
             "title": "adv", "evidence": "if (!token)", "problem": "p2", "fix": "f2",
         }
         merge_calls = []
@@ -304,7 +305,7 @@ class HandlerTest(unittest.TestCase):
         self.assertEqual(set(syn["findings"][0]["source_slots"]), {"primary", "adversarial"})
 
     def test_followup_nit_suppressed_and_initial_nit_capped(self):
-        # Initial turn: 3 nits -> capped at max_nit_findings (2)
+        # Default policy sets max_nit_findings=0 -> all nits suppressed on initial turn
         plan1, _ = self._plan(LOCALE_DIFF, title="copy: text")
         nits = [
             {"file": "packages/app/locale/ko/common.json", "line": "2", "rule": f"n{i}",
@@ -312,21 +313,54 @@ class HandlerTest(unittest.TestCase):
              "title": f"nit {i}", "evidence": "e", "problem": "p", "fix": "f"}
             for i in range(3)
         ]
-        syn1 = handler.synthesize_review(
+        syn_default = handler.synthesize_review(
             self.policy, plan1, {"primary": {"findings": nits}}, raw_diff=LOCALE_DIFF,
+        )
+        self.assertEqual(syn_default["counts"]["nit"], 0)
+        self.assertEqual([r["reason"] for r in syn_default["rejected"]], ["max_nit_cap"] * 3)
+
+        # Custom override max_nit_findings=2 -> initial turn capped at 2
+        policy_nit2 = {**self.policy, "budgets": {**self.policy["budgets"], "max_nit_findings": 2}}
+        syn1 = handler.synthesize_review(
+            policy_nit2, plan1, {"primary": {"findings": nits}}, raw_diff=LOCALE_DIFF,
         )
         self.assertEqual(syn1["counts"]["nit"], 2)
 
-        # Follow-up turn: new nit suppressed completely
+        # Follow-up turn: new nit suppressed completely even when max_nit_findings > 0
         plan2, _ = self._plan(
             LOCALE_DIFF, title="copy: text",
             previous_file_hashes={"packages/app/locale/ko/common.json": "old_hash"},
         )
         syn2 = handler.synthesize_review(
-            self.policy, plan2, {"primary": {"findings": nits[:1]}}, raw_diff=LOCALE_DIFF,
+            policy_nit2, plan2, {"primary": {"findings": nits[:1]}}, raw_diff=LOCALE_DIFF,
         )
         self.assertEqual(syn2["findings"], [])
         self.assertEqual(syn2["rejected"][0]["reason"], "followup_nit_suppressed")
+
+    def test_non_blocking_precision_filter_and_cap(self):
+        plan, _ = self._plan(AUTH_DIFF)
+        base = {
+            "file": "src/auth/session.ts", "line": "11", "blocking_level": "non_blocking",
+            "evidence": "const token = refreshToken();", "problem": "p", "fix": "f",
+        }
+        cands = [
+            {**base, "rule": "nb-low-hi", "severity": "low", "confidence": "high", "title": "low/high dropped"},
+            {**base, "rule": "nb-med-med", "severity": "medium", "confidence": "medium", "title": "med/med dropped"},
+            {**base, "rule": "nb-hi-hi", "severity": "high", "confidence": "high", "title": "keep 1"},
+            {**base, "rule": "nb-hi-med", "severity": "high", "confidence": "medium", "title": "keep 2"},
+            {**base, "rule": "nb-med-hi-1", "severity": "medium", "confidence": "high", "title": "keep 3"},
+            {**base, "rule": "nb-med-hi-2", "severity": "medium", "confidence": "high", "title": "capped 4th"},
+        ]
+        syn = handler.synthesize_review(
+            self.policy, plan, {"primary": {"findings": cands}, "adversarial": {"findings": []}},
+            raw_diff=AUTH_DIFF,
+        )
+        kept_rules = [f["rule"] for f in syn["findings"]]
+        self.assertEqual(kept_rules, ["nb-hi-hi", "nb-hi-med", "nb-med-hi-1"])
+        rej_by_rule = {r["fp"].split(":")[-1]: r["reason"] for r in syn["rejected"]}
+        self.assertEqual(rej_by_rule["nb-low-hi"], "non_blocking_low_severity_dropped")
+        self.assertEqual(rej_by_rule["nb-med-med"], "non_blocking_low_confidence_dropped")
+        self.assertEqual(rej_by_rule["nb-med-hi-2"], "max_non_blocking_cap")
 
     def test_converge_deep_scope_guard_and_dual_slot_verdicts(self):
         plan, _ = self._plan(

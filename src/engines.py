@@ -94,6 +94,34 @@ def is_quota_error(text: str) -> bool:
     return any(m in t for m in _QUOTA_MARKERS)
 
 
+_NON_QUOTA_ERROR_PREFIXES = (
+    "could not parse json",
+    "expected a json object",
+    "invalid reviewer json",
+)
+
+
+def is_engine_quota_exception(exc: Exception) -> bool:
+    """Return True only for genuine LLM CLI quota/rate-limit exceptions.
+
+    Excludes JSON parse/schema errors (whose messages quote model output that may
+    incidentally mention 'rate limit' or 'quota') and GitHub API (`GhError`) failures.
+    """
+    cur: Exception | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (claude_runner.ClaudeParseError, ValueError, TypeError, KeyError, json.JSONDecodeError)):
+            return False
+        if type(cur).__name__ == "GhError":
+            return False
+        cur = getattr(cur, "cause", None) or getattr(cur, "__cause__", None)
+    msg = str(exc or "").strip().lower()
+    if any(p in msg for p in _NON_QUOTA_ERROR_PREFIXES):
+        return False
+    return is_quota_error(msg)
+
+
 def quota_retry_hint(text: str) -> str:
     """엔진이 알려주는 재시도 시각(예: "try again at 8:25 PM")을 그대로 뽑아온다."""
     m = re.search(r"try again (?:at|after|in) ([^.\n|]{1,40})", text or "", re.I)

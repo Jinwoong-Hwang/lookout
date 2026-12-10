@@ -5308,6 +5308,7 @@ const DIAG_ERRORS={
   remote_unavailable:'GitHub에서 최신 PR 상태를 확인하지 못했습니다.',
   pr_not_publishable:'열린 상태의 초안이 아닌 PR에서만 게시할 수 있습니다.',
   silent:'저장소 정책으로 진단 댓글 게시가 제한됩니다.',
+  post_paused:'긴급 게시 일시중지(Post Pause)가 켜져 있어 게시할 수 없습니다. 설정에서 일시중지를 해제한 뒤 다시 시도하세요.',
   dry_run_active:'Dry-run 정책이 적용 중입니다.',
   stale_head:'분석 이후 PR에 새 커밋이 올라왔습니다.',
   invalid_comment_body:'초안은 비밀 값 없이 최대 20줄과 3,000자로 작성하세요.',

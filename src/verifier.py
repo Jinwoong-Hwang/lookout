@@ -50,12 +50,17 @@ HIGH_HARM_CLASSES = frozenset({
 _FILE_LINE_RE = re.compile(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+:\d+")
 
 
-def _evaluate_r6b_demote_veto(verdict: dict) -> tuple[bool, str]:
+def _evaluate_r6b_demote_veto(verdict: dict, *, allow_demote: bool | None = None) -> tuple[bool, str]:
     """Return (vetoed, veto_rule). Vetoing a demotion keeps `blocking` (never upgrades).
 
-    S-D: require closed-enum `demote_category`, closed-enum `harm_class`, and `file:line` strictly
-    in `demote_evidence` so missing/off-enum harm_class cannot bypass high-harm veto.
+    By default (`allow_verifier_demote=False`), the verifier LLM cannot solo-demote a
+    confirmed blocking finding to non-blocking — it may only confirm or reject false positives.
+    When `allow_verifier_demote=True` (opt-in), require closed-enum `demote_category`,
+    closed-enum `harm_class`, `file:line` in `demote_evidence`, and veto all HIGH_HARM_CLASSES.
     """
+    enabled = bool(config.CFG.get("allow_verifier_demote", False)) if allow_demote is None else bool(allow_demote)
+    if not enabled:
+        return True, "R6b_veto_demote_disabled"
     cat = str(verdict.get("demote_category") or "").strip().lower()
     harm = str(verdict.get("harm_class") or "").strip().lower()
     ev = str(verdict.get("demote_evidence") or "").strip()
@@ -65,8 +70,10 @@ def _evaluate_r6b_demote_veto(verdict: dict) -> tuple[bool, str]:
         return True, "R6b_veto_unstructured_harm"
     if not _FILE_LINE_RE.search(ev):
         return True, "R6b_veto_missing_evidence_loc"
-    if harm in HIGH_HARM_CLASSES and cat == "platform_runtime_assumption":
-        return True, "R6b_veto_high_harm_runtime"
+    if harm in HIGH_HARM_CLASSES:
+        if cat == "platform_runtime_assumption":
+            return True, "R6b_veto_high_harm_runtime"
+        return True, "R6b_veto_high_harm"
     return False, ""
 
 
@@ -333,7 +340,12 @@ def process(c, card):
     }, replace=True)
     try:
         if hybrid:
-            wt = worktree.make_worktree(repo, pr, head, engine, attempt_id=card["key"], slot="verify")
+            wt_engine = "agy" if (
+                engine == "agy"
+                or (blocking_spec and blocking_spec[0] == "agy")
+                or (non_blocking_spec and non_blocking_spec[0] == "agy")
+            ) else engine
+            wt = worktree.make_worktree(repo, pr, head, wt_engine, attempt_id=card["key"], slot="verify")
         else:
             wt = worktree.make_worktree(repo, pr, head, engine)
 

@@ -161,7 +161,20 @@ RISK_FILTER_DEFAULTS = {
 }
 
 
+_LOADED_STAT: tuple[int, int] | None = None
+
+
+def _config_stat() -> tuple[int, int] | None:
+    try:
+        st = os.stat(CONFIG_PATH)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def load():
+    global _LOADED_STAT
+    _LOADED_STAT = _config_stat()
     with open(CONFIG_PATH, encoding="utf-8") as f:
         cfg = _strip_comments(json.load(f))
     cfg["risk_filter_thresholds"] = {**RISK_FILTER_DEFAULTS, **cfg.get("risk_filter_thresholds", {})}
@@ -173,8 +186,32 @@ def load():
     cfg.setdefault("relax_infer_lease_seconds", 600)
     cfg.setdefault("stale_pr_days", 14)
     cfg.setdefault("dormant_pr_days", 30)
-    cfg.setdefault("hold_auto_review_stale_conflict", True)
+    cfg.setdefault("hold_auto_review_stale_conflict", False)
+    cfg.setdefault("partial_review_blocks_lgtm", True)
+    cfg.setdefault("allow_verifier_demote", False)
     return cfg
+
+
+def reload_if_changed() -> bool:
+    """Reload config.json into CFG in-place when the file changes on disk.
+
+    Long-running processes (e.g. dashboard's fast-sync loop) call this so live
+    edits to dry_run_comments / dry_run_approve / allowlist take effect without
+    restarting, while preserving in-memory test monkeypatches when config.json
+    is untouched on disk.
+    """
+    global _LOADED_STAT
+    cur_stat = _config_stat()
+    if cur_stat is None or (_LOADED_STAT is not None and cur_stat == _LOADED_STAT):
+        return False
+    try:
+        new_cfg = load()
+    except (OSError, ValueError):
+        return False
+    CFG.clear()
+    CFG.update(new_cfg)
+    _LOADED_STAT = cur_stat
+    return True
 
 
 def path(rel: str) -> str:

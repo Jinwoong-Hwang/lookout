@@ -1293,7 +1293,7 @@ def render_hybrid_bundle(
     foreign_ack_only: bool = False,
     foreign_ack_fps: list[str] | None = None,
 ) -> str:
-    """Clean pio-aligned hybrid comment format: 🤖 prefix, SHA permalinks, compact non-blocking, 1-line unverified note."""
+    """Clean structured hybrid comment format: 🤖 prefix, SHA permalinks, compact non-blocking, 1-line unverified note."""
     blocking_rows = [f for f in findings if _is_blocking_row(f)]
     non_blocking_rows = [f for f in findings if not _is_blocking_row(f)]
     has_blocking = bool(blocking_rows)
@@ -2594,10 +2594,12 @@ def process(c, card):
             is_own_pr = bool(meta.get("author")) and meta.get("author") == (my_login or ghclient.my_login())
         except Exception:  # noqa: BLE001 - best-effort check
             is_own_pr = False
-    # H1: dry_run_comments / silent 정책이면 defer하지 않고 정상 경로 사용.
+    # H1 + B8: dry_run_comments / dry_run_approve / silent 정책이면 defer하지 않고 정상 경로 사용.
+    # dry_run_approve=True 에서 비차단을 approve로 미루면 approver가 DRYRUN 처리해 작성자에게 전달되지 않는다.
     # 규모 이슈(large_pr_notice)는 비차단이므로 통합 Approve 본문에 함께 언급하기 위해 defer한다.
     defer_to_approve = bool(
         hybrid and lgtm_ready and policy.get("approval_allowed")
+        and not CFG.get("dry_run_approve")
         and not is_own_pr and not force
         and not silent and not effective_dry_run
         and (bool(fresh) or bool(large_notice))
@@ -2914,6 +2916,9 @@ def publish_dryrun(c, card) -> bool:
     if not pending:
         if card["status"] not in ("commented", "lgtm", "done") or policy.get("comment_policy") == "silent":
             return False
+        if settings.is_post_paused(c):
+            db.log_event(c, "publish_dryrun_refused", card["key"], {"decision": "post_paused"})
+            return False
     elif _is_publish_slot_active(pub_key):
         # R3-1: 같은 카드의 전송이 현재 프로세스에서 아직 진행 중이면 경과 시간과 무관하게 중복 금지.
         return False
@@ -3003,6 +3008,9 @@ def publish_dryrun(c, card) -> bool:
         if cleared_pending:
             db.log_event(c, "comment_post_retry", card["key"], {"nonce": p_nonce, "source": "publish_dryrun"})
         if card["status"] not in ("commented", "lgtm", "done") or policy.get("comment_policy") == "silent":
+            return False
+        if settings.is_post_paused(c):
+            db.log_event(c, "publish_dryrun_refused", card["key"], {"decision": "post_paused"})
             return False
 
     dry = db.publishable_dryrun_findings(c, card["id"])
@@ -3142,6 +3150,9 @@ def publish_dryrun(c, card) -> bool:
                 return False
             cur_pol = profiles.policy_from_card(cur_row)
             if cur_pol.get("comment_policy") == "silent":
+                return False
+            if settings.is_post_paused(c):
+                db.log_event(c, "publish_dryrun_refused", card["key"], {"decision": "post_paused"})
                 return False
             cur_meta = json.loads(cur_row["payload"]) if cur_row["payload"] else {}
             if isinstance(cur_meta.get("pending_post"), dict):

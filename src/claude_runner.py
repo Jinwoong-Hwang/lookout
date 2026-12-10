@@ -26,6 +26,11 @@ class ClaudeError(RuntimeError):
     pass
 
 
+class ClaudeParseError(ClaudeError):
+    """Raised when the LLM returned a non-JSON or malformed response (not a CLI/quota failure)."""
+    pass
+
+
 def _one_line_preview(text: str, limit: int) -> str:
     """Collapse newlines/runs of whitespace so single-line error summaries stay readable."""
     return " ".join(str(text or "").split())[:limit]
@@ -92,7 +97,7 @@ def parse_obj(text: str) -> dict:
     if isinstance(out, list):
         out = next((x for x in out if isinstance(x, dict)), None)
     if not isinstance(out, dict):
-        raise ClaudeError(f"expected a JSON object, got {type(out).__name__}: {_one_line_preview(text, 200)}")
+        raise ClaudeParseError(f"expected a JSON object, got {type(out).__name__}: {_one_line_preview(text, 200)}")
     return out
 
 
@@ -141,4 +146,4 @@ def parse_json(text: str):
                         except json.JSONDecodeError:
                             break
             start = t.find(opener, start + 1)
-    raise ClaudeError(f"could not parse JSON from claude reply: {_one_line_preview(text, 300)}")
+    raise ClaudeParseError(f"could not parse JSON from claude reply: {_one_line_preview(text, 300)}")

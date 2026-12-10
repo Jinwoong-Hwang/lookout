@@ -10,7 +10,7 @@ Claude · Codex · Agy 멀티 엔진 하이브리드 리뷰 · 한국어 구조�
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-2dd4bf)
 ![Engines](https://img.shields.io/badge/engines-Claude%20%7C%20Codex%20%7C%20Agy-6366f1)
-![Tests](https://img.shields.io/badge/unit%20tests-961%20passed-22c55e)
+![Tests](https://img.shields.io/badge/unit%20tests-984%20passed-22c55e)
 
 [데모](#-데모) · [핵심 기능](#-핵심-기능) · [설치 방법](#-설치-방법) · [동작 구조](#-동작-구조) · [안전성](#-안전성) · [로드맵](#-로드맵)
 
@@ -30,7 +30,7 @@ Lookout은 내가 추적하는 PR을 로컬 read-only 워크트리에서 자동 
 
 | 기능 | 설명 |
 |---|---|
-| **⚡ 멀티 엔진 Auto 하이브리드** | Claude · Codex · Agy 중 등록된 엔진을 PR 규모·위험 신호에 맞춰 자동 배정(`경량 · 표준 · 심화 · 복수 검증`). 카드별로 단일 엔진·등급 직접 선택도 가능 |
+| **⚡ 하이브리드 리뷰 파이프라인** | **결정론(0-LLM) 규칙·티어 분류·게이트**와 **멀티 엔진(Claude · Codex · Agy) LLM 리뷰/검증**을 결합한 파이프라인. PR 규모·위험 신호에 맞춰 티어(`경량 · 표준 · 심화 · 복수 검증`)를 자동 배정하며 카드별 단일 엔진·등급 선택도 가능 |
 | **🔎 구조화 피드백 & 독립 검증** | 모든 차단 지적을 `문제 · 제안 · 회귀 주의 · 종료 조건` 형식으로 정리하고, 별도 검증 단계와 원장(ledger) 기반 closure로 중복·오탐을 억제 |
 | **🔒 사람 승인 게이트 & 안전장치** | 자동 승인(Auto-approve) 없음. 리뷰한 `head_sha`에만 안전 승인, 피드백 완료 PR 재리뷰는 자동 `dry-run` 초안 저장, 긴급 게시 일시중지 지원 |
 | **🤝 협업 · 재검토 워크플로우** | 전체 리뷰어 미해결 쟁점 요약, 코드 흐름 재검토, 타 리뷰어 간극 대조·렌즈 재리뷰, 승인 시 선택적 검증 관점 메모, 방치/충돌 PR 필터 제공 |
@@ -113,6 +113,10 @@ python3 run-demo.py 8799
 | `repo_profiles` | 저장소별 리뷰 정책 (문서 전용 `comment-only`, `dry-run` 등) |
 | `max_findings_per_review` / `min_confidence` | 리뷰당 최대 지적 수 · 최소 확신도 |
 | `max_diff_chars` | 프롬프트 diff 예산 (초과 시 파일 목록으로 안내해 워크트리 직접 열람) |
+| `diff_source` | diff 수집 경로 (`local_first` 기본: 로컬 캐시 클론 merge-base diff 우선, 실패 시 GitHub API 자동 폴백 / `api_first`: 기존 API 우선) |
+| `partial_review_blocks_lgtm` | diff 예산 초과로 미검토 파일이 남았을 때 자동 LGTM 보류 여부 (기본 `true`) |
+| `allow_verifier_demote` | verifier 단독 `blocking → non_blocking` 강등 허용 여부 (기본 `false`: 확정/오탐 기각만 수행) |
+| `hold_auto_review_stale_conflict` | 방치·충돌 PR 자동 리뷰 보류 여부 (기본 `false`) |
 | `claude_timeout` / `codex_timeout` / `agy_timeout` | 엔진별 리뷰 상한(초) |
 | `dry_run_comments` / `dry_run_approve` | 실제 GitHub 댓글 게시·승인 차단 (안전 검증용) |
 | `max_concurrent_reviews` | 동시 리뷰 수 |
@@ -132,7 +136,7 @@ python3 run-demo.py 8799
 ./hermes unblock <id> | publish-dryrun <id>                 # 승인 게이트 해제 · dry-run 실게시
 ./hermes tick                                               # 파이프라인 1회 수동 실행
 ./install.sh                                                # 설정/코드 변경 후 launchd 재적용
-python3 -m unittest discover -s tests -q                    # 전체 단위 테스트 실행 (961개)
+python3 -m unittest discover -s tests -q                    # 전체 단위 테스트 실행 (984개)
 ```
 
 #### 완전 제거

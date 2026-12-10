@@ -102,6 +102,12 @@
   "review_pipeline": "legacy",
   "_max_concurrent_llm_calls": "hybrid 파이프라인 전체 동시 LLM 호출 수 상한.",
   "max_concurrent_llm_calls": 4,
+  "_partial_review_blocks_lgtm": "true(기본)면 diff 예산 초과로 미검토 파일이 남은 PR의 자동 LGTM을 보류. false로 끄더라도 0개 파일만 검토된 oversize PR은 LGTM을 막음.",
+  "partial_review_blocks_lgtm": true,
+  "_allow_verifier_demote": "false(기본)면 verifier LLM 단독으로 blocking을 non_blocking으로 강등하지 않고 확정/오탐 기각만 수행. true로 켜면 고위험군(HIGH_HARM_CLASSES) 제외 시 강등 허용.",
+  "allow_verifier_demote": false,
+  "_hold_auto_review_stale_conflict": "true면 방치/충돌 PR의 자동 리뷰를 보류. 기본 false(기존 자동 리뷰 동작 유지).",
+  "hold_auto_review_stale_conflict": false,
   "_count_dryrun_roundtrip": "true면 드라이런 차단 초안도 roundtrip_count에 포함(테스트 전용, 기본 false).",
   "count_dryrun_roundtrip": false,
 

@@ -1058,8 +1058,21 @@ def run_review_slots(
                     effort=r_opts["effort"],
                 )
             elapsed_s = max(0.1, time.time() - t_start)
-            if not isinstance(raw, dict) or not isinstance(raw.get("findings", []), list):
-                raise ValueError(f"invalid reviewer JSON structure from slot {slot}")
+            if not isinstance(raw, dict) or "findings" not in raw or not isinstance(raw["findings"], list):
+                raise ValueError(f"invalid reviewer JSON structure from slot {slot}: missing findings list")
+            if "blocking_verdicts" in raw and not isinstance(raw["blocking_verdicts"], list):
+                raise ValueError(f"invalid reviewer JSON structure from slot {slot}: blocking_verdicts must be list")
+            for idx, item in enumerate(raw["findings"]):
+                if not isinstance(item, dict):
+                    raise ValueError(
+                        f"invalid reviewer JSON structure from slot {slot}: findings[{idx}] must be object"
+                    )
+                for req_k in ("severity", "confidence"):
+                    val = item.get(req_k)
+                    if not isinstance(val, str) or not val.strip():
+                        raise ValueError(
+                            f"invalid reviewer JSON structure from slot {slot}: findings[{idx}] missing {req_k}"
+                        )
             review_store.save_slot_result(
                 repo, pr, seq, slot,
                 prompt_sha256=psha, engine=eng, model=model, effort=effort,
@@ -1078,7 +1091,7 @@ def run_review_slots(
                 engine=eng,
                 model=model,
                 effort=effort,
-                is_quota=engines.is_quota_error(msg),
+                is_quota=engines.is_engine_quota_exception(exc),
             ) from exc
         finally:
             if wt:
@@ -1562,18 +1575,34 @@ def synthesize_review(
     )
 
     max_findings = policy["budgets"]["max_findings"]
+    max_non_blocking = policy["budgets"].get("max_non_blocking_findings", max_findings)
     max_nits = policy["budgets"]["max_nit_findings"]
     final_findings: list[dict] = []
+    non_blocking_count = 0
     nit_count = 0
     for f in merged:
         if len(final_findings) >= max_findings:
             rejected.append({"fp": f["fp"], "reason": "max_findings_cap"})
             continue
-        if f["blocking_level"] == "nit":
+        bl = f["blocking_level"]
+        if bl == "nit":
             if nit_count >= max_nits:
                 rejected.append({"fp": f["fp"], "reason": "max_nit_cap"})
                 continue
             nit_count += 1
+        elif bl == "non_blocking":
+            sev = str(f.get("severity") or "medium").strip().lower()
+            conf = str(f.get("confidence") or "medium").strip().lower()
+            if sev == "low":
+                rejected.append({"fp": f["fp"], "reason": "non_blocking_low_severity_dropped"})
+                continue
+            if conf != "high" and sev != "high":
+                rejected.append({"fp": f["fp"], "reason": "non_blocking_low_confidence_dropped"})
+                continue
+            if non_blocking_count >= max_non_blocking:
+                rejected.append({"fp": f["fp"], "reason": "max_non_blocking_cap"})
+                continue
+            non_blocking_count += 1
         final_findings.append(f)
 
     converge_verdicts: list[dict] = []

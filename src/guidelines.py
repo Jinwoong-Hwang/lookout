@@ -37,7 +37,8 @@ _POLICY_LIMITS = {
         "max_author_notes_chars": (1_000, 100_000),
         "max_domain_guidelines": (1, 10),
         "max_findings": (1, 20),
-        "max_nit_findings": (1, 10),
+        "max_non_blocking_findings": (0, 20),
+        "max_nit_findings": (0, 10),
     },
     "large_pr": {"max_changed_lines": (50, 5_000), "max_changed_files": (5, 200)},
 }
@@ -741,6 +742,7 @@ def assemble_review_prompt(
 
     render_tokens = {
         "MAX_FINDINGS": policy["budgets"]["max_findings"],
+        "MAX_NON_BLOCKING_FINDINGS": policy["budgets"]["max_non_blocking_findings"],
         "MAX_NIT_FINDINGS": policy["budgets"]["max_nit_findings"],
         **context_tokens,
     }

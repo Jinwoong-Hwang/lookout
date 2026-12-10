@@ -1163,6 +1163,7 @@ def _process_hybrid(c, card, repo_policy: dict):
     meta["first_look_files"] = list(plan.get("first_look_files") or [])
     meta["oversize_files"] = list(plan.get("oversize_files") or [])
     meta["pending_before"] = list(plan.get("pending_before") or [])
+    meta["included_files_count"] = len(plan.get("included_files") or [])
     meta["skip_new_exploration"] = bool(plan.get("skip_new_exploration"))
     meta.pop("slot_failed", None)
     meta.pop("sync_human_check", None)
