@@ -5,6 +5,7 @@
 Board view + operator actions (start / rereview / ignore / unblock).
 """
 import json
+import logging
 import os
 import re
 import subprocess
@@ -22,6 +23,8 @@ from . import (approver, comment_digest, commenter, config, db, diagnostic, engi
                guideline_api, guideline_store, health, keys, model_catalog, poller, profiles, recap,
                review_store, router, settings, tick, worktree)
 from .config import CFG
+
+LOG = logging.getLogger(__name__)
 
 
 def _kick_fast_stages():
@@ -587,7 +590,7 @@ def refresh_poll(scope: str = "review"):
     try:
         tick.run_fast_once(include_poll=False, include_monitor=True, include_health=False, blocking=False)
     except Exception:  # noqa: BLE001
-        pass
+        LOG.exception("refresh_poll fast loop failed")
     with db.connect() as c:
         after = len(db.cards_in(c, ["triage"], kind="review"))
     return {"added": max(0, after - before), "total": after}
