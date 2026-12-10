@@ -1,0 +1,30 @@
+README.md
+  h_03b13cada2edad 92,145
+macapp/build_app.sh
+  h_03b13cada2edad 17-18,32-33
+macapp/main.swift
+  h_03b13cada2edad 5,30-31,46-50,55-59,128-132,146,149-150,162-212
+src/approver.py
+  h_03b13cada2edad 7,41,46,52,54-72
+src/dashboard.py
+  h_03b13cada2edad 1436-1439
+src/notify.py
+  h_03b13cada2edad 3-5,8,10,22-38,42-43,48-55
+tests/test_approve_notify.py
+  h_03b13cada2edad 1-98
+tests/test_approver_rereview.py
+  h_03b13cada2edad 3,32-35
+tests/test_notify.py
+  h_03b13cada2edad 1-75
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "a77d6ef45f7bd6e828b227709adb6dbce9267764",
+  "prompts": {},
+  "humans": {
+    "h_03b13cada2edad": {
+      "author": "woong@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

@@ -1,0 +1,25 @@
+src/agy_runner.py
+  8b550b5248d8c932 5,8-18,26,29,39-43,229-231,246-255
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "38462e713446ea49b476d4a6ab6c5af8448553e7",
+  "prompts": {
+    "8b550b5248d8c932": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8475a3df-2fa6-4d44-bf5d-cab8470f270e",
+        "model": "claude-opus-5-5"
+      },
+      "skills": [],
+      "tool_counts": {
+        "Bash": 87,
+        "Edit": 7,
+        "Read": 2
+      },
+      "total_additions": 87,
+      "total_deletions": 0,
+      "overriden_lines": 0
+    }
+  }
+}

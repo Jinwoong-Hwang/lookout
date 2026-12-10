@@ -1,0 +1,40 @@
+src/engines.py
+  be5c803e6bfd4de0 9,126-170
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "3eb37b4550982097b9fcde3a4edf0d720e8d36e2",
+  "prompts": {
+    "be5c803e6bfd4de0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6efba992-66d4-49ad-a247-cb3092114a02",
+        "model": "claude-opus-5-5"
+      },
+      "skills": [
+        {
+          "id": "anthropic-skills:morning",
+          "ts": "2026-11-05T00:35:11.381Z"
+        }
+      ],
+      "tool_counts": {
+        "Bash": 228,
+        "ToolSearch": 3,
+        "mcp__claude_ai_Slack__slack_search_channels": 1,
+        "mcp__claude_ai_Slack__slack_read_channel": 5,
+        "mcp__claude_ai_Slack__slack_read_thread": 6,
+        "mcp__claude_ai_Slack__slack_search_public_and_private": 6,
+        "Edit": 51,
+        "Write": 11,
+        "Read": 17,
+        "Skill": 1,
+        "mcp__claude_ai_Notion__notion-calendar-list-events": 1,
+        "Artifact": 1,
+        "AskUserQuestion": 1
+      },
+      "total_additions": 467,
+      "total_deletions": 0,
+      "overriden_lines": 100
+    }
+  }
+}
