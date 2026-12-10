@@ -1,0 +1,14 @@
+src/dashboard.py
+  h_f2387f3fa00215 8,27-28,593
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "8cdeffb4b206cd6d98e59e7ba827b56180f1df14",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
