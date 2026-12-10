@@ -6,7 +6,7 @@ Ethan 봇 스타일 — 이모지/severity 데코 없이, 시니어 동료의 �
 """
 import json
 
-from . import db, feedback, ghclient, profiles, reviewer
+from . import db, feedback, ghclient, profiles, reviewer, settings
 from .config import CFG
 
 BOT_PREFIX = "🤖 "
@@ -157,7 +157,7 @@ def process(c, card):
 
     postable = db.postable_findings_for_card(c, card["id"])
     comment_policy = policy.get("comment_policy", "global")
-    effective_dry_run = bool(CFG["dry_run_comments"]) or comment_policy == "dry_run"
+    effective_dry_run = bool(CFG["dry_run_comments"]) or comment_policy == "dry_run" or settings.is_post_paused(c)
     silent = comment_policy == "silent"
 
     posted_bodies = []
@@ -237,6 +237,9 @@ def process(c, card):
 
 def publish_dryrun(c, card) -> bool:
     """Operator override: publish a previously rendered dry-run bundle."""
+    if settings.is_post_paused(c):
+        db.log_event(c, "publish_dryrun_refused", card["key"], {"decision": "post_paused"})
+        return False
     repo, pr = card["repo"], card["pr_number"]
     policy = profiles.policy_from_card(card)
     meta = json.loads(card["payload"]) if card["payload"] else {}

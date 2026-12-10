@@ -26,6 +26,11 @@ class ClaudeError(RuntimeError):
     pass
 
 
+class ClaudeParseError(ClaudeError):
+    """Raised when the LLM returned a non-JSON or malformed response (not a CLI/quota failure)."""
+    pass
+
+
 def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
         model: str = None, effort: str = None) -> str:
     """Run claude headless, return the assistant's final text (the `result`).
@@ -67,7 +72,7 @@ def parse_obj(text: str) -> dict:
     if isinstance(out, list):
         out = next((x for x in out if isinstance(x, dict)), None)
     if not isinstance(out, dict):
-        raise ClaudeError(f"expected a JSON object, got {type(out).__name__}: {text[:200]}")
+        raise ClaudeParseError(f"expected a JSON object, got {type(out).__name__}: {text[:200]}")
     return out
 
 
@@ -116,4 +121,4 @@ def parse_json(text: str):
                         except json.JSONDecodeError:
                             break
             start = t.find(opener, start + 1)
-    raise ClaudeError(f"could not parse JSON from claude reply: {text[:300]}")
+    raise ClaudeParseError(f"could not parse JSON from claude reply: {text[:300]}")
