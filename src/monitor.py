@@ -6,11 +6,7 @@ closed/merged PRs are archived, stale commented cards are superseded.
 """
 import json
 
-from . import commenter, db, feedback, ghclient, profiles, router, worktree
-try:
-    from . import health
-except ImportError:
-    health = None
+from . import commenter, db, feedback, ghclient, health, profiles, router, worktree
 try:
     from . import relax
 except ImportError:
@@ -105,9 +101,8 @@ def process_commented(c, card, info=None):
         db.log_event(c, "review_superseded", card["key"],
                      {"old": card["head_sha"], "new": info.get("headRefOid")})
     else:
-        if health is not None:
-            health.observe_scalar_state(c, card["repo"], card["pr_number"], info)
-            health.observe_live_pr_meta(c, card["repo"], card["pr_number"], card["head_sha"] or "", info)
+        health.observe_scalar_state(c, card["repo"], card["pr_number"], info)
+        health.observe_live_pr_meta(c, card["repo"], card["pr_number"], card["head_sha"] or "", info)
 
 
 def process_active_stale(c, card, info=None):
@@ -170,9 +165,8 @@ def process_approve_stale(c, card, info=None):
                      {"old": card["head_sha"], "new": info.get("headRefOid"),
                       "state": info.get("state")})
     else:
-        if health is not None:
-            health.observe_scalar_state(c, card["repo"], card["pr_number"], info)
-            health.observe_live_pr_meta(c, card["repo"], card["pr_number"], card["head_sha"] or "", info)
+        health.observe_scalar_state(c, card["repo"], card["pr_number"], info)
+        health.observe_live_pr_meta(c, card["repo"], card["pr_number"], card["head_sha"] or "", info)
 
 
 def process_triage(c, card, info=None):

@@ -9,11 +9,7 @@ Drains the inbox and turns webhook events into Kanban cards:
 """
 import json
 
-from . import config, db, engines, ghclient, guidelines, keys, pr_classifier, profiles, settings, slack_names
-try:
-    from . import health
-except ImportError:
-    health = None
+from . import config, db, engines, ghclient, guidelines, health, keys, pr_classifier, profiles, settings, slack_names
 
 CFG = config.CFG
 ALLOWLIST = set(CFG["allowlist"])
@@ -89,7 +85,7 @@ def ensure_pr_cards(c, repo: str, pr: int, source: str = "webhook"):
         status = "triage" if relax_paused else _initial_status(repo, db.get_auto_review(c, author))
         held_reasons: list[str] = []
         held_age_days = None
-        if status == "intake" and health is not None and settings.effective(c, "hold_auto_review_stale_conflict"):
+        if status == "intake" and settings.effective(c, "hold_auto_review_stale_conflict"):
             h_eval = health.evaluate_triage_hold(
                 live_ms,
                 live_act,

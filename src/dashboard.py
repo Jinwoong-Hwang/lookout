@@ -13,12 +13,14 @@ import datetime
 import hashlib
 import io
 import ipaddress
+import sqlite3
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (approver, commenter, config, db, engines, feedback, ghclient, guideline_api,
-               guideline_store, keys, model_catalog, poller, profiles, recap, review_store, router,
-               settings, worktree)
+from . import (approver, comment_digest, commenter, config, db, diagnostic, engines, feedback, ghclient,
+               guideline_api, guideline_store, health, keys, model_catalog, poller, profiles, recap,
+               review_store, router, settings, tick, worktree)
 from .config import CFG
 
 
@@ -71,6 +73,31 @@ def build_board():
             "SELECT * FROM cards WHERE kind NOT IN ('root','issue') AND status!='archived'"
             " ORDER BY updated_at DESC"
         ).fetchall()
+        active_prs = {(card["repo"], int(card["pr_number"])) for card in cards}
+        health_by_pr = {
+            (r["repo"], int(r["pr_number"])): r
+            for r in c.execute("SELECT * FROM pr_health_signals").fetchall()
+            if (r["repo"], int(r["pr_number"])) in active_prs
+        } if active_prs else {}
+        latest_diagnostics = {}
+        if active_prs:
+            for row in c.execute("""
+                SELECT repo, pr_number, id, status, verdict, head_sha FROM pr_diagnostics
+                WHERE id IN (
+                    SELECT MAX(id) FROM pr_diagnostics
+                    WHERE NOT (status='failed' AND error='cancelled')
+                    GROUP BY repo, pr_number
+                )
+            """).fetchall():
+                pk = (row["repo"], int(row["pr_number"]))
+                if pk in active_prs:
+                    latest_diagnostics[pk] = {k: row[k] for k in ("id", "status", "verdict", "head_sha")}
+        stale_pr_days = settings.effective(c, "stale_pr_days")
+        dormant_pr_days = settings.effective(c, "dormant_pr_days")
+        try:
+            latest_pass_gap_by_pr = comment_digest.bulk_latest_pass_gap_digests(c, active_prs) if active_prs else {}
+        except sqlite3.OperationalError:
+            latest_pass_gap_by_pr = {}
         out = []
         for card in cards:
             meta = json.loads(card["payload"]) if card["payload"] else {}
@@ -148,6 +175,24 @@ def build_board():
                     " ORDER BY id DESC LIMIT 1", (card["key"],)).fetchone()
                 detail = json.loads(audit["detail"]) if audit and audit["detail"] else {}
                 err = "경로 감사 실패 · 승인 차단: " + str(detail.get("error") or "감사 결과를 확인할 수 없습니다")[:300]
+            pr_key = (card["repo"], int(card["pr_number"]))
+            h_row = health_by_pr.get(pr_key)
+            signals = health.evaluate_card_risks(c, card, h_row)
+            foreign_gap = health.evaluate_foreign_gap_signal(
+                c, card, h_row,
+                latest_pass_gap=latest_pass_gap_by_pr.get(pr_key),
+            )
+            h_meta_cur = health._object(h_row["metrics_json"]) if h_row is not None else {}
+            merge_status = meta.get("merge_status") if isinstance(meta.get("merge_status"), dict) else None
+            if isinstance(h_meta_cur.get("live_merge_status"), dict):
+                merge_status = h_meta_cur["live_merge_status"]
+            pr_activity = meta.get("pr_activity") if isinstance(meta.get("pr_activity"), dict) else None
+            if isinstance(h_meta_cur.get("live_pr_activity"), dict):
+                pr_activity = h_meta_cur["live_pr_activity"]
+            triage_hold = health.evaluate_triage_hold(
+                merge_status, pr_activity,
+                stale_days=stale_pr_days, dormant_days=dormant_pr_days,
+            )
             out.append({
                 "pathway_audit_invalid": bool(meta.get("pathway_audit_invalid")),
                 "id": card["id"], "kind": card["kind"], "status": card["status"],
@@ -157,6 +202,12 @@ def build_board():
                 "head": (card["head_sha"] or "")[:10], "blocked": card["blocked"],
                 "title": meta.get("title", ""), "url": meta.get("url", ""),
                 "author": meta.get("author", ""),
+                "health_risks": signals["risks"],
+                "health_metrics": signals["metrics"],
+                "latest_diagnostic": latest_diagnostics.get(pr_key),
+                "foreign_gap": foreign_gap,
+                "merge_status": merge_status,
+                "triage_hold": triage_hold,
                 "findings": findings, "comments": comments,
                 "dryrun_pending": dryrun_pending,
                 "feedback": feedback.latest_for_card(c, card["id"]),
@@ -525,10 +576,20 @@ def refresh_poll(scope: str = "review"):
             before = len(db.cards_in(c, [poller.ISSUE_OPEN], kind="issue"))
             poller.poll_issues(c)
             after = len(db.cards_in(c, [poller.ISSUE_OPEN], kind="issue"))
-        else:
-            before = len(db.cards_in(c, ["triage"], kind="review"))
-            poller.poll(c)
-            after = len(db.cards_in(c, ["triage"], kind="review"))
+            return {"added": max(0, after - before), "total": after}
+        before = len(db.cards_in(c, ["triage"], kind="review"))
+        poller.poll(c)
+        try:
+            feedback.sync_open_feedback(c, limit=10)
+        except Exception:  # noqa: BLE001 - best-effort live feedback sync
+            pass
+        db.set_meta(c, "last_poll", str(time.time()))
+    try:
+        tick.run_fast_once(include_poll=False, include_monitor=True, include_health=False, blocking=False)
+    except Exception:  # noqa: BLE001
+        pass
+    with db.connect() as c:
+        after = len(db.cards_in(c, ["triage"], kind="review"))
     return {"added": max(0, after - before), "total": after}
 
 
@@ -594,24 +655,113 @@ def mutation_allowed(client_ip: str, action_header: str, origin: str, host: str)
     return not origin or (bool(host) and urlparse(origin).netloc == host)
 
 
+UI_REFRESH_OPTIONS = (5, 10, 20, 30)
+
+
 def build_settings() -> dict:
     with db.connect() as c:
-        return settings.snapshot(c)
-
-
-def do_settings(data: dict) -> tuple[int, dict]:
-    if not isinstance(data, dict):
-        return 400, {"ok": False, "error": "invalid_request"}
-    with db.connect() as c:
+        poll_min = tick.poll_interval_minutes(c)
+        raw_ui = db.get_meta(c, "ui_refresh_seconds")
         try:
-            if data.get("reset"):
-                snap = settings.reset(c, data.get("keys"))
-            else:
-                updates = data.get("updates") if isinstance(data.get("updates"), dict) else data
-                snap = settings.apply_updates(c, updates)
-        except ValueError as e:
-            return 400, {"ok": False, "error": str(e)}
-    return 200, {"ok": True, **snap}
+            ui_sec = int(raw_ui) if raw_ui is not None else 5
+        except (TypeError, ValueError):
+            ui_sec = 5
+        if ui_sec not in UI_REFRESH_OPTIONS:
+            ui_sec = 5
+        try:
+            last_poll = float(db.get_meta(c, "last_poll", "0") or 0)
+        except (TypeError, ValueError):
+            last_poll = 0.0
+        try:
+            poll_started = float(db.get_meta(c, "poll_started_at", "0") or 0)
+        except (TypeError, ValueError):
+            poll_started = 0.0
+        overrides, defaults, sources = settings.snapshot_overrides(c)
+        safety = settings.dry_run_status(c)
+    now_ts = time.time()
+    return {
+        "poller_interval_minutes": poll_min,
+        "ui_refresh_seconds": ui_sec,
+        "ui_refresh_options": list(UI_REFRESH_OPTIONS),
+        "last_poll": last_poll,
+        "polling": bool(poll_started > 0 and (now_ts - poll_started) < 180),
+        "server_ts": now_ts,
+        "effective": overrides,
+        "overrides": overrides,
+        "defaults": defaults,
+        "sources": sources,
+        "safety": safety,
+    }
+
+
+def do_settings(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    has_poll = "poller_interval_minutes" in data
+    has_ui = "ui_refresh_seconds" in data
+    poll_min = None
+    ui_sec = None
+    if has_poll:
+        poll_in = data.get("poller_interval_minutes")
+        if isinstance(poll_in, bool):
+            return False
+        try:
+            poll_min = int(poll_in)
+        except (TypeError, ValueError):
+            return False
+        if not (1 <= poll_min <= 30):
+            return False
+    if has_ui:
+        ui_in = data.get("ui_refresh_seconds")
+        if isinstance(ui_in, bool):
+            return False
+        try:
+            ui_sec = int(ui_in)
+        except (TypeError, ValueError):
+            return False
+        if ui_sec not in UI_REFRESH_OPTIONS:
+            return False
+    ov_updates = {}
+    if "overrides" in data:
+        if not isinstance(data["overrides"], dict):
+            return False
+        ov_updates.update(data["overrides"])
+    for key in settings.SCHEMA:
+        if key in data:
+            ov_updates[key] = data[key]
+    reset_keys = data.get("reset") or ()
+    if not isinstance(reset_keys, (list, tuple)):
+        return False
+    if not (has_poll or has_ui or ov_updates or reset_keys):
+        return False
+    for key, val in ov_updates.items():
+        if key not in settings.SCHEMA:
+            return False
+        if val is not None:
+            try:
+                settings.validate_value(key, val)
+            except ValueError:
+                return False
+    for key in reset_keys:
+        if not isinstance(key, str) or key not in settings.SCHEMA:
+            return False
+    with db.connect() as c:
+        before = {}
+        after = {}
+        if has_poll:
+            before["poller_interval_minutes"] = tick.poll_interval_minutes(c)
+            db.set_meta(c, "poller_interval_minutes", str(poll_min))
+            after["poller_interval_minutes"] = poll_min
+        if has_ui:
+            before["ui_refresh_seconds"] = int(db.get_meta(c, "ui_refresh_seconds", "5") or 5)
+            db.set_meta(c, "ui_refresh_seconds", str(ui_sec))
+            after["ui_refresh_seconds"] = ui_sec
+        if ov_updates or reset_keys:
+            ov_before, ov_after = settings.apply_updates(c, ov_updates, reset_keys=reset_keys)
+            before.update(ov_before)
+            after.update(ov_after)
+        db.log_event(c, "operator_dashboard_settings", None, {"from": before, "to": after})
+    return True
 
 
 def build_mentions():
@@ -1939,6 +2089,56 @@ def _compute_ui_version() -> str:
 
 UI_VERSION = _compute_ui_version()
 
+_DIAGNOSTIC_ACTIONS = {
+    "/api/diagnostic/start": "start",
+    "/api/diagnostic/cancel": "cancel",
+    "/api/diagnostic/post": "post",
+    "/api/diagnostic/reconcile": "reconcile",
+}
+
+_DIGEST_ACTIONS = {
+    "/api/comment-digest/start": "start",
+    "/api/comment-digest/cancel": "cancel",
+}
+
+
+def _diagnostic_id(value):
+    if type(value) is not int or not (0 < value < 2**63):
+        raise ValueError("invalid id")
+    return value
+
+
+def _diagnostic_post_kwargs(action, data):
+    if not isinstance(data, dict):
+        raise ValueError("expected an object")
+    if action == "start":
+        engine = data.get("engine", "")
+        advanced = data.get("use_advanced", True)
+        if not isinstance(engine, str) or (engine and engine not in engines.ENGINES) or type(advanced) is not bool:
+            raise ValueError("invalid engine or advanced setting")
+        return {"card_id": _diagnostic_id(data.get("card_id")), "engine": engine, "use_advanced": advanced}
+    kwargs = {"diag_id": _diagnostic_id(data.get("diagnostic_id"))}
+    if action == "post":
+        body = data.get("comment_body")
+        head = data.get("confirmed_remote_head", "")
+        force = data.get("force_publish_dryrun", False)
+        if not isinstance(body, str) or not isinstance(head, str) or len(head) > 64 or type(force) is not bool:
+            raise ValueError("invalid post data")
+        kwargs.update(comment_body=body, confirmed_remote_head=head, force_publish_dryrun=force)
+    return kwargs
+
+
+def _digest_post_kwargs(action, data):
+    if not isinstance(data, dict):
+        raise ValueError("expected an object")
+    if action == "start":
+        engine = data.get("engine", "")
+        force = data.get("force", False)
+        if not isinstance(engine, str) or (engine and engine not in engines.ENGINES) or type(force) is not bool:
+            raise ValueError("invalid engine or force setting")
+        return {"card_id": _diagnostic_id(data.get("card_id")), "engine": engine, "force": force}
+    return {"digest_id": _diagnostic_id(data.get("digest_id"))}
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -1971,6 +2171,40 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, html, "text/html; charset=utf-8")
         elif path == "/api/board":
             self._send(200, json.dumps(build_board(), ensure_ascii=False))
+        elif path == "/api/diagnostic":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            try:
+                keys_q = [key for key in ("id", "card_id") if key in params]
+                if len(keys_q) != 1 or len(params[keys_q[0]]) != 1:
+                    raise ValueError("expected id or card_id")
+                key = keys_q[0]
+                value = _diagnostic_id(int(params[key][0]))
+            except ValueError:
+                self._send(400, '{"ok":false,"error":"invalid_request"}')
+                return
+            with db.connect() as c:
+                item = diagnostic.lookup(c, **{("diag_id" if key == "id" else key): value})
+            self._send(item.pop("http_status", 200), json.dumps(item, ensure_ascii=False))
+        elif path == "/api/comment-digest":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            try:
+                keys_q = [k for k in ("id", "card_id") if k in params]
+                if len(keys_q) != 1 or len(params[keys_q[0]]) != 1:
+                    raise ValueError("expected id or card_id")
+                k0 = keys_q[0]
+                v0 = _diagnostic_id(int(params[k0][0]))
+            except ValueError:
+                self._send(400, '{"ok":false,"error":"invalid_request"}')
+                return
+            with db.connect() as c:
+                item = comment_digest.lookup(c, **{("digest_id" if k0 == "id" else k0): v0})
+            self._send(item.pop("http_status", 200), json.dumps(item, ensure_ascii=False))
         elif path == "/api/issues":
             self._send(200, json.dumps(build_issues(), ensure_ascii=False))
         elif path == "/api/authors":
@@ -2041,6 +2275,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, '{"ok":false}')
             return
         config.reload_if_changed()
+        diagnostic_action = _DIAGNOSTIC_ACTIONS.get(self.path)
+        if diagnostic_action:
+            self._do_diagnostic_post(diagnostic_action)
+            return
+        digest_action = _DIGEST_ACTIONS.get(self.path)
+        if digest_action:
+            self._do_digest_post(digest_action)
+            return
         try:
             n = int(self.headers.get("Content-Length", 0))
         except (ValueError, TypeError):
@@ -2078,8 +2320,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(code, json.dumps(payload, ensure_ascii=False))
             return
         if self.path == "/api/settings":
-            code, payload = do_settings(data)
-            self._send(code, json.dumps(payload, ensure_ascii=False))
+            ok = do_settings(data)
+            self._send(200 if ok else 400, json.dumps({"ok": ok, **(build_settings() if ok else {"error": "invalid_request"})}, ensure_ascii=False))
             return
         if self.path == "/api/refresh":
             self._send(200, json.dumps(refresh_poll(data.get("scope", "review"))))
@@ -2102,9 +2344,56 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(200, json.dumps({"ok": ok}))
 
+    def _do_diagnostic_post(self, action):
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if not 0 < size <= 20000:
+                raise ValueError("invalid body size")
+            kwargs = _diagnostic_post_kwargs(action, json.loads(self.rfile.read(size)))
+        except (UnicodeDecodeError, ValueError):
+            self._send(400, '{"ok":false,"error":"invalid_request"}')
+            return
+        fn = {
+            "start": diagnostic.start_diagnostic,
+            "cancel": diagnostic.cancel_diagnostic,
+            "post": diagnostic.post_diagnostic,
+            "reconcile": diagnostic.reconcile_diagnostic,
+        }[action]
+        try:
+            with db.connect() as c:
+                result = fn(c, **kwargs)
+        except sqlite3.OperationalError:
+            self._send(503, '{"ok":false,"error":"database_locked"}')
+            return
+        self._send(result.pop("http_status", 200), json.dumps(result, ensure_ascii=False))
+
+    def _do_digest_post(self, action):
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if not 0 < size <= 20000:
+                raise ValueError("invalid body size")
+            kwargs = _digest_post_kwargs(action, json.loads(self.rfile.read(size)))
+        except (UnicodeDecodeError, ValueError):
+            self._send(400, '{"ok":false,"error":"invalid_request"}')
+            return
+        fn = {
+            "start": comment_digest.start_digest,
+            "cancel": comment_digest.cancel_digest,
+        }[action]
+        try:
+            with db.connect() as c:
+                result = fn(c, **kwargs)
+        except sqlite3.OperationalError:
+            self._send(503, '{"ok":false,"error":"database_locked"}')
+            return
+        self._send(result.pop("http_status", 200), json.dumps(result, ensure_ascii=False))
+
 
 def main():
     db.init()
+    with db.connect() as c:
+        diagnostic.recover_orphans(c)
+        comment_digest.recover_orphans(c)
     server = ThreadingHTTPServer((DASHBOARD_HOST, PORT), Handler)
     print(f"[dashboard] http://{DASHBOARD_HOST}:{PORT}")
     server.serve_forever()

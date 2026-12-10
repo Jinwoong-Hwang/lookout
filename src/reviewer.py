@@ -1519,15 +1519,9 @@ def _process_hybrid(c, card, repo_policy: dict):
         )
         review_store.project_state_md(c, repo, pr)
         if gap_lens_mode:
-            try:
-                from . import health
-            except ImportError:
-                health = None
-            glr = (
-                health.build_gap_lens_resolution(
-                    c, refreshed, meta, outcome=("blocked" if blockers else "cleared"),
-                )
-                if health is not None else None
+            from . import health
+            glr = health.build_gap_lens_resolution(
+                c, refreshed, meta, outcome=("blocked" if blockers else "cleared"),
             )
             if glr:
                 meta["gap_lens_resolution"] = glr
