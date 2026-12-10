@@ -11,10 +11,14 @@ prompts_dir = pathlib.Path(config.path("prompts"))
 
 class ReviewerClosureTest(unittest.TestCase):
     def setUp(self):
-        # agy 카드는 리뷰를 시작할 때 agy 에 모델 목록을 묻는다 — 테스트에서는 묻지 않는다
-        p = mock.patch.object(engines, "fetch_agy_catalog", return_value=None)
-        p.start()
-        self.addCleanup(p.stop)
+        self.enterContext(mock.patch.dict(config.CFG, diff_source="api_first"))
+        # S1: 외부 네트워크(gh) 없이 결정적으로 돈다 — 모킹되지 않은 gh 호출은 실패, 로그인은 고정값.
+        # agy 카드는 리뷰를 시작할 때 agy 에 모델 목록을 묻는다 — 테스트에서는 묻지 않는다.
+        for _p in (mock.patch.object(ghclient, "_run", side_effect=ghclient.GhError("network disabled in tests")),
+                   mock.patch.object(ghclient, "my_login", return_value="lookout-test"),
+                   mock.patch.object(engines, "fetch_agy_catalog", return_value=None)):
+            _p.start()
+            self.addCleanup(_p.stop)
         self.c = sqlite3.connect(":memory:")
         self.c.row_factory = sqlite3.Row
         self.c.executescript(db.SCHEMA)
@@ -427,8 +431,10 @@ class ReviewerClosureTest(unittest.TestCase):
         finding = self.c.execute("SELECT * FROM findings WHERE fp=?", (self.fp,)).fetchone()
         self.assertEqual(finding["decision_follow_up"], "LOOK-123")
 
-        self.c.execute("UPDATE findings SET status='posted',card_id=?,decision_head=NULL WHERE fp=?",
-                       (self.old_id, self.fp))
+        self.c.execute(
+            "UPDATE findings SET status='posted',card_id=?,decision_head=NULL,last_judged_head=NULL WHERE fp=?",
+            (self.old_id, self.fp),
+        )
         self._run("deferred", [], reply_evidence=reply, follow_up="LOOK-999")
         finding = self.c.execute("SELECT * FROM findings WHERE fp=?", (self.fp,)).fetchone()
         self.assertIsNone(finding["decision_follow_up"])
@@ -444,8 +450,10 @@ class ReviewerClosureTest(unittest.TestCase):
         self.assertEqual(rendered[0][0], "doc_closure.md")
         self.assertEqual(finding["decision_follow_up"], "DOC-123")
 
-        self.c.execute("UPDATE findings SET status='posted',card_id=?,decision_head=NULL WHERE fp=?",
-                       (self.old_id, self.fp))
+        self.c.execute(
+            "UPDATE findings SET status='posted',card_id=?,decision_head=NULL,last_judged_head=NULL WHERE fp=?",
+            (self.old_id, self.fp),
+        )
         self._run("deferred", [], reply_evidence=reply, follow_up="LOOK")
         finding = self.c.execute("SELECT * FROM findings WHERE fp=?", (self.fp,)).fetchone()
         self.assertIsNone(finding["decision_follow_up"])

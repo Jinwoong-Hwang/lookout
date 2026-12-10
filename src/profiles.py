@@ -52,7 +52,10 @@ DOC_POLICY = {
     "mode": "comment_only",
     "approval_allowed": False,
     "comment_policy": "dry_run",
-    "max_findings": 3,
+    "max_findings": 6,
+    "max_should_fix": 2,
+    "new_commit_min_blocking": 2,
+    "hard_open_blocking_ceiling": 10,
     "min_confidence": "medium",
     "prompt_set": {
         "review": "doc_review.md",
@@ -86,6 +89,12 @@ def _normalize(policy: dict) -> dict:
     merged["profile_type"] = ptype
     if merged.get("max_findings") is None:
         merged["max_findings"] = config.CFG.get("max_findings_per_review", 8)
+    for int_key in ("max_findings", "max_should_fix", "new_commit_min_blocking", "hard_open_blocking_ceiling"):
+        if merged.get(int_key) is not None:
+            try:
+                merged[int_key] = max(0, int(merged[int_key]))
+            except (TypeError, ValueError):
+                merged[int_key] = base.get(int_key, 0)
     if merged.get("min_confidence") is None:
         merged["min_confidence"] = config.CFG.get("min_confidence", "medium")
     if merged.get("comment_policy") not in {"global", "dry_run", "post", "silent"}:
@@ -121,6 +130,32 @@ def policy_from_payload(payload) -> dict | None:
 
 def policy_from_card(card) -> dict:
     return policy_from_payload(card["payload"]) or policy_for_repo(card["repo"])
+
+
+def pipeline_of(card, repo_policy: dict | None = None) -> str:
+    """Single canonical pipeline selector shared by reviewer, verifier, and commenter (M2).
+
+    Reads ONLY the card payload snapshot (`review_pipeline`); missing/unknown values
+    default strictly to `legacy` and never fall back to live `CFG`. Non-code profiles
+    (e.g. `doc`) always stay on `legacy`.
+    """
+    try:
+        raw_payload = card["payload"] if card is not None else None
+        meta = json.loads(raw_payload) if isinstance(raw_payload, str) and raw_payload else (
+            raw_payload if isinstance(raw_payload, dict) else {}
+        )
+        if not isinstance(meta, dict):
+            meta = {}
+    except (ValueError, KeyError, TypeError):
+        meta = {}
+
+    if meta.get("review_pipeline") != "hybrid":
+        return "legacy"
+
+    pol = repo_policy if isinstance(repo_policy, dict) else policy_from_card(card)
+    if (pol or {}).get("profile_type", "code") != "code":
+        return "legacy"
+    return "hybrid"
 
 
 def prompt_name(policy: dict, stage: str, engine: str = "") -> str:

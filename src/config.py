@@ -21,7 +21,7 @@ def _is_superset_bin_dir(path_entry: str) -> bool:
 
 
 def _user_path_without_superset(raw_path: str) -> str:
-    """Keep user PATH order intact while stripping Superset wrapper dirs."""
+    """Keep user PATH order intact while stripping Superset wrapper dirs (L5)."""
     seen = set()
     out = []
     for d in [x for x in (raw_path or "").split(":") if x]:
@@ -98,6 +98,19 @@ def subprocess_env() -> dict:
     return env
 
 
+def diagnostic_subprocess_env(engine: str) -> dict:
+    """Provide login/runtime settings and only the selected provider's credentials."""
+    common = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "LANG",
+              "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+              "SSL_CERT_FILE", "SSL_CERT_DIR", "__CF_USER_TEXT_ENCODING"}
+    provider = {
+        "claude": {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"},
+        "codex": {"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"},
+    }
+    allowed = common | provider[engine]
+    return {k: v for k, v in subprocess_env().items() if k in allowed or k.startswith(("LC_", "MISE_", "XDG_"))}
+
+
 def resolve_bin(name: str) -> str:
     """Absolute path to a CLI, robust to launchd's stripped PATH.
 
@@ -106,6 +119,7 @@ def resolve_bin(name: str) -> str:
     """
     if os.path.isabs(name):
         return name
+    # L5: preserve user PATH priority (stripping Superset wrappers), fall back to _BIN_DIRS
     user_p = _user_path_without_superset(os.environ.get("PATH", ""))
     if user_p:
         found = shutil.which(name, path=user_p)
@@ -129,6 +143,24 @@ def _strip_comments(obj):
     return obj
 
 
+RISK_FILTER_DEFAULTS = {
+    "min_review_turns": 5,
+    "min_commits": 15,
+    "min_distinct_reviewers": 3,
+    "min_file_churn": 4,
+    "min_churn_turns": 3,
+    "min_large_files": 25,
+    "health_refresh_ttl_seconds": 21600,
+    "health_batch_per_tick": 3,
+    "health_batch_budget_seconds": 20,
+    "health_review_bot_allowlist": [
+        "copilot-pull-request-reviewer",
+        "coderabbitai",
+        "aws-security-agent"
+    ]
+}
+
+
 _LOADED_STAT: tuple[int, int] | None = None
 
 
@@ -144,15 +176,29 @@ def load():
     global _LOADED_STAT
     _LOADED_STAT = _config_stat()
     with open(CONFIG_PATH, encoding="utf-8") as f:
-        return _strip_comments(json.load(f))
+        cfg = _strip_comments(json.load(f))
+    cfg["risk_filter_thresholds"] = {**RISK_FILTER_DEFAULTS, **cfg.get("risk_filter_thresholds", {})}
+    cfg.setdefault("max_concurrent_diagnostics", 3)
+    cfg.setdefault("diagnostic_lease_seconds", 2100)
+    cfg.setdefault("max_concurrent_digests", 3)
+    cfg.setdefault("comment_digest_lease_seconds", 900)
+    cfg.setdefault("max_concurrent_relax_infer", 1)
+    cfg.setdefault("relax_infer_lease_seconds", 600)
+    cfg.setdefault("stale_pr_days", 14)
+    cfg.setdefault("dormant_pr_days", 30)
+    cfg.setdefault("hold_auto_review_stale_conflict", False)
+    cfg.setdefault("partial_review_blocks_lgtm", True)
+    cfg.setdefault("allow_verifier_demote", False)
+    return cfg
 
 
 def reload_if_changed() -> bool:
     """Reload config.json into CFG in-place when the file changes on disk.
 
-    Long-running processes call this so live edits to dry_run_comments /
-    dry_run_approve / allowlist take effect without restarting, while preserving
-    in-memory test monkeypatches when config.json is untouched on disk.
+    Long-running processes (e.g. dashboard's fast-sync loop) call this so live
+    edits to dry_run_comments / dry_run_approve / allowlist take effect without
+    restarting, while preserving in-memory test monkeypatches when config.json
+    is untouched on disk.
     """
     global _LOADED_STAT
     cur_stat = _config_stat()

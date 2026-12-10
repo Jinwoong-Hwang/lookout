@@ -31,30 +31,55 @@ class ClaudeParseError(ClaudeError):
     pass
 
 
+def _one_line_preview(text: str, limit: int) -> str:
+    """Collapse newlines/runs of whitespace so single-line error summaries stay readable."""
+    return " ".join(str(text or "").split())[:limit]
+
+
 def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
-        model: str = None, effort: str = None) -> str:
+        model: str = None, effort: str = None, input_only: bool = False) -> str:
     """Run claude headless, return the assistant's final text (the `result`).
 
     model/effort 미지정 시 config 기본(리뷰용 opus/xhigh). 브리핑처럼 가벼운 잡은
     model='haiku', effort='' 로 넘겨 값싸게 돌린다(effort=''면 --effort 미첨부)."""
-    args = [
-        CLAUDE, "-p", prompt,
-        "--output-format", "json",
-        "--model", model or MODEL,
-        "--permission-mode", "bypassPermissions",
-        "--allowedTools", *READONLY_ALLOWED,
-        "--disallowedTools", *DISALLOWED,
-    ]
+    mdl = model or MODEL
+    args = [CLAUDE, "-p", "--output-format", "json", "--model", mdl]
+    if input_only:
+        args += ["--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"]
+    else:
+        args = [CLAUDE, "-p", prompt, "--output-format", "json", "--model", mdl,
+                "--permission-mode", "bypassPermissions", "--allowedTools", *READONLY_ALLOWED,
+                "--disallowedTools", *DISALLOWED]
     eff = EFFORT if effort is None else effort
+    # 모델 effort 계약(Fable: medium/high, Opus: medium/high/xhigh) — 이전 카드의 빈 모델 + max 처럼
+    # 실제 실행 모델(빈 값이면 config 기본)이 허용하지 않는 effort 는 허용 집합으로 맞춘다.
+    from . import engines   # 순환 import 를 피해 여기서 가져온다
+    if engines.model_efforts("claude", mdl):
+        eff = engines.enforce_effort("claude", mdl, eff or "", EFFORT or "")
     if eff:
         args += ["--effort", eff]
     if add_dir:
         args += ["--add-dir", add_dir]
     proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True,
-                          timeout=timeout or RUN_TIMEOUT, env=config.subprocess_env())
+                          timeout=timeout or RUN_TIMEOUT,
+                          **({"input": prompt, "env": config.diagnostic_subprocess_env("claude")}
+                             if input_only else {"env": config.subprocess_env()}))
     if proc.returncode != 0:
-        # 실패 사유는 stderr 맨 끝에 찍히므로 앞이 아니라 뒤를 남긴다
-        raise ClaudeError(f"claude failed (rc={proc.returncode}): {proc.stderr.strip()[-500:]}")
+        # 실패 사유는 stderr 맨 끝에 찍히며, --output-format json 에서는 stdout JSON 의 result/error 로만
+        # 내려오는 경우도 있어 stderr 가 비면 stdout 에서 원인을 회수한다.
+        err_detail = proc.stderr.strip()[-500:]
+        if not err_detail and proc.stdout:
+            try:
+                env = json.loads(proc.stdout)
+                if isinstance(env, dict):
+                    err_detail = str(
+                        env.get("result") or env.get("error") or env.get("subtype") or ""
+                    ).strip()[:500]
+            except json.JSONDecodeError:
+                pass
+            if not err_detail:
+                err_detail = proc.stdout.strip()[-500:]
+        raise ClaudeError(f"claude failed (rc={proc.returncode}): {_one_line_preview(err_detail, 500)}")
     try:
         env = json.loads(proc.stdout)
         return env.get("result", proc.stdout)
@@ -72,7 +97,7 @@ def parse_obj(text: str) -> dict:
     if isinstance(out, list):
         out = next((x for x in out if isinstance(x, dict)), None)
     if not isinstance(out, dict):
-        raise ClaudeParseError(f"expected a JSON object, got {type(out).__name__}: {text[:200]}")
+        raise ClaudeParseError(f"expected a JSON object, got {type(out).__name__}: {_one_line_preview(text, 200)}")
     return out
 
 
@@ -121,4 +146,4 @@ def parse_json(text: str):
                         except json.JSONDecodeError:
                             break
             start = t.find(opener, start + 1)
-    raise ClaudeParseError(f"could not parse JSON from claude reply: {text[:300]}")
+    raise ClaudeParseError(f"could not parse JSON from claude reply: {_one_line_preview(text, 300)}")

@@ -178,6 +178,40 @@ def cmd_recap(rest):
         print(__doc__)
 
 
+def cmd_export_guidelines(rest):
+    import argparse
+    from . import guidelines
+
+    ap = argparse.ArgumentParser(prog="hermes export-guidelines")
+    ap.add_argument("--format", dest="fmt", default="skill", choices=("skill", "rules"))
+    ap.add_argument("--role", default="both", choices=("both", "reviewer", "author"))
+    ap.add_argument("--target", default="generic", choices=("generic", "claude", "codex", "agy"))
+    ap.add_argument("--domains", default="all")
+    ap.add_argument("--name", dest="skill_name", default=None)
+    ap.add_argument("--out", dest="out_path", default=None)
+    args = ap.parse_args(rest)
+
+    policy = guidelines.load_policy()
+    res = guidelines.export_agent_bundle(
+        policy,
+        fmt=args.fmt,
+        role=args.role,
+        target=args.target,
+        domains=args.domains,
+        out_path=args.out_path,
+        skill_name=args.skill_name,
+    )
+    if args.out_path:
+        print(
+            f"exported {res['format']} bundle (role={res['role']}, target={res['target']}, "
+            f"hash={res['guidelines_hash'][:12]}, files={len(res['written_files'])}) -> {args.out_path}"
+        )
+    elif res["format"] == "rules":
+        print(res["content"], end="")
+    else:
+        print(res["skill_md"], end="")
+
+
 def main(argv):
     if not argv:
         print(__doc__)
@@ -207,6 +241,8 @@ def main(argv):
         cmd_feedback_weekly()
     elif cmd == "recap":
         cmd_recap(rest)
+    elif cmd == "export-guidelines":
+        cmd_export_guidelines(rest)
     elif cmd == "tick":
         tick.main()
     else:

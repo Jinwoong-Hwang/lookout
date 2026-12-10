@@ -16,16 +16,27 @@ import ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (commenter, config, db, engines, feedback, ghclient, poller, profiles,
-               recap, router, settings, worktree)
+from . import (approver, commenter, config, db, engines, feedback, ghclient, guideline_store, keys,
+               model_catalog, poller, profiles, recap, review_store, router, settings, worktree)
 from .config import CFG
 
 
-def kick_tick():
+def _kick_fast_stages():
+    """Run `--fast-stages` via kick_tick while preserving 0-arg lambda mocks in legacy tests."""
+    try:
+        kick_tick("fast-stages")
+    except TypeError:
+        kick_tick()
+
+
+def kick_tick(mode: str = ""):
     """클릭 즉시 tick을 깨워 리뷰/승인이 바로 시작되게 함 (5분 주기 대기 회피).
     이미 도는 tick이 있으면 flock 때문에 새 프로세스는 즉시 종료(무해)."""
+    cmd = [os.sys.executable, "-m", "src.tick"]
+    if mode in ("fast", "fast-stages", "slow"):
+        cmd.append(f"--{mode}")
     try:
-        subprocess.Popen([os.sys.executable, "-m", "src.tick"],
+        subprocess.Popen(cmd,
                          cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
@@ -211,59 +222,193 @@ def do_action(action, card_id, engine="claude"):
             if not router.create_rereview(c, card["id"], chosen_engine):
                 return False
             kick = True
+        elif action == "override_partial_review" and card["kind"] == "review" and card["status"] == "commented":
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                fresh = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if not fresh or fresh["kind"] != "review" or fresh["status"] != "commented":
+                    c.execute("ROLLBACK")
+                    return False
+                waived_hashes: dict[str, str] = {}
+                try:
+                    cmeta = json.loads(fresh["payload"] or "{}") if fresh["payload"] else {}
+                except ValueError:
+                    cmeta = {}
+                omitted = list(cmeta.get("omitted_code_files") or [])
+                if omitted:
+                    att_row = c.execute(
+                        "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
+                        (fresh["key"],),
+                    ).fetchone()
+                    if att_row and att_row["file_diff_hashes"]:
+                        try:
+                            fh = json.loads(att_row["file_diff_hashes"])
+                            waived_hashes = {p: fh[p] for p in omitted if p in fh}
+                        except ValueError:
+                            waived_hashes = {}
+                db.set_partial_review_override(
+                    c, fresh["repo"], fresh["pr_number"], True,
+                    head_sha=fresh["head_sha"], waived_hashes=waived_hashes or None,
+                )
+                db.log_event(c, "operator_override_partial_review", fresh["key"],
+                             {"head": fresh["head_sha"], "waived_count": len(waived_hashes)})
+                c.execute("COMMIT")
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            if not db.lgtm_blockers(c, fresh):
+                info = ghclient.pr_view(fresh["repo"], fresh["pr_number"])
+                if (info.get("state") == "OPEN" and not info.get("isDraft")
+                        and info.get("headRefOid") == fresh["head_sha"]):
+                    if db.gate(c, fresh, profiles.policy_from_card(fresh)["no_finding_terminal"]):
+                        kick = True
+            if profiles.pipeline_of(fresh) == "hybrid":
+                review_store.project_state_md(c, fresh["repo"], fresh["pr_number"])
         elif action == "stop" and card["status"] in ACTIVE_REVIEW:
-            db.set_status(c, card["id"], "archived")  # terminal → 워커가 되살리지 않음
-            db.log_event(c, "review_stopped", card["key"], {"from": card["status"]})
-            stop_target = (card["repo"], card["pr_number"])
+            prev_status = card["status"]
+            try:
+                p_obj = json.loads(card["payload"] or "{}") if card["payload"] else {}
+                if not isinstance(p_obj, dict):
+                    p_obj = {}
+            except ValueError:
+                p_obj = {}
+            src_id = p_obj.get("rereview_source_card_id")
+            if src_id is None and p_obj.get("source") in ("manual-rereview", "coverage-drain", "gap-lens-rereview"):
+                m_src = re.search(r":rereview:(\d+)(?:$|:)", card["key"] or "")
+                if m_src:
+                    src_id = int(m_src.group(1))
+            src_card = None
+            if src_id is not None:
+                try:
+                    src_id_int = int(src_id)
+                except (TypeError, ValueError):
+                    src_id_int = 0
+                if src_id_int > 0 and src_id_int != int(card["id"]):
+                    cand = c.execute(
+                        """SELECT * FROM cards
+                           WHERE id=? AND repo=? AND pr_number=? AND head_sha=? AND status='archived'""",
+                        (src_id_int, card["repo"], int(card["pr_number"]), card["head_sha"]),
+                    ).fetchone()
+                    other_active = c.execute(
+                        """SELECT 1 FROM cards
+                           WHERE repo=? AND pr_number=? AND kind IN ('review','approve')
+                             AND status!='archived' AND id!=? LIMIT 1""",
+                        (card["repo"], int(card["pr_number"]), int(card["id"])),
+                    ).fetchone()
+                    if cand is not None and other_active is None:
+                        src_card = cand
+            if src_card is not None:
+                db.set_status(c, card["id"], "archived")
+                c.execute(
+                    "UPDATE findings SET status='superseded', updated_at=? WHERE card_id=? AND status='pending_verify'",
+                    (db.now(), card["id"]),
+                )
+                orig_st = p_obj.get("rereview_source_status") or ""
+                if src_card["kind"] == "approve":
+                    restore_status = orig_st if orig_st in ("approve_blocked", "done") else "approve_blocked"
+                    db.set_status(
+                        c, src_card["id"], restore_status,
+                        blocked=(1 if restore_status == "approve_blocked" else 0),
+                    )
+                else:
+                    restore_status = orig_st if orig_st in ("commented", "lgtm", "done") else "commented"
+                    db.set_status(c, src_card["id"], restore_status)
+                db.log_event(c, "review_stopped", card["key"], {
+                    "from": prev_status,
+                    "restored_card_id": int(src_card["id"]),
+                    "restored_status": restore_status,
+                })
+                if prev_status != "intake":
+                    stop_target = (card["repo"], card["pr_number"])
+            else:
+                db.set_status(c, card["id"], "archived")  # terminal → 워커가 되살리지 않음
+                db.log_event(c, "review_stopped", card["key"], {"from": prev_status})
+                stop_target = (card["repo"], card["pr_number"])
         else:
             return False
     if stop_target:
         worktree.kill_review_process(*stop_target)  # 진행 중 LLM 프로세스 강제 종료
     if kick:
-        kick_tick()
+        _kick_fast_stages() if action == "override_partial_review" else kick_tick()
     return True
 
 
-def do_finding_action(action, finding_id):
+def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, expected_status=None) -> dict:
     if action not in {"accept_author_decision", "operator_dismiss"}:
-        return False
+        return {"ok": False, "reason": "invalid_action"}
     kick = False
     with db.connect() as c:
         finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
         allowed = ({"dismiss_pending", "defer_pending"} if action == "accept_author_decision"
                    else {"posted", "confirmed", "unresolved", "dismiss_pending", "defer_pending"})
         if not finding or finding["status"] not in allowed:
-            return False
-        card = c.execute("SELECT * FROM cards WHERE id=?", (finding["card_id"],)).fetchone()
+            return {"ok": False, "reason": "finding_state"}
+        if expected_status and finding["status"] != expected_status:
+            return {"ok": False, "reason": "finding_state"}
+        target_cid = int(card_id) if card_id else int(finding["card_id"])
+        card = c.execute("SELECT * FROM cards WHERE id=?", (target_cid,)).fetchone()
         if not card or card["kind"] != "review" or card["status"] != "commented":
-            return False
+            card = c.execute(
+                """SELECT * FROM cards
+                   WHERE repo=? AND pr_number=? AND kind='review' AND status='commented'
+                   ORDER BY id DESC LIMIT 1""",
+                (finding["repo"], finding["pr_number"]),
+            ).fetchone()
+            if not card:
+                return {"ok": False, "reason": "card_not_commented"}
+        if (card["repo"], card["pr_number"]) != (finding["repo"], finding["pr_number"]):
+            return {"ok": False, "reason": "card_mismatch"}
+        if head_sha and (card["head_sha"] or "") != head_sha:
+            return {"ok": False, "reason": "stale_head"}
         accepted = ("deferred" if action == "accept_author_decision"
                     and finding["status"] == "defer_pending" else "dismissed")
         if action == "operator_dismiss":
-            db.set_finding_decision(c, finding_id, accepted, card["head_sha"], "",
-                                    "operator override")
+            evidence = (
+                approver.LOCAL_ACCEPT_EVIDENCE
+                if (finding["comment_id"] or "") == "exists"
+                else "operator override"
+            )
+            db.set_finding_decision(c, finding_id, accepted, card["head_sha"], "", evidence)
         else:
             db.set_finding_status(c, finding_id, accepted)
         db.log_event(c, "operator_author_decision", card["key"],
                      {"finding_id": finding_id, "status": accepted,
                       "comment_id": finding["decision_comment_id"],
                       "manual_override": action == "operator_dismiss"})
-        blockers = c.execute(
-            """SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=?
-               AND status IN ('posted','confirmed','unresolved','pending_verify',
-                              'dismiss_pending','defer_pending')""",
-            (finding["repo"], finding["pr_number"]),
-        ).fetchone()["n"]
-        meta = json.loads(card["payload"] or "{}")
-        if not blockers and not meta.get("pathway_audit_invalid"):
+        if profiles.pipeline_of(card) == "hybrid":
+            can_lgtm = not db.lgtm_blockers(c, card)
+            review_store.project_state_md(c, card["repo"], card["pr_number"])
+        else:
+            is_doc = profiles.policy_from_card(card).get("profile_type") == "doc"
+            if is_doc:
+                blockers = (
+                    db.open_my_blocking_count(c, finding["repo"], finding["pr_number"])
+                    + db.open_foreign_blocking_findings_count(c, finding["repo"], finding["pr_number"])
+                    + len(db.pending_decision_findings(c, finding["repo"], finding["pr_number"]))
+                )
+            else:
+                blockers = c.execute(
+                    """SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=?
+                       AND status IN ('posted','confirmed','unresolved','pending_verify',
+                                      'dismiss_pending','defer_pending')""",
+                    (finding["repo"], finding["pr_number"]),
+                ).fetchone()["n"]
+            meta = json.loads(card["payload"] or "{}")
+            can_lgtm = (not blockers) and (not meta.get("pathway_audit_invalid"))
+        if can_lgtm:
             info = ghclient.pr_view(finding["repo"], finding["pr_number"])
             if (info.get("state") == "OPEN" and not info.get("isDraft")
                     and info.get("headRefOid") == card["head_sha"]):
                 db.set_status(c, card["id"], profiles.policy_from_card(card)["no_finding_terminal"])
                 kick = True
     if kick:
-        kick_tick()
-    return True
+        _kick_fast_stages()
+    return {"ok": True, "status": accepted, "transitioned": kick}
+
+
+def do_finding_action(action, finding_id, card_id=None, head_sha=None, expected_status=None):
+    return bool(do_finding_action_detail(action, finding_id, card_id, head_sha, expected_status).get("ok"))
 
 
 AUTHOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]/]{0,63}$")
@@ -296,6 +441,9 @@ def build_review_defaults():
     engines.refresh_agy_catalog_soon(agy)   # 오래됐으면 뒤에서 — 새 목록은 다음 폴링에 나온다
     codex_listed = engines.codex_models()
     return {**d,
+            **guideline_store.guidelines_status(),
+            "catalog_source": model_catalog.catalog_source(),
+            "catalog_warning": model_catalog.catalog_warning(),
             "resolved": {e: engines.resolve(d, e, agy=agy) for e in engines.ENGINES},
             "options": {
                 "claude": {"models": list(engines.CLAUDE_MODELS),

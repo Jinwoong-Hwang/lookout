@@ -240,5 +240,47 @@ def build_context(wt: str, diff: str, changed_files: list[str], plan: dict) -> s
     return "\n".join(chunks)
 
 
+def build_verify_context(
+    wt: str,
+    plan: dict | None,
+    primary_file: str = "",
+    related: list | None = None,
+    *,
+    budget: int = 24000,
+    per_file: int = 8000,
+) -> str:
+    """Bounded same-epic document context for doc_verify so cross-doc claims can be verified directly."""
+    if not wt:
+        return "(none)"
+    chunks: list[str] = []
+    used = 0
+    seen: set[str] = set()
+
+    def add_file(rel: str, reason: str):
+        nonlocal used
+        r = str(rel or "").strip().lstrip("/")
+        if not r or r.startswith("<") or r in seen or not _is_text(r) or used >= budget:
+            return
+        path = _safe_path(wt, r)
+        if not path:
+            return
+        text = _read_file(path, min(per_file, budget - used))
+        if not text:
+            return
+        seen.add(r)
+        used += len(text)
+        chunks.extend([f"### {reason}: {r}", text, ""])
+
+    add_file(primary_file, "Primary file")
+    if isinstance(related, list):
+        for item in related[:2]:
+            if isinstance(item, dict):
+                add_file(item.get("file", ""), "Related file")
+    for root in ((plan or {}).get("epic_roots") or []):
+        for rel in _candidate_artifacts(wt, root):
+            add_file(rel, "Same-epic artifact")
+    return "\n".join(chunks).strip() or "(none)"
+
+
 def dumps(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True)

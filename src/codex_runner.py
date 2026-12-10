@@ -54,7 +54,7 @@ def _clean_stderr(text: str, limit: int = 500) -> str:
 
 
 def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
-        model: str = None, effort: str = None) -> str:
+        model: str = None, effort: str = None, input_only: bool = False) -> str:
     """model/effort 를 안 주면 config(codex_model) → ~/.codex/config.toml 순으로 따른다.
     리뷰는 그 기본을 쓰고, 세션 요약처럼 따로 정한 잡만 넘긴다."""
     out_fd, out_path = tempfile.mkstemp(suffix=".txt", prefix="codex_")
@@ -67,16 +67,29 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
         "--color", "never",
         "-o", out_path,
     ]
+    if input_only:
+        args += ["--ignore-user-config", "--ignore-rules", "--disable", "shell_tool",
+                 "--disable", "unified_exec", "--disable", "apps", "--disable", "plugins",
+                 "-c", 'web_search="disabled"']
     if cwd:
         args += ["-C", cwd]
     if model or MODEL:
         args += ["-m", model or MODEL]
+    # 모델 effort 계약(gpt-6.2-sol 은 high/xhigh 만) — 넘겨받은 effort 든 config.toml 기본이든 실제 실행
+    # 모델 기준으로 맞춘다. 순환 import 를 피해 여기서 가져온다.
+    from . import engines
+    toml = engines.codex_config_default()
+    run_effort = engines.enforce_effort("codex", model or MODEL or toml["model"], effort or "", toml["effort"])
+    # 빈 effort 에 config.toml 기본이 계약 안이면 codex 에 맡긴다(-c 생략) — 계약 밖일 때만 명시한다
+    effort = None if (not effort and run_effort == toml["effort"]) else (run_effort or None)
     if effort:
         args += ["-c", f'model_reasoning_effort="{effort}"']
     args.append(STDIN_MARKER)
     try:
         proc = subprocess.run(args, cwd=cwd, input=prompt, capture_output=True, text=True,
-                              timeout=timeout or RUN_TIMEOUT, env=config.subprocess_env())
+                              timeout=timeout or RUN_TIMEOUT,
+                              env=(config.diagnostic_subprocess_env("codex") if input_only
+                                   else config.subprocess_env()))
         if proc.returncode != 0:
             raise CodexError(f"codex failed (rc={proc.returncode}): "
                              f"{_clean_stderr(proc.stderr)}{_signal_hint(proc.returncode)}")

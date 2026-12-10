@@ -101,7 +101,8 @@ class MigrationTest(unittest.TestCase):
 
 
 class NormalizeTest(unittest.TestCase):
-    OK = {"engine": "codex", "claude": {"model": "claude-opus-5-5", "effort": "max"},
+    # claude-opus-5-5 는 medium/high/xhigh 계약 — max 는 저장 거부(Base·Advanced 계약)
+    OK = {"engine": "codex", "claude": {"model": "claude-opus-5-5", "effort": "xhigh"},
           "codex": {"model": "latest", "effort": "ultra"},
           "agy": {"model": "", "effort": "high"}}
 
@@ -347,7 +348,7 @@ class StampTest(CodexFilesMixin, unittest.TestCase):
         self.use_codex_files()
         self.c = _mem()
         engines.save_review_defaults(self.c, {
-            "engine": "codex", "claude": {"model": "claude-opus-5-5", "effort": "max"},
+            "engine": "codex", "claude": {"model": "claude-opus-5-5", "effort": "xhigh"},
             "codex": {"model": "latest", "effort": "low"}})
         self.id = db.upsert_card(self.c, "review:1", "review", "o/r", 1, "intake", "h")
         db.set_engine(self.c, self.id, "codex")
@@ -375,7 +376,7 @@ class StampTest(CodexFilesMixin, unittest.TestCase):
         db.set_engine(self.c, self.id, "claude")
         self.assertIsNone(self._card()["model"])
         self.assertEqual(engines.run_opts(self.c, self._card()),
-                         {"model": "claude-opus-5-5", "effort": "max"})
+                         {"model": "claude-opus-5-5", "effort": "xhigh"})
 
 
 class DefaultEngineTest(unittest.TestCase):

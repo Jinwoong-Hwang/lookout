@@ -57,6 +57,7 @@ git clone https://github.com/Jinwoong-Hwang/lookout ~/lookout && cd ~/lookout &&
 - 리뷰어는 대화 전사가 아니라 **원장**을 봅니다 — 이미 올라간 지적의 `rule · 위치 · 상태 · 작성자 답변` 표. 같은 repo에 다른 사람의 인스턴스가 붙어 있으면 그쪽 지적도 마커에서 읽어 합칩니다
 - 작성자 회신은 **PR 본문 · 이슈 코멘트 · 리뷰 본문 · 리뷰 인라인** 네 곳에서 모읍니다
 - 작성자가 "의도적입니다 / 후속에서 처리"라고 답하면 그 회신을 근거로 추적하되, **운영자가 수용해야** LGTM으로 넘어감. 새 커밋이 와도 풀리지 않고, 되돌리려면 작성자의 **새 답변**이 있어야 합니다
+- **하이브리드(`hybrid`) 파이프라인**(선택, `review_pipeline: "hybrid"`): **0-LLM 결정론 규칙·티어 분류·게이트**(`src/pr_classifier.py`, `src/handler.py`, `guidelines/`)와 **멀티 엔진 LLM 리뷰/독립 검증**을 결합한 파이프라인입니다. 기본값은 `legacy`로 기존 동작을 그대로 유지합니다.
 
 ## 세션 요약
 이 맥에서 내가 Claude Code·Codex 와 한 세션이 하루 동안 무슨 일을 했는지 날마다 한 장으로 정리합니다. 팀 스레드에 올릴 글이나 다음 날 이어받을 일을 떠올릴 때 봅니다.
@@ -118,6 +119,11 @@ Lookout.app(메뉴바+창) ─────────────────�
 | `repo_profiles` | repo별 리뷰 정책(문서 repo는 comment-only·dry-run 등) |
 | `max_findings_per_review` / `min_confidence` | 지적 개수·최소 확신도 |
 | `max_diff_chars` | 프롬프트 diff 예산. 초과분은 파일 목록으로 알려 워크트리에서 직접 열게 함 |
+| `review_pipeline` | `legacy`(기본) 또는 `hybrid`(결정론 티어 분류·계층 지침 + 멀티 엔진 LLM 리뷰/검증) |
+| `diff_source` | diff 수집 경로 (`local_first` 기본: 로컬 캐시 클론 merge-base diff 우선, 실패 시 GitHub API 자동 폴백 / `api_first`: 기존 API 우선) |
+| `reviews_dir` | hybrid 파이프라인 PR별 로컬 맥락·턴 산출물 폴더 (기본 `reviews`, `.gitignore` 제외) |
+| `partial_review_blocks_lgtm` | diff 예산 초과로 미검토 파일이 남았을 때 자동 LGTM 보류 여부 (기본 `true`) |
+| `allow_verifier_demote` | verifier 단독 `blocking → non_blocking` 강등 허용 여부 (기본 `false`: 확정/오탐 기각만 수행) |
 | `claude_timeout` / `codex_timeout` / `agy_timeout` | 엔진별 리뷰 상한(초, 기본 1800 / 1200 / 1800). 큰 PR에서 잘리면 올립니다 |
 
 **에픽별 뷰** (`issue_repos`가 비면 꺼짐)

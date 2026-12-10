@@ -1,6 +1,8 @@
 {
   "_comment": "Lookout PR Auto-Review config. ./setup.sh가 이 파일을 config.json으로 복사하고 webhook_secret을 발급합니다. allowlist/watch_authors만 본인 것으로 편집하세요.",
   "db_path": "db/kanban.sqlite",
+  "_custom_dir": "사용자 모델·지침 디렉터리. 저장소 안의 경로는 Git 무시 규칙에 넣어야 합니다.",
+  "custom_dir": "custom",
 
   "receiver_host": "127.0.0.1",
   "receiver_port": 8787,
@@ -49,7 +51,8 @@
       "auto_review": false,
       "approval_allowed": false,
       "comment_policy": "dry_run",
-      "max_findings": 3,
+      "max_findings": 6,
+      "max_should_fix": 2,
       "min_confidence": "medium",
       "prompt_set": {
         "review": "doc_review.md",
@@ -85,14 +88,28 @@
   "agy_model": null,
   "_agy_model_note": "null 이면 agy 기본 모델을 따른다. 처음 한 번만 🤖 자동 리뷰 설정으로 옮겨진다.",
   "agy_effort": null,
-  "_agy_timeout": "agy 리뷰 1회 상한(초).",
-  "agy_timeout": 1800,
+  "_agy_timeout": "agy 리뷰 1회 상한(초). --print-timeout과 동기화되며 기본 600초(10분).",
+  "agy_timeout": 600,
   "default_review_engine": "codex",
   "_pathway_audit": "코드 diff가 UI 동작·재시도·오류 콜백을 바꾸면 독립 경로 리뷰를 한 번 더 실행. 비용을 줄이려면 false.",
   "pathway_audit_enabled": true,
 
   "worktree_dir": "worktrees",
   "repo_cache_dir": "repos",
+  "_reviews_dir": "hybrid 파이프라인 PR별 로컬 맥락·턴 산출물 폴더 (gitignore 제외).",
+  "reviews_dir": "reviews",
+  "_review_pipeline": "legacy(기본) 또는 hybrid(계층 지침 + 결정론 티어링 + reviews/ 폴더).",
+  "review_pipeline": "legacy",
+  "_max_concurrent_llm_calls": "hybrid 파이프라인 전체 동시 LLM 호출 수 상한.",
+  "max_concurrent_llm_calls": 4,
+  "_partial_review_blocks_lgtm": "true(기본)면 diff 예산 초과로 미검토 파일이 남은 PR의 자동 LGTM을 보류. false로 끄더라도 0개 파일만 검토된 oversize PR은 LGTM을 막음.",
+  "partial_review_blocks_lgtm": true,
+  "_allow_verifier_demote": "false(기본)면 verifier LLM 단독으로 blocking을 non_blocking으로 강등하지 않고 확정/오탐 기각만 수행. true로 켜면 고위험군(HIGH_HARM_CLASSES) 제외 시 강등 허용.",
+  "allow_verifier_demote": false,
+  "_hold_auto_review_stale_conflict": "true면 방치/충돌 PR의 자동 리뷰를 보류. 기본 false(기존 자동 리뷰 동작 유지).",
+  "hold_auto_review_stale_conflict": false,
+  "_count_dryrun_roundtrip": "true면 드라이런 차단 초안도 roundtrip_count에 포함(테스트 전용, 기본 false).",
+  "count_dryrun_roundtrip": false,
 
   "poller_interval_minutes": 5,
   "gc_interval_minutes": 30,
@@ -117,6 +134,26 @@
   "min_confidence": "medium",
   "max_concurrent_reviews": 3,
 
+  "_diff_source": "local_first는 캐시 클론의 merge-base diff 우선. api_first는 기존 GitHub API 우선으로 전환.",
+  "diff_source": "local_first",
   "_max_diff_chars": "프롬프트에 넣을 diff 예산(문자). 초과하면 파일 단위로 담고, 빠진 파일은 목록으로 알려 리뷰어가 워크트리에서 직접 열게 함.",
-  "max_diff_chars": 120000
+  "max_diff_chars": 120000,
+  "risk_filter_thresholds": {
+    "min_review_turns": 5,
+    "min_commits": 15,
+    "min_distinct_reviewers": 3,
+    "min_file_churn": 4,
+    "min_churn_turns": 3,
+    "min_large_files": 25,
+    "health_refresh_ttl_seconds": 21600,
+    "health_batch_per_tick": 3,
+    "health_batch_budget_seconds": 20,
+    "health_review_bot_allowlist": [
+      "copilot-pull-request-reviewer",
+      "coderabbitai",
+      "aws-security-agent"
+    ]
+  },
+  "max_concurrent_diagnostics": 3,
+  "diagnostic_lease_seconds": 2100
 }
