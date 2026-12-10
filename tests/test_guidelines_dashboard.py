@@ -1,0 +1,446 @@
+"""Slice 4 tests: Dashboard API routes, security gates, static assets, and JS XSS escape."""
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+from src import config, dashboard, guideline_api, guideline_store, guideline_test, model_catalog
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BUILTIN_GUIDELINES = Path(os.path.realpath(REPO_ROOT / "guidelines"))
+
+
+class GuidelinesDashboardTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="lookout-dash-gl-")))
+        self.custom_dir = self.tmp / "custom"
+        self.custom_dir.mkdir(parents=True, exist_ok=True)
+        self.custom_gl = self.custom_dir / "guidelines"
+        self.custom_gl.mkdir(parents=True, exist_ok=True)
+        self.custom_models = self.custom_dir / "models.json"
+
+        # Patch config/store/model_catalog to point at isolated temp custom dir (no git repo)
+        self._patches = [
+            mock.patch.object(config, "HERMES_HOME", self.tmp),
+            mock.patch.dict(config.CFG, {"guidelines_dir": str(BUILTIN_GUIDELINES), "custom_dir": "custom", "custom_models_file": "custom/models.json", "custom_guidelines_dir": "custom/guidelines"}),
+            mock.patch.object(model_catalog, "_custom_path", return_value=self.custom_models),
+            mock.patch.object(model_catalog, "_lkg_path", return_value=self.tmp / "models.lkg.json"),
+            mock.patch.object(
+                guideline_store,
+                "default_store",
+                side_effect=lambda: guideline_store.GuidelineStore(
+                    BUILTIN_GUIDELINES,
+                    self.custom_gl,
+                    lkg_path=self.tmp / "lkg.json",
+                ),
+            ),
+            mock.patch.object(guideline_api, "_git_isolation_error", return_value=None),
+        ]
+        for p in self._patches:
+            p.start()
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        for p in reversed(self._patches):
+            p.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _req(self, method: str, path: str, body: dict | bytes | None = None, headers: dict | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        hdrs = dict(headers or {})
+        raw = b""
+        if isinstance(body, dict):
+            raw = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        elif isinstance(body, (bytes, bytearray)):
+            raw = bytes(body)
+        if method == "POST":
+            hdrs.setdefault("Content-Length", str(len(raw)))
+        conn.request(method, path, body=raw if method == "POST" else None, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_headers = dict(resp.getheaders())
+        conn.close()
+        return resp.status, data, resp_headers
+
+    def test_security_gates_403_and_413(self) -> None:
+        evil = {"Origin": "http://evil.example"}
+        for get_path in (
+            "/api/model-catalog",
+            "/api/guidelines",
+            "/api/guidelines/file?path=00-core/scope-and-blocking.md",
+            "/api/guidelines/test",
+        ):
+            status, _, _ = self._req("GET", get_path, headers=evil)
+            self.assertEqual(status, 403, f"expected 403 on {get_path}")
+
+        for post_path in (
+            "/api/model-catalog",
+            "/api/guidelines/file",
+            "/api/guidelines/preview",
+            "/api/guidelines/test/start",
+            "/api/guidelines/test/cancel",
+        ):
+            # Missing X-Lookout-Action header -> 403
+            status, _, _ = self._req("POST", post_path, body=b"")
+            self.assertEqual(status, 403, f"expected 403 without header on {post_path}")
+            # Evil Origin even with header -> 403
+            status, _, _ = self._req("POST", post_path, body=b"", headers={"X-Lookout-Action": "1", **evil})
+            self.assertEqual(status, 403, f"expected 403 with evil Origin on {post_path}")
+
+        # Content-Length > 2 MiB rejected with 413 before body read
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.putrequest("POST", "/api/guidelines/file")
+        conn.putheader("Host", f"127.0.0.1:{self.port}")
+        conn.putheader("X-Lookout-Action", "1")
+        conn.putheader("Content-Length", str(guideline_api.MAX_POST_BYTES + 1))
+        conn.endheaders()
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        self.assertEqual(resp.status, 413)
+        self.assertEqual(body.get("error"), "payload_too_large")
+
+    def test_static_assets_and_traversal_blocked(self) -> None:
+        st, body, hdrs = self._req("GET", "/static/guidelines.css")
+        self.assertEqual(st, 200)
+        self.assertIn("text/css", hdrs.get("Content-Type", ""))
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+        self.assertIn(b".glmodal", body)
+
+        st, body, hdrs = self._req("GET", "/static/guidelines.js")
+        self.assertEqual(st, 200)
+        self.assertIn("javascript", hdrs.get("Content-Type", ""))
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+        self.assertIn(b"openGuidelinesModal", body)
+
+        st, _, _ = self._req("GET", "/static/../../etc/passwd")
+        self.assertEqual(st, 404)
+
+        # UI_VERSION incorporates static assets (not just dashboard.HTML)
+        html_only = hashlib.sha1(dashboard.HTML.encode()).hexdigest()[:12]
+        self.assertEqual(len(dashboard.UI_VERSION), 12)
+        self.assertNotEqual(dashboard.UI_VERSION, html_only)
+
+    def test_model_catalog_get_save_reject_reset(self) -> None:
+        st, raw, _ = self._req("GET", "/api/model-catalog")
+        self.assertEqual(st, 200)
+        j = json.loads(raw)
+        self.assertTrue(j["ok"])
+        self.assertEqual(j["source"], "builtin")
+
+        # Valid narrowing + extra model
+        st, raw, _ = self._req(
+            "POST",
+            "/api/model-catalog",
+            body={
+                "action": "save",
+                "data": {
+                    "version": 1,
+                    "extra_models": {"claude": ["claude-custom-test"]},
+                    "effort_contracts": {"gpt-6.2-sol": ["high", "xhigh"]},
+                },
+            },
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 200, raw.decode("utf-8"))
+        j = json.loads(raw)
+        self.assertEqual(j["source"], "custom")
+        self.assertIn("claude-custom-test", j["catalog"]["engines"]["claude"]["models"])
+
+        # Reject widening ("max" not in builtin gpt-6.2-sol contract)
+        st, raw, _ = self._req(
+            "POST",
+            "/api/model-catalog",
+            body={
+                "action": "save",
+                "data": {"version": 1, "effort_contracts": {"gpt-6.2-sol": ["max", "high"]}},
+            },
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 400)
+
+        # Guidelines modal preserves sidebar scroll position across re-renders
+        st_js, raw_js, _ = self._req("GET", "/static/guidelines.js")
+        self.assertEqual(st_js, 200)
+        js_txt = raw_js.decode("utf-8")
+        self.assertIn("_captureModalScroll", js_txt)
+        self.assertIn("nextSide.scrollTop = GL.sideScrollTop", js_txt)
+
+        # Reject unknown top-level key / advanced_prefix override
+        st, raw, _ = self._req(
+            "POST",
+            "/api/model-catalog",
+            body={"action": "save", "data": {"version": 1, "engines": {"claude": {"advanced_prefix": "haiku"}}}},
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 400)
+
+        # Reset back to builtin
+        st, raw, _ = self._req(
+            "POST",
+            "/api/model-catalog",
+            body={"action": "reset"},
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["source"], "builtin")
+
+    def test_guidelines_file_validation_save_reset_and_perspectives(self) -> None:
+        # Overview (includes extracted markdown headings for UI display fallback)
+        st, raw, _ = self._req("GET", "/api/guidelines")
+        self.assertEqual(st, 200)
+        ov = json.loads(raw)
+        self.assertTrue(ov["ok"])
+        self.assertGreater(len(ov["perspectives"]), 0)
+        self.assertTrue(any(p.get("heading") for p in ov["perspectives"]))
+        self.assertTrue(any(f.get("heading") for f in ov["files"] if f["path"].endswith(".md")))
+
+        # Path traversal & disallowed files -> 400
+        for bad_path in ("../config.json", "30-stages/diagnostic.md", "00-core/foo.json"):
+            st, _, _ = self._req("GET", f"/api/guidelines/file?path={bad_path}")
+            self.assertEqual(st, 400, f"expected 400 GET for {bad_path}")
+            st, _, _ = self._req(
+                "POST",
+                "/api/guidelines/file",
+                body={"action": "save", "path": bad_path, "content": "x"},
+                headers={"X-Lookout-Action": "1"},
+            )
+            self.assertEqual(st, 400, f"expected 400 POST for {bad_path}")
+
+        # Stage tokens exposed for 30-stages/verify.md
+        st, raw, _ = self._req("GET", "/api/guidelines/file?path=30-stages/verify.md")
+        self.assertEqual(st, 200)
+        fd = json.loads(raw)
+        self.assertIsNotNone(fd["stage_tokens"])
+        self.assertGreater(len(fd["stage_tokens"]["required"]), 0)
+
+        # Missing required stage token -> 400 without writing disk
+        st, raw, _ = self._req(
+            "POST",
+            "/api/guidelines/file",
+            body={"action": "save", "path": "30-stages/verify.md", "content": "broken template without tokens"},
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 400)
+        self.assertFalse((self.custom_gl / "30-stages/verify.md").exists())
+
+        # Nested quantifier ReDoS in policy.override.json -> 400 without writing disk
+        bad_policy = json.dumps({"types": {"security": {"added_line_regex": ["(a+)+$"]}}})
+        st, raw, _ = self._req(
+            "POST",
+            "/api/guidelines/file",
+            body={"action": "save", "path": "policy.override.json", "content": bad_policy},
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 400)
+        self.assertFalse((self.custom_gl / "policy.override.json").exists())
+
+        # Valid save + reset
+        st, raw, _ = self._req(
+            "POST",
+            "/api/guidelines/file",
+            body={"action": "save", "path": "00-core/scope-and-blocking.md", "content": "# Custom Contract\n- rule 1\n"},
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 200, raw.decode("utf-8"))
+        self.assertTrue((self.custom_gl / "00-core/scope-and-blocking.md").is_file())
+
+        st, raw, _ = self._req(
+            "POST",
+            "/api/guidelines/file",
+            body={"action": "reset", "path": "00-core/scope-and-blocking.md"},
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse((self.custom_gl / "00-core/scope-and-blocking.md").exists())
+
+        # Perspective toggle + create custom perspective
+        first_pid = ov["perspectives"][0]["id"]
+        st, raw, _ = self._req(
+            "POST",
+            "/api/guidelines/file",
+            body={"action": "perspective", "id": first_pid, "enabled": False},
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 200, raw.decode("utf-8"))
+        ov2 = json.loads(raw)["overview"]
+        toggled = [p for p in ov2["perspectives"] if p["id"] == first_pid][0]
+        self.assertFalse(toggled["enabled"])
+
+        st, raw, _ = self._req(
+            "POST",
+            "/api/guidelines/file",
+            body={
+                "action": "perspective",
+                "id": "payment_guard",
+                "enabled": True,
+                "path_globs": ["**/pay/**"],
+                "trigger_summary": "결제 경로 변경",
+                "content": "# Payment Guard\n- 멱등성 키 검증\n",
+            },
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 200, raw.decode("utf-8"))
+        ov3 = json.loads(raw)["overview"]
+        self.assertTrue(any(p["id"] == "payment_guard" for p in ov3["perspectives"]))
+
+        # Resetting a custom perspective file prunes policy.override.json cleanly (no orphan/fallback)
+        st, raw, _ = self._req(
+            "POST",
+            "/api/guidelines/file",
+            body={"action": "reset", "path": "10-domains/payment_guard.md"},
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 200, raw.decode("utf-8"))
+        ov4 = json.loads(raw)["overview"]
+        self.assertFalse(any(p["id"] == "payment_guard" for p in ov4["perspectives"]))
+        self.assertFalse(any(i.get("severity") == "error" for i in ov4["validation"]))
+        self.assertNotEqual(ov4["source"], "builtin_fallback")
+
+    def test_preview_with_draft_and_sandbox_lifecycle_mocked(self) -> None:
+        # 0-LLM inline preview with unsaved draft
+        st, raw, _ = self._req(
+            "POST",
+            "/api/guidelines/preview",
+            body={
+                "title": "feat: add payment checkout",
+                "diff_text": "diff --git a/src/pay/checkout.py b/src/pay/checkout.py\n+++ b/src/pay/checkout.py\n+def charge(): pass\n",
+                "draft_files": {
+                    "00-core/scope-and-blocking.md": "# Draft Contract Marker XYZ123\n- check idempotency\n"
+                },
+            },
+            headers={"X-Lookout-Action": "1"},
+        )
+        self.assertEqual(st, 200, raw.decode("utf-8"))
+        res = json.loads(raw)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res.get("prompts"), res)
+        self.assertIn("Draft Contract Marker XYZ123", res["prompts"][0]["prompt"])
+
+        # Mocked sandbox start / busy 409 / status / cancel
+        with mock.patch.object(
+            guideline_test,
+            "start_sandbox_test",
+            return_value={"ok": True, "run_id": "run_test_1", "status": "starting"},
+        ):
+            st, raw, _ = self._req(
+                "POST",
+                "/api/guidelines/test/start",
+                body={"repo": "org/repo", "pr_number": 42, "compare": True},
+                headers={"X-Lookout-Action": "1"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["run_id"], "run_test_1")
+
+        with mock.patch.object(
+            guideline_test,
+            "start_sandbox_test",
+            return_value={"ok": False, "error": "busy", "active_run_id": "run_test_1"},
+        ):
+            st, _, _ = self._req(
+                "POST",
+                "/api/guidelines/test/start",
+                body={"repo": "org/repo", "pr_number": 42},
+                headers={"X-Lookout-Action": "1"},
+            )
+            self.assertEqual(st, 409)
+
+        with mock.patch.object(
+            guideline_test,
+            "read_sandbox_status",
+            return_value={"run_id": "run_test_1", "status": "done", "comparison": {"summary": {"added": 1}}},
+        ):
+            st, raw, _ = self._req("GET", "/api/guidelines/test?run_id=run_test_1")
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["status"], "done")
+
+        with mock.patch.object(
+            guideline_test,
+            "cancel_sandbox_test",
+            return_value={"ok": True, "run_id": "run_test_1", "status": "cancelled"},
+        ):
+            st, raw, _ = self._req(
+                "POST",
+                "/api/guidelines/test/cancel",
+                body={"run_id": "run_test_1"},
+                headers={"X-Lookout-Action": "1"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["status"], "cancelled")
+
+    def test_guidelines_js_syntax_and_xss_escape(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        js_path = REPO_ROOT / "src" / "web" / "guidelines.js"
+        cp = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+
+        smoke = (
+            "const fs=require('fs'), vm=require('vm');"
+            "const code=fs.readFileSync(process.argv[1],'utf8');"
+            "const modal={className:'',innerHTML:''};"
+            "const ov={classList:{add(){},remove(){}}};"
+            "const ctx={"
+            "  window:{},"
+            "  document:{getElementById(id){return id==='modal'?modal:(id==='ov'?ov:null);}},"
+            "  console,"
+            "  fetch: async (url)=>({"
+            "    status:200,"
+            "    json: async ()=> url.includes('/api/guidelines/file')"
+            "      ? {ok:true,path:'00-core/scope-and-blocking.md',source:'builtin',"
+            "         content:'# 계약 제목\\n\\n- **스코프 (`base` 구분)**: 항목 `code` **bold**\\n- <script>x()</script> [bad](javascript:alert(1))',"
+            "         builtin_content:'# 계약 제목',stage_tokens:null}"
+            "      : {ok:true,source:'builtin',guidelines_hash:'abc',override_count:0,"
+            "         perspectives:[{id:'security_auth',guideline:'10-domains/security-auth-env.md',enabled:true,source:'builtin',is_builtin:true,heading:''}],"
+            "         files:[{path:'00-core/scope-and-blocking.md',source:'builtin',heading:''}]}"
+            "  })"
+            "};"
+            "vm.createContext(ctx);"
+            "vm.runInContext('let DATA=[{id:7,repo:\"org/r\",pr:12,title:\"Very long PR title that should be ellipsized in dropdown <PR>\"}];', ctx);"
+            "vm.runInContext(code, ctx);"
+            "const html=ctx.window.renderConfigWarningsHtml({"
+            "  catalog_warning:'<img src=x onerror=alert(1)>',"
+            "  guidelines_warning:'<script>bad()</script>'"
+            "});"
+            "if(html.includes('<img')||html.includes('<script>')) process.exit(2);"
+            "if(!html.includes('&lt;img')||!html.includes('&lt;script&gt;')) process.exit(3);"
+            "ctx.window.openGuidelinesModal().then(()=>{"
+            "  if(!modal.innerHTML.includes('r #12')) process.exit(4);"
+            "  if(modal.innerHTML.includes('#undefined')) process.exit(13);"
+            "  if(!modal.innerHTML.includes('…')) process.exit(14);"
+            "  if(!modal.innerHTML.includes('보안 · 인증 · 환경설정')) process.exit(5);"
+            "  if(!modal.innerHTML.includes('1. 스코프 · 입증 책임 · 차단 등급')) process.exit(6);"
+            "  if(modal.innerHTML.includes('<PR>')) process.exit(7);"
+            "  if(!modal.innerHTML.includes('gl-md-view')||!modal.innerHTML.includes('<h1>계약 제목</h1>')) process.exit(9);"
+            "  if(!modal.innerHTML.includes('<strong>스코프 (<code>base</code> 구분)</strong>:')) process.exit(15);"
+            "  if(modal.innerHTML.includes('**스코프')) process.exit(16);"
+            "  if(modal.innerHTML.includes('<textarea id=\"glTextarea\"')) process.exit(10);"
+            "  if(modal.innerHTML.includes('<script>x()')||modal.innerHTML.includes('href=\"javascript:')) process.exit(11);"
+            "  ctx.window.glSetViewMode('edit');"
+            "  if(!modal.innerHTML.includes('<textarea id=\"glTextarea\"')) process.exit(12);"
+            "}).catch((e)=>{console.error(e);process.exit(8);});"
+        )
+        cp2 = subprocess.run([node, "-e", smoke, str(js_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(cp2.returncode, 0, f"XSS smoke failed: rc={cp2.returncode} {cp2.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()
