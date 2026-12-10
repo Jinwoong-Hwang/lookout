@@ -203,6 +203,9 @@ rm -rf ~/lookout "$HOME/Library/Logs/Lookout"   # clone 디렉토리(상태·con
 ```
 > 예전 버전에서 이슈 작업을 썼다면 `~/lookout/workspaces/` 의 구현 워크트리가 **부모 체크아웃**(당시 `impl_repo_paths`)에 등록돼 있습니다. 지운 뒤 각 repo에서 `git worktree prune`.
 
+## 기여
+버그 제보·기능 제안·PR 절차와 브랜치/리뷰 규칙은 [CONTRIBUTING.md](CONTRIBUTING.md)를 참고하세요.
+
 ## 한계
 - **macOS 전용** (launchd · WKWebView 앱)
 - 1인 1인스턴스 — 호스팅 공용 서비스 아님 (댓글·승인은 본인 계정)
