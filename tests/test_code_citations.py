@@ -6,11 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src import code_citations, comment_digest, config, db, engines
-try:
-    from src import finding_review
-except ImportError:
-    finding_review = None
+from src import code_citations, comment_digest, config, db, engines, finding_review
 
 REPO = "zigbang/ceo-client"
 PR = 1349
@@ -99,7 +95,6 @@ class CodeCitationsTest(unittest.TestCase):
         self.assertIn('2 | const status = searchParams.get("status") || "open"', c0["snippet"])
         self.assertEqual(c0["provenance"], "repo_verified")
 
-    @unittest.skipIf(finding_review is None, "finding_review lands in PR 5/5")
     def test_finding_review_downgrades_unverified_and_missing_citations(self):
         lines_by_path = {
             "src/useAdItemListFilter.ts": [
@@ -172,7 +167,6 @@ class CodeCitationsTest(unittest.TestCase):
         self.assertEqual(len(res_ok["code_citations"]), 1)
         self.assertIn('|| "open"', res_ok["code_citations"][0]["snippet"])
 
-    @unittest.skipIf(finding_review is None, "finding_review lands in PR 5/5")
     def test_finding_review_job_reuses_cache_unless_forced(self):
         cid = db.upsert_card(self.c, f"review:{REPO}#{PR}@{HEAD[:10]}", "review", REPO, PR, "commented", head_sha=HEAD)
         fid = db.upsert_finding(

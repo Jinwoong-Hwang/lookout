@@ -8,20 +8,21 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import csv
 import datetime
 import hashlib
 import io
 import ipaddress
-import sqlite3
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (approver, comment_digest, commenter, config, db, diagnostic, engines, feedback, ghclient,
-               guideline_api, guideline_store, health, keys, model_catalog, poller, profiles, recap,
-               review_store, router, settings, tick, worktree)
+from . import (approver, comment_digest, commenter, config, db, diagnostic, engines, feedback, finding_review, ghclient, health,
+               guideline_api, guideline_store, guidelines, handler, keys, model_catalog, poller, pr_classifier, profiles,
+               progress, recap, relax, relax_infer, relax_review, review_store, router, settings, tick, ui, worktree)
 from .config import CFG
 
 LOG = logging.getLogger(__name__)
@@ -37,7 +38,10 @@ def _kick_fast_stages():
 
 def kick_tick(mode: str = ""):
     """클릭 즉시 tick을 깨워 리뷰/승인이 바로 시작되게 함 (5분 주기 대기 회피).
-    이미 도는 tick이 있으면 flock 때문에 새 프로세스는 즉시 종료(무해)."""
+    - mode="" (기본): Fast Loop (fast.lock) + Slow Loop (tick.lock) 시도.
+    - mode="fast": Fast Loop만 실행 (tick.lock 무관).
+    - mode="fast-stages": commenting->lgtm->approve_blocked만 실행 (blocking=True, tick.lock 무관).
+    - mode="slow": Slow Loop만 실행 (tick.lock)."""
     cmd = [os.sys.executable, "-m", "src.tick"]
     if mode in ("fast", "fast-stages", "slow"):
         cmd.append(f"--{mode}")
@@ -55,17 +59,13 @@ WRITE_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in
                        CFG.get("dashboard_write_networks", ["127.0.0.0/8", "::1/128"]))
 
 LANES = [
-    ("triage", "📥 Triage (리뷰 대기)"),
-    ("intake", "⏳ 시작됨"),
-    ("reviewing", "🔍 리뷰 중"),
-    ("verifying", "🧪 검증 중"),
-    ("commenting", "✍️ 댓글 작성"),
-    ("commented", "💬 댓글 완료"),
-    ("lgtm", "✅ LGTM"),
-    ("approve_blocked", "🔒 승인 대기"),
-    ("approving", "🚀 승인 중"),
-    ("done", "🏁 완료 · 머지 대기"),
-    ("failed", "⚠️ 실패 (재시도 필요)"),
+    ("triage", "📥 리뷰 대상", ["triage"], False),
+    ("intake", "⏳ 대기열", ["intake"], False),
+    ("reviewing", "🔍 리뷰 진행", ["reviewing", "verifying", "commenting", "lgtm"], False),
+    ("commented", "💬 피드백 완료", ["commented"], False),
+    ("approve_blocked", "🔒 승인 대기", ["approve_blocked", "approving"], False),
+    ("done", "🏁 머지 대기", ["done"], False),
+    ("failed", "⚠️ 실패", ["failed"], False),
 ]
 
 def build_board():
@@ -76,48 +76,222 @@ def build_board():
             "SELECT * FROM cards WHERE kind NOT IN ('root','issue') AND status!='archived'"
             " ORDER BY updated_at DESC"
         ).fetchall()
-        active_prs = {(card["repo"], int(card["pr_number"])) for card in cards}
-        health_by_pr = {
-            (r["repo"], int(r["pr_number"])): r
-            for r in c.execute("SELECT * FROM pr_health_signals").fetchall()
-            if (r["repo"], int(r["pr_number"])) in active_prs
-        } if active_prs else {}
+        # 머지 대기(done) 레인에 같은 PR 의 구형 커밋 카드가 중복 노출되지 않게 최신 1건만 유지
+        active_pr_heads = {
+            (r["repo"], r["pr_number"]): (r["head_sha"] or "")
+            for r in cards if r["status"] != "done"
+        }
+        seen_done_prs: set[tuple[str, int]] = set()
+        deduped_cards = []
+        for r in cards:
+            if r["status"] == "done":
+                prk = (r["repo"], r["pr_number"])
+                if prk in seen_done_prs:
+                    continue
+                if prk in active_pr_heads and active_pr_heads[prk] and r["head_sha"] and active_pr_heads[prk] != r["head_sha"]:
+                    continue
+                seen_done_prs.add(prk)
+            deduped_cards.append(r)
+        cards = deduped_cards
+        done_keys = [card["key"] for card in cards if card["status"] == "done"]
+        done_event_by_key: dict[str, tuple[str, float]] = {}
+        if done_keys:
+            ph = ",".join("?" for _ in done_keys)
+            for r in c.execute(
+                f"""SELECT key, type, ts FROM events
+                    WHERE key IN ({ph})
+                      AND type IN ('approve_done','approve_already_by_me','approve_dryrun','lgtm_own_pr','approve_skipped_policy')
+                    ORDER BY id DESC""",
+                tuple(done_keys),
+            ).fetchall():
+                if r["key"] not in done_event_by_key:
+                    done_event_by_key[r["key"]] = (r["type"], float(r["ts"] or 0))
+        out = []
+        timing_stats = progress.load_timing_stats(c)
+        pool_configured = engines.is_auto_pool_configured(c)
+        gpolicy_cached = None
+        if pool_configured:
+            try:
+                gpolicy_cached = guidelines.load_policy()
+            except Exception:  # noqa: BLE001 - N2: never break /api/board on policy.json error
+                gpolicy_cached = None
+        attempt_counts = {
+            (r["repo"], r["pr_number"]): int(r["n"])
+            for r in c.execute(
+                "SELECT repo, pr_number, COUNT(*) n FROM review_attempts WHERE status='completed' GROUP BY repo, pr_number"
+            ).fetchall()
+        }
+        legacy_review_counts = {
+            (r["repo"], r["pr_number"]): int(r["n"])
+            for r in c.execute(
+                "SELECT repo, pr_number, COUNT(*) n FROM cards WHERE (kind='review' AND status IN ('commented','lgtm','done')) OR kind='approve' GROUP BY repo, pr_number"
+            ).fetchall()
+        }
+        # S1: 내 열린 차단 · 타 리뷰어(exists) 열린 차단 · 차단 작성자 결정 대기를 따로 센다(행당 1개 사유).
+        open_blocking_counts: dict[tuple[str, int], int] = {}
+        foreign_blocking_counts: dict[tuple[str, int], int] = {}
+        pending_blocking_counts: dict[tuple[str, int], int] = {}
+        for r in c.execute(
+            "SELECT repo, pr_number, "
+            "SUM(CASE WHEN status IN ('posted','confirmed','unresolved') AND COALESCE(comment_id,'') != 'exists' THEN 1 ELSE 0 END) mine, "
+            "SUM(CASE WHEN status IN ('posted','confirmed','unresolved') AND comment_id = 'exists' THEN 1 ELSE 0 END) foreign_n, "
+            "SUM(CASE WHEN status IN ('dismiss_pending','defer_pending') THEN 1 ELSE 0 END) pending_n "
+            f"FROM findings WHERE {db.BLOCKING_SQL} "
+            "AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending') "
+            "GROUP BY repo, pr_number"
+        ).fetchall():
+            k = (r["repo"], r["pr_number"])
+            open_blocking_counts[k] = int(r["mine"] or 0)
+            foreign_blocking_counts[k] = int(r["foreign_n"] or 0)
+            pending_blocking_counts[k] = int(r["pending_n"] or 0)
+        # M2: PR 단위 차단(타 리뷰어 열린 차단·차단 결정 대기)은 원래 카드가 보관(archived)돼도
+        # 현재 카드에서 보이고 처리할 수 있어야 한다 — PR 마다 가장 최근 review 카드에 함께 싣는다.
+        newest_review_by_pr: dict[tuple[str, int], int] = {}
+        for card in cards:
+            if card["kind"] == "review":
+                k = (card["repo"], card["pr_number"])
+                newest_review_by_pr[k] = max(newest_review_by_pr.get(k, 0), int(card["id"]))
+        closure_history_by_pr: dict[tuple[str, int], list[dict]] = {}
+        dismissed_split_by_pr: dict[tuple[str, int], list[int]] = {}  # [accepted, withdrawn]
+        active_prs = {(card["repo"], card["pr_number"]) for card in cards}
+        health_by_pr = {(row["repo"], row["pr_number"]): row
+                        for row in c.execute("SELECT * FROM pr_health_signals") if (row["repo"], row["pr_number"]) in active_prs}
         latest_diagnostics = {}
-        if active_prs:
-            for row in c.execute("""
-                SELECT repo, pr_number, id, status, verdict, head_sha FROM pr_diagnostics
-                WHERE id IN (
-                    SELECT MAX(id) FROM pr_diagnostics
-                    WHERE NOT (status='failed' AND error='cancelled')
-                    GROUP BY repo, pr_number
-                )
-            """).fetchall():
-                pk = (row["repo"], int(row["pr_number"]))
-                if pk in active_prs:
-                    latest_diagnostics[pk] = {k: row[k] for k in ("id", "status", "verdict", "head_sha")}
+        for row in c.execute("""
+            SELECT repo, pr_number, id, status, verdict, head_sha FROM pr_diagnostics
+            WHERE id IN (
+                SELECT MAX(id) FROM pr_diagnostics
+                WHERE NOT (status='failed' AND error='cancelled')
+                GROUP BY repo, pr_number
+            )
+            """):
+            pr_key = (row["repo"], row["pr_number"])
+            if pr_key in active_prs:
+                latest_diagnostics[pr_key] = {key: row[key] for key in ("id", "status", "verdict", "head_sha")}
+        relax_by_pr = relax.bulk_pr_relax_summaries(c, active_prs) if active_prs else {}
         stale_pr_days = settings.effective(c, "stale_pr_days")
         dormant_pr_days = settings.effective(c, "dormant_pr_days")
         try:
             latest_pass_gap_by_pr = comment_digest.bulk_latest_pass_gap_digests(c, active_prs) if active_prs else {}
         except sqlite3.OperationalError:
             latest_pass_gap_by_pr = {}
-        out = []
+        acked_foreign_tokens_by_pr: dict[tuple[str, int], set[str]] = {}
+        if active_prs:
+            for r in c.execute(
+                """SELECT c.repo, c.pr_number, e.detail
+                   FROM events e
+                   JOIN cards c ON c.key = e.key
+                   WHERE c.kind='review'
+                     AND e.type IN ('comment_posted', 'comment_dryrun_published')"""
+            ).fetchall():
+                pk = (r["repo"], r["pr_number"])
+                if pk not in active_prs or not r["detail"]:
+                    continue
+                try:
+                    det = json.loads(r["detail"])
+                except ValueError:
+                    continue
+                btxt = str((det or {}).get("body") or "") if isinstance(det, dict) else ""
+                for m in commenter._FOREIGN_ACK_RE.finditer(btxt):
+                    toks = acked_foreign_tokens_by_pr.setdefault(pk, set())
+                    for tok in m.group(1).split(","):
+                        tok = tok.strip()
+                        if tok:
+                            toks.add(tok)
+            for r in c.execute(
+                """SELECT id, card_id, repo, pr_number, head_sha, title, file, line, status,
+                          blocking_level, comment_id, updated_at,
+                          decision_kind, decision_evidence, decision_follow_up, decision_comment_id
+                   FROM findings
+                   WHERE status IN ('dismissed', 'deferred', 'resolved')
+                   ORDER BY id DESC"""
+            ).fetchall():
+                k = (r["repo"], r["pr_number"])
+                if k not in active_prs:
+                    continue
+                if r["status"] == "dismissed":
+                    sp = dismissed_split_by_pr.setdefault(k, [0, 0, 0])
+                    ev_s = (r["decision_evidence"] or "").strip()
+                    if ev_s in ("operator override", approver.NON_BLOCKING_DELETE_EVIDENCE) or ev_s.startswith(("relax_request:", "self_relax:")):
+                        sp[1] += 1
+                    elif ev_s == approver.LOCAL_ACCEPT_EVIDENCE:
+                        sp[2] += 1
+                    else:
+                        sp[0] += 1
+                bucket = closure_history_by_pr.setdefault(k, [])
+                if len(bucket) < 20:
+                    bucket.append({
+                        "id": int(r["id"]),
+                        "card_id": int(r["card_id"]) if r["card_id"] is not None else None,
+                        "head_sha": r["head_sha"] or "",
+                        "title": r["title"] or "",
+                        "file": r["file"] or "",
+                        "line": r["line"] or "",
+                        "status": r["status"] or "",
+                        "blocking_level": (r["blocking_level"] if "blocking_level" in r.keys() else None) or "",
+                        "comment_id": r["comment_id"],
+                        "updated_at": r["updated_at"],
+                        "decision_kind": r["decision_kind"] or "",
+                        "decision_evidence": (r["decision_evidence"] or "")[:240],
+                        "decision_follow_up": (r["decision_follow_up"] or "")[:160],
+                        "decision_comment_id": r["decision_comment_id"] or "",
+                    })
         for card in cards:
             meta = json.loads(card["payload"]) if card["payload"] else {}
             if isinstance(meta, str):  # tolerate legacy double-encoded payloads
                 meta = json.loads(meta)
             findings = []
-            for f in db.findings_for_card(c, card["id"]):
+            f_rows = db.findings_for_card(c, card["id"])
+            if not f_rows and card["kind"] == "approve":
+                f_rows = _approve_card_non_blocking_findings(c, card, meta)
+            pr_key0 = (card["repo"], card["pr_number"])
+            if card["kind"] == "review" and newest_review_by_pr.get(pr_key0) == card["id"]:
+                seen_ids = {int(f["id"]) for f in f_rows}
+                extra_rows = list(db.open_foreign_blocking_findings(c, card["repo"], card["pr_number"]))
+                extra_rows += list(db.pending_blocking_decision_findings(c, card["repo"], card["pr_number"]))
+                # F8: 최신 doc 카드에는 보관된 이전 카드가 소유한 내 게시 열린 차단과 기존 결정 대기(비차단 포함)를 표시한다.
+                if profiles.policy_from_card(card).get("profile_type") == "doc":
+                    extra_rows += list(db.open_my_blocking_findings(c, card["repo"], card["pr_number"]))
+                    extra_rows += list(db.pending_decision_findings(c, card["repo"], card["pr_number"]))
+                f_rows = list(f_rows)
+                for xr in extra_rows:
+                    if int(xr["id"]) not in seen_ids:
+                        seen_ids.add(int(xr["id"]))
+                        f_rows.append(xr)
+            try:
+                disp_by_fid = relax.latest_dispositions_by_finding_ids(c, [int(f["id"]) for f in f_rows])
+            except sqlite3.OperationalError:
+                disp_by_fid = {}
+            for f in f_rows:
                 detail = json.loads(f["body"]) if f["body"] else {}
                 findings.append({
+                    "card_id": f["card_id"],
+                    "head_sha": f["head_sha"] or "",
+                    "foreign": f["comment_id"] == "exists",
                     "id": f["id"], "status": f["status"], "severity": f["severity"],
                     "confidence": f["confidence"], "file": f["file"], "line": f["line"],
                     "title": f["title"], "problem": detail.get("problem", ""),
                     "fix": detail.get("fix", ""),
+                    "exit_criteria": detail.get("exit_criteria") or "",
+                    "blocking_level": (f["blocking_level"] if "blocking_level" in f.keys() else None) or "",
+                    "decision_kind": (f["decision_kind"] if "decision_kind" in f.keys() else None) or "",
+                    "demoted_from": detail.get("demoted_from") or "",
+                    "demote_category": detail.get("demote_category") or "",
+                    "demote_reason": detail.get("demote_reason") or "",
                     "comment_id": f["comment_id"],
+                    "foreign_comment_url": detail.get("foreign_comment_url") or "",
+                    "foreign_reviewer": detail.get("foreign_reviewer") or "",
+                    "foreign_question_comment_url": detail.get("foreign_question_comment_url") or "",
+                    "foreign_question_head_sha": detail.get("foreign_question_head_sha") or "",
+                    "foreign_ack_posted": bool(
+                        f["comment_id"] == "exists"
+                        and commenter._foreign_fp_token(f["fp"]) in acked_foreign_tokens_by_pr.get(pr_key0, set())
+                    ),
                     "decision_comment_id": f["decision_comment_id"],
                     "decision_evidence": f["decision_evidence"],
                     "decision_follow_up": f["decision_follow_up"],
+                    "latest_disposition": disp_by_fid.get(int(f["id"])),
+                    "updated_at": f["updated_at"],
                 })
             # 마지막 게시 시도가 조용히 끝났으면 그 사유를 카드가 말해야 한다 —
             # "댓글완료" 만 보이면 운영자가 DB 를 열어야 이유를 안다(실사용 지적)
@@ -132,17 +306,88 @@ def build_board():
                     " LIMIT 1", (card["key"], card["key"])).fetchone():
                 quiet = None      # 그 뒤에 실제로 게시됐으면 사유를 띄우지 않는다
             ev = c.execute(
-                "SELECT type, detail FROM events WHERE key=? AND type IN ('comment_dryrun','comment_posted','comment_dryrun_published') ORDER BY id",
+                "SELECT id, type, detail FROM events WHERE key=? AND type IN "
+                "('comment_dryrun','comment_posted','comment_dryrun_published','comment_post_recovered') ORDER BY id",
                 (card["key"],),
             ).fetchall()
+            last_pub_id = max(
+                (int(e["id"]) for e in ev if e["type"] in ("comment_posted", "comment_dryrun_published", "comment_post_recovered")),
+                default=0,
+            )
             comments = []
+            url_idx: dict[str, int] = {}
             for e in ev:
+                if e["type"] == "comment_dryrun" and last_pub_id and int(e["id"]) < last_pub_id:
+                    continue
                 d = json.loads(e["detail"]) if e["detail"] else {}
-                comments.append({"type": e["type"], "body": d.get("body", ""), "url": d.get("url", "")})
-            dryrun_pending = c.execute(
-                "SELECT 1 FROM findings WHERE card_id=? AND comment_id='DRYRUN' LIMIT 1",
-                (card["id"],),
-            ).fetchone() is not None
+                item = {"type": e["type"], "body": d.get("body", ""), "url": d.get("url", "")}
+                u = (item["url"] or "").strip()
+                if u and u in url_idx:
+                    prev = comments[url_idx[u]]
+                    if item["body"] and not prev["body"]:
+                        comments[url_idx[u]] = item
+                    continue
+                if u:
+                    url_idx[u] = len(comments)
+                comments.append(item)
+            approve_comment = ""
+            if card["kind"] == "approve":
+                if card["status"] == "done":
+                    aev = c.execute(
+                        "SELECT detail FROM events WHERE key=? AND type IN ('approve_done','approve_dryrun') ORDER BY id DESC LIMIT 1",
+                        (card["key"],),
+                    ).fetchone()
+                    if aev and aev["detail"]:
+                        try:
+                            approve_comment = (json.loads(aev["detail"]).get("body") or "").strip()
+                        except ValueError:
+                            approve_comment = ""
+                if not approve_comment:
+                    try:
+                        approve_comment = approver.preview_approve_body(c, card)
+                    except Exception:  # noqa: BLE001 - tolerate minimal test schemas
+                        approve_comment = ""
+            # review 전용 publish_dryrun 버튼 근거. approve·진행중·archived·silent 카드에는 절대 켜지 않는다(M4 + F1).
+            card_pol = profiles.policy_from_card(card)
+            has_doc_reminder_pending = (
+                card["kind"] == "review"
+                and card["status"] in ("commented", "lgtm", "done")
+                and card_pol.get("comment_policy") != "silent"
+                and card_pol.get("profile_type") == "doc"
+                and commenter._valid_doc_reminder_ready(
+                    c, card, meta, db.open_my_blocking_findings(c, card["repo"], card["pr_number"])
+                ) is not None
+            )
+            has_foreign_ack_pending = (
+                card["kind"] == "review"
+                and card["status"] in ("commented", "lgtm", "done")
+                and card_pol.get("comment_policy") != "silent"
+                and commenter._valid_foreign_ack_ready(
+                    c, card, meta, db.open_foreign_blocking_findings(c, card["repo"], card["pr_number"])
+                ) is not None
+            )
+            dryrun_pending = (
+                card["kind"] == "review"
+                and card["status"] in ("commented", "lgtm", "done")
+                and card_pol.get("comment_policy") != "silent"
+                and (db.dryrun_findings_for_card(c, card["id"]) > 0 or has_doc_reminder_pending or has_foreign_ack_pending)
+            )
+            # M4: 승인 게이트의 근거 review 에 남은 미게시 DRYRUN 지적 수(None = 근거 미해석·미확인).
+            dryrun_findings_count = None
+            gate_source_id = None
+            approve_blockers: list[str] = []
+            if card["kind"] == "approve" and card["status"] in ("approve_blocked", "approving"):
+                try:
+                    dryrun_findings_count = approver.gate_dryrun_findings_count(c, card)
+                    src_row = approver.gate_source_review(c, card)
+                    gate_source_id = int(src_row["id"]) if src_row is not None else None
+                except Exception:  # noqa: BLE001 - tolerate minimal test schemas
+                    dryrun_findings_count = None
+                if profiles.pipeline_of(card) == "hybrid":
+                    try:
+                        approve_blockers = approver.current_blockers(c, card)
+                    except Exception:  # noqa: BLE001
+                        approve_blockers = []
             clo = db.closure_counts(c, card["repo"], card["pr_number"])
             err = ""
             if card["status"] == "failed":
@@ -178,14 +423,62 @@ def build_board():
                     " ORDER BY id DESC LIMIT 1", (card["key"],)).fetchone()
                 detail = json.loads(audit["detail"]) if audit and audit["detail"] else {}
                 err = "경로 감사 실패 · 승인 차단: " + str(detail.get("error") or "감사 결과를 확인할 수 없습니다")[:300]
-            pr_key = (card["repo"], int(card["pr_number"]))
-            h_row = health_by_pr.get(pr_key)
-            signals = health.evaluate_card_risks(c, card, h_row)
+            pr_st = db.get_pr_review_state(c, card["repo"], card["pr_number"]) or {}
+            blockers = db.lgtm_blockers(c, card) if card["kind"] == "review" else []
+            auto_preview = meta.get("auto_preview")
+            if (
+                card["status"] == "triage"
+                and isinstance(auto_preview, dict)
+                and auto_preview.get("tier")
+                and pool_configured
+                and gpolicy_cached is not None
+            ):
+                try:
+                    revs = engines.auto_reviewers_for_tier(
+                        c, gpolicy_cached, auto_preview["tier"], commit_state=False,
+                        repo_policy=profiles.policy_from_card(card),
+                    )
+                    if revs:
+                        s_lbl, s_mods = pr_classifier.format_reviewer_preview(revs)
+                        auto_preview = {
+                            **auto_preview,
+                            "short_label": s_lbl,
+                            "models": s_mods,
+                            "slots": len(revs),
+                        }
+                except Exception:  # noqa: BLE001 - best-effort live preview
+                    pass
+            pr_key = (card["repo"], card["pr_number"])
+            prior_reviews = attempt_counts.get(pr_key, 0) or legacy_review_counts.get(pr_key, 0)
+            open_blocking_n = open_blocking_counts.get(pr_key, 0)
+            signals = health.evaluate_card_risks(
+                c, card, health_by_pr.get(pr_key),
+                open_blocking={"mine": open_blocking_n, "foreign": foreign_blocking_counts.get(pr_key, 0)},
+            )
             foreign_gap = health.evaluate_foreign_gap_signal(
-                c, card, h_row,
+                c, card, health_by_pr.get(pr_key),
                 latest_pass_gap=latest_pass_gap_by_pr.get(pr_key),
             )
-            h_meta_cur = health._object(h_row["metrics_json"]) if h_row is not None else {}
+            card_progress = progress.compute_card_progress(c, card, meta, timing_stats)
+            done_mode = ""
+            approved_at = 0
+            if card["status"] == "done":
+                ev_type, ev_ts = done_event_by_key.get(card["key"], ("", 0.0))
+                if ev_type == "lgtm_own_pr":
+                    done_mode = "own_pr"
+                elif ev_type == "approve_dryrun":
+                    done_mode = "dryrun"
+                elif ev_type == "approve_skipped_policy":
+                    done_mode = "policy_skip"
+                else:
+                    done_mode = "approved"
+                approved_at = int(ev_ts or card["updated_at"] or 0)
+            h_row_cur = health_by_pr.get(pr_key)
+            h_meta_cur = (
+                health._object(h_row_cur["metrics_json"])
+                if (h_row_cur is not None and h_row_cur["head_sha"] == card["head_sha"])
+                else {}
+            )
             merge_status = meta.get("merge_status") if isinstance(meta.get("merge_status"), dict) else None
             if isinstance(h_meta_cur.get("live_merge_status"), dict):
                 merge_status = h_meta_cur["live_merge_status"]
@@ -196,8 +489,60 @@ def build_board():
                 merge_status, pr_activity,
                 stale_days=stale_pr_days, dormant_days=dormant_pr_days,
             )
+            ap_tier = (auto_preview.get("tier") if isinstance(auto_preview, dict) else "") or ""
+            ap_risks = (auto_preview.get("risk_signals") if isinstance(auto_preview, dict) else None)
+            rp_type = (meta.get("review_policy") or {}).get("profile_type") if isinstance(meta.get("review_policy"), dict) else ""
+            insights = pr_classifier.extract_pr_insights(
+                title=meta.get("title") or "",
+                head_ref=meta.get("head_ref") or "",
+                pr_number=card["pr_number"],
+                tier=meta.get("hybrid_tier") or ap_tier,
+                profile_type=rp_type or "",
+                partial_review=bool(meta.get("partial_review")),
+                sync_human_check=bool(meta.get("sync_human_check")),
+                risk_signals=ap_risks,
+            )
             out.append({
                 "pathway_audit_invalid": bool(meta.get("pathway_audit_invalid")),
+                "progress": card_progress,
+                "pipeline": profiles.pipeline_of(card),
+                "hybrid_tier": meta.get("hybrid_tier") or "",
+                "hybrid_tier_reason": meta.get("hybrid_tier_reason") or (auto_preview.get("tier_reason") if isinstance(auto_preview, dict) else "") or "",
+                "auto_preview": auto_preview,
+                "insights": insights,
+                "health_risks": signals["risks"],
+                "health_metrics": signals["metrics"],
+                "foreign_gap": foreign_gap,
+                "gap_lens": (
+                    meta.get("gap_lens")
+                    if (meta.get("source") == "gap-lens-rereview" and isinstance(meta.get("gap_lens"), dict))
+                    else None
+                ),
+                "gap_lens_resolution": (
+                    meta.get("gap_lens_resolution")
+                    if isinstance(meta.get("gap_lens_resolution"), dict)
+                    else None
+                ),
+                "latest_diagnostic": latest_diagnostics.get(pr_key),
+                "relax": relax_by_pr.get(pr_key),
+                "prior_reviews": int(prior_reviews),
+                "open_blocking": int(open_blocking_n),
+                "foreign_blocking": int(foreign_blocking_counts.get(pr_key, 0)),
+                "pending_blocking": int(pending_blocking_counts.get(pr_key, 0)),
+                "lgtm_blockers": blockers,
+                "approve_blockers": approve_blockers,
+                "dryrun_findings_count": dryrun_findings_count,
+                "gate_source_review_id": gate_source_id,
+                "dry_run_approve": bool(CFG.get("dry_run_approve")) or settings.is_post_paused(c),
+                "head_sha": card["head_sha"] or "",
+                "partial_review": bool(meta.get("partial_review")),
+                "sync_human_check": bool(meta.get("sync_human_check")),
+                "omitted_code_files": list(meta.get("omitted_code_files") or []),
+                "oversize_files": list(meta.get("oversize_files") or []),
+                "circuit_breaker_files": list(meta.get("circuit_breaker_files") or []),
+                "roundtrip_count": int(pr_st.get("roundtrip_count") or 0),
+                "reviewed_files_count": len(pr_st.get("reviewed_file_hashes") or {}),
+                "waived_files_count": len(pr_st.get("waived_file_hashes") or {}),
                 "id": card["id"], "kind": card["kind"], "status": card["status"],
                 "engine": card["engine"] or "claude",
                 "model": card["model"] or "", "effort": card["effort"] or "",
@@ -205,21 +550,24 @@ def build_board():
                 "head": (card["head_sha"] or "")[:10], "blocked": card["blocked"],
                 "title": meta.get("title", ""), "url": meta.get("url", ""),
                 "author": meta.get("author", ""),
-                "health_risks": signals["risks"],
-                "health_metrics": signals["metrics"],
-                "latest_diagnostic": latest_diagnostics.get(pr_key),
-                "foreign_gap": foreign_gap,
+                "findings": findings, "comments": comments,
+                "approve_comment": approve_comment,
+                "done_mode": done_mode,
+                "approved_at": approved_at,
                 "merge_status": merge_status,
                 "triage_hold": triage_hold,
-                "findings": findings, "comments": comments,
                 "dryrun_pending": dryrun_pending,
                 "feedback": feedback.latest_for_card(c, card["id"]),
                 "quiet": quiet,
                 "closure": {"resolved": clo.get("resolved", 0),
                             "dismissed": clo.get("dismissed", 0),
+                            "accepted": dismissed_split_by_pr.get(pr_key, [0, 0, 0])[0],
+                            "withdrawn": dismissed_split_by_pr.get(pr_key, [0, 0, 0])[1],
+                            "local_accepted": dismissed_split_by_pr.get(pr_key, [0, 0, 0])[2],
                             "deferred": clo.get("deferred", 0),
                             "unresolved": clo.get("unresolved", 0),
                             "pending": clo.get("dismiss_pending", 0) + clo.get("defer_pending", 0)},
+                "closure_history": closure_history_by_pr.get(pr_key, []),
                 "error": err,
             })
         return out
@@ -228,40 +576,149 @@ def build_board():
 ACTIVE_REVIEW = ("intake", "reviewing", "verifying", "commenting")
 
 
-def do_action(action, card_id, engine="claude"):
-    if engine not in engines.ENGINES:
-        engine = "claude"
+def kick_approve_async(card_id: int):
+    """Run approver.process_gate in a background daemon thread immediately on unblock,
+    independent of tick.lock so approvals finish in ~1-2s even during long review waves."""
+    def _run():
+        try:
+            with db.connect() as c:
+                card = c.execute("SELECT * FROM cards WHERE id=?", (card_id,)).fetchone()
+                if card and card["kind"] == "approve" and card["status"] == "approving":
+                    approver.process_gate(c, card)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                with db.connect() as c:
+                    card = c.execute("SELECT key FROM cards WHERE id=?", (card_id,)).fetchone()
+                    if card:
+                        db.log_event(c, "approve_async_error", card["key"], {"error": str(exc)[:300]})
+                        db.log_event(c, "stage_error", card["key"],
+                                     {"stage": "approver", "async": True, "trace": str(exc)[:500]})
+            except Exception:
+                pass
+    threading.Thread(target=_run, name=f"approve-{card_id}", daemon=True).start()
+
+
+# 마지막 거부 사유(unblock 즉시 피드백용, N2). 대시보드 프로세스 메모리에만 둔다.
+_LAST_ACTION_REASON: dict[int, tuple[str, bool]] = {}
+
+
+def do_action_detail(action, card_id, engine=None, model_tier=None, *, digest_id=None, approve_note=None) -> dict:
+    _LAST_ACTION_REASON.pop(card_id, None)
+    ok = do_action(action, card_id, engine, model_tier=model_tier, digest_id=digest_id, approve_note=approve_note)
+    out = {"ok": bool(ok)}
+    held = _LAST_ACTION_REASON.pop(card_id, None)
+    if held:
+        out["reason"], out["review_restored"] = held
+    return out
+
+
+def _card_model_tier(c, card) -> str | None:
+    """이 카드(또는 approve 카드의 같은 head 리뷰 카드)가 쓴 단일 모델 등급. 없으면 None."""
+    rows = [card]
+    if card["kind"] != "review":
+        prior = c.execute(
+            """SELECT * FROM cards WHERE repo=? AND pr_number=? AND head_sha=? AND kind='review'
+               ORDER BY id DESC LIMIT 1""",
+            (card["repo"], card["pr_number"], card["head_sha"]),
+        ).fetchone()
+        rows = [prior] if prior else []
+    for r in rows:
+        meta = engines._card_meta(r)
+        if meta.get("review_mode") == "single" and meta.get("single_model_tier") in engines.SINGLE_MODEL_TIERS:
+            return engines.single_model_tier(meta)
+    return None
+
+
+def _resolve_model_tier(c, card, chosen_engine, model_tier) -> str | None:
+    """단일 엔진이면 'base'/'deep'/'advanced', Auto 면 None. 꺼진 축을 고르면 False."""
+    if chosen_engine not in engines.ENGINES:
+        return None
+    tier = model_tier if model_tier in engines.SINGLE_MODEL_TIERS else None
+    if tier is None:
+        inherited = _card_model_tier(c, card)
+        tier = inherited if (inherited and (card["engine"] or "") == chosen_engine) else "base"
+    if tier == "advanced" and not (engines.advanced_models(c).get(chosen_engine) or {}).get("enabled"):
+        return False
+    if tier == "deep" and not (engines.deep_models(c).get(chosen_engine) or {}).get("enabled"):
+        return False
+    return tier
+
+
+def do_action(action, card_id, engine=None, model_tier=None, *, digest_id=None, approve_note=None):
+    if engine not in engines.REVIEW_MODES:
+        engine = None
+    if model_tier not in engines.SINGLE_MODEL_TIERS:
+        model_tier = None
     kick = False
+    kick_mode = ""
+    approve_card_id = None
     stop_target = None
     with db.connect() as c:
         card = c.execute("SELECT * FROM cards WHERE id=?", (card_id,)).fetchone()
         if not card:
             return False
         if action == "start" and card["kind"] == "review" and card["status"] == "triage":
-            if not engines.is_ready(engine):  # 로그인/설치 안 된 엔진으로 시작 차단
-                db.log_event(c, "operator_start_blocked", card["key"], {"engine": engine})
+            chosen_engine = engine if engine in engines.REVIEW_MODES else "claude"
+            if not engines.is_review_mode_ready(chosen_engine, c=c):  # 미등록/미로그인 엔진 차단 (C1 + H3)
+                db.log_event(c, "operator_start_blocked", card["key"], {"engine": chosen_engine})
                 return False
-            db.set_engine(c, card["id"], engine)
+            tier = _resolve_model_tier(c, card, chosen_engine, model_tier or "base")
+            if tier is False:
+                db.log_event(c, "operator_start_blocked", card["key"],
+                             {"engine": chosen_engine, "reason": "advanced_model_disabled"})
+                return False
+            review_mode = "auto" if chosen_engine == engines.AUTO_ENGINE else "single"
+            meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+            meta["review_mode"] = review_mode
+            if tier:
+                meta["single_model_tier"] = tier
+            else:
+                meta.pop("single_model_tier", None)
+            meta.pop("pinned_auto_slots", None)  # N4: fresh manual start re-picks via SWRR
+            c.execute("UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                      (json.dumps(meta, ensure_ascii=False), db.now(), card["id"]))
+            db.set_engine(c, card["id"], chosen_engine)
             db.set_status(c, card["id"], "intake")
-            db.log_event(c, "operator_start", card["key"], {"engine": engine})
+            db.log_event(c, "operator_start", card["key"],
+                         {"engine": chosen_engine, "review_mode": review_mode,
+                          **({"model_tier": tier} if tier else {})})
             kick = True
         elif action == "ignore":
             db.set_status(c, card["id"], "archived")
             db.log_event(c, "operator_ignore", card["key"])
         elif action == "retry" and card["status"] == "failed":
-            db.set_status(c, card["id"], "intake")
-            db.log_event(c, "operator_retry", card["key"],
-                         {"engine": card["engine"], "to": "intake"})
-            kick = True
-        elif action == "unblock" and card["kind"] == "approve":
-            db.set_status(c, card["id"], "approving", blocked=0)
-            db.log_event(c, "operator_unblock", card["key"])
-            kick = True
+            # L8: failed approve cards return to approve_blocked (intake is not processed for kind='approve')
+            if card["kind"] == "approve":
+                db.set_status(c, card["id"], "approve_blocked", blocked=1)
+                db.log_event(c, "operator_retry", card["key"], {"to": "approve_blocked"})
+            else:
+                db.set_status(c, card["id"], "intake")
+                db.log_event(c, "operator_retry", card["key"],
+                             {"engine": card["engine"], "to": "intake"})
+                kick = True
+        elif action == "unblock" and card["kind"] == "approve" and card["status"] == "approve_blocked":
+            # N2: known blocker 면 CLI 와 같은 hold(게이트 archive + review 복귀)를 즉시 수행하고 거부한다.
+            held = approver.hold_unblock_if_blocked(c, card)
+            if held["blockers"]:
+                _LAST_ACTION_REASON[card_id] = (approver.blocker_labels(
+                    held["blockers"], db.open_foreign_blocking_findings_count(c, card["repo"], card["pr_number"])),
+                    bool(held["review_restored"]))
+                return False
+            clean_note = approver.sanitize_approve_note(approve_note) if approve_note is not None else ""
+            if clean_note:
+                db.merge_payload(c, card["id"], {"operator_approve_note": clean_note})
+            elif approve_note is not None:
+                db.merge_payload(c, card["id"], {"operator_approve_note": ""})
+            if not db.gate(c, card, "approving", blocked=0, event="operator_unblock"):
+                return False
+            approve_card_id = card["id"]
         elif action == "publish_dryrun" and card["kind"] == "review":
             if not commenter.publish_dryrun(c, card):
                 return False
         elif action == "rereview":
-            chosen_engine = card["engine"] if card["kind"] == "review" else None
+            # H2: default to card's own engine (or prior review card's engine); only override when explicitly passed
+            chosen_engine = (engine if engine in engines.REVIEW_MODES
+                             else (card["engine"] if card["kind"] == "review" else None))
             if not chosen_engine:
                 prior = c.execute(
                     """SELECT engine FROM cards
@@ -270,56 +727,51 @@ def do_action(action, card_id, engine="claude"):
                     (card["repo"], card["pr_number"], card["head_sha"]),
                 ).fetchone()
                 chosen_engine = prior["engine"] if prior and prior["engine"] else engines.default_engine(c)
-            if not engines.is_ready(chosen_engine):
+            if not engines.is_review_mode_ready(chosen_engine, c=c):
                 db.log_event(c, "operator_rereview_blocked", card["key"],
                              {"engine": chosen_engine})
                 return False
-            if not router.create_rereview(c, card["id"], chosen_engine):
+            tier = _resolve_model_tier(c, card, chosen_engine, model_tier)
+            if tier is False:
+                db.log_event(c, "operator_rereview_blocked", card["key"],
+                             {"engine": chosen_engine, "reason": "advanced_model_disabled"})
+                return False
+            if not router.create_rereview(c, card["id"], chosen_engine, model_tier=tier):
                 return False
             kick = True
-        elif action == "override_partial_review" and card["kind"] == "review" and card["status"] == "commented":
+        elif action == "gap_lens_rereview":
+            chosen_engine = (
+                engine if engine in engines.REVIEW_MODES
+                else (engines.AUTO_ENGINE if engines.is_auto_pool_configured(c) else None)
+            )
+            if not chosen_engine:
+                prior = c.execute(
+                    """SELECT engine FROM cards
+                       WHERE repo=? AND pr_number=? AND head_sha=? AND kind='review'
+                       ORDER BY id DESC LIMIT 1""",
+                    (card["repo"], card["pr_number"], card["head_sha"]),
+                ).fetchone()
+                chosen_engine = prior["engine"] if prior and prior["engine"] else engines.default_engine(c)
+            if not engines.is_review_mode_ready(chosen_engine, c=c):
+                db.log_event(c, "operator_rereview_blocked", card["key"],
+                             {"engine": chosen_engine, "mode": "gap_lens"})
+                return False
+            req_tier = model_tier
+            if chosen_engine in engines.ENGINES and req_tier is None:
+                if (engines.deep_models(c).get(chosen_engine) or {}).get("enabled"):
+                    req_tier = "deep"
+            tier = _resolve_model_tier(c, card, chosen_engine, req_tier)
+            if tier is False:
+                db.log_event(c, "operator_rereview_blocked", card["key"],
+                             {"engine": chosen_engine, "reason": "advanced_model_disabled", "mode": "gap_lens"})
+                return False
             try:
-                c.execute("BEGIN IMMEDIATE")
-                fresh = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
-                if not fresh or fresh["kind"] != "review" or fresh["status"] != "commented":
-                    c.execute("ROLLBACK")
-                    return False
-                waived_hashes: dict[str, str] = {}
-                try:
-                    cmeta = json.loads(fresh["payload"] or "{}") if fresh["payload"] else {}
-                except ValueError:
-                    cmeta = {}
-                omitted = list(cmeta.get("omitted_code_files") or [])
-                if omitted:
-                    att_row = c.execute(
-                        "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
-                        (fresh["key"],),
-                    ).fetchone()
-                    if att_row and att_row["file_diff_hashes"]:
-                        try:
-                            fh = json.loads(att_row["file_diff_hashes"])
-                            waived_hashes = {p: fh[p] for p in omitted if p in fh}
-                        except ValueError:
-                            waived_hashes = {}
-                db.set_partial_review_override(
-                    c, fresh["repo"], fresh["pr_number"], True,
-                    head_sha=fresh["head_sha"], waived_hashes=waived_hashes or None,
-                )
-                db.log_event(c, "operator_override_partial_review", fresh["key"],
-                             {"head": fresh["head_sha"], "waived_count": len(waived_hashes)})
-                c.execute("COMMIT")
-            except Exception:
-                if c.in_transaction:
-                    c.execute("ROLLBACK")
-                raise
-            if not db.lgtm_blockers(c, fresh):
-                info = ghclient.pr_view(fresh["repo"], fresh["pr_number"])
-                if (info.get("state") == "OPEN" and not info.get("isDraft")
-                        and info.get("headRefOid") == fresh["head_sha"]):
-                    if db.gate(c, fresh, profiles.policy_from_card(fresh)["no_finding_terminal"]):
-                        kick = True
-            if profiles.pipeline_of(fresh) == "hybrid":
-                review_store.project_state_md(c, fresh["repo"], fresh["pr_number"])
+                did = int(digest_id) if digest_id not in (None, "") else 0
+            except (TypeError, ValueError):
+                did = 0
+            if not router.create_rereview(c, card["id"], chosen_engine, model_tier=tier, gap_lens_digest_id=did):
+                return False
+            kick = True
         elif action == "stop" and card["status"] in ACTIVE_REVIEW:
             prev_status = card["status"]
             try:
@@ -376,94 +828,806 @@ def do_action(action, card_id, engine="claude"):
                 })
                 if prev_status != "intake":
                     stop_target = (card["repo"], card["pr_number"])
+            elif prev_status == "intake":
+                db.set_status(c, card["id"], "triage")
+                db.log_event(c, "review_stopped", card["key"], {
+                    "from": prev_status, "triage_card_id": int(card["id"]),
+                })
             else:
                 db.set_status(c, card["id"], "archived")  # terminal → 워커가 되살리지 않음
-                db.log_event(c, "review_stopped", card["key"], {"from": prev_status})
+                c.execute(
+                    "UPDATE findings SET status='superseded', updated_at=? WHERE card_id=? AND status='pending_verify'",
+                    (db.now(), card["id"]),
+                )
+                p_obj["source"] = "review-stopped"
+                new_key = keys.rereview_key(
+                    card["repo"], int(card["pr_number"]), card["head_sha"] or "", int(card["id"])
+                )
+                triage_id = db.upsert_card(
+                    c, new_key, "review", card["repo"], int(card["pr_number"]), status="triage",
+                    head_sha=card["head_sha"], base_sha=card["base_sha"], payload=p_obj,
+                )
+                if card["engine"]:
+                    db.set_engine(c, triage_id, card["engine"])
+                db.log_event(c, "review_stopped", card["key"], {
+                    "from": prev_status, "triage_card_id": int(triage_id),
+                })
                 stop_target = (card["repo"], card["pr_number"])
+        elif action == "override_partial_review" and card["kind"] == "review" and card["status"] == "commented":
+            # M-1 + m5: verify status inside BEGIN IMMEDIATE so concurrent drain cannot race with override
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                fresh = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if not fresh or fresh["kind"] != "review" or fresh["status"] != "commented":
+                    c.execute("ROLLBACK")
+                    return False
+                waived_hashes: dict[str, str] = {}
+                try:
+                    cmeta = json.loads(fresh["payload"] or "{}") if fresh["payload"] else {}
+                except ValueError:
+                    cmeta = {}
+                omitted = list(cmeta.get("omitted_code_files") or [])
+                if omitted:
+                    att_row = c.execute(
+                        "SELECT file_diff_hashes FROM review_attempts WHERE attempt_id=?",
+                        (fresh["key"],),
+                    ).fetchone()
+                    if att_row and att_row["file_diff_hashes"]:
+                        try:
+                            fh = json.loads(att_row["file_diff_hashes"])
+                            waived_hashes = {p: fh[p] for p in omitted if p in fh}
+                        except ValueError:
+                            waived_hashes = {}
+                db.set_partial_review_override(
+                    c, fresh["repo"], fresh["pr_number"], True,
+                    head_sha=fresh["head_sha"], waived_hashes=waived_hashes or None,
+                )
+                db.log_event(c, "operator_override_partial_review", fresh["key"],
+                             {"head": fresh["head_sha"], "waived_count": len(waived_hashes)})
+                c.execute("COMMIT")
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            if not db.lgtm_blockers(c, fresh):
+                info = ghclient.pr_view(fresh["repo"], fresh["pr_number"])
+                if (info.get("state") == "OPEN" and not info.get("isDraft")
+                        and info.get("headRefOid") == fresh["head_sha"]):
+                    if db.gate(c, fresh, profiles.policy_from_card(fresh)["no_finding_terminal"]):
+                        kick = True
+                        kick_mode = "fast-stages"
+            if profiles.pipeline_of(fresh) == "hybrid":
+                review_store.project_state_md(c, fresh["repo"], fresh["pr_number"])
+        elif action == "drain_coverage" and card["kind"] == "review" and card["status"] == "commented":
+            chosen_engine = (card["engine"] if card["engine"] in engines.REVIEW_MODES
+                             else (engine if engine in engines.REVIEW_MODES else engines.default_engine(c)))
+            if not engines.is_review_mode_ready(chosen_engine, c=c):
+                db.log_event(c, "operator_drain_blocked", card["key"], {"engine": chosen_engine})
+                return False
+            tier = _resolve_model_tier(c, card, chosen_engine, model_tier)
+            if tier is False:
+                db.log_event(c, "operator_drain_blocked", card["key"],
+                             {"engine": chosen_engine, "reason": "advanced_model_disabled"})
+                return False
+            if not router.create_coverage_drain(c, card["id"], chosen_engine, model_tier=tier):
+                return False
+            kick = True
+        elif action == "override_sync_human_check" and card["kind"] == "review" and card["status"] == "commented":
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                fresh = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if not fresh or fresh["kind"] != "review" or fresh["status"] != "commented":
+                    c.execute("ROLLBACK")
+                    return False
+                db.set_sync_human_check_override(
+                    c, fresh["repo"], fresh["pr_number"], True, head_sha=fresh["head_sha"]
+                )
+                db.log_event(c, "operator_override_sync_human_check", fresh["key"], {"head": fresh["head_sha"]})
+                c.execute("COMMIT")
+            except Exception:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            if not db.lgtm_blockers(c, fresh):
+                info = ghclient.pr_view(fresh["repo"], fresh["pr_number"])
+                if (info.get("state") == "OPEN" and not info.get("isDraft")
+                        and info.get("headRefOid") == fresh["head_sha"]):
+                    if db.gate(c, fresh, profiles.policy_from_card(fresh)["no_finding_terminal"]):
+                        kick = True
+                        kick_mode = "fast-stages"
+            if profiles.pipeline_of(fresh) == "hybrid":
+                review_store.project_state_md(c, fresh["repo"], fresh["pr_number"])
         else:
             return False
     if stop_target:
         worktree.kill_review_process(*stop_target)  # 진행 중 LLM 프로세스 강제 종료
+    if approve_card_id is not None:
+        kick_approve_async(approve_card_id)
     if kick:
-        _kick_fast_stages() if action == "override_partial_review" else kick_tick()
+        if kick_mode == "fast-stages":
+            _kick_fast_stages()
+        elif kick_mode:
+            kick_tick(kick_mode)
+        else:
+            kick_tick()
     return True
 
 
-def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, expected_status=None) -> dict:
-    if action not in {"accept_author_decision", "operator_dismiss"}:
-        return {"ok": False, "reason": "invalid_action"}
-    kick = False
+_ACTIVE_OR_NEWER_REVIEW = ("intake", "triage", "reviewing", "verifying", "commenting", "commented", "lgtm")
+
+
+def _approve_card_non_blocking_findings(c, card, meta: dict | None = None) -> list:
+    """approve 카드에 표시되는 비차단·참고(non_blocking/nit) 지적 집합(deferred + same-head confirmed/posted)."""
+    rows: list = []
+    seen: set[int] = set()
+    if isinstance(meta, dict) and "deferred_finding_ids" in meta:
+        ids = [int(x) for x in (meta.get("deferred_finding_ids") or []) if str(x).isdigit()]
+        if ids:
+            ph = ",".join("?" for _ in ids)
+            for r in c.execute(
+                f"""SELECT * FROM findings
+                    WHERE id IN ({ph}) AND repo=? AND pr_number=?
+                      AND status IN ('confirmed', 'posted')
+                      AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
+                    ORDER BY id""",
+                (*ids, card["repo"], card["pr_number"]),
+            ).fetchall():
+                seen.add(int(r["id"]))
+                rows.append(r)
+    if card["head_sha"]:
+        for r in c.execute(
+            """SELECT * FROM findings
+               WHERE repo=? AND pr_number=? AND head_sha=?
+                 AND status IN ('confirmed', 'posted')
+                 AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')
+               ORDER BY id""",
+            (card["repo"], card["pr_number"], card["head_sha"]),
+        ).fetchall():
+            if int(r["id"]) not in seen:
+                seen.add(int(r["id"]))
+                rows.append(r)
+    rows.sort(key=lambda r: int(r["id"]))
+    return rows
+
+
+def _dismiss_non_blocking_finding(
+    finding_id,
+    card_id=None,
+    head_sha=None,
+    expected_status=None,
+    expected_comment_id=None,
+    expected_updated_at=None,
+) -> dict:
+    """운영자가 비차단·참고(non_blocking/nit) 지적을 대시보드에서 삭제(제외)한다.
+
+    - blocking / NULL(레거시 blocking) 지적은 거부한다(`not_non_blocking`).
+    - approve(approve_blocked) · review(commented/lgtm/done) 카드에 실제 표시 중인 열린 비차단
+      지적(`confirmed`/`posted`/`unresolved`)만 처리하며, GitHub 네트워크 호출·LGTM 전이를 일으키지 않는다.
+    - status='dismissed' + NON_BLOCKING_DELETE_EVIDENCE 로 기록하고, approve 카드의 deferred_finding_ids
+      에서 해당 id 를 제거해 승인 예정 댓글·DRYRUN 게시·목록에서 즉시 제외한다.
+    """
+    allowed_statuses = {"confirmed", "posted", "unresolved"}
     with db.connect() as c:
         finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
-        allowed = ({"dismiss_pending", "defer_pending"} if action == "accept_author_decision"
-                   else {"posted", "confirmed", "unresolved", "dismiss_pending", "defer_pending"})
-        if not finding or finding["status"] not in allowed:
+        if not finding:
+            return {"ok": False, "reason": "finding_state"}
+        bl = (finding["blocking_level"] if "blocking_level" in finding.keys() else None) or ""
+        if bl.strip().lower() not in {"non_blocking", "nit"}:
+            return {"ok": False, "reason": "not_non_blocking"}
+        if finding["status"] not in allowed_statuses:
             return {"ok": False, "reason": "finding_state"}
         if expected_status and finding["status"] != expected_status:
-            return {"ok": False, "reason": "finding_state"}
-        target_cid = int(card_id) if card_id else int(finding["card_id"])
-        card = c.execute("SELECT * FROM cards WHERE id=?", (target_cid,)).fetchone()
-        if not card or card["kind"] != "review" or card["status"] != "commented":
-            card = c.execute(
-                """SELECT * FROM cards
-                   WHERE repo=? AND pr_number=? AND kind='review' AND status='commented'
-                   ORDER BY id DESC LIMIT 1""",
-                (finding["repo"], finding["pr_number"]),
-            ).fetchone()
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_comment_id is not None and (finding["comment_id"] or "") != expected_comment_id:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_updated_at is not None:
+            try:
+                if float(finding["updated_at"]) != float(expected_updated_at):
+                    return {"ok": False, "reason": "finding_changed"}
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "finding_changed"}
+
+        repo, pr = finding["repo"], int(finding["pr_number"])
+        if card_id:
+            card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+            if not card or card["repo"] != repo or int(card["pr_number"]) != pr:
+                return {"ok": False, "reason": "card_mismatch"}
+        else:
+            card = c.execute("SELECT * FROM cards WHERE id=?", (finding["card_id"],)).fetchone()
             if not card:
-                return {"ok": False, "reason": "card_not_commented"}
-        if (card["repo"], card["pr_number"]) != (finding["repo"], finding["pr_number"]):
+                return {"ok": False, "reason": "card_required"}
+        if card["kind"] == "approve":
+            if card["status"] != "approve_blocked":
+                return {"ok": False, "reason": "card_not_editable"}
+        elif card["kind"] == "review":
+            if card["status"] not in ("commented", "lgtm", "done"):
+                return {"ok": False, "reason": "card_not_editable"}
+        else:
             return {"ok": False, "reason": "card_mismatch"}
-        if head_sha and (card["head_sha"] or "") != head_sha:
-            return {"ok": False, "reason": "stale_head"}
-        accepted = ("deferred" if action == "accept_author_decision"
-                    and finding["status"] == "defer_pending" else "dismissed")
-        if action == "operator_dismiss":
-            evidence = (
-                approver.LOCAL_ACCEPT_EVIDENCE
-                if (finding["comment_id"] or "") == "exists"
-                else "operator override"
-            )
-            db.set_finding_decision(c, finding_id, accepted, card["head_sha"], "", evidence)
-        else:
-            db.set_finding_status(c, finding_id, accepted)
-        db.log_event(c, "operator_author_decision", card["key"],
-                     {"finding_id": finding_id, "status": accepted,
-                      "comment_id": finding["decision_comment_id"],
-                      "manual_override": action == "operator_dismiss"})
-        if profiles.pipeline_of(card) == "hybrid":
-            can_lgtm = not db.lgtm_blockers(c, card)
-            review_store.project_state_md(c, card["repo"], card["pr_number"])
-        else:
-            is_doc = profiles.policy_from_card(card).get("profile_type") == "doc"
-            if is_doc:
-                blockers = (
-                    db.open_my_blocking_count(c, finding["repo"], finding["pr_number"])
-                    + db.open_foreign_blocking_findings_count(c, finding["repo"], finding["pr_number"])
-                    + len(db.pending_decision_findings(c, finding["repo"], finding["pr_number"]))
+        if head_sha is not None and (card["head_sha"] or "") != str(head_sha):
+            return {"ok": False, "reason": "head_mismatch"}
+
+        was_posted = db.is_my_post(finding["comment_id"])
+        foreign = (finding["comment_id"] or "") == "exists"
+        try:
+            with db.immediate_tx(c):
+                cur_card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if (
+                    not cur_card
+                    or cur_card["status"] != card["status"]
+                    or (cur_card["head_sha"] or "") != (card["head_sha"] or "")
+                ):
+                    return {"ok": False, "reason": "card_changed"}
+                cur_f = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+                if not cur_f or cur_f["status"] not in allowed_statuses:
+                    return {"ok": False, "reason": "finding_changed"}
+                cur_bl = (cur_f["blocking_level"] if "blocking_level" in cur_f.keys() else None) or ""
+                if cur_bl.strip().lower() not in {"non_blocking", "nit"}:
+                    return {"ok": False, "reason": "not_non_blocking"}
+                if int(finding_id) in db.in_flight_pending_finding_ids(c, repo, pr):
+                    return {"ok": False, "reason": "finding_in_flight"}
+                try:
+                    cur_meta = json.loads(cur_card["payload"]) if cur_card["payload"] else {}
+                    if not isinstance(cur_meta, dict):
+                        cur_meta = {}
+                except ValueError:
+                    cur_meta = {}
+                if cur_card["kind"] == "approve":
+                    shown_ids = {int(r["id"]) for r in _approve_card_non_blocking_findings(c, cur_card, cur_meta)}
+                    if int(finding_id) not in shown_ids:
+                        return {"ok": False, "reason": "not_on_board"}
+                else:
+                    if int(cur_f["card_id"]) != int(cur_card["id"]):
+                        return {"ok": False, "reason": "not_on_board"}
+
+                dec_file_hash = None
+                att_row = c.execute(
+                    """SELECT file_diff_hashes FROM review_attempts
+                       WHERE repo=? AND pr_number=? AND head_sha=? AND status='completed'
+                       ORDER BY seq DESC LIMIT 1""",
+                    (repo, pr, cur_card["head_sha"] or ""),
+                ).fetchone()
+                if att_row and att_row["file_diff_hashes"]:
+                    try:
+                        dec_file_hash = json.loads(att_row["file_diff_hashes"]).get(cur_f["file"])
+                    except ValueError:
+                        dec_file_hash = None
+                if not dec_file_hash:
+                    pr_st = db.get_pr_review_state(c, repo, pr) or {}
+                    dec_file_hash = (pr_st.get("last_file_diff_hashes") or {}).get(cur_f["file"])
+
+                ts = db.now()
+                upd = c.execute(
+                    """UPDATE findings SET status='dismissed', decision_head=?, decision_comment_id='',
+                         decision_evidence=?, decision_follow_up=NULL,
+                         decision_file_hash=COALESCE(?, decision_file_hash),
+                         decision_kind='dismissed', updated_at=?
+                       WHERE id=? AND status=? AND COALESCE(comment_id,'')=? AND updated_at=?""",
+                    (
+                        cur_card["head_sha"] or "",
+                        approver.NON_BLOCKING_DELETE_EVIDENCE,
+                        dec_file_hash,
+                        ts,
+                        int(finding_id),
+                        finding["status"],
+                        finding["comment_id"] or "",
+                        finding["updated_at"],
+                    ),
                 )
-            else:
-                blockers = c.execute(
-                    """SELECT COUNT(*) n FROM findings WHERE repo=? AND pr_number=?
-                       AND status IN ('posted','confirmed','unresolved','pending_verify',
-                                      'dismiss_pending','defer_pending')""",
-                    (finding["repo"], finding["pr_number"]),
-                ).fetchone()["n"]
-            meta = json.loads(card["payload"] or "{}")
-            can_lgtm = (not blockers) and (not meta.get("pathway_audit_invalid"))
-        if can_lgtm:
-            info = ghclient.pr_view(finding["repo"], finding["pr_number"])
-            if (info.get("state") == "OPEN" and not info.get("isDraft")
-                    and info.get("headRefOid") == card["head_sha"]):
-                db.set_status(c, card["id"], profiles.policy_from_card(card)["no_finding_terminal"])
-                kick = True
+                if upd.rowcount != 1:
+                    return {"ok": False, "reason": "finding_changed"}
+
+                if cur_card["kind"] == "approve" and "deferred_finding_ids" in cur_meta:
+                    raw_ids = cur_meta.get("deferred_finding_ids")
+                    if isinstance(raw_ids, list):
+                        new_ids = [x for x in raw_ids if not (str(x).isdigit() and int(x) == int(finding_id))]
+                        if len(new_ids) != len(raw_ids):
+                            cur_meta = {**cur_meta, "deferred_finding_ids": new_ids}
+                            c.execute(
+                                "UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                                (json.dumps(cur_meta, ensure_ascii=False), ts, cur_card["id"]),
+                            )
+
+                db.log_event(c, "operator_non_blocking_deleted", cur_card["key"], {
+                    "finding_id": int(finding_id),
+                    "source_card_id": int(cur_f["card_id"]),
+                    "blocking_level": cur_bl.strip().lower(),
+                    "was_posted": was_posted,
+                    "foreign": foreign,
+                })
+                if cur_card["kind"] == "approve":
+                    remaining_nb = len(_approve_card_non_blocking_findings(c, cur_card, cur_meta))
+                else:
+                    remaining_nb = int(c.execute(
+                        """SELECT COUNT(*) n FROM findings
+                           WHERE card_id=? AND status IN ('confirmed','posted','unresolved')
+                             AND COALESCE(blocking_level, '') IN ('non_blocking', 'nit')""",
+                        (cur_card["id"],),
+                    ).fetchone()["n"])
+        except sqlite3.OperationalError:
+            return {"ok": False, "reason": "database_locked"}
+
+        if profiles.pipeline_of(cur_card) == "hybrid":
+            try:
+                review_store.project_state_md(c, repo, pr)
+            except Exception:  # noqa: BLE001 - best-effort projection
+                pass
+
+    return {
+        "ok": True,
+        "transitioned": False,
+        "card_id": int(card["id"]),
+        "remaining_blockers": [],
+        "remaining_open_blocking": 0,
+        "remaining_foreign_blocking": 0,
+        "remaining_pending_blocking": 0,
+        "remaining_non_blocking": remaining_nb,
+        "was_posted": was_posted,
+        "stale_head": False,
+    }
+
+
+def _restore_finding(
+    finding_id,
+    card_id=None,
+    head_sha=None,
+    expected_status=None,
+    expected_comment_id=None,
+    expected_updated_at=None,
+) -> dict:
+    """철회·삭제된(`status='dismissed'`) 지적을 다시 활성 상태(`confirmed`/`posted`)로 되돌린다.
+
+    - 비차단(`non_blocking`/`nit`): `approve_blocked` 카드의 `deferred_finding_ids`에 다시 추가해
+      승인 예정 댓글·목록에 복원한다(GitHub 호출 없음).
+    - 차단(`blocking`/NULL): 복원 후 대상이 `approve_blocked` 게이트이면 `approver._hold_for_blockers`로
+      게이트를 닫고 근거 리뷰 카드를 `commented`로 되살린다. `review`/`lgtm`이면 `commented`로 되돌린다.
+    """
+    with db.connect() as c:
+        finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+        if not finding or finding["status"] != "dismissed":
+            return {"ok": False, "reason": "finding_state"}
+        if expected_status and finding["status"] != expected_status:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_comment_id is not None and (finding["comment_id"] or "") != expected_comment_id:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_updated_at is not None:
+            try:
+                if float(finding["updated_at"]) != float(expected_updated_at):
+                    return {"ok": False, "reason": "finding_changed"}
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "finding_changed"}
+
+        repo, pr = finding["repo"], int(finding["pr_number"])
+        if card_id:
+            card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+            if not card or card["repo"] != repo or int(card["pr_number"]) != pr:
+                return {"ok": False, "reason": "card_mismatch"}
+        else:
+            card = c.execute("SELECT * FROM cards WHERE id=?", (finding["card_id"],)).fetchone()
+            if not card:
+                return {"ok": False, "reason": "card_required"}
+        if card["kind"] == "approve":
+            if card["status"] != "approve_blocked":
+                return {"ok": False, "reason": "card_not_editable"}
+        elif card["kind"] == "review":
+            if card["status"] not in ("commented", "lgtm", "done"):
+                return {"ok": False, "reason": "card_not_editable"}
+        else:
+            return {"ok": False, "reason": "card_mismatch"}
+        if head_sha is not None and (card["head_sha"] or "") != str(head_sha):
+            return {"ok": False, "reason": "head_mismatch"}
+
+        bl0 = (finding["blocking_level"] if "blocking_level" in finding.keys() else None) or ""
+        is_nb0 = bl0.strip().lower() in {"non_blocking", "nit"}
+        if card["kind"] == "review" and card["status"] == "done" and not is_nb0:
+            return {"ok": False, "reason": "card_not_editable"}
+
+        card_reopened = False
+        revived_card_id = None
+        gate_closed = False
+        src_review_id = None
+        try:
+            with db.immediate_tx(c):
+                cur_card = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if (
+                    not cur_card
+                    or cur_card["status"] != card["status"]
+                    or (cur_card["head_sha"] or "") != (card["head_sha"] or "")
+                ):
+                    return {"ok": False, "reason": "card_changed"}
+                cur_f = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+                if not cur_f or cur_f["status"] != "dismissed":
+                    return {"ok": False, "reason": "finding_changed"}
+                if int(finding_id) in db.in_flight_pending_finding_ids(c, repo, pr):
+                    return {"ok": False, "reason": "finding_in_flight"}
+
+                cur_bl = (cur_f["blocking_level"] if "blocking_level" in cur_f.keys() else None) or ""
+                is_nb = cur_bl.strip().lower() in {"non_blocking", "nit"}
+                if cur_card["kind"] == "review" and cur_card["status"] == "done" and not is_nb:
+                    return {"ok": False, "reason": "card_not_editable"}
+
+                src_review = approver.gate_source_review(c, cur_card) if cur_card["kind"] == "approve" else None
+                src_review_id = int(src_review["id"]) if src_review is not None else None
+                same_head = bool(cur_card["head_sha"]) and (cur_f["head_sha"] or "") == (cur_card["head_sha"] or "")
+                same_card = int(cur_f["card_id"]) == int(cur_card["id"])
+                same_src = src_review_id is not None and int(cur_f["card_id"]) == src_review_id
+                cid_val = (cur_f["comment_id"] or "").strip()
+                if is_nb:
+                    allowed_scope = (same_head or same_src) if cur_card["kind"] == "approve" else same_card
+                else:
+                    allowed_scope = (
+                        same_head or same_card or same_src
+                        or cid_val == "exists" or db.is_my_post(cid_val)
+                    )
+                if not allowed_scope:
+                    return {"ok": False, "reason": "not_on_board"}
+
+                restored_status = "posted" if cid_val else "confirmed"
+                prev_ev = (cur_f["decision_evidence"] or "").strip()
+                ts = db.now()
+                upd = c.execute(
+                    """UPDATE findings SET status=?, decision_head=NULL, decision_comment_id=NULL,
+                         decision_evidence=NULL, decision_follow_up=NULL,
+                         decision_file_hash=NULL, decision_kind=NULL, updated_at=?
+                       WHERE id=? AND status='dismissed' AND COALESCE(comment_id,'')=? AND updated_at=?""",
+                    (restored_status, ts, int(finding_id), finding["comment_id"] or "", finding["updated_at"]),
+                )
+                if upd.rowcount != 1:
+                    return {"ok": False, "reason": "finding_changed"}
+
+                try:
+                    cur_meta = json.loads(cur_card["payload"]) if cur_card["payload"] else {}
+                    if not isinstance(cur_meta, dict):
+                        cur_meta = {}
+                except ValueError:
+                    cur_meta = {}
+
+                if is_nb and cur_card["kind"] == "approve" and restored_status == "confirmed":
+                    raw_ids = cur_meta.get("deferred_finding_ids")
+                    if isinstance(raw_ids, list):
+                        merged_ids = sorted({int(x) for x in raw_ids if str(x).isdigit()} | {int(finding_id)})
+                        if merged_ids != raw_ids:
+                            cur_meta = {**cur_meta, "deferred_finding_ids": merged_ids}
+                            c.execute(
+                                "UPDATE cards SET payload=?, updated_at=? WHERE id=?",
+                                (json.dumps(cur_meta, ensure_ascii=False), ts, cur_card["id"]),
+                            )
+
+                if not is_nb and cur_card["kind"] == "review" and cur_card["status"] == "lgtm":
+                    cas_reopen = c.execute(
+                        "UPDATE cards SET status='commented', updated_at=? WHERE id=? AND status='lgtm'",
+                        (ts, cur_card["id"]),
+                    )
+                    card_reopened = cas_reopen.rowcount == 1
+
+                db.log_event(c, "operator_finding_restored", cur_card["key"], {
+                    "finding_id": int(finding_id),
+                    "source_card_id": int(cur_f["card_id"]),
+                    "restored_status": restored_status,
+                    "blocking_level": cur_bl.strip().lower() or "blocking",
+                    "previous_evidence": prev_ev[:200],
+                    "card_reopened": card_reopened,
+                })
+        except sqlite3.OperationalError:
+            return {"ok": False, "reason": "database_locked"}
+
+        remaining_blockers: list[str] = []
+        if not is_nb and cur_card["kind"] == "approve":
+            blockers = approver.current_blockers(c, cur_card)
+            if blockers:
+                outcome: dict = {}
+                remaining_blockers = approver._hold_for_blockers(
+                    c, cur_card, approver.gate_source_review(c, cur_card),
+                    blockers, "operator_restore_recheck", outcome=outcome,
+                )
+                gate_closed = bool(outcome.get("gate_closed"))
+                if outcome.get("review_restored") and src_review_id is not None:
+                    revived_card_id = src_review_id
+        elif not is_nb and cur_card["kind"] == "review":
+            fresh_card = c.execute("SELECT * FROM cards WHERE id=?", (cur_card["id"],)).fetchone()
+            if fresh_card is not None:
+                remaining_blockers = list(db.lgtm_blockers(c, fresh_card))
+
+        if profiles.pipeline_of(cur_card) == "hybrid":
+            try:
+                review_store.project_state_md(c, repo, pr)
+            except Exception:  # noqa: BLE001 - best-effort projection
+                pass
+
+    return {
+        "ok": True,
+        "transitioned": False,
+        "restored_status": restored_status,
+        "is_non_blocking": is_nb,
+        "card_id": int(cur_card["id"]),
+        "revived_card_id": revived_card_id,
+        "gate_closed": gate_closed,
+        "card_reopened": card_reopened,
+        "remaining_blockers": remaining_blockers,
+        "stale_head": False,
+    }
+
+
+def _resolve_action_card(c, finding, card_id=None):
+    """finding 결정을 기록할 '현재' review 카드(M2).
+
+    - 화면이 보낸 card_id 가 있으면 그 카드만 본다(finding 과 같은 repo·PR 이어야 한다). 틀리면
+      다른 카드로 대체하지 않고 거부한다(F6).
+    - 없으면(구 API 하위호환) finding 의 원 카드가 commented 일 때만 허용한다. 대체 카드 탐색은 하지
+      않는다 — 화면이 본 카드가 아닐 수 있다(`card_required`).
+    - 그 카드보다 더 새 review 시도(triage·진행 중·완료 대기)가 같은 PR 에 있으면 거부한다 — 옛 commented
+      카드가 선택돼 새 시도와 엇갈린 전이를 만들지 않게.
+    반환: (card_row | None, reason)
+    """
+    repo, pr = finding["repo"], finding["pr_number"]
+    if card_id:
+        card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+        if not card or card["kind"] != "review" or card["repo"] != repo or card["pr_number"] != pr:
+            return None, "card_mismatch"
+    else:
+        card = c.execute("SELECT * FROM cards WHERE id=?", (finding["card_id"],)).fetchone()
+        if not card or card["kind"] != "review" or card["status"] != "commented":
+            return None, "card_required"
+    if card["status"] != "commented":
+        return None, "card_not_commented"
+    newer = c.execute(
+        f"""SELECT 1 FROM cards WHERE kind='review' AND repo=? AND pr_number=? AND id>?
+             AND status IN ({','.join('?' * len(_ACTIVE_OR_NEWER_REVIEW))}) LIMIT 1""",
+        (repo, pr, card["id"], *_ACTIVE_OR_NEWER_REVIEW),
+    ).fetchone()
+    if newer:
+        return None, "newer_attempt"
+    return card, ""
+
+
+def do_finding_action_detail(action, finding_id, card_id=None, head_sha=None, expected_status=None,
+                             expected_comment_id=None, expected_updated_at=None, *,
+                             post_comment: bool = False, reason: str = "",
+                             include_review_summary: bool = False,
+                             force_publish_dryrun: bool = False,
+                             comment_mode: str = "auto",
+                             decision_question: str = "",
+                             verification_method: str = "") -> dict:
+    """운영자 finding 결정(답변 수용 · 내 의견 철회 · 타 리뷰어 차단 로컬 해제 · 타 리뷰어 확인 질문 공유).
+
+    M2: 화면에서 본 대상 review 카드·head·finding 관측 상태를 검증하고, 원격 PR 이 현재 OPEN·비draft·
+    같은 head 일 때만 결정한다. 조회 실패·불일치·모호성이면 결정을 기록하지 않고 거부한다. 기록은
+    짧은 BEGIN IMMEDIATE 안에서 finding·카드·더 새 시도를 다시 읽고 조건부 UPDATE → blocker 재계산 →
+    commented→terminal CAS → 이벤트까지 원자적으로 하며, commit 이 성공한 전이만 kick 한다.
+
+    F6: head_sha 는 접두가 아니라 전체 SHA 일치만 받는다. finding 버전(status·comment_id·updated_at)은
+    화면이 보낸 값(없으면 원격 조회 전에 읽은 값)과 tx 안에서 조건부 UPDATE 로 다시 대조한다.
+    """
+    if action == "dismiss_non_blocking":
+        return _dismiss_non_blocking_finding(
+            finding_id,
+            card_id=card_id,
+            head_sha=head_sha,
+            expected_status=expected_status,
+            expected_comment_id=expected_comment_id,
+            expected_updated_at=expected_updated_at,
+        )
+    if action == "restore_finding":
+        return _restore_finding(
+            finding_id,
+            card_id=card_id,
+            head_sha=head_sha,
+            expected_status=expected_status,
+            expected_comment_id=expected_comment_id,
+            expected_updated_at=expected_updated_at,
+        )
+    if action not in {"accept_author_decision", "operator_dismiss", "foreign_share_question"}:
+        return {"ok": False, "reason": "bad_action"}
+    allowed = ({"dismiss_pending", "defer_pending"} if action == "accept_author_decision"
+               else {"posted", "confirmed", "unresolved", "dismiss_pending", "defer_pending"})
+    norm_mode = str(comment_mode or "auto").strip().lower()
+    if action == "operator_dismiss" and post_comment:
+        if norm_mode not in {"", "auto", "release_non_blocking", "release_needs_check", "release_override"}:
+            return {"ok": False, "reason": "bad_comment_mode"}
+    kick = False
+    remaining_blockers: list[str] = []
+    counts = {"open": 0, "foreign": 0, "pending": 0}
+    comment_posted = False
+    comment_url = ""
+    comment_error = ""
+    resolved_comment_mode = ""
+    review_summary_included = False
+    with db.connect() as c:
+        finding = c.execute("SELECT * FROM findings WHERE id=?", (finding_id,)).fetchone()
+        if not finding or finding["status"] not in allowed:
+            return {"ok": False, "reason": "finding_state"}
+        if action == "foreign_share_question" and (finding["comment_id"] or "") != "exists":
+            return {"ok": False, "reason": "not_foreign_finding"}
+        if expected_status and finding["status"] != expected_status:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_comment_id is not None and (finding["comment_id"] or "") != expected_comment_id:
+            return {"ok": False, "reason": "finding_changed"}
+        if expected_updated_at is not None:
+            try:
+                if float(finding["updated_at"]) != float(expected_updated_at):
+                    return {"ok": False, "reason": "finding_changed"}
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "finding_changed"}
+        card, why = _resolve_action_card(c, finding, card_id)
+        if card is None:
+            return {"ok": False, "reason": why}
+        if head_sha is not None and (card["head_sha"] or "") != str(head_sha):
+            return {"ok": False, "reason": "head_mismatch"}
+        repo, pr = finding["repo"], finding["pr_number"]
+        if action == "operator_dismiss" and post_comment and (finding["comment_id"] or "") == "exists":
+            if norm_mode == "release_override" and not str(reason or "").strip():
+                return {"ok": False, "reason": "reason_required"}
+            if norm_mode in {"", "auto"} and include_review_summary and not str(reason or "").strip():
+                try:
+                    rv_chk = c.execute(
+                        """SELECT result_json FROM pr_finding_reviews
+                           WHERE finding_id=? AND status='ready'
+                           ORDER BY id DESC LIMIT 1""",
+                        (finding_id,),
+                    ).fetchone()
+                    rv_j = json.loads(rv_chk["result_json"]) if (rv_chk and rv_chk["result_json"]) else None
+                except (sqlite3.OperationalError, ValueError, TypeError):
+                    rv_j = None
+                if isinstance(rv_j, dict) and str(rv_j.get("blocking_verdict") or "").strip().lower() == "keep_blocking":
+                    return {"ok": False, "reason": "reason_required"}
+        try:
+            info = ghclient.pr_view(repo, pr)
+        except ghclient.GhError:
+            return {"ok": False, "reason": "pr_view_failed"}
+        if not isinstance(info, dict) or info.get("state") != "OPEN" or info.get("isDraft"):
+            return {"ok": False, "reason": "pr_not_open"}
+        if info.get("headRefOid") != card["head_sha"]:
+            return {"ok": False, "reason": "head_moved", "stale_head": True}
+
+        if action == "foreign_share_question":
+            share_res = relax.post_foreign_release_comment(
+                c,
+                finding=finding,
+                card=card,
+                reason=reason,
+                include_review_summary=include_review_summary,
+                force_publish_dryrun=force_publish_dryrun,
+                comment_mode="hold_question",
+                decision_question=decision_question,
+                verification_method=verification_method,
+            )
+            comment_posted = bool(share_res.get("comment_posted"))
+            comment_url = str(share_res.get("comment_url") or "")
+            comment_error = str(share_res.get("comment_error") or "")
+            resolved_comment_mode = str(share_res.get("comment_mode") or "hold_question")
+            review_summary_included = bool(share_res.get("review_summary_included"))
+            card_pol = profiles.policy_from_card(card)
+            is_doc_counts = (profiles.pipeline_of(card, card_pol) != "hybrid"
+                             and card_pol.get("profile_type") == "doc")
+            counts = {
+                "open": db.open_blocking_findings_count(c, repo, pr),
+                "foreign": db.open_foreign_blocking_findings_count(c, repo, pr),
+                "pending": len(
+                    db.pending_decision_findings(c, repo, pr)
+                    if is_doc_counts
+                    else db.pending_blocking_decision_findings(c, repo, pr)
+                ),
+            }
+            return {
+                "ok": True,
+                "transitioned": False,
+                "card_id": int(card["id"]),
+                "remaining_blockers": [],
+                "remaining_open_blocking": counts["open"],
+                "remaining_foreign_blocking": counts["foreign"],
+                "remaining_pending_blocking": counts["pending"],
+                "stale_head": False,
+                "comment_posted": comment_posted,
+                "comment_url": comment_url,
+                "comment_error": comment_error,
+                "comment_mode": resolved_comment_mode,
+                "review_summary_included": review_summary_included,
+            }
+
+        try:
+            with db.immediate_tx(c):
+                tx_res = relax.apply_finding_decision_in_tx(
+                    c,
+                    finding=finding,
+                    card=card,
+                    action=action,
+                )
+                kick = bool(tx_res["transitioned"])
+                remaining_blockers = list(tx_res["remaining_blockers"])
+        except relax.FindingDecisionStale as stale:
+            return {"ok": False, "reason": str(stale)}
+        card_pol = profiles.policy_from_card(card)
+        is_doc_counts = (profiles.pipeline_of(card, card_pol) != "hybrid"
+                         and card_pol.get("profile_type") == "doc")
+        counts = {
+            "open": db.open_blocking_findings_count(c, repo, pr),
+            "foreign": db.open_foreign_blocking_findings_count(c, repo, pr),
+            "pending": len(
+                db.pending_decision_findings(c, repo, pr)
+                if is_doc_counts
+                else db.pending_blocking_decision_findings(c, repo, pr)
+            ),
+        }
+        try:
+            meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+        except ValueError:
+            meta = {}
+        if isinstance(meta, dict) and meta.get("review_pipeline") == "hybrid":
+            review_store.project_state_md(c, repo, pr)
+        if post_comment and action == "operator_dismiss" and (finding["comment_id"] or "") == "exists":
+            share_res = relax.post_foreign_release_comment(
+                c,
+                finding=finding,
+                card=card,
+                reason=reason,
+                include_review_summary=include_review_summary,
+                force_publish_dryrun=force_publish_dryrun,
+                comment_mode=norm_mode or "auto",
+                decision_question=decision_question,
+                verification_method=verification_method,
+            )
+            comment_posted = bool(share_res.get("comment_posted"))
+            comment_url = str(share_res.get("comment_url") or "")
+            comment_error = str(share_res.get("comment_error") or "")
+            resolved_comment_mode = str(share_res.get("comment_mode") or "")
+            review_summary_included = bool(share_res.get("review_summary_included"))
     if kick:
         _kick_fast_stages()
-    return {"ok": True, "status": accepted, "transitioned": kick}
+    return {
+        "ok": True,
+        "transitioned": kick,
+        "card_id": int(card["id"]),
+        "remaining_blockers": remaining_blockers,
+        "remaining_open_blocking": counts["open"],
+        "remaining_foreign_blocking": counts["foreign"],
+        "remaining_pending_blocking": counts["pending"],
+        "stale_head": False,
+        "comment_posted": comment_posted,
+        "comment_url": comment_url,
+        "comment_error": comment_error,
+        "comment_mode": resolved_comment_mode,
+        "review_summary_included": review_summary_included,
+    }
 
 
 def do_finding_action(action, finding_id, card_id=None, head_sha=None, expected_status=None):
     return bool(do_finding_action_detail(action, finding_id, card_id, head_sha, expected_status).get("ok"))
+
+
+def _finding_action_from_post(data) -> dict:
+    """/api/finding-action 요청 해석(F6). 화면은 card_id·head_sha 를 항상 보낸다 — 값이 있는데
+    해석할 수 없으면 대체 카드로 넘어가지 않고 거부한다."""
+    raw_card = data.get("card_id")
+    target_card = None
+    if raw_card not in (None, ""):
+        try:
+            target_card = int(raw_card)
+        except (TypeError, ValueError):
+            return {"ok": False, "reason": "card_mismatch"}
+        if target_card <= 0:
+            return {"ok": False, "reason": "card_mismatch"}
+    try:
+        fid = int(data.get("finding_id", 0))
+    except (TypeError, ValueError):
+        return {"ok": False, "reason": "finding_state"}
+    cid = data.get("expected_comment_id")
+    upd = data.get("expected_updated_at")
+    head = data.get("head_sha")
+    return do_finding_action_detail(
+        data.get("action"), fid,
+        card_id=target_card,
+        head_sha=None if head in (None, "") else str(head),
+        expected_status=str(data.get("expected_status") or "") or None,
+        expected_comment_id=None if cid is None else str(cid),
+        expected_updated_at=None if upd in (None, "") else upd,
+        post_comment=bool(data.get("post_comment")),
+        reason=str(data.get("reason") or ""),
+        include_review_summary=bool(data.get("include_review_summary")),
+        force_publish_dryrun=bool(data.get("force_publish_dryrun")),
+        comment_mode=str(data.get("comment_mode") or "auto"),
+        decision_question=str(data.get("decision_question") or ""),
+        verification_method=str(data.get("verification_method") or ""),
+    )
 
 
 AUTHOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]/]{0,63}$")
@@ -489,179 +1653,132 @@ def build_authors():
 
 
 def build_review_defaults():
-    """⚙ 자동 리뷰 기본값 — 저장된 값, 그게 지금 실제로 무엇으로 풀리는지, 고를 수 있는 목록."""
+    """⚙ 자동 리뷰 기본값 — 저장된 값, 등록/비율 풀, 실제 해석 모델, 선택 목록."""
     with db.connect() as c:
         d = engines.review_defaults(c)
+        pool = engines.auto_pool(c)
+        light = engines.light_models(c)
+        deep = engines.deep_models(c)
+        adv = engines.advanced_models(c)
+        cooldowns = engines.active_cooldowns(c)
         agy = engines.agy_catalog(c)
     engines.refresh_agy_catalog_soon(agy)   # 오래됐으면 뒤에서 — 새 목록은 다음 폴링에 나온다
     codex_listed = engines.codex_models()
+    agy_listed = engines.agy_models()
+    codex_cfg = engines.codex_config_default()
+    codex_eff_model = codex_cfg["model"] or engines.effective_model("codex", "")
     return {**d,
             **guideline_store.guidelines_status(),
             "catalog_source": model_catalog.catalog_source(),
             "catalog_warning": model_catalog.catalog_warning(),
-            "resolved": {e: engines.resolve(d, e, agy=agy) for e in engines.ENGINES},
+            "pool": pool,
+            "light": light,
+            "deep": deep,
+            "advanced": adv,
+            "cooldowns": cooldowns,
+            "resolved": {e: engines.resolve(d, e, agy=agy) for e in engines.REVIEW_MODES},
+            "resolved_light": {e: engines.resolve_light(light, e) for e in engines.ENGINES},
+            "resolved_deep": {e: engines.resolve_deep(deep, e) for e in engines.ENGINES},
+            "resolved_advanced": {e: engines.resolve_advanced(adv, e) for e in engines.ENGINES},
             "options": {
                 "claude": {"models": list(engines.CLAUDE_MODELS),
                            "efforts": list(engines.CLAUDE_EFFORTS)},
                 "codex": {"models": codex_listed,
                           "efforts": list(engines.CODEX_EFFORTS),
-                          "config": engines.codex_config_default()},
-                # agy: `agy models` 를 계열로 묶은 것, config = 모델을 안 주면 agy 가 쓰는 계열 · effort
-                "agy": {"models": agy["models"], "efforts": list(engines.AGY_EFFORTS),
-                        "config": agy["default"]},
+                          # resolve() 와 같은 우선순위(config.toml → codex_model)로 선택기 기본 모델을 맞춘다
+                          "config": {**codex_cfg, "model": codex_eff_model}},
+                # agy: `agy models` 를 계열로 묶은 것(models), 기본 계열·effort(config), 경량/심층/고급 프리셋(presets)
+                "agy": {"models": agy["models"],
+                        "efforts": list(engines.AGY_EFFORTS),
+                        "config": agy["default"],
+                        "presets": agy_listed},
+                "advanced_efforts": list(engines.ADVANCED_EFFORTS),
+                "light_defaults": engines.DEFAULT_LIGHT_MODELS,
+                "deep_defaults": engines.DEFAULT_DEEP_MODELS,
+                "advanced_defaults": engines.DEFAULT_ADVANCED_MODELS,
+                "codex_sol_forbidden_efforts": sorted(
+                    set(engines.CODEX_EFFORTS)
+                    - set(engines.MODEL_EFFORT_CONTRACT.get(engines.CODEX_SOL_MODEL, ()))
+                ) if engines.CODEX_SOL_MODEL in engines.MODEL_EFFORT_CONTRACT else sorted(engines.CODEX_SOL_FORBIDDEN_EFFORTS),
+                "effort_contract": {m: list(v) for m, v in engines.MODEL_EFFORT_CONTRACT.items()},
+                "agy_family_contract": {p: list(v) for p, v in engines.AGY_FAMILY_CONTRACT.items()},
             }}
 
 
+class DatabaseBusy(RuntimeError):
+    """다른 연결이 쓰기 잠금을 쥐고 있어 저장하지 못했다 — 아무것도 바뀌지 않았고 다시 시도하면 된다."""
+
+
 def do_review_defaults(data):
-    """⚙ 저장. 다음에 시작하는 리뷰부터 적용된다 — 돌고 있는 리뷰는 시작할 때 찍힌 모델로 끝난다."""
-    with db.connect() as c:
-        before = engines.review_defaults(c)
-        saved = engines.save_review_defaults(c, data)
-        if saved is None:
-            return False
-        db.log_event(c, "operator_review_defaults", None, {"from": before, "to": saved})
-    return True
+    """⚙ 저장. 다음에 시작하는 리뷰부터 적용된다 — 돌고 있는 리뷰는 시작할 때 찍힌 모델로 끝난다.
 
-
-def do_author_setting(login, enabled):
-    """사람별 자동 리뷰 on/off. 새로 만들어지는 카드(새 PR·새 커밋)부터 적용된다 —
-    지금 Triage 에 있는 카드는 건드리지 않는다. 켜는 순간 쌓여 있던 리뷰가 한꺼번에
-    돌고 댓글이 내 이름으로 나가면 안 되기 때문이다. 대기 카드는 카드에서 직접 시작."""
-    if not isinstance(login, str) or not AUTHOR_RE.match(login) or not isinstance(enabled, bool):
+    입력 자체의 검증(형식 · 계약)은 DB 와 무관하므로 먼저 하고, DB 상태에 기대는 읽기 · 검증
+    (이전 값 · 풀 등록 여부)은 저장과 같은 BEGIN IMMEDIATE 트랜잭션 안에서 한다 — 동시 저장이
+    engine=codex + pool.codex 미등록 같은 어긋난 조합이나 낡은 이벤트 from 값을 남기지 않는다."""
+    if not isinstance(data, dict):
+        return False
+    pool_in = data.get("pool")
+    light_in = data.get("light")
+    deep_in = data.get("deep")
+    adv_in = data.get("advanced")
+    # 하나라도 틀리면 review_defaults · auto_pool · light · deep · advanced 를 건드리지 않는다
+    if "pool" in data and engines.normalize_auto_pool(pool_in, strict=True) is None:
+        return False
+    if "light" in data and engines.normalize_light_models(light_in, strict=True) is None:
+        return False
+    if "deep" in data and engines.normalize_deep_models(deep_in, strict=True) is None:
+        return False
+    if "advanced" in data and engines.normalize_advanced_models(adv_in, strict=True) is None:
+        return False
+    if engines.normalize_defaults(data, strict=True) is None:
         return False
     with db.connect() as c:
-        db.set_auto_review(c, login, enabled)
-        db.log_event(c, "operator_auto_review", None, {"login": login, "auto_review": enabled})
-    return True
-
-
-def build_issues():
-    """에픽별 뷰 — product-hub 이슈를 GitHub 네이티브 sub-issue 관계로 묶어 보여준다.
-
-    읽기 전용이다. 리뷰 보드(build_board)와 섞지 않는다 — 이슈에는 head·finding·
-    closure 가 없고, 섞으면 레인·사람별 뷰에 PR 이 아닌 카드가 뜬다. 상태 open 만
-    싣는다: 옛 작업 기능 시절 카드(spec_blocked 등)는 폴러가 목록에서 다시 보기
-    전까지 보이지 않는다."""
-    with db.connect() as c:
-        rows = c.execute(
-            "SELECT id, repo, pr_number, payload, updated_at FROM cards"
-            " WHERE kind='issue' AND status=? ORDER BY pr_number DESC",
-            (poller.ISSUE_OPEN,)).fetchall()
-    out = []
-    for r in rows:
-        meta = json.loads(r["payload"]) if r["payload"] else {}
-        out.append({
-            "id": r["id"], "repo": r["repo"], "pr": r["pr_number"],
-            "display": meta.get("display") or f"#{r['pr_number']}",
-            "title": meta.get("title", ""), "url": meta.get("url", ""),
-            "assignees": meta.get("assignees") or [],
-            "labels": meta.get("labels") or [],
-            # 폴러가 아직 안 돈 옛 카드는 비어 있다 — 빈 값이 곧 '소속 없음'이다
-            "issue_type": meta.get("issue_type", ""),
-            "parent": meta.get("parent") or None,
-            "sub": meta.get("sub") or {},
-            "ticket_status": meta.get("ticket_status", ""),
-            "ticket_board": meta.get("ticket_board", ""),
-            "target_date": meta.get("target_date", ""),
-            "start_date": meta.get("start_date", ""),
-            "updated_at": r["updated_at"],
-        })
-    return out
-
-
-def refresh_poll(scope: str = "review"):
-    """Run the poller now (bypass the interval).
-
-    보고 있는 뷰의 소스만 갱신한다 — 에픽별에서 누른 새로고침이 PR 폴링까지 돌면
-    리뷰 카드가 예고 없이 늘어난다."""
-    with db.connect() as c:
-        if scope == "issues":
-            before = len(db.cards_in(c, [poller.ISSUE_OPEN], kind="issue"))
-            poller.poll_issues(c)
-            after = len(db.cards_in(c, [poller.ISSUE_OPEN], kind="issue"))
-            return {"added": max(0, after - before), "total": after}
-        before = len(db.cards_in(c, ["triage"], kind="review"))
-        poller.poll(c)
         try:
-            feedback.sync_open_feedback(c, limit=10)
-        except Exception:  # noqa: BLE001 - best-effort live feedback sync
-            pass
-        db.set_meta(c, "last_poll", str(time.time()))
-    try:
-        tick.run_fast_once(include_poll=False, include_monitor=True, include_health=False, blocking=False)
-    except Exception:  # noqa: BLE001
-        LOG.exception("refresh_poll fast loop failed")
-    with db.connect() as c:
-        after = len(db.cards_in(c, ["triage"], kind="review"))
-    return {"added": max(0, after - before), "total": after}
-
-
-def _host_allowed(client_ip_obj, host: str) -> bool:
-    """Validate Host header to block DNS rebinding on local dashboard endpoints."""
-    if not isinstance(host, str) or not host.strip():
-        return False
-    try:
-        parsed = urlparse(f"http://{host.strip()}")
-    except ValueError:
-        return False
-    hostname = (parsed.hostname or "").strip().lower()
-    if not hostname:
-        return False
-    allowed = {"127.0.0.1", "localhost", "::1"}
-    cfg_host = str(CFG.get("dashboard_host") or "").strip().lower()
-    if cfg_host and cfg_host not in ("0.0.0.0", "::", "*"):
-        allowed.add(cfg_host)
-    for extra in CFG.get("dashboard_allowed_hosts") or ():
-        if isinstance(extra, str) and extra.strip():
-            allowed.add(extra.strip().lower())
-    if hostname in allowed:
-        return True
-    try:
-        host_ip = ipaddress.ip_address(hostname)
-        if getattr(host_ip, "ipv4_mapped", None):
-            host_ip = host_ip.ipv4_mapped
-        return host_ip.is_loopback if client_ip_obj.is_loopback else any(host_ip in net for net in WRITE_NETWORKS)
-    except ValueError:
-        pass
-    # Loopback clients must never accept arbitrary external domains (DNS rebinding).
-    if client_ip_obj.is_loopback:
-        return False
-    # Explicit LAN clients may use dotless LAN hostnames or mDNS `.local`.
-    return "." not in hostname or hostname.endswith(".local")
-
-
-def _api_host_allowed(client_ip: str, origin: str, host: str) -> bool:
-    """Block DNS rebinding and cross-origin reads across all GET /api/* routes."""
-    try:
-        ip = ipaddress.ip_address(client_ip)
-        if getattr(ip, "ipv4_mapped", None):
-            ip = ip.ipv4_mapped
-    except ValueError:
-        return False
-    if host and not _host_allowed(ip, host):
-        return False
-    return not origin or (bool(host) and urlparse(origin).netloc == host)
-
-
-def mutation_allowed(client_ip: str, action_header: str, origin: str, host: str) -> bool:
-    """Writes are local-operator only; Host allowlist + custom header block CSRF/DNS rebinding."""
-    try:
-        ip = ipaddress.ip_address(client_ip)
-        if getattr(ip, "ipv4_mapped", None):
-            ip = ip.ipv4_mapped
-    except ValueError:
-        return False
-    if not any(ip in network for network in WRITE_NETWORKS) or action_header != "1":
-        return False
-    if host and not _host_allowed(ip, host):
-        return False
-    return not origin or (bool(host) and urlparse(origin).netloc == host)
+            c.execute("BEGIN IMMEDIATE")   # 잠금 대기 초과도 아래 OperationalError 처리로
+            before = engines.review_defaults(c)
+            before_pool = engines.auto_pool(c)
+            before_light = engines.light_models(c)
+            before_deep = engines.deep_models(c)
+            before_adv = engines.advanced_models(c)
+            effective_pool = (engines.normalize_auto_pool(pool_in, strict=True)
+                              if "pool" in data else before_pool)
+            # L6: check single-engine default against effective pool (when pool provided or already configured)
+            req_eng = data.get("engine")
+            if ("pool" in data or engines.is_auto_pool_configured(c)) and req_eng in engines.ENGINES:
+                if not effective_pool.get(req_eng, {}).get("enabled"):
+                    c.execute("ROLLBACK")
+                    return False
+            saved = engines.save_review_defaults(c, data)
+            saved_pool = engines.save_auto_pool(c, pool_in) if "pool" in data else before_pool
+            saved_light = engines.save_light_models(c, light_in) if "light" in data else before_light
+            saved_deep = engines.save_deep_models(c, deep_in) if "deep" in data else before_deep
+            saved_adv = engines.save_advanced_models(c, adv_in) if "advanced" in data else before_adv
+            if saved is None or saved_pool is None or saved_light is None or saved_deep is None or saved_adv is None:
+                c.execute("ROLLBACK")
+                return False
+            db.log_event(c, "operator_review_defaults", None,
+                         {"from": before, "to": saved, "pool_from": before_pool, "pool_to": saved_pool,
+                          "light_from": before_light, "light_to": saved_light,
+                          "deep_from": before_deep, "deep_to": saved_deep,
+                          "advanced_from": before_adv, "advanced_to": saved_adv})
+            c.execute("COMMIT")
+        except sqlite3.OperationalError as e:
+            # 잠금 경합(database is locked · busy)은 데이터를 건드리지 않은 일시 오류 — 재시도 가능으로 알린다
+            if c.in_transaction:
+                c.execute("ROLLBACK")
+            raise DatabaseBusy(str(e)) from e
+        except Exception:
+            if c.in_transaction:
+                c.execute("ROLLBACK")
+            raise
+    return True
 
 
 UI_REFRESH_OPTIONS = (5, 10, 20, 30)
 
 
-def build_settings() -> dict:
+def build_settings():
+    """⚙ 일반 설정 — 폴링/새로고침 + db.meta 핫리로드 1순위 5종 + 안전 실효 상태."""
     with db.connect() as c:
         poll_min = tick.poll_interval_minutes(c)
         raw_ui = db.get_meta(c, "ui_refresh_seconds")
@@ -697,7 +1814,8 @@ def build_settings() -> dict:
     }
 
 
-def do_settings(data) -> bool:
+def do_settings(data):
+    """⚙ 일반 설정 저장 — 폴링/새로고침 및 db.meta 핫리로드 1순위 5종 부분 업데이트."""
     if not isinstance(data, dict):
         return False
     has_poll = "poller_interval_minutes" in data
@@ -767,6 +1885,935 @@ def do_settings(data) -> bool:
     return True
 
 
+def do_author_setting(login, enabled):
+    """사람별 자동 리뷰 on/off. 새로 만들어지는 카드(새 PR·새 커밋)부터 적용된다 —
+    지금 Triage 에 있는 카드는 건드리지 않는다. 켜는 순간 쌓여 있던 리뷰가 한꺼번에
+    돌고 댓글이 내 이름으로 나가면 안 되기 때문이다. 대기 카드는 카드에서 직접 시작."""
+    if not isinstance(login, str) or not AUTHOR_RE.match(login) or not isinstance(enabled, bool):
+        return False
+    with db.connect() as c:
+        db.set_auto_review(c, login, enabled)
+        db.log_event(c, "operator_auto_review", None, {"login": login, "auto_review": enabled})
+    return True
+
+
+_TRIAGE_BRIEF_CACHE: dict[tuple[int, str], tuple[float, dict]] = {}
+_TRIAGE_BRIEF_TTL = 600.0
+_COMMENT_BODY_CACHE: dict[tuple[str, str], str] = {}
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _repo_is_known_for_comment_fetch(repo: str) -> bool:
+    """Allow on-demand GitHub comment fetch only for valid repo slugs configured or tracked in DB."""
+    if not _REPO_SLUG_RE.fullmatch(repo):
+        return False
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        return False
+    if repo in (CFG.get("allowlist") or ()) or repo in (CFG.get("issue_repos") or ()):
+        return True
+    try:
+        with db.connect() as c:
+            row = c.execute("SELECT 1 FROM cards WHERE repo=? LIMIT 1", (repo,)).fetchone()
+            return row is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def fetch_comment_body(repo: str, url: str) -> dict:
+    """0-LLM on-demand fetch + cache for legacy `comment_posted` rows missing `body` in DB."""
+    repo = str(repo or "").strip()
+    if not _repo_is_known_for_comment_fetch(repo):
+        return {"ok": False, "body": ""}
+    m = re.search(r"issuecomment-(\d+)", str(url or ""))
+    if not m:
+        return {"ok": False, "body": ""}
+    cid = m.group(1)
+    key = (repo, cid)
+    if key in _COMMENT_BODY_CACHE:
+        return {"ok": True, "body": _COMMENT_BODY_CACHE[key]}
+    try:
+        body = ghclient.issue_comment_body(repo, cid)
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "body": ""}
+    if body:
+        _COMMENT_BODY_CACHE[key] = body
+    return {"ok": bool(body), "body": body}
+
+
+_PR_HEADING_RE = re.compile(r"^#{1,4}\s+(.+?)\s*$")
+_PR_STACK_QUOTE_RE = re.compile(
+    r"(?:스택|stack)\s*(\d+\s*/\s*\d+)", re.IGNORECASE,
+)
+_PR_STACK_REF_RE = re.compile(r"(?:앞|이전|선행|base|prev(?:ious)?)\s*(?:PR\s*)?#(\d+)", re.IGNORECASE)
+_PR_RELEASE_DATE_RE = re.compile(
+    r"(\d{1,2}/\d{1,2}|\d{4}-\d{2}-\d{2})\s*([^,.\n|()]{0,18}?(?:배포|릴리즈|프리즈|freeze|release))",
+    re.IGNORECASE,
+)
+_PR_BOILERPLATE_HEADING_RE = re.compile(
+    r"배포\s*일정|리뷰\s*처리\s*방침|체크리스트|checklist|merge\s*policy|code\s*freeze|"
+    r"리뷰어\s*안내|스택\s*구성|pr\s*스택|stack\s*plan",
+    re.IGNORECASE,
+)
+_PR_PURPOSE_HEADING_RE = re.compile(
+    r"요약|개요|목적|배경|변경\s*(?:내용|사항|요약)|핵심\s*변경|작업\s*내용|"
+    r"summary|overview|what|why|background|changes|motivation|tl;?dr",
+    re.IGNORECASE,
+)
+_PR_EMPTY_CHECK_RE = re.compile(r"^[-*]\s*\[[ xX]\]\s*$")
+_PR_HR_RE = re.compile(r"^(?:---+|\*\*\*+|___+)$")
+_PR_STACK_NOISE_LINE_RE = re.compile(
+    r"^>\s*(?:\*{0,2}(?:스택|stack)\s*\d+\s*/\s*\d+|베이스\s*브랜치|base\s*branch|앞\s*PR|선행\s*PR|이\s*PR은\s*#)",
+    re.IGNORECASE,
+)
+
+_RISK_SIGNAL_META: dict[str, tuple[str, str]] = {
+    "auth_token_boundary": ("🔐 인증·토큰·세션 경계", "high"),
+    "env_secret_ci": ("🔑 환경변수·시크릿·CI 파이프라인", "high"),
+    "unsafe_html_redirect": ("⚠️ HTML 삽입·리다이렉트 보안", "high"),
+    "payment_permission": ("💳 결제·권한 분기", "high"),
+}
+_SHARED_MODULE_PATH_RE = re.compile(
+    r"(?:^|/)(?:shared|common|core|hooks|store|stores|navigation|bridge|api|services)/|"
+    r"(?:^|/)(?:package\.json|tsconfig[^/]*\.json|\.github/workflows/|[^/]*pipeline[^/]*\.ya?ml)$",
+    re.IGNORECASE,
+)
+_CONFIG_EXTS = (".json", ".yml", ".yaml", ".toml", ".gradle", ".podspec", ".plist", ".ini", ".cfg")
+
+
+def _risk_signal_label(sig_id: str) -> tuple[str, str]:
+    meta = _RISK_SIGNAL_META.get(sig_id)
+    if meta:
+        return meta
+    return (f"⚠️ {sig_id}", "warn")
+
+
+def _short_file_name(path: str) -> str:
+    parts = [p for p in str(path or "").strip().split("/") if p]
+    if len(parts) >= 2:
+        return "/".join(parts[-2:])
+    return parts[0] if parts else ""
+
+
+def _parse_pr_body(raw: str) -> dict:
+    """Strip HTML comments and boilerplate from PR body; extract concise purpose excerpt + meta chips."""
+    text = _HTML_COMMENT_RE.sub("", raw or "")
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    cleaned_lines: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            if cleaned_lines and cleaned_lines[-1] != "":
+                cleaned_lines.append("")
+            continue
+        cleaned_lines.append(s)
+    while cleaned_lines and cleaned_lines[-1] == "":
+        cleaned_lines.pop()
+    full_text = "\n".join(cleaned_lines)[:3000]
+    if not full_text:
+        return {"excerpt": "", "full": "", "truncated": False, "meta_chips": []}
+
+    meta_chips: list[str] = []
+
+    def _add_chip(chip: str) -> None:
+        c = chip.strip()
+        if c and c not in meta_chips and len(meta_chips) < 3:
+            meta_chips.append(c)
+
+    # Scan for stack / release metadata across full body
+    m_stack = _PR_STACK_QUOTE_RE.search(full_text)
+    if m_stack:
+        stack_num = re.sub(r"\s+", "", m_stack.group(1))
+        m_ref = _PR_STACK_REF_RE.search(full_text)
+        _add_chip(f"📚 스택 {stack_num} · 앞 #{m_ref.group(1)}" if m_ref else f"📚 스택 {stack_num}")
+    m_rel = _PR_RELEASE_DATE_RE.search(full_text)
+    if m_rel:
+        rel_txt = re.sub(r"\s+", " ", f"{m_rel.group(1)} {m_rel.group(2)}").strip()
+        _add_chip(f"📅 {rel_txt[:28]}")
+
+    # Split into heading sections
+    sections: list[tuple[str, str, list[str]]] = []  # (kind, heading_line, body_lines)
+    cur_kind = "normal"
+    cur_heading = ""
+    cur_lines: list[str] = []
+
+    def _flush() -> None:
+        if cur_heading or cur_lines:
+            sections.append((cur_kind, cur_heading, list(cur_lines)))
+
+    for ln in cleaned_lines:
+        if not ln:
+            continue
+        hm = _PR_HEADING_RE.match(ln)
+        if hm:
+            _flush()
+            htext = hm.group(1).strip()
+            if _PR_BOILERPLATE_HEADING_RE.search(htext):
+                cur_kind = "boilerplate"
+                if not any(ch.startswith("📅") for ch in meta_chips) and re.search(r"배포|방침|freeze", htext, re.IGNORECASE):
+                    _add_chip("📅 배포 일정·리뷰 방침 포함")
+            elif _PR_PURPOSE_HEADING_RE.search(htext):
+                cur_kind = "purpose"
+            else:
+                cur_kind = "normal"
+            cur_heading = ln
+            cur_lines = []
+            continue
+        cur_lines.append(ln)
+    _flush()
+
+    def _filter_prose(raw_lines: list[str], *, drop_leading_quotes: bool) -> list[str]:
+        out: list[str] = []
+        started = False
+        for ln in raw_lines:
+            if _PR_HR_RE.match(ln) or _PR_EMPTY_CHECK_RE.match(ln):
+                continue
+            if _PR_STACK_NOISE_LINE_RE.match(ln):
+                continue
+            if drop_leading_quotes and not started and ln.startswith(">"):
+                continue
+            started = True
+            out.append(ln)
+        return out
+
+    def _collect_excerpt(chosen: list[tuple[str, str, list[str]]], *, drop_leading_quotes: bool) -> list[str]:
+        picked: list[str] = []
+        for _k, hline, blines in chosen:
+            prose = _filter_prose(blines, drop_leading_quotes=drop_leading_quotes)
+            if not prose:
+                continue
+            if hline and not picked and len(chosen) > 1:
+                picked.append(hline)
+            for ln in prose:
+                if ln.startswith("|") and picked:
+                    return picked
+                picked.append(ln)
+                if len(picked) >= 6:
+                    return picked
+        return picked
+
+    purpose_secs = [s for s in sections if s[0] == "purpose"]
+    normal_secs = [s for s in sections if s[0] == "normal"]
+
+    ex_lines = _collect_excerpt(purpose_secs, drop_leading_quotes=False)
+    if not ex_lines:
+        ex_lines = _collect_excerpt(normal_secs, drop_leading_quotes=True)
+    if not ex_lines:
+        # Fallback: entire body was boilerplate/quotes -> take first 6 cleaned lines
+        non_empty = [ln for ln in cleaned_lines if ln and not _PR_HR_RE.match(ln)]
+        for ln in non_empty:
+            if ln.startswith("|") and ex_lines:
+                break
+            ex_lines.append(ln)
+            if len(ex_lines) >= 6:
+                break
+
+    all_non_empty = [ln for ln in cleaned_lines if ln]
+    excerpt = "\n".join(ex_lines)
+    truncated = len(ex_lines) < len(all_non_empty) or len(excerpt) > 450
+    if len(excerpt) > 450:
+        excerpt = excerpt[:447].rstrip() + "…"
+    return {
+        "excerpt": excerpt,
+        "full": full_text,
+        "truncated": truncated,
+        "meta_chips": meta_chips,
+    }
+
+
+def _clean_pr_body(raw: str) -> tuple[str, str, bool]:
+    """Strip HTML comments and noise from PR body; return (excerpt, full_clean, truncated)."""
+    parsed = _parse_pr_body(raw)
+    return parsed["excerpt"], parsed["full"], parsed["truncated"]
+
+
+def _common_dir_prefix(dir_lists: list[list[str]]) -> list[str]:
+    if len(dir_lists) < 2:
+        return []
+    prefix = list(dir_lists[0])
+    for d in dir_lists[1:]:
+        i = 0
+        lim = min(len(prefix), len(d))
+        while i < lim and prefix[i] == d[i]:
+            i += 1
+        prefix = prefix[:i]
+        if not prefix:
+            break
+    return prefix
+
+
+def _meaningful_area_label(rel_dirs: list[str], *, empty_label: str = "(root)") -> str:
+    if not rel_dirs:
+        return empty_label
+    # Drop boilerplate wrapper segments ('src', 'lib') when other meaningful dirs exist
+    filtered = [seg for seg in rel_dirs if seg not in ("src", "lib")]
+    use = filtered or rel_dirs
+    return "/".join(use[:2])
+
+
+def _smart_areas_from_files(files: list[dict], limit: int = 5) -> tuple[str, list[dict]]:
+    """Group changed files into readable feature areas, stripping shared monorepo prefixes."""
+    paths: list[str] = []
+    for f in files or []:
+        p = str((f.get("path") if isinstance(f, dict) else f) or "").strip()
+        if p:
+            paths.append(p)
+    if not paths:
+        return "", []
+
+    dir_lists = [p.split("/")[:-1] for p in paths]
+    common = _common_dir_prefix(dir_lists)
+
+    # Try grouping relative to strict common prefix
+    areas_prefix = ""
+    counts: dict[str, int] = {}
+    if common:
+        rel_counts: dict[str, int] = {}
+        for d in dir_lists:
+            rel = d[len(common):]
+            lbl = _meaningful_area_label(rel, empty_label="(base)")
+            rel_counts[lbl] = rel_counts.get(lbl, 0) + 1
+        if len(rel_counts) >= 2:
+            areas_prefix = "/".join(common)
+            counts = rel_counts
+
+    if not counts:
+        # Check if 1 dominant 2-segment bucket holds >= 70% of files (e.g. 37 monorepo files + 1 package.json)
+        top2_groups: dict[str, list[list[str]]] = {}
+        for d in dir_lists:
+            key = "/".join(d[:2]) if len(d) >= 2 else (d[0] if d else "(root)")
+            top2_groups.setdefault(key, []).append(d)
+        dom_key, dom_dirs = max(top2_groups.items(), key=lambda kv: len(kv[1]))
+        refined = False
+        if len(dom_dirs) >= 4 and len(dom_dirs) / len(dir_lists) >= 0.70 and dom_key != "(root)":
+            dom_common = _common_dir_prefix(dom_dirs)
+            if len(dom_common) >= 2:
+                sub_counts: dict[str, int] = {}
+                for d in dom_dirs:
+                    rel = d[len(dom_common):]
+                    lbl = _meaningful_area_label(rel, empty_label="(base)")
+                    sub_counts[lbl] = sub_counts.get(lbl, 0) + 1
+                if len(sub_counts) >= 2:
+                    areas_prefix = "/".join(dom_common)
+                    counts = dict(sub_counts)
+                    for k, ds in top2_groups.items():
+                        if k == dom_key:
+                            continue
+                        out_lbl = k if k == "(root)" else f"/{k}"
+                        counts[out_lbl] = counts.get(out_lbl, 0) + len(ds)
+                    refined = True
+        if not refined:
+            for d in dir_lists:
+                lbl = _meaningful_area_label(d, empty_label="(root)") if len(d) >= 3 else (
+                    "/".join(d) if d else "(root)"
+                )
+                counts[lbl] = counts.get(lbl, 0) + 1
+
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return areas_prefix, [{"area": a, "count": n} for a, n in ranked]
+
+
+def _top_areas_from_files(files: list[dict], limit: int = 4) -> list[dict]:
+    return _smart_areas_from_files(files, limit=limit)[1]
+
+
+def _change_profile_from_files(files: list[dict], policy: dict) -> dict:
+    """Compute 0-LLM code/test/doc-config counts, hotspot files, and shared/core module hits."""
+    exclude_globs = list(policy.get("exclude_globs") or [])
+    types_cfg = policy.get("types") or {}
+    test_globs = list((types_cfg.get("test_only") or {}).get("path_globs") or [])
+    text_globs = list((types_cfg.get("text_only") or {}).get("path_globs") or [])
+
+    code_count = code_add = code_del = 0
+    test_count = test_lines = 0
+    doc_config_count = doc_config_lines = 0
+    hotspots_raw: list[dict] = []
+    shared_files: list[str] = []
+    total_non_excluded_lines = 0
+
+    for f in files or []:
+        if isinstance(f, dict):
+            path = str(f.get("path") or "").strip()
+            add = int(f.get("additions") or 0)
+            dl = int(f.get("deletions") or 0)
+        else:
+            path = str(f or "").strip()
+            add = dl = 0
+        if not path or pr_classifier._matches_any_glob(path, exclude_globs):
+            continue
+        delta = add + dl
+        total_non_excluded_lines += delta
+        lower_p = path.lower()
+        is_test = pr_classifier._matches_any_glob(path, test_globs)
+        is_text = pr_classifier._matches_any_glob(path, text_globs)
+        is_config = lower_p.endswith(_CONFIG_EXTS)
+
+        if is_test:
+            test_count += 1
+            test_lines += delta
+        elif is_text or is_config:
+            doc_config_count += 1
+            doc_config_lines += delta
+        else:
+            code_count += 1
+            code_add += add
+            code_del += dl
+
+        if not is_test and _SHARED_MODULE_PATH_RE.search(path):
+            shared_files.append(path)
+
+        if delta > 0:
+            hotspots_raw.append({
+                "path": path,
+                "name": _short_file_name(path),
+                "additions": add,
+                "deletions": dl,
+                "lines": delta,
+            })
+
+    hotspots_raw.sort(key=lambda x: (-x["lines"], x["path"]))
+    hotspots = []
+    denom = max(total_non_excluded_lines, 1)
+    for h in hotspots_raw[:3]:
+        hotspots.append({**h, "share": round(h["lines"] / denom, 2)})
+
+    return {
+        "code_count": code_count,
+        "code_additions": code_add,
+        "code_deletions": code_del,
+        "code_lines": code_add + code_del,
+        "test_count": test_count,
+        "test_lines": test_lines,
+        "doc_config_count": doc_config_count,
+        "doc_config_lines": doc_config_lines,
+        "hotspots": hotspots,
+        "shared_files": shared_files,
+    }
+
+
+def _build_structural_signals(
+    *,
+    files_list: list[dict],
+    policy: dict,
+    risk_signals: list[str],
+    saved_risk_files: list[str],
+    file_profile: dict,
+    files_count: int,
+) -> list[dict]:
+    """Build fact-based 0-LLM structural risk signals with Korean labels and file evidence."""
+    signals: list[dict] = []
+    file_paths = [
+        str((f.get("path") if isinstance(f, dict) else f) or "").strip()
+        for f in (files_list or [])
+    ]
+    file_paths = [p for p in file_paths if p]
+    sig_cfg_by_id = {
+        s.get("id"): s for s in (policy.get("risk_signals") or []) if isinstance(s, dict) and s.get("id")
+    }
+
+    # 1. Policy risk signals (with Korean label + matched file names)
+    for sid in risk_signals or []:
+        lbl, sev = _risk_signal_label(sid)
+        scfg = sig_cfg_by_id.get(sid) or {}
+        sglobs = scfg.get("path_globs") or []
+        matched = [p for p in file_paths if sglobs and pr_classifier._matches_any_glob(p, sglobs)]
+        if not matched and saved_risk_files:
+            matched = (
+                [p for p in saved_risk_files if sglobs and pr_classifier._matches_any_glob(p, sglobs)]
+                or list(saved_risk_files)
+            )
+        if matched:
+            short = [_short_file_name(p) for p in matched[:3]]
+            detail = ", ".join(short) + (f" 외 {len(matched) - 3}개" if len(matched) > 3 else "")
+        else:
+            detail = "diff 패턴 감지"
+        signals.append({
+            "kind": f"risk:{sid}",
+            "level": sev,
+            "label": lbl,
+            "detail": detail,
+            "files": matched[:5],
+        })
+
+    # 2. Missing tests for substantial production code changes
+    code_count = int(file_profile.get("code_count") or 0)
+    code_lines = int(file_profile.get("code_lines") or 0)
+    code_add = int(file_profile.get("code_additions") or 0)
+    code_del = int(file_profile.get("code_deletions") or 0)
+    test_count = int(file_profile.get("test_count") or 0)
+    if test_count == 0 and (code_lines >= 80 or code_count >= 4):
+        signals.append({
+            "kind": "no_tests",
+            "level": "warn",
+            "label": "⚠️ 테스트 변경 없음",
+            "detail": f"프로덕션 코드 {code_count}파일 (+{code_add}/-{code_del}) 변경 대비 테스트 0개",
+            "files": [],
+        })
+
+    # 3. Shared / core / infra module impact
+    shared_files = list(file_profile.get("shared_files") or [])
+    if shared_files:
+        short_s = [_short_file_name(p) for p in shared_files[:3]]
+        detail = ", ".join(short_s) + (f" 외 {len(shared_files) - 3}개" if len(shared_files) > 3 else "")
+        signals.append({
+            "kind": "shared_module",
+            "level": "warn",
+            "label": f"🌐 공용·기반 모듈 수정 ({len(shared_files)}개)",
+            "detail": detail,
+            "files": shared_files[:5],
+        })
+
+    # 4. Single-file change concentration (hotspot)
+    hotspots = file_profile.get("hotspots") or []
+    if files_count >= 3 and hotspots:
+        top = hotspots[0]
+        if int(top.get("lines") or 0) >= 100 and float(top.get("share") or 0) >= 0.45:
+            pct = int(round(float(top["share"]) * 100))
+            signals.append({
+                "kind": "hotspot",
+                "level": "info",
+                "label": "🔥 변경 집중 파일",
+                "detail": f"{top['name']} (+{top['additions']}/-{top['deletions']}, 전체의 {pct}%)",
+                "files": [top["path"]],
+            })
+
+    # 5. Large scope / partial review pressure
+    if files_count >= 20 or code_lines >= 1000:
+        signals.append({
+            "kind": "large_scope",
+            "level": "warn",
+            "label": "📦 대형 변경 (부분 검토 가능)",
+            "detail": f"코드 {code_count}파일 ({code_lines}줄) — 핵심 변경 파일 우선 확인 권장",
+            "files": [],
+        })
+
+    return signals
+
+
+def build_triage_brief(card_id: int, *, force_refresh: bool = False) -> dict | None:
+    """0-LLM on-demand briefing for a triage card modal (cached per card_id + head_sha)."""
+    with db.connect() as c:
+        card = c.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
+        if not card:
+            return None
+        repo, pr = card["repo"], int(card["pr_number"])
+        head = card["head_sha"] or ""
+        cache_key = (int(card["id"]), head)
+        if not force_refresh:
+            cached = _TRIAGE_BRIEF_CACHE.get(cache_key)
+            if cached and (time.time() - cached[0]) < _TRIAGE_BRIEF_TTL:
+                return cached[1]
+
+        meta = json.loads(card["payload"] or "{}") if card["payload"] else {}
+        pr_st = db.get_pr_review_state(c, repo, pr) or {}
+        prev_head = pr_st.get("last_completed_head") or ""
+        turns = int(c.execute(
+            "SELECT COUNT(*) n FROM review_attempts WHERE repo=? AND pr_number=? AND status='completed'",
+            (repo, pr),
+        ).fetchone()["n"])
+        if not turns:
+            turns = int(c.execute(
+                "SELECT COUNT(*) n FROM cards WHERE repo=? AND pr_number=? AND ((kind='review' AND status IN ('commented','lgtm','done')) OR kind='approve')",
+                (repo, pr),
+            ).fetchone()["n"])
+        if not prev_head and turns > 0:
+            prev_row = c.execute(
+                "SELECT head_sha FROM review_attempts WHERE repo=? AND pr_number=? AND status='completed' ORDER BY seq DESC LIMIT 1",
+                (repo, pr),
+            ).fetchone()
+            if prev_row:
+                prev_head = prev_row["head_sha"] or ""
+
+        # S1: 타 리뷰어(exists) 미해결 차단도 이전 회차 차단에 포함하되 출처를 표시한다.
+        # 목록은 최근 10건까지만 보여 주고 전체 건수는 따로 전달한다.
+        open_blocking_where = (
+            "WHERE repo=? AND pr_number=? "
+            "AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending') "
+            f"AND {db.BLOCKING_SQL}"
+        )
+        open_blocking_rows = c.execute(
+            "SELECT id, title, file, line, status, head_sha, comment_id FROM findings "
+            f"{open_blocking_where} ORDER BY id DESC LIMIT 10",
+            (repo, pr),
+        ).fetchall()
+        open_blocking_total = int(c.execute(
+            f"SELECT COUNT(*) n FROM findings {open_blocking_where}", (repo, pr),
+        ).fetchone()["n"])
+        timing_stats = progress.load_timing_stats(c)
+        gpolicy = guidelines.load_policy()
+        auto_preview = meta.get("auto_preview") if isinstance(meta.get("auto_preview"), dict) else None
+        use_pool = engines.is_auto_pool_configured(c)
+        brief_repo_pol = profiles.policy_from_card(card)
+
+    def _preview_reviewers(t):
+        # 이 콜백은 위 연결이 닫힌 뒤(GitHub 조회 후) 불리므로 자기 연결을 연다
+        with db.connect() as c2:
+            return engines.auto_reviewers_for_tier(
+                c2, gpolicy, t, commit_state=False, repo_policy=brief_repo_pol,
+            )
+    rev_fn = _preview_reviewers if use_pool else None
+
+    # Fetch 0-LLM GitHub metadata on demand (graceful fallback on GhError)
+    gh_error = ""
+    brief_raw: dict = {}
+    try:
+        brief_raw = ghclient.pr_brief(repo, pr) or {}
+    except Exception as exc:  # noqa: BLE001
+        gh_error = str(exc)
+
+    files_list = brief_raw.get("files") if isinstance(brief_raw.get("files"), list) else []
+    if brief_raw and files_list:
+        try:
+            fresh_preview = pr_classifier.preview_auto_plan(
+                gpolicy, repo=repo, pr_number=pr, info=brief_raw, reviewers_override_fn=rev_fn,
+            )
+            if fresh_preview:
+                auto_preview = fresh_preview
+        except Exception:  # noqa: BLE001
+            pass
+
+    ap = auto_preview or {}
+    tier = ap.get("tier") or meta.get("hybrid_tier") or "standard"
+    models = list(ap.get("models") or [])
+    files_count = int(brief_raw.get("changedFiles") or ap.get("files") or len(files_list) or 0)
+    additions = int(brief_raw.get("additions") if brief_raw.get("additions") is not None else (ap.get("additions") or 0))
+    deletions = int(brief_raw.get("deletions") if brief_raw.get("deletions") is not None else (ap.get("deletions") or 0))
+    changed_lines = additions + deletions
+    risk_signals = list(ap.get("risk_signals") or [])
+    saved_risk_files: list[str] = []
+    try:
+        saved_meta = review_store.load_meta(repo, pr)
+        if isinstance(saved_meta, dict) and (saved_meta.get("head_sha") == head or not risk_signals):
+            for rs in (saved_meta.get("risk_signals") or []):
+                if rs and rs not in risk_signals:
+                    risk_signals.append(rs)
+            saved_risk_files = [str(p) for p in (saved_meta.get("risk_files") or []) if p]
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Commits from pr_brief (most recent first)
+    raw_commits = brief_raw.get("commits") if isinstance(brief_raw.get("commits"), list) else []
+    commits = []
+    for cm in reversed(raw_commits):
+        if not isinstance(cm, dict):
+            continue
+        oid = str(cm.get("oid") or "")[:10]
+        headline = str(cm.get("messageHeadline") or "").strip()
+        if not headline:
+            headline = str(cm.get("messageBody") or "").splitlines()[0].strip() if cm.get("messageBody") else ""
+        authors = cm.get("authors") or []
+        c_author = ""
+        if isinstance(authors, list) and authors:
+            a0 = authors[0] if isinstance(authors[0], dict) else {}
+            c_author = a0.get("login") or a0.get("name") or ""
+        commits.append({"sha": oid, "title": headline[:140], "author": c_author})
+    commits_count = len(raw_commits)
+
+    parsed_body = _parse_pr_body(brief_raw.get("body") or "")
+    excerpt = parsed_body["excerpt"]
+    full_body = parsed_body["full"]
+    body_truncated = parsed_body["truncated"]
+    meta_chips = parsed_body["meta_chips"]
+
+    areas_prefix, top_areas = _smart_areas_from_files(files_list, limit=5)
+    file_profile = _change_profile_from_files(files_list, gpolicy)
+    structural_signals = _build_structural_signals(
+        files_list=files_list,
+        policy=gpolicy,
+        risk_signals=risk_signals,
+        saved_risk_files=saved_risk_files,
+        file_profile=file_profile,
+        files_count=files_count,
+    )
+
+    # Reuse cached review_lens bullets, pr_summary & declared_non_goals if available (0 LLM calls!)
+    focus_points: list[str] = []
+    pr_summary = ""
+    declared_non_goals: list[str] = []
+    lens_cached = False
+    try:
+        cached_lens = review_store.load_review_lens(repo, pr)
+        if isinstance(cached_lens, dict):
+            pr_summary = str(cached_lens.get("pr_summary") or "").strip()
+            declared_non_goals = [
+                str(x).strip() for x in (cached_lens.get("declared_non_goals") or [])[:3] if str(x or "").strip()
+            ]
+            bullets = handler.format_review_lens_bullets(cached_lens)
+            if bullets:
+                focus_points.extend(bullets[:6])
+                lens_cached = True
+            elif pr_summary or declared_non_goals:
+                lens_cached = True
+    except Exception:  # noqa: BLE001
+        pass
+    if not focus_points and files_list:
+        try:
+            cls_meta = pr_classifier.classify_pr(
+                gpolicy, repo=repo, pr_number=pr,
+                title=brief_raw.get("title") or meta.get("title") or "",
+                author=meta.get("author") or "",
+                base_ref=brief_raw.get("baseRefName") or "",
+                head_ref=brief_raw.get("headRefName") or meta.get("head_ref") or "",
+                head_sha=head, raw_diff="", files_override=files_list,
+                roundtrip_count=int(pr_st.get("roundtrip_count") or 0),
+                open_blocking_count=open_blocking_total,
+            )
+            # Filter out items already surfaced cleanly in structural_signals / hotspots
+            focus_points = [
+                pt for pt in (cls_meta.get("focus_points") or [])
+                if not str(pt).startswith(("우선 검토 파일:", "고위험 신호 감지:"))
+            ][:5]
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Follow-up delta since previous reviewed head (0-LLM GitHub compare)
+    followup = None
+    compare_url = ""
+    if turns > 0 or prev_head or open_blocking_rows:
+        comp: dict = {}
+        if prev_head and head and prev_head != head:
+            try:
+                comp = ghclient.compare_commits(repo, prev_head, head) or {}
+            except Exception:  # noqa: BLE001
+                comp = {}
+            compare_url = comp.get("html_url") or f"https://github.com/{repo}/compare/{prev_head[:10]}...{head[:10]}"
+        followup = {
+            "turns": turns,
+            "prev_head": prev_head[:10] if prev_head else "",
+            "head_changed": bool(prev_head and head and prev_head != head),
+            "compare_url": compare_url,
+            "delta_commits_count": int(comp.get("ahead_by") or len(comp.get("commits") or [])),
+            "delta_commits": list(comp.get("commits") or [])[:6],
+            "delta_files_count": int(comp.get("total_files") or 0),
+            "delta_additions": int(comp.get("total_additions") or 0),
+            "delta_deletions": int(comp.get("total_deletions") or 0),
+            "delta_files": list(comp.get("files") or [])[:8],
+            "open_blocking": [
+                {
+                    "id": int(r["id"]),
+                    "title": r["title"] or "",
+                    "file": r["file"] or "",
+                    "line": r["line"] or "",
+                    "status": r["status"] or "",
+                    "foreign": (r["comment_id"] or "") == "exists",
+                }
+                for r in open_blocking_rows
+            ],
+            "open_blocking_total": open_blocking_total,
+        }
+
+    # Empirical duration estimate
+    dur = progress.estimate_triage_duration(
+        timing_stats, tier, models=models, changed_lines=changed_lines,
+        is_followup=turns > 0, open_blocking=open_blocking_total,
+    )
+
+    # Human pre-inspection recommendation signals
+    hc_reasons: list[str] = []
+    if tier == "sync":
+        hc_reasons.append("Sync/릴리즈 PR (자동 승인 차단)")
+    if files_count >= 30 or changed_lines >= 800:
+        hc_reasons.append(f"대형 변경 ({files_count}파일, +{additions}/-{deletions})")
+    if risk_signals:
+        risk_ko = [_risk_signal_label(s)[0].split(" ", 1)[-1] for s in risk_signals]
+        hc_reasons.append(f"민감 경로 감지 ({', '.join(risk_ko)})")
+    if open_blocking_total:
+        hc_reasons.append(f"이전 회차 미해결 차단 {open_blocking_total}건")
+    if turns >= 3 or int(pr_st.get("roundtrip_count") or 0) >= 2:
+        hc_reasons.append(f"반복 리뷰 진행 중 ({turns}회차)")
+
+    level = "low"
+    if tier == "sync" or len(hc_reasons) >= 2 or bool(open_blocking_rows) or bool(risk_signals):
+        level = "high" if (tier == "sync" or len(hc_reasons) >= 2) else "medium"
+    elif hc_reasons:
+        level = "medium"
+
+    pr_url = brief_raw.get("url") or meta.get("url") or f"https://github.com/{repo}/pull/{pr}"
+    res = {
+        "card_id": int(card["id"]),
+        "head": head[:10],
+        "human_check": {
+            "recommended": bool(hc_reasons),
+            "level": level,
+            "reasons": hc_reasons,
+        },
+        "forecast": {
+            "tier": tier,
+            "short_label": ap.get("short_label") or "",
+            "models": models,
+            "slots": int(ap.get("slots") or len(models) or 1),
+            "reason": ap.get("reason") or (f"변경 {files_count}파일 (+{additions}/-{deletions})" if files_count else ""),
+            "est_sec": dur["est_sec"],
+            "est_label": dur["label"],
+            "est_basis": dur["basis"],
+        },
+        "overview": {
+            "pr_summary": pr_summary,
+            "meta_chips": meta_chips,
+            "body_excerpt": excerpt,
+            "body_full": full_body,
+            "body_truncated": body_truncated,
+            "commits_count": commits_count,
+            "commits": commits[:10],
+            "files_count": files_count,
+            "additions": additions,
+            "deletions": deletions,
+            "areas_prefix": areas_prefix,
+            "top_areas": top_areas,
+            "file_profile": {
+                "code_count": file_profile["code_count"],
+                "code_lines": file_profile["code_lines"],
+                "test_count": file_profile["test_count"],
+                "test_lines": file_profile["test_lines"],
+                "doc_config_count": file_profile["doc_config_count"],
+                "hotspots": file_profile["hotspots"],
+            },
+            "risk_signals": risk_signals,
+            "structural_signals": structural_signals,
+            "focus_points": focus_points,
+            "declared_non_goals": declared_non_goals,
+            "lens_cached": lens_cached,
+        },
+        "followup": followup,
+        "links": {
+            "pr_url": pr_url,
+            "files_url": f"{pr_url}/files",
+            "commits_url": f"{pr_url}/commits",
+            "compare_url": compare_url,
+        },
+        "gh_error": gh_error,
+    }
+    if not gh_error:
+        _TRIAGE_BRIEF_CACHE[cache_key] = (time.time(), res)
+    return res
+
+
+def build_issues():
+    """에픽별 뷰 — product-hub 이슈를 GitHub 네이티브 sub-issue 관계로 묶어 보여준다.
+
+    읽기 전용이다. 리뷰 보드(build_board)와 섞지 않는다 — 이슈에는 head·finding·
+    closure 가 없고, 섞으면 레인·사람별 뷰에 PR 이 아닌 카드가 뜬다. 상태 open 만
+    싣는다: 옛 작업 기능 시절 카드(spec_blocked 등)는 폴러가 목록에서 다시 보기
+    전까지 보이지 않는다."""
+    with db.connect() as c:
+        rows = c.execute(
+            "SELECT id, repo, pr_number, payload, updated_at FROM cards"
+            " WHERE kind='issue' AND status=? ORDER BY pr_number DESC",
+            (poller.ISSUE_OPEN,)).fetchall()
+    out = []
+    for r in rows:
+        meta = json.loads(r["payload"]) if r["payload"] else {}
+        out.append({
+            "id": r["id"], "repo": r["repo"], "pr": r["pr_number"],
+            "display": meta.get("display") or f"#{r['pr_number']}",
+            "title": meta.get("title", ""), "url": meta.get("url", ""),
+            "assignees": meta.get("assignees") or [],
+            "labels": meta.get("labels") or [],
+            # 폴러가 아직 안 돈 옛 카드는 비어 있다 — 빈 값이 곧 '소속 없음'이다
+            "issue_type": meta.get("issue_type", ""),
+            "parent": meta.get("parent") or None,
+            "sub": meta.get("sub") or {},
+            "ticket_status": meta.get("ticket_status", ""),
+            "ticket_board": meta.get("ticket_board", ""),
+            "target_date": meta.get("target_date", ""),
+            "start_date": meta.get("start_date", ""),
+            "updated_at": r["updated_at"],
+        })
+    return out
+
+
+def refresh_poll(scope: str = "review"):
+    """Run the poller now (bypass the interval).
+
+    보고 있는 뷰의 소스만 갱신한다 — 에픽별에서 누른 새로고침이 PR 폴링까지 돌면
+    리뷰 카드가 예고 없이 늘어난다."""
+    with db.connect() as c:
+        if scope == "issues":
+            before = len(db.cards_in(c, [poller.ISSUE_OPEN], kind="issue"))
+            poller.poll_issues(c)
+            after = len(db.cards_in(c, [poller.ISSUE_OPEN], kind="issue"))
+            return {"added": max(0, after - before), "total": after}
+        before = len(db.cards_in(c, ["triage"], kind="review"))
+        poller.poll(c)
+        try:
+            feedback.sync_open_feedback(c, limit=10)
+        except Exception:  # noqa: BLE001 - best-effort live feedback sync
+            pass
+        db.set_meta(c, "last_poll", str(time.time()))
+    try:
+        tick.run_fast_once(include_poll=False, include_monitor=True, include_health=False, blocking=False)
+    except Exception:  # noqa: BLE001
+        LOG.exception("refresh_poll fast loop failed")
+    with db.connect() as c:
+        after = len(db.cards_in(c, ["triage"], kind="review"))
+    return {"added": max(0, after - before), "total": after}
+
+
+def _host_allowed(client_ip_obj, host: str) -> bool:
+    """Validate Host header to block DNS rebinding on local mutation endpoints."""
+    if not isinstance(host, str) or not host.strip():
+        return False
+    try:
+        parsed = urlparse(f"http://{host.strip()}")
+    except ValueError:
+        return False
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return False
+    allowed = {"127.0.0.1", "localhost", "::1"}
+    cfg_host = str(CFG.get("dashboard_host") or "").strip().lower()
+    if cfg_host and cfg_host not in ("0.0.0.0", "::", "*"):
+        allowed.add(cfg_host)
+    for extra in CFG.get("dashboard_allowed_hosts") or ():
+        if isinstance(extra, str) and extra.strip():
+            allowed.add(extra.strip().lower())
+    if hostname in allowed:
+        return True
+    try:
+        host_ip = ipaddress.ip_address(hostname)
+        if getattr(host_ip, "ipv4_mapped", None):
+            host_ip = host_ip.ipv4_mapped
+        return host_ip.is_loopback if client_ip_obj.is_loopback else any(host_ip in net for net in WRITE_NETWORKS)
+    except ValueError:
+        pass
+    # Loopback clients must never accept arbitrary external domains (DNS rebinding).
+    if client_ip_obj.is_loopback:
+        return False
+    # Explicit LAN clients may use dotless LAN hostnames or mDNS `.local`.
+    return "." not in hostname or hostname.endswith(".local")
+
+
+def _api_host_allowed(client_ip: str, origin: str, host: str) -> bool:
+    """Block DNS rebinding and cross-origin reads across all GET /api/* routes."""
+    try:
+        ip = ipaddress.ip_address(client_ip)
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+    except ValueError:
+        return False
+    if host and not _host_allowed(ip, host):
+        return False
+    return not origin or (bool(host) and urlparse(origin).netloc == host)
+
+
+def mutation_allowed(client_ip: str, action_header: str, origin: str, host: str) -> bool:
+    """Writes are local-operator only; Host allowlist + custom header block CSRF/DNS rebinding."""
+    try:
+        ip = ipaddress.ip_address(client_ip)
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+    except ValueError:
+        return False
+    if not any(ip in network for network in WRITE_NETWORKS) or action_header != "1":
+        return False
+    if host and not _host_allowed(ip, host):
+        return False
+    return not origin or (bool(host) and urlparse(origin).netloc == host)
+
+
 def build_mentions():
     with db.connect() as c:
         rows = db.list_mentions(c)
@@ -786,6 +2833,23 @@ def _feedback_row(r, include_private=False):
     payload = json.loads(r["payload"]) if r["payload"] else {}
     if isinstance(payload, str):
         payload = json.loads(payload)
+    up = int(reactions.get("+1") or 0)
+    down = int(reactions.get("-1") or 0)
+    confused = int(reactions.get("confused") or 0)
+    raw_af = outcome.get("agent_feedback") if isinstance(outcome.get("agent_feedback"), list) else []
+    agent_fb = [
+        {
+            "rule": str(x.get("rule") or ""),
+            "verdict": str(x.get("verdict") or ""),
+            "reason": str(x.get("reason") or ""),
+            "url": str(x.get("url") or ""),
+        }
+        for x in raw_af if isinstance(x, dict) and x.get("rule") and x.get("verdict")
+    ]
+    effective = sum(1 for x in agent_fb if x["verdict"] == "effective")
+    excessive = sum(1 for x in agent_fb if x["verdict"] == "excessive")
+    has_feedback = bool(up or down or confused or replies or effective or excessive)
+    acknowledged = bool(outcome.get("acknowledged"))
     out = {
         "id": r["id"], "repo": r["repo"], "pr": r["pr_number"],
         "card_id": r["card_id"], "profile": r["profile_type"],
@@ -793,16 +2857,22 @@ def _feedback_row(r, include_private=False):
         "title": payload.get("title", ""), "comment_url": r["comment_url"],
         "created_at": r["created_at"],
         "reactions": {
-            "+1": int(reactions.get("+1") or 0),
-            "-1": int(reactions.get("-1") or 0),
-            "confused": int(reactions.get("confused") or 0),
+            "+1": up,
+            "-1": down,
+            "confused": confused,
             "total_count": int(reactions.get("total_count") or 0),
         },
-        "up": int(reactions.get("+1") or 0),
-        "down": int(reactions.get("-1") or 0),
-        "confused": int(reactions.get("confused") or 0),
+        "up": up,
+        "down": down,
+        "confused": confused,
         "replies": len(replies),
-        "needs_inspection": bool(int(reactions.get("-1") or 0) or int(reactions.get("confused") or 0) or replies),
+        "effective": effective,
+        "excessive": excessive,
+        "agent_feedback": agent_fb,
+        "has_feedback": has_feedback,
+        "acknowledged": acknowledged,
+        "unread": bool(has_feedback and not acknowledged),
+        "needs_inspection": bool(down or confused or replies or excessive),
     }
     if include_private:
         out["author_replies"] = [
@@ -849,9 +2919,49 @@ def build_feedback(params=None, include_private=False):
                {clause}
                ORDER BY s.created_at DESC, s.id DESC
                LIMIT ?""",
-            (*vals, limit),
+            (*vals, limit * 2),
         ).fetchall()
-        return [_feedback_row(r, include_private=include_private) for r in rows]
+        out = []
+        seen = set()
+        for r in rows:
+            dedupe_key = (r["card_id"], r["comment_id"])
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            out.append(_feedback_row(r, include_private=include_private))
+            if len(out) >= limit:
+                break
+        return out
+
+
+def do_feedback_action(action, snapshot_id):
+    """Operator ack/unack (read state) for a feedback snapshot."""
+    if action not in ("ack", "unack"):
+        return False
+    with db.connect() as c:
+        row = c.execute(
+            "SELECT id, outcome FROM review_feedback_snapshots WHERE id=?",
+            (int(snapshot_id),),
+        ).fetchone()
+        if not row:
+            return False
+        try:
+            outcome = json.loads(row["outcome"] or "{}") if row["outcome"] else {}
+            if not isinstance(outcome, dict):
+                outcome = {}
+        except ValueError:
+            outcome = {}
+        if action == "ack":
+            outcome["acknowledged"] = True
+            outcome["ack_at"] = db.now()
+        else:
+            outcome.pop("acknowledged", None)
+            outcome.pop("ack_at", None)
+        c.execute(
+            "UPDATE review_feedback_snapshots SET outcome=? WHERE id=?",
+            (json.dumps(outcome, ensure_ascii=False), int(snapshot_id)),
+        )
+    return True
 
 
 def build_feedback_detail(snapshot_id):
@@ -887,6 +2997,198 @@ def _csv_cell(value):
     if stripped[:1] in ("=", "+", "-", "@"):
         return "'" + value
     return value
+
+
+_DEF_ISSUE_URL_RE = re.compile(
+    r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(issues|pull)/(\d+)"
+)
+_DEF_REPO_NUM_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
+_DEF_HASH_NUM_RE = re.compile(r"(?<![A-Za-z0-9_/#])#(\d+)\b")
+_DEF_DUE_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+
+
+def _extract_issue_ref_and_url(repo: str, *texts: str) -> tuple[str, str]:
+    """Extract canonical follow-up issue reference label and GitHub URL from text sources."""
+    for txt in texts:
+        s = str(txt or "").strip()
+        if not s:
+            continue
+        m_url = _DEF_ISSUE_URL_RE.search(s)
+        if m_url:
+            slug, kind, num = m_url.group(1), m_url.group(2), m_url.group(3)
+            return f"{slug}#{num}", m_url.group(0)
+        m_repo = _DEF_REPO_NUM_RE.search(s)
+        if m_repo:
+            slug, num = m_repo.group(1), m_repo.group(2)
+            return f"{slug}#{num}", f"https://github.com/{slug}/issues/{num}"
+        m_num = _DEF_HASH_NUM_RE.search(s)
+        if m_num and repo and "/" in repo:
+            num = m_num.group(1)
+            return f"#{num}", f"https://github.com/{repo}/issues/{num}"
+    return "", ""
+
+
+def build_deferred(params=None) -> dict:
+    """📌 후속 이관 추적 뷰 — `deferred`/`defer_pending` 지적의 수·유형·이슈 연결·기한 현황을 집계한다."""
+    params = params or {}
+    repo_filter = (
+        params.get("repo", [""])[0] if isinstance(params.get("repo"), list) else (params.get("repo") or "")
+    ).strip()
+    today_str = datetime.datetime.now().astimezone().strftime("%Y-%m-%d")
+
+    with db.connect() as c:
+        where = "f.status IN ('deferred', 'defer_pending')"
+        args: list = []
+        if repo_filter and repo_filter != "all":
+            where += " AND f.repo=?"
+            args.append(repo_filter)
+        rows = c.execute(
+            f"""SELECT f.id, f.repo, f.pr_number, f.card_id, f.title, f.file, f.line,
+                       f.severity, f.blocking_level, f.status, f.decision_kind,
+                       f.decision_evidence, f.decision_follow_up, f.comment_id, f.updated_at
+                FROM findings f
+                WHERE {where}
+                ORDER BY f.updated_at DESC, f.id DESC""",
+            args,
+        ).fetchall()
+
+        fids = [int(r["id"]) for r in rows]
+        disp_by_fid: dict[int, dict] = {}
+        if fids:
+            try:
+                placeholders = ",".join("?" for _ in fids)
+                for dr in c.execute(
+                    f"""SELECT finding_id, disposition, defect_status, reason,
+                               follow_up_ref, follow_up_due, decided_by_login, created_at
+                        FROM pr_finding_dispositions
+                        WHERE finding_id IN ({placeholders}) AND disposition='accept_defer'
+                        ORDER BY id DESC""",
+                    fids,
+                ).fetchall():
+                    disp_by_fid.setdefault(int(dr["finding_id"]), dict(dr))
+            except sqlite3.OperationalError:
+                disp_by_fid = {}
+
+        card_cache: dict[tuple[str, int], dict] = {}
+        repo_prs = {(r["repo"], int(r["pr_number"])) for r in rows}
+        for rp, pn in repo_prs:
+            cr = c.execute(
+                """SELECT id, status, payload FROM cards
+                   WHERE repo=? AND pr_number=? AND kind='review'
+                   ORDER BY id DESC LIMIT 1""",
+                (rp, pn),
+            ).fetchone()
+            meta = {}
+            if cr and cr["payload"]:
+                try:
+                    meta = json.loads(cr["payload"]) or {}
+                except ValueError:
+                    meta = {}
+            card_cache[(rp, pn)] = {
+                "card_id": int(cr["id"]) if cr else None,
+                "card_status": (cr["status"] or "") if cr else "",
+                "pr_title": str(meta.get("title") or ""),
+                "pr_url": str(meta.get("url") or f"https://github.com/{rp}/pull/{pn}"),
+                "author": str(meta.get("author") or ""),
+            }
+
+    items: list[dict] = []
+    repo_counts: dict[str, int] = {}
+    author_counts: dict[str, int] = {}
+    confirmed_cnt = pending_cnt = blk_cnt = nb_cnt = with_issue_cnt = with_due_cnt = overdue_cnt = 0
+
+    for r in rows:
+        fid = int(r["id"])
+        repo = r["repo"]
+        pr = int(r["pr_number"])
+        disp = disp_by_fid.get(fid) or {}
+        cinfo = card_cache.get((repo, pr)) or {}
+
+        raw_bl = str(r["blocking_level"] or "").strip()
+        bl = raw_bl if raw_bl in ("non_blocking", "nit") else "blocking"
+        is_confirmed = r["status"] == "deferred"
+
+        explicit_ref = str(disp.get("follow_up_ref") or "").strip()
+        dfu_text = str(r["decision_follow_up"] or "").strip()
+        ev_text = str(r["decision_evidence"] or "").strip()
+        reason_text = str(disp.get("reason") or "").strip()
+
+        fu_ref, fu_url = _extract_issue_ref_and_url(repo, explicit_ref, dfu_text, ev_text)
+        if not fu_ref and explicit_ref and not explicit_ref.startswith("운영자 메모:"):
+            fu_ref = explicit_ref
+        elif not fu_ref and dfu_text and not dfu_text.startswith(("운영자 메모:", "기한:")):
+            fu_ref = dfu_text
+
+        fu_due = str(disp.get("follow_up_due") or "").strip()
+        if not fu_due and "기한:" in dfu_text:
+            m_due = re.search(r"기한:\s*([^)\n]+)", dfu_text)
+            if m_due:
+                fu_due = m_due.group(1).strip()
+
+        has_issue = bool(fu_url or (fu_ref and not fu_ref.startswith("운영자 메모:")))
+        overdue = False
+        if fu_due:
+            m_d = _DEF_DUE_DATE_RE.match(fu_due)
+            if m_d and m_d.group(1) < today_str:
+                overdue = True
+
+        confirmed_cnt += 1 if is_confirmed else 0
+        pending_cnt += 0 if is_confirmed else 1
+        blk_cnt += 1 if bl == "blocking" else 0
+        nb_cnt += 0 if bl == "blocking" else 1
+        with_issue_cnt += 1 if has_issue else 0
+        with_due_cnt += 1 if fu_due else 0
+        overdue_cnt += 1 if overdue else 0
+        repo_counts[repo] = repo_counts.get(repo, 0) + 1
+        auth_k = cinfo.get("author") or "(unknown)"
+        author_counts[auth_k] = author_counts.get(auth_k, 0) + 1
+
+        summary_note = reason_text or ev_text
+        if len(summary_note) > 220:
+            summary_note = summary_note[:217].rstrip() + "…"
+
+        items.append({
+            "id": fid,
+            "repo": repo,
+            "pr": pr,
+            "card_id": cinfo.get("card_id"),
+            "card_status": cinfo.get("card_status") or "",
+            "pr_title": cinfo.get("pr_title") or "",
+            "pr_url": cinfo.get("pr_url") or f"https://github.com/{repo}/pull/{pr}",
+            "author": cinfo.get("author") or "",
+            "title": r["title"] or "",
+            "file": r["file"] or "",
+            "line": r["line"] or "",
+            "severity": r["severity"] or "",
+            "blocking_level": bl,
+            "status": r["status"],
+            "is_foreign": (r["comment_id"] or "") == "exists",
+            "follow_up_ref": fu_ref,
+            "follow_up_url": fu_url,
+            "has_issue_ref": has_issue,
+            "follow_up_due": fu_due,
+            "overdue": overdue,
+            "note": summary_note,
+            "decided_by": disp.get("decided_by_login") or "",
+            "updated_at": float(r["updated_at"] or 0),
+        })
+
+    return {
+        "summary": {
+            "total": len(items),
+            "confirmed_deferred": confirmed_cnt,
+            "pending_deferred": pending_cnt,
+            "blocking_count": blk_cnt,
+            "non_blocking_count": nb_cnt,
+            "with_issue_ref": with_issue_cnt,
+            "missing_issue_ref": len(items) - with_issue_cnt,
+            "with_due": with_due_cnt,
+            "overdue_count": overdue_cnt,
+            "by_repo": [{"repo": k, "count": v} for k, v in sorted(repo_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
+            "by_author": [{"author": k, "count": v} for k, v in sorted(author_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
+        },
+        "items": items,
+    }
 
 
 def build_recap():
@@ -942,1140 +3244,40 @@ def do_mention_action(action, mention_id):
     return True
 
 
-HTML = """<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lookout</title>
-<script>(function(){try{var p=localStorage.getItem('lookout_theme')||'auto';
-var t=p==='auto'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):p;
-document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
-<style>
-:root{--bg:#11151c;--panel:#1b212b;--panel2:#232b38;--line:#333d4d;--ink:#f1f5fb;
---muted:#9fabbe;--dim:#6b7688;--accent:#2dd4bf;--purple:#a78bfa;--good:#4ade80;--warn:#fbbf24;--bad:#fb7185;
---header-bg:rgba(17,21,28,.86);--shadow:rgba(0,0,0,.28);
---btn-accent-bg:#2dd4bf;--btn-accent-fg:#06101f;--btn-accent-bd:#2dd4bf;
---btn-purple-bg:#a78bfa;--btn-purple-fg:#0a0612;--btn-purple-bd:#a78bfa;
---btn-blue-bg:#60a5fa;--btn-blue-fg:#06101f;--btn-blue-bd:#60a5fa;}
-:root[data-theme="light"]{--bg:#eceef3;--panel:#f5f6f9;--panel2:#ffffff;--line:#e0e3ea;--ink:#243040;
---muted:#677488;--dim:#a3abb8;--accent:#3aa99c;--purple:#9a7ee8;--good:#56b87f;--warn:#d99a3e;--bad:#ec7a8f;
---header-bg:rgba(245,246,249,.9);--shadow:rgba(40,55,80,.08);
---btn-accent-bg:#d6f2ed;--btn-accent-fg:#137a6d;--btn-accent-bd:#aee3da;
---btn-purple-bg:#ebe3fc;--btn-purple-fg:#6f4cc4;--btn-purple-bd:#d6c8f5;
---btn-blue-bg:#dbeafe;--btn-blue-fg:#1d4ed8;--btn-blue-bd:#bfdbfe;}
-:root[data-theme="light"] .card{box-shadow:0 1px 2px var(--shadow)}
-*{box-sizing:border-box}
-html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--ink);font-size:14px;line-height:1.5;
-font-family:-apple-system,BlinkMacSystemFont,"Pretendard",Roboto,sans-serif;-webkit-font-smoothing:antialiased;
-display:flex;flex-direction:column;overflow:hidden}
-header{position:sticky;top:0;z-index:20;padding:13px 22px;display:flex;align-items:center;gap:12px;
-background:var(--header-bg);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
-h1{font-size:17px;margin:0;font-weight:750;letter-spacing:-.01em}
-.sub{color:var(--muted);font-size:12.5px}
-.shell{flex:1 1 auto;min-height:0;display:flex}
-.side{flex:0 0 194px;min-width:0;border-right:1px solid var(--line);background:var(--panel);
-  padding:12px 10px 18px;display:flex;flex-direction:column;gap:2px;overflow-y:auto}
-.side .grp{font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--dim);
-  padding:12px 11px 5px;font-weight:700}
-.side button{width:100%;text-align:left;border:none;background:transparent;color:var(--muted);
-  padding:8px 11px;border-radius:9px;font:inherit;font-size:13px;display:flex;
-  align-items:center;justify-content:space-between;gap:8px}
-.side button:hover{background:var(--panel2);color:var(--ink)}
-.side button.active{background:var(--btn-accent-bg);color:var(--btn-accent-fg);font-weight:700}
-.side .cnt{background:var(--panel2);border-radius:20px;padding:1px 8px;font-size:11px;color:var(--muted)}
-.side button.active .cnt{background:rgba(0,0,0,.14);color:inherit}
-.main{flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column}
-@media (max-width:860px){
-  .shell{flex-direction:column}
-  .side{flex:0 0 auto;flex-direction:row;flex-wrap:wrap;border-right:none;
-    border-bottom:1px solid var(--line);padding:8px 10px}
-  .side .grp{display:none}
-  .side button{width:auto}
-}
-.board{flex:1 1 auto;min-height:0;display:flex;gap:12px;padding:18px;overflow-x:auto;overflow-y:hidden;align-items:stretch}
-.board.stack{display:block;overflow-y:auto;overflow-x:hidden}
-.toggle{display:flex;gap:6px;margin-left:6px}
-.toggle button.active{background:var(--btn-accent-bg);color:var(--btn-accent-fg);border-color:var(--btn-accent-bd);font-weight:650}
-.sec{margin:0 0 16px}
-.sec h2{font-size:14px;margin:0 0 10px;padding-bottom:7px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center}
-.sec .cards{display:flex;flex-direction:row;flex-wrap:wrap;gap:10px;padding:0}
-.sec .card{width:262px}
-.sec h2 .h2r{margin-left:auto}
-button.artog{font-size:11.5px;padding:3px 10px;color:var(--muted)}
-button.artog.on{background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);color:var(--btn-accent-fg)}
-.idle{display:flex;flex-wrap:wrap;gap:8px}
-.idlep{display:inline-flex;gap:6px;align-items:center;font-size:12.5px;color:var(--muted);
-  padding:3px 3px 3px 10px;border:1px solid var(--line);border-radius:20px;background:var(--panel)}
-.statuspill{font-size:11px;font-weight:650;padding:2px 9px;border-radius:20px;white-space:nowrap}
-.col{background:var(--panel);border:1px solid var(--line);border-radius:14px;min-width:272px;max-width:300px;flex:0 0 auto;display:flex;flex-direction:column;max-height:100%}
-.col h2{flex:0 0 auto;font-size:12.5px;font-weight:700;margin:0;padding:13px 15px;border-bottom:1px solid var(--line);color:var(--ink);display:flex;justify-content:space-between;align-items:center;gap:8px}
-.col h2 .lh{display:flex;align-items:center;gap:8px}
-.col .n{background:var(--panel2);border-radius:20px;padding:1px 9px;color:var(--muted);font-size:11.5px}
-.cards{padding:11px;display:flex;flex-direction:column;gap:11px;min-height:30px}
-.col .cards{flex:1 1 auto;overflow-y:auto;min-height:0}
-.card{position:relative;background:var(--panel2);border:1px solid var(--line);border-left:4px solid var(--dim);border-radius:11px;padding:13px;cursor:pointer;transition:border-color .14s,transform .08s,box-shadow .14s}
-.card:hover{border-color:var(--accent);transform:translateY(-1px);box-shadow:0 6px 18px var(--shadow)}
-.pr{font-size:13px;font-weight:700;color:var(--ink);display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:7px}
-.pr .num{font-size:14.5px}
-.pr a{color:var(--ink);text-decoration:none}
-.title{font-size:13px;color:var(--ink);opacity:.92;margin-bottom:9px;line-height:1.45;
-display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
-.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
-.high{background:var(--bad)}.medium{background:var(--warn)}.low{background:var(--accent)}
-.btns{display:flex;gap:7px;margin-top:11px}
-/* 🤖 자동 리뷰 기본값 — 엔진 하나를 고르고(라디오), 엔진마다 모델 · effort */
-header h1,header button,header .sub{white-space:nowrap}
-button.rdbtn{font-size:12px;font-weight:600;padding:5px 11px;color:var(--muted);min-width:0;flex-shrink:1;
-  overflow:hidden;text-overflow:ellipsis}
-button.rdbtn b{color:var(--ink);font-weight:700}
-button.rdbtn .warn{color:var(--warn)}
-.modal.rdmodal{max-width:620px}
-.rdlead{color:var(--muted);font-size:13px;line-height:1.6;margin:4px 0 16px}
-.rdeng{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0 0 10px;background:var(--panel2)}
-.rdeng.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
-.rdeng.off .rdname,.rdeng.off .rdfields{opacity:.6}
-.rdeng .rdhead{display:flex;align-items:center;gap:10px;cursor:pointer;min-height:24px}
-.rdeng.off .rdhead{cursor:not-allowed}
-.rdeng .rdhead input{accent-color:var(--accent);width:16px;height:16px;margin:0;flex:0 0 auto}
-.rdeng .rdname{font-weight:750;font-size:14px}
-.rdeng .rdtag{margin-left:auto;font-size:11.5px;font-weight:700;color:var(--btn-accent-fg);background:var(--btn-accent-bg);
-  border:1px solid var(--btn-accent-bd);border-radius:20px;padding:1px 9px;white-space:nowrap}
-.rdeng .rdstate{margin-left:auto;font-size:11.5px;color:var(--warn);white-space:nowrap}
-.rdeng .rdfields{display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:10px;margin:10px 0 0 26px}
-.rdeng .rdfields label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--dim);font-weight:600;min-width:0}
-.rdeng select,.rdeng .rdin{font:inherit;font-size:13px;color:var(--ink);background:var(--bg);border:1px solid var(--line);
-  border-radius:8px;padding:6px 8px;width:100%;min-width:0}
-.rdeng .rdin{margin-top:6px;font-family:ui-monospace,Menlo,monospace}
-.rdeng .rdnow{margin:8px 0 0 26px;font-size:11.5px;color:var(--dim)}
-.rdeng .rdnow.dirty{color:var(--warn)}
-.rdfoot{display:flex;align-items:center;gap:8px;margin-top:16px;flex-wrap:wrap}
-.rdfoot .rdhint{font-size:12px;color:var(--muted);flex:1 1 260px}
-.rdfoot .rdbtns{display:flex;gap:8px;margin-left:auto}
-.rev .revl{font-size:11.5px;color:var(--dim);font-weight:600;align-self:center;flex:0 0 auto}
-.rev button{min-width:0;padding-left:6px;padding-right:6px}
-@media (max-width:600px){.rdeng .rdfields{grid-template-columns:1fr;margin-left:0}.rdeng .rdnow{margin-left:0}}
-@media (max-width:1100px){#autoNote{display:none}}
-@media (max-width:960px){button.rdbtn b{display:none}#sub{display:none}}
-.rev{display:flex;flex-wrap:wrap;gap:7px;margin-top:11px}
-.rev button{flex:1 1 auto}
-.rev button:disabled{background:var(--panel);border-color:var(--line);color:var(--dim);filter:none;cursor:not-allowed}
-.engnote{margin-top:11px;font-size:11.5px;color:var(--warn);line-height:1.45;
-  background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.32);border-radius:9px;padding:8px 10px}
-.engnote code{background:var(--bg);padding:1px 5px;border-radius:5px;color:var(--warn)}
-button{font:inherit;font-size:12.5px;font-weight:600;border:1px solid var(--line);background:var(--panel2);
-color:var(--ink);border-radius:9px;padding:7px 12px;cursor:pointer;transition:filter .12s,transform .05s}
-button:hover{filter:brightness(1.13)}
-button:active{transform:translateY(1px)}
-button:disabled{opacity:.6;cursor:default}
-button.go{background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);color:var(--btn-accent-fg);font-weight:700}
-button.claude{background:var(--btn-accent-bg);border-color:var(--btn-accent-bd);color:var(--btn-accent-fg);font-weight:700}
-button.codex{background:var(--btn-purple-bg);border-color:var(--btn-purple-bd);color:var(--btn-purple-fg);font-weight:700}
-button.agy{background:var(--btn-blue-bg);border-color:var(--btn-blue-bd);color:var(--btn-blue-fg);font-weight:700}
-button.stop{background:transparent;border-color:var(--bad);color:var(--bad)}
-button.stop:hover{background:var(--bad);color:#1a0608}
-.filterbar{display:flex;gap:7px;flex-wrap:wrap;padding:11px 22px;border-bottom:1px solid var(--line);
-  position:sticky;top:51px;z-index:15;background:var(--header-bg);backdrop-filter:blur(8px)}
-.chip{font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--panel2);color:var(--muted);
-  border-radius:20px;padding:5px 12px;cursor:pointer;display:flex;align-items:center;gap:6px}
-.chip:hover{filter:brightness(1.12)}
-.chip.on{background:var(--btn-accent-bg);color:var(--btn-accent-fg);border-color:var(--btn-accent-bd)}
-.chip b{font-weight:700}
-.rdot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:0 0 auto}
-.repopill{font-size:10.5px;font-weight:650;padding:2px 8px;border-radius:20px;border:1px solid var(--line);
-  display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
-.toggle{margin-left:4px;border:1px solid var(--line);border-radius:9px;overflow:hidden;gap:0}
-.toggle button{border:none;border-radius:0;background:transparent;color:var(--muted);padding:7px 13px}
-.toggle button.active{background:var(--btn-accent-bg);color:var(--btn-accent-fg);font-weight:700}
-/* ignore: small, muted, corner — hard to hit by accident, asks to confirm */
-.xbtn{position:absolute;top:7px;right:7px;font-size:11px;line-height:1;color:var(--muted);
-background:transparent;border:none;padding:3px 5px;border-radius:6px;opacity:.4}
-.xbtn:hover{opacity:1;color:var(--bad);background:var(--panel)}
-.empty{color:var(--muted);font-size:11px;text-align:center;padding:8px 0}
-/* modal */
-.ov{position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;padding:24px}
-.ov.show{display:flex}
-.modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:720px;width:100%;max-height:86vh;overflow:auto;padding:22px}
-.modal h3{margin:0 0 6px;font-size:18px}
-.finding{border:1px solid var(--line);border-left:4px solid var(--dim);border-radius:11px;padding:14px;margin:12px 0;background:var(--panel2)}
-.finding .ft{font-weight:700;font-size:14px;margin-bottom:7px;color:var(--ink)}
-.finding .meta{font-size:12px;color:var(--muted);margin-bottom:9px;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
-.lbl{font-size:11.5px;font-weight:700;color:var(--accent);margin-top:14px;margin-bottom:4px;letter-spacing:.03em;text-transform:uppercase}
-.cmt{background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:13px;white-space:pre-wrap;font-size:12.5px;line-height:1.5;margin-top:8px}
-.close{float:right;cursor:pointer;color:var(--muted);font-weight:600}
-.close:hover{color:var(--ink)}
-.modal code{font-family:ui-monospace,Menlo,monospace;font-size:12px;background:var(--bg);padding:1px 6px;border-radius:5px;color:var(--accent)}
-.msub{color:var(--muted);font-size:12.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
-.msub a{color:var(--accent);word-break:break-all}
-.mlink{margin:10px 0}.mlink a{color:var(--accent);font-weight:600}
-.pre{white-space:pre-wrap;word-break:break-word;font-size:13.5px;line-height:1.65;color:var(--ink)}
-.lbl2{font-size:11.5px;font-weight:700;color:var(--muted);margin-top:12px;margin-bottom:3px}
-.sevtag{font-size:11px;font-weight:700;padding:1px 8px;border-radius:20px;text-transform:uppercase}
-.fstatus{margin-left:auto;font-size:11px;color:var(--dim)}
-.errline{margin-top:6px;font-size:11px;line-height:1.35;color:#fb7185;overflow:hidden;
-  display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;word-break:break-all}
-.errline.warn{color:#fbbf24}
-.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(12px);
-  background:var(--panel2);color:var(--ink);border:1px solid var(--accent);
-  padding:11px 18px;border-radius:12px;font-size:13.5px;font-weight:600;
-  box-shadow:0 8px 30px rgba(0,0,0,.45);opacity:0;pointer-events:none;z-index:100;
-  display:flex;align-items:center;gap:9px;transition:opacity .18s,transform .18s}
-.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
-.spin{width:13px;height:13px;border:2px solid var(--accent);border-top-color:transparent;
-  border-radius:50%;display:inline-block;animation:sp .7s linear infinite}
-@keyframes sp{to{transform:rotate(360deg)}}
-.pill{font-size:11px;padding:2px 8px;border-radius:20px;background:var(--panel);border:1px solid var(--line);color:var(--muted);white-space:nowrap}
-/* mentions */
-.mentions{padding:14px 18px 0}
-.mentions h2{font-size:14px;margin:0 0 10px;display:flex;gap:8px;align-items:center}
-.mlist{display:flex;flex-direction:column;gap:8px}
-.m{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 13px;display:flex;gap:12px;align-items:flex-start}
-.m.read{opacity:.55}
-.m .body{flex:1;min-width:0}
-.m .meta{font-size:11px;color:var(--muted);margin-bottom:4px}
-.m .meta b{color:var(--ink)}
-.m .txt{font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-word}
-.m .acts{display:flex;gap:6px;flex:0 0 auto}
-.m a.open{text-decoration:none}
-.mempty{color:var(--muted);font-size:12px;padding:4px 0 12px}
-.unreaddot{width:8px;height:8px;border-radius:50%;background:var(--accent);flex:0 0 auto;margin-top:5px}
-/* 에픽별 — 읽기 전용 목록. 행을 누르면 GitHub 이슈가 열린다 */
-.esec{margin:0 0 18px}
-.ehead{display:flex;gap:9px;align-items:center;padding:0 2px 8px;border-bottom:1px solid var(--line);
-  font-size:13px;color:var(--ink);text-decoration:none}
-a.ehead:hover .etitle{color:var(--accent)}
-.ehead .enum{flex:0 0 auto;font-weight:700;font-variant-numeric:tabular-nums}
-.ehead .etitle{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:650}
-.ehead .ebits{flex:0 0 auto;display:flex;gap:5px;align-items:center}
-.ehead .n{background:var(--panel2);border-radius:20px;padding:1px 9px;color:var(--muted);font-size:11px}
-.erows{display:flex;flex-direction:column;margin:10px 0 0 15px;border:1px solid var(--line);
-  border-left:3px solid var(--line);border-radius:10px;background:var(--panel);overflow:hidden}
-.irow{display:flex;gap:10px;align-items:center;padding:9px 13px;border-top:1px solid var(--line);
-  color:var(--ink);text-decoration:none;font-size:12.5px}
-.irow:first-child{border-top:none}
-.irow:hover{background:var(--panel2)}
-.irow .inum{flex:0 0 auto;font-weight:700;font-variant-numeric:tabular-nums}
-.irow .ititle{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.irow .imeta{flex:0 0 auto;display:flex;gap:5px;align-items:center;color:var(--muted);font-size:11.5px}
-.esec .empty{margin:8px 0 0 15px;text-align:left}
-/* 기한별 — 에픽별과 같은 이슈를 Target date 로 묶는다 */
-.duebar{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 16px}
-.ehead.late .enum{color:#fb7185}
-.irow .iepic{flex:0 1 auto;max-width:28%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-  color:var(--muted);font-size:11.5px}
-/* 세션 요약 — 하루씩 본다. 같은 일을 다룬 세션 묶음을 시간순으로, 묶음 밖 세션은 잡무 */
-.rc{max-width:900px;margin:0 auto 48px}
-.rcnav{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 26px}
-.rcday{display:flex;flex-direction:column;align-items:flex-start;padding:6px 12px;border-radius:10px;
-  background:var(--panel);color:var(--muted);font-weight:500;line-height:1.35}
-.rcday b{font-size:13px;color:var(--ink);font-weight:650;font-variant-numeric:tabular-nums}
-.rcday b i{font-style:normal;color:var(--accent);font-size:11px;margin-left:4px}
-.rcday span{font-size:11px}
-.rcday.on{background:var(--panel2);border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
-.rcbar{display:flex;align-items:center;gap:10px 12px;flex-wrap:wrap;margin:0 0 14px;padding:10px 12px 10px 10px;
-  border:1px solid var(--line);border-radius:12px;background:var(--panel)}
-.rcbar .rcdesc{font-size:12.5px;color:var(--muted);line-height:1.5}
-.rcbar .rcdesc b{color:var(--ink);font-weight:650}
-.rcbar .grow{flex:1 1 auto}
-.rcbar .rcmodel{font-size:11.5px;color:var(--dim);white-space:nowrap}
-.rcsw{display:inline-flex;align-items:center;gap:8px;padding:5px 12px 5px 7px;border-radius:999px;white-space:nowrap;color:var(--muted)}
-.rcsw .track{position:relative;width:30px;height:17px;border-radius:999px;background:var(--line);flex:0 0 auto;transition:background .15s}
-.rcsw .knob{position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;
-  box-shadow:0 1px 2px rgba(0,0,0,.35);transition:left .15s}
-.rcsw.on{color:var(--ink);border-color:var(--accent)}
-.rcsw.on .track{background:var(--accent)}
-.rcsw.on .knob{left:15px}
-.rcsw:disabled{opacity:.6;cursor:wait}
-.rcmodelbtn{white-space:nowrap}
-.rchead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.rchead h2{font-size:21px;margin:0;font-weight:750;letter-spacing:-.02em}
-.rchead .acts{margin-left:auto;display:flex;gap:6px}
-.rcsub{display:flex;gap:6px 16px;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:12.5px;margin:8px 0 26px}
-.rcsub .model{color:var(--dim)}
-.rcsec{margin:0 0 26px}
-.rcsec h3{display:flex;gap:7px;align-items:center;font-size:12.5px;font-weight:700;color:var(--muted);margin:0 0 9px}
-.rcsec h3 .n{color:var(--dim);font-weight:600}
-.rgroup{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:13px 16px 11px;margin:0 0 8px}
-:root[data-theme="light"] .rgroup{box-shadow:0 1px 2px var(--shadow)}
-.rtitle{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.rtitle .t{font-size:15px;font-weight:700;letter-spacing:-.01em}
-.rkey{font-size:11.5px;font-weight:700;color:var(--muted);background:var(--panel);border:1px solid var(--line);
-  border-radius:6px;padding:1px 6px;font-variant-numeric:tabular-nums;white-space:nowrap}
-.rfacts{margin-left:auto;display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted)}
-.rfacts a{color:var(--accent);text-decoration:none;font-weight:600}
-.rfacts a:hover{text-decoration:underline}
-.rmark{font-size:11px;font-weight:650;color:var(--muted);border:1px solid var(--line);border-radius:20px;padding:0 7px}
-.rsum{font-size:13.5px;line-height:1.7;margin:7px 0 0}
-.slist{margin:10px 0 0;padding:7px 0 0;border-top:1px solid var(--line)}
-.srow{display:grid;grid-template-columns:92px minmax(0,1fr) auto;gap:12px;align-items:baseline;padding:3px 0;
-  font-size:12.5px;line-height:1.55}
-.srow .stime{font-variant-numeric:tabular-nums;color:var(--dim);white-space:nowrap}
-.srow .ssum{color:var(--muted)}
-.srow .srepo{font-size:11.5px;color:var(--dim);white-space:nowrap;cursor:default}
-.rgroup.rcchore{background:transparent;box-shadow:none;border:1px dashed var(--line);padding:8px 16px}
-.rcnote{padding:12px 16px;border:1px dashed var(--line);border-radius:10px;color:var(--muted);font-size:13px;margin:0 0 18px}
-.serr{color:var(--bad);font-size:12.5px;white-space:pre-wrap;word-break:break-word;margin:0 0 18px;padding:10px 14px;
-  border:1px solid var(--bad);border-radius:10px}
-@media (max-width:700px){.srow{grid-template-columns:78px minmax(0,1fr)}.srow .srepo{display:none}.rcbar .grow{display:none}}
-</style><link rel="stylesheet" href="/static/guidelines.css?v=__UI_VERSION__"></head><body>
-<header><h1>👁 Lookout</h1>
-<button id="refreshBtn" onclick="refresh()">🔄 PR 가져오기</button>
-<span class="sub" id="sub">로딩…</span>
-<button id="glBtn" onclick="openGuidelinesModal()" title="리뷰 지침 · 관점 편집 및 테스트">📝 지침</button>
-<button id="rdBtn" class="rdbtn" onclick="openReviewDefaults()" title="자동 리뷰 기본값 — 엔진 · 모델 · effort">🤖 자동 리뷰</button>
-<button id="themeBtn" onclick="cycleTheme()" title="테마 전환 (시스템 · 라이트 · 다크)" style="margin-left:auto">🖥 시스템</button>
-<span class="sub" id="autoNote" style="margin-left:12px">5초마다 자동 새로고침</span></header>
-<div class="shell">
-<nav class="side">
-  <div class="grp">PR 리뷰</div>
-  <button id="tLane" class="active" onclick="setView('lane')"><span>🗂 레인별</span><span class="cnt" id="cLane">0</span></button>
-  <button id="tAuthor" onclick="setView('author')"><span>👤 사람별</span><span class="cnt" id="cAuthor">0</span></button>
-  <button id="tFeedback" onclick="setView('feedback')"><span>💬 리뷰 피드백</span><span class="cnt" id="cFeedback">0</span></button>
-  <div class="grp">이슈</div>
-  <button id="tEpic" onclick="setView('epic')"><span>🎯 에픽별</span><span class="cnt" id="cEpic">0</span></button>
-  <button id="tDue" onclick="setView('due')"><span>📅 기한별</span><span class="cnt" id="cDue">0</span></button>
-  <div class="grp">기록</div>
-  <button id="tRecap" onclick="setView('recap')"><span>🗂 세션 요약</span><span class="cnt" id="cRecap">0</span></button>
-</nav>
-<div class="main">
-<div class="filterbar" id="filterbar"></div>
-<section class="mentions" id="mentions" style="display:none"></section>
-<div class="board" id="board"></div>
-</div>
-</div>
-<div class="ov" id="ov"><div class="modal" id="modal"></div></div>
-<script>
-const LANES=__LANES__;
-const UI_VERSION='__UI_VERSION__';
-// Slack 미연동 — 멘션 섹션 숨김. Slack 연결 시 true 로 바꾸면 부활.
-const SHOW_MENTIONS=false;
-// ── 테마 (시스템/라이트/다크) — 클릭 순환, localStorage 저장 ──
-const THEME_KEY='lookout_theme';
-const THEME_ORDER=['auto','light','dark'];
-const THEME_LABEL={auto:'🖥 시스템',light:'☀️ 라이트',dark:'🌙 다크'};
-function themePref(){return localStorage.getItem(THEME_KEY)||'auto';}
-function resolveTheme(p){return p==='auto'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):p;}
-function isLight(){return resolveTheme(themePref())==='light';}
-function renderThemeBtn(){const b=document.getElementById('themeBtn');if(b)b.textContent=THEME_LABEL[themePref()];}
-function applyTheme(){document.documentElement.setAttribute('data-theme',resolveTheme(themePref()));renderThemeBtn();}
-function repaintBoard(){try{render();}catch(e){}}
-function cycleTheme(){const o=THEME_ORDER;localStorage.setItem(THEME_KEY,o[(o.indexOf(themePref())+1)%o.length]);applyTheme();repaintBoard();}
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(themePref()==='auto'){applyTheme();repaintBoard();}});
-// 색 hex를 비율만큼 어둡게 (라이트모드에서 연한 pill 글자색을 진하게)
-function darken(hex,f){const h=hex.replace('#','');const n=parseInt(h.length===3?h.split('').map(x=>x+x).join(''):h,16);
-  return '#'+[(n>>16)&255,(n>>8)&255,n&255].map(x=>Math.round(x*f).toString(16).padStart(2,'0')).join('');}
-// 상태/심각도/repo 색 pill 인라인 스타일 — 라이트모드는 글자색을 어둡게
-function pill(c){return isLight()
-  ? `background:${c}22;color:${darken(c,.5)};border:1px solid ${c}66`
-  : `background:${c}22;color:${c};border:1px solid ${c}55`;}
-function stripe(c){return isLight()?darken(c,.72):c;}  // 카드/finding 좌측 컬러 스트라이프
-applyTheme();
-let DATA=[];let FEEDBACK=[];let ISSUES=[];let AUTHORS=[];let VIEW='lane';let REPO='all';
-let LANE_SCROLL={};
-// 엔진 가용성 — 초기엔 낙관적(true)으로 두고 /api/engines 응답으로 갱신
-let ENGINES={claude:{installed:true,logged_in:true,ready:true},codex:{installed:true,logged_in:true,ready:true},agy:{installed:true,logged_in:true,ready:true}};
-function engReady(e){return !!(ENGINES&&ENGINES[e]&&ENGINES[e].ready);}
-let RD=null;       // /api/review-defaults — 자동 리뷰 기본값
-let RD_DRAFT=null; // ⚙ 창을 연 동안 고치는 값 — 5초 새로고침이 덮지 않는다
-let RD_CUSTOM={};  // 엔진별 모델 직접 입력 칸 — prompt() 는 Lookout.app(WKWebView)에서 안 뜬다
-function engReason(e){const s=ENGINES&&ENGINES[e];
-  if(!s)return '상태 확인 중';
-  if(!s.installed)return e+' CLI 미설치';
-  if(!s.logged_in)return e+' 로그인 필요';
-  return '';}
-const STATUS_META={
-  triage:{c:'#2dd4bf',ko:'대기'}, intake:{c:'#6b7688',ko:'시작됨'},
-  reviewing:{c:'#fbbf24',ko:'리뷰중'}, verifying:{c:'#fbbf24',ko:'검증중'},
-  commenting:{c:'#fbbf24',ko:'댓글작성'}, commented:{c:'#4ade80',ko:'댓글완료'},
-  lgtm:{c:'#4ade80',ko:'LGTM'}, approve_blocked:{c:'#a78bfa',ko:'승인대기'},
-  approving:{c:'#a78bfa',ko:'승인중'}, done:{c:'#6b7688',ko:'완료'},
-  failed:{c:'#fb7185',ko:'실패'}};
-function smeta(s){return STATUS_META[s]||{c:'#6b7688',ko:s};}
-function esc(s){return (s||"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}
-function repoShort(r){return (r||'').split('/')[1]||r;}
-const REPO_COLORS=['#2dd4bf','#a78bfa','#fbbf24','#60a5fa','#4ade80','#fb7185'];
-function repoColor(r){let h=0;for(const ch of (r||''))h=(h*31+ch.charCodeAt(0))>>>0;return REPO_COLORS[h%REPO_COLORS.length];}
-function setRepo(r){REPO=r;renderFilter();render();}
-function isIssueView(){return VIEW==='epic'||VIEW==='due';}
-function viewData(){const src=isIssueView()?ISSUES:DATA;return REPO==='all'?src:src.filter(c=>c.repo===REPO);}
-function viewFeedbackData(){return REPO==='all'?FEEDBACK:FEEDBACK.filter(f=>f.repo===REPO);}
-function filterSource(){return VIEW==='feedback'?FEEDBACK:isIssueView()?ISSUES:DATA;}
-function normalizeRepo(){const src=filterSource();if(REPO!=='all'&&!src.some(x=>x.repo===REPO))REPO='all';}
-function renderFilter(){
-  normalizeRepo();
-  const src=filterSource();
-  const repos=[...new Set(src.map(c=>c.repo))].sort();
-  const bar=document.getElementById('filterbar');
-  let h=`<button class="chip ${REPO==='all'?'on':''}" onclick="setRepo('all')">전체 <b>${src.length}</b></button>`;
-  repos.forEach(r=>{const n=src.filter(c=>c.repo===r).length;const col=repoColor(r);
-    const on=REPO===r;
-    const onStyle=on?(isLight()?`background:${col}2e;color:${darken(col,.5)};border-color:${col}66`:`background:${col};color:#06101f;border-color:${col}`):'';
-    h+=`<button class="chip ${on?'on':''}" style="${onStyle}" onclick="setRepo('${r}')"><span class="rdot" style="background:${col}"></span>${esc(repoShort(r))} <b>${n}</b></button>`;});
-  bar.innerHTML=h;
-}
-const VIEW_TABS=[['tLane','lane'],['tAuthor','author'],['tFeedback','feedback'],['tEpic','epic'],['tDue','due'],['tRecap','recap']];
-function setView(v){VIEW=v;
-  for(const [id,name] of VIEW_TABS)
-    document.getElementById(id).classList.toggle('active',v===name);
-  document.getElementById('refreshBtn').textContent=isIssueView()?'🔄 이슈 가져오기':'🔄 PR 가져오기';
-  document.getElementById('filterbar').style.display=v==='recap'?'none':'';
-  renderFilter();render();}
-function renderSideCounts(){
-  document.getElementById('cLane').textContent=DATA.length;
-  document.getElementById('cAuthor').textContent=DATA.length;
-  document.getElementById('cFeedback').textContent=FEEDBACK.length;
-  document.getElementById('cEpic').textContent=ISSUES.length;
-  document.getElementById('cDue').textContent=ISSUES.filter(c=>dueOf(c).date).length;
-  document.getElementById('cRecap').textContent=
-    ((RECAP.days||[]).find(d=>d.day===ymd(new Date()))||{}).count||0;
-}
-function forceRender(){render_();}
-async function load(){
-  const [rb,re,rf,ri,ra,rs,rr]=await Promise.all([fetch('/api/board'),fetch('/api/engines'),fetch('/api/feedback'),fetch('/api/issues'),fetch('/api/authors'),fetch('/api/recap'),fetch('/api/review-defaults')]);
-  // 서버가 새 화면 코드로 바뀌었으면(업데이트) 다시 불러온다 — 설정 창을 열어 둔 동안은 기다린다
-  const uiv=rb.headers.get('X-Lookout-UI');
-  if(uiv&&uiv!==UI_VERSION&&!document.getElementById('ov').classList.contains('show')){location.reload();return;}
-  DATA=await rb.json();
-  try{FEEDBACK=await rf.json();}catch(e){FEEDBACK=[];}
-  try{ISSUES=await ri.json();}catch(e){ISSUES=[];}
-  try{AUTHORS=await ra.json();}catch(e){AUTHORS=[];}
-  try{RECAP=await rs.json();}catch(e){RECAP={days:[]};}
-  try{ENGINES=await re.json();}catch(e){}
-  try{RD=await rr.json();}catch(e){}
-  document.getElementById('sub').textContent=
-    isIssueView()?ISSUES.length+'개 이슈':DATA.length+'개 카드';
-  renderRdBtn();
-  renderSideCounts();
-  renderFilter();
-  render();
-  if(SHOW_MENTIONS)loadMentions();
-}
-const ENG_NAME={claude:'Claude',codex:'Codex',agy:'Agy'};
-const RD_ENGINES=['codex','claude','agy'];
-function rdLabel(e,o){return [ENG_NAME[e]||e,(o&&o.model)||`${e} 기본`,o&&o.effort].filter(Boolean).join(' · ');}
-// 헤더 버튼 — 자동 리뷰가 지금 무엇으로 도는지. 고른 엔진을 못 쓰면 ⚠ (준비된 다른 엔진으로 돈다)
-function renderRdBtn(){const b=document.getElementById('rdBtn');if(!b||!RD||!RD.resolved)return;
-  const e=RD.engine,ok=engReady(e);
-  b.innerHTML=`🤖 자동 리뷰 <b>${esc(rdLabel(e,RD.resolved[e]))}</b>${ok?'':' <span class="warn">⚠</span>'}`;
-  b.title=ok?'자동 리뷰 기본값 — 엔진 · 모델 · effort'
-    :`${ENG_NAME[e]||e} 를 지금 쓸 수 없습니다(${engReason(e)}) — 준비된 다른 엔진으로 리뷰합니다`;}
-// 고른 모델이 지원하는 effort(codex · agy) — 'latest' 는 목록 1순위, '' 는 그 CLI 기본(codex config.toml · agy 기본)
-function rdEfforts(e,model){const o=RD.options[e];
-  if(e!=='codex'&&e!=='agy')return o.efforts;
-  let slug=model==='latest'?((o.models[0]||{}).slug||''):model;
-  if(!slug)slug=(o.config||{}).model||'';
-  const m=o.models.find(x=>x.slug===slug);
-  if(e==='agy'&&m)return m.efforts;   // agy 목록의 모델은 가진 effort 만 — 없으면(Orchestrator) --effort 를 거부한다
-  return m&&m.efforts.length?m.efforts:o.efforts;}
-function rdModelOpts(e,cur){
-  if(e==='codex'){const o=RD.options.codex;const first=(o.models[0]||{}).slug;
-    const opts=[['latest','최신 — 목록 1순위'+(first?` (${first})`:'')],
-      ['','codex 기본 — config.toml'+(o.config.model?` (${o.config.model})`:'')],
-      ...o.models.map(m=>[m.slug,m.slug])];
-    if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+' (목록에 없음)']);
-    return opts;}
-  // agy 는 `agy models` 를 계열로 묶은 목록 — 기본(빈 값)에 지금 agy 가 쓰는 계열 · effort 를 보인다
-  if(e==='agy'){const o=RD.options.agy,b=o.config||{};
-    const now=[b.model,b.effort].filter(Boolean).join(' · ');
-    const opts=[['','agy 기본'+(now?` (${now})`:'')],...o.models.map(m=>[m.slug,m.slug])];
-    if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur+(o.models.length?' (목록에 없음)':'')]);
-    return [...opts,['__custom','직접 입력…']];}
-  // claude 는 목록에서 아니면 직접 입력
-  const opts=RD.options[e].models.map(m=>[m,m]);
-  if(cur&&!opts.some(([v])=>v===cur))opts.push([cur,cur]);
-  return [...opts,['__custom','직접 입력…']];}
-// 빈 effort 가 무엇으로 도는지 — codex 는 config.toml, agy 는 모델도 비워 뒀을 때만 agy 기본 effort 를 안다
-function rdEffortOpts(e,model){
-  const list=rdEfforts(e,model),cfg=(RD.options[e]||{}).config||{};
-  if(!list.length)return [['','없음 — 이 모델은 effort 를 고르지 않습니다']];
-  const base=e==='codex'||(e==='agy'&&!model)?cfg.effort||'':'';
-  return [['',base?`기본 (${base})`:(e==='codex'?'기본':'모델 기본')],...list.map(x=>[x,x])];}
-function rdSaved(){return {engine:RD.engine,claude:RD.claude,codex:RD.codex,agy:RD.agy};}
-function rdDirty(){return JSON.stringify(RD_DRAFT)!==JSON.stringify(rdSaved());}
-function openReviewDefaults(){
-  if(!RD||!RD.options){showToast('설정을 불러오는 중입니다 — 잠시 뒤 다시 눌러 주세요',false);return;}
-  RD_DRAFT=JSON.parse(JSON.stringify(rdSaved()));
-  RD_CUSTOM={};
-  renderRd();document.getElementById('ov').classList.add('show');}
-// 엔진 카드 — 라디오가 '자동 리뷰에 쓸 엔진', 아래 칸은 그 엔진을 쓸 때의 모델 · effort.
-// (위에 엔진 버튼을 따로 두면 탭처럼 보여서, 누른 엔진 아래에 다른 엔진 설정이 들어간 것처럼 읽혔다)
-function rdNow(e){const d=RD_DRAFT[e];
-  return RD[e].model===d.model&&RD[e].effort===d.effort
-    ?`실제로 돌 모델: ${esc(rdLabel(e,RD.resolved[e]))}`:'바뀜 — 저장하면 다음 리뷰부터 적용';}
-function rdCard(e){const d=RD_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
-  const sel=(k,opts,v)=>`<select onchange="rdSet('${e}.${k}',this.value)">`
-    +opts.map(([val,t])=>`<option value="${escA(val)}"${val===v?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
-  const tag=on?'<span class="rdtag">자동 리뷰에 사용</span>'
-    :(ok?'':`<span class="rdstate">${esc(engReason(e))}</span>`);
-  return `<div class="rdeng${on?' on':''}${ok?'':' off'}">
-    <label class="rdhead"><input type="radio" name="rdeng"${on?' checked':''}${ok?'':' disabled'} onchange="rdSet('engine','${e}')">
-      <span class="rdname">${ENG_NAME[e]}</span>${tag}</label>
-    <div class="rdfields">
-      <label>모델${sel('model',rdModelOpts(e,cur.model),RD_CUSTOM[e]?'__custom':cur.model)}${RD_CUSTOM[e]
-        ?`<input class="rdin" value="${escA(cur.model)}" placeholder="${e==='claude'?'예: claude-opus-5-5':'모델 이름'}" spellcheck="false" oninput="rdTyped('${e}',this.value)">`:''}</label>
-      <label>effort${sel('effort',rdEffortOpts(e,cur.model),cur.effort)}</label>
-    </div>
-    <div class="rdnow${rdNow(e).startsWith('바뀜')?' dirty':''}" id="rdnow-${e}">${rdNow(e)}</div></div>`;}
-function renderRd(){
-  const m=document.getElementById('modal');
-  m.className='modal rdmodal';
-  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🤖 자동 리뷰 기본값</h3>
-    ${typeof renderConfigWarningsHtml==='function'?renderConfigWarningsHtml(RD):''}
-    <div class="rdlead">새 PR · 새 커밋을 자동 리뷰할 엔진을 하나 고르고, 엔진마다 쓸 모델과 effort 를 정합니다.
-      Triage 카드에서 리뷰 버튼을 누르면 그 엔진의 모델로 돕니다.</div>
-    ${RD_ENGINES.map(rdCard).join('')}
-    ${typeof renderModelCatalogMount==='function'?renderModelCatalogMount():''}
-    <div class="rdfoot"><span class="rdhint">저장하면 다음에 시작하는 리뷰부터 적용됩니다. 이미 돌고 있는 리뷰는 시작할 때의 모델로 끝납니다.</span>
-      <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rdSave"${rdDirty()?'':' disabled'} onclick="saveRd(event)">저장</button></span></div>`;
-  if(typeof initModelCatalogPanel==='function')initModelCatalogPanel();}
-function rdSet(path,v){const d=RD_DRAFT;
-  if(path==='engine'){d.engine=v;renderRd();return;}
-  const [e,k]=path.split('.');
-  if(k==='model'&&v==='__custom')RD_CUSTOM[e]=true;   // 지금 값을 채운 입력 칸을 편다
-  else{if(k==='model')RD_CUSTOM[e]=false;d[e][k]=v;}
-  if((e==='codex'||e==='agy')&&k==='model'&&d[e].effort&&!rdEfforts(e,d[e].model).includes(d[e].effort))
-    d[e].effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
-  renderRd();}
-// 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 저장 버튼 · 안내 줄만 고친다
-function rdTyped(e,v){RD_DRAFT[e].model=v.trim();
-  const n=document.getElementById('rdnow-'+e);
-  if(n){n.innerHTML=rdNow(e);n.classList.toggle('dirty',rdNow(e).startsWith('바뀜'));}
-  const b=document.getElementById('rdSave');if(b)b.disabled=!rdDirty();}
-async function saveRd(e){e.stopPropagation();
-  let j={};
-  try{const r=await fetch('/api/review-defaults',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify(RD_DRAFT)});j=await r.json();}catch(err){}
-  if(!j.ok){showToast('저장하지 못했습니다 — 모델 이름을 확인하세요',false);return;}
-  try{RD=await (await fetch('/api/review-defaults')).json();}catch(err){}
-  renderRdBtn();closeM();
-  showToast('저장됨 — 다음 리뷰부터 '+esc(rdLabel(RD.engine,RD.resolved[RD.engine])),false);}
-// Triage 카드의 리뷰 버튼 — 지금 쓸 수 있는 엔진만 한 줄로. 못 쓰는 엔진까지 비활성 버튼으로 늘어놓으면
-// 카드마다 줄이 하나 더 생긴다(엔진 상태는 🤖 자동 리뷰 창에서 본다)
-function reviewButtons(id){
-  const ready=['claude','codex','agy'].filter(engReady);
-  if(!ready.length)
-    return `<div class="engnote">⚠️ 리뷰 엔진 미설정 — <code>claude</code>, <code>codex</code> 또는 <code>agy</code> CLI 로그인이 필요합니다.</div>`;
-  return '<div class="rev"><span class="revl">리뷰</span>'+ready.map(e=>
-    `<button class="${e}" title="${escA(RD&&RD.resolved?rdLabel(e,RD.resolved[e])+' 로 리뷰':ENG_NAME[e]+' 로 리뷰')}" onclick="act(event,'start',${id},'${e}')">${ENG_NAME[e]}</button>`
-  ).join('')+'</div>';
-}
-async function loadMentions(){
-  const r=await fetch('/api/mentions');const M=await r.json();
-  const wrap=document.getElementById('mentions');wrap.style.display='';
-  const unread=M.filter(m=>m.status==='unread').length;
-  let h=`<h2>📢 멘션 / 확인요청 ${unread?`<span class="pill">안읽음 ${unread}</span>`:''}</h2>`;
-  if(!M.length){wrap.innerHTML=h+'<div class="mempty">아직 멘션 없음</div>';return;}
-  h+='<div class="mlist">';
-  M.forEach(m=>{
-    const dot=m.status==='unread'?'<span class="unreaddot"></span>':'<span style="width:8px;flex:0 0 auto"></span>';
-    const open=m.permalink?`<a class="open" href="${m.permalink}" target="_blank"><button>열기↗</button></a>`:'';
-    h+=`<div class="m ${m.status==='unread'?'':'read'}">${dot}
-      <div class="body"><div class="meta"><b>@${esc(m.user)}</b> · ${esc(m.channel)}</div>
-      <div class="txt">${esc(m.text)}</div></div>
-      <div class="acts">${open}
-      ${m.status==='unread'?`<button onclick="mAct(${m.id},'read')">읽음</button>`:''}
-      <button onclick="mAct(${m.id},'archive')">✕</button></div></div>`;
-  });
-  wrap.innerHTML=h+'</div>';
-}
-async function mAct(id,action){
-  await fetch('/api/mention-action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action,mention_id:id})});
-  loadMentions();
-}
-// 5초 폴링이 보드를 통째로 다시 그린다 — 보드 안에서 타이핑 중이면 그 사이클은 건너뛴다.
-function typingInBoard(){
-  const a=document.activeElement;
-  if(!a||!/^(TEXTAREA|INPUT)$/.test(a.tagName))return false;
-  const board=document.getElementById('board');
-  return !!(board&&board.contains(a));
-}
-function render(){
-  if(typingInBoard())return;          // 입력 중에는 보드를 건드리지 않는다
-  return render_();
-}
-function render_(){VIEW==='feedback'?renderFeedback():VIEW==='author'?renderByAuthor()
-    :VIEW==='epic'?renderEpics():VIEW==='due'?renderDue():VIEW==='recap'?renderRecap():renderLanes(LANES);}
-// ── 세션 요약 — 날마다 같은 일을 다룬 세션끼리 묶고, 세션마다 한 줄. 묶음 밖 세션은 잡무 ──
-let RECAP={days:[]};
-const RC_WD='일월화수목금토';
-let RC_DAY='';  // 보고 있는 날 — 5초 새로고침에도 유지, 페이지를 새로 열면 오늘부터
-let RC_WANT='';  // #recap/YYYY-MM-DD 로 열렸을 때 — 데이터가 오면 그날로 간다
-function rcHm(ts){if(!ts)return '?';const d=new Date(ts*1000);return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}
-function rcDate(day){const [y,m,d]=day.split('-').map(Number);return {m,d,w:RC_WD[new Date(y,m-1,d).getDay()]};}
-function rcPr(u){const m=u.match(/\\/([^/]+)\\/pull\\/(\\d+)/);return `<a href="${escA(u)}" target="_blank" title="${escA(u)}">${esc(m?m[1]+'#'+m[2]:u)}</a>`;}
-function rcTitle(t){
-  const m=(t||'').match(/^([A-Z][A-Z0-9]+-\\d+)\\s+(.+)$/);
-  return m?`<span class="rkey">${esc(m[1])}</span><span class="t">${esc(m[2])}</span>`:`<span class="t">${esc(t)}</span>`;
-}
-function rcSpan(list){
-  const s=list.map(x=>x.start).filter(Boolean),e=list.map(x=>x.end).filter(Boolean);
-  return s.length&&e.length?rcHm(Math.min(...s))+'–'+rcHm(Math.max(...e)):'';
-}
-function rcSession(s){
-  const repo=s.repo||'';const tip=[repo,s.branch,s.title].filter(Boolean).join(' · ');
-  const a=rcHm(s.start),b=rcHm(s.end);
-  return `<div class="srow"><span class="stime">${a===b?a:a+'–'+b}</span>`
-    +`<span class="ssum">${esc(s.summary||s.title||'(요약 없음)')}</span>`
-    +(repo?`<span class="srepo" title="${escA(tip)}">${esc(repo)}</span>`:'<span></span>')
-    +`</div>`;
-}
-function rcStatus(d){
-  if(d.status==='none')return ['아직 없음','#9fabbe'];
-  if(d.status==='running')return ['만드는 중','#fbbf24'];
-  if(d.status==='failed')return ['실패','#fb7185'];
-  if(d.status==='empty')return ['세션 없음','#9fabbe'];
-  return d.final?['하루 전체','#4ade80']:[rcHm(d.window_end)+'까지','#60a5fa'];
-}
-function rcChip(d,today){
-  const t=rcDate(d.day);
-  const sub=d.status==='none'?'아직 없음':d.status==='running'?'만드는 중':d.status==='failed'?'실패':d.status==='empty'?'세션 없음'
-    :`세션 ${d.count}`+(d.final?'':` · ${rcHm(d.window_end)}까지`);
-  return `<button class="rcday${d.day===RC_DAY?' on':''}" onclick="rcPick('${escA(d.day)}')">`
-    +`<b>${String(t.m).padStart(2,'0')}-${String(t.d).padStart(2,'0')} (${t.w})${d.day===today?'<i>오늘</i>':''}</b><span>${esc(sub)}</span></button>`;
-}
-function rcPick(day){RC_DAY=day;renderRecap();document.getElementById('board').scrollTop=0;}
-function rcGroup(g){
-  // 완료 · 진행 같은 판정 대신 세션 기록에 있는 사실만 — PR · 생성/머지 · 커밋
-  const facts=[...(g.prs||[]).map(rcPr),...(g.marks||[]).map(m=>`<span class="rmark">${esc(m)}</span>`),
-    g.commits?`<span>커밋 ${g.commits}</span>`:''].filter(Boolean).join('');
-  return `<div class="rgroup"><div class="rtitle">${rcTitle(g.title)}`
-    +(facts?`<span class="rfacts">${facts}</span>`:'')+`</div>`
-    +(g.summary?`<div class="rsum">${esc(g.summary)}</div>`:'')
-    +((g.sessions||[]).length?`<div class="slist">${g.sessions.map(rcSession).join('')}</div>`:'')+`</div>`;
-}
-function rcDayBody(d,today){
-  const t=rcDate(d.day);const [sl,sc]=rcStatus(d);
-  const groups=d.groups||[],chores=d.chores||[];
-  const span=rcSpan([...groups.flatMap(g=>g.sessions||[]),...chores]);
-  let h=`<div class="rchead"><h2>${t.m}월 ${t.d}일 ${t.w}요일</h2>`
-    +`<span class="statuspill" style="${pill(sc)}">${d.status==='running'?'<span class="spin"></span> ':''}${esc(sl)}</span>`
-    +`<span class="acts"><button onclick="recapGenerate('${escA(d.day)}')" title="세션이 그대로여도 엔진으로 다시 만든다">`
-    +`${d.status==='none'?'✨ 지금 만들기':'↻ 다시 만들기'}</button>`
-    +(d.count?`<button onclick="recapCopy('${escA(d.day)}')" title="텍스트로 클립보드에 복사">📋 복사</button>`:'')+`</span></div>`;
-  const sub=[];
-  if(d.count)sub.push(`<span>세션 ${d.count}개${span?' · '+span:''}</span>`);
-  if(groups.length)sub.push(`<span>묶음 ${groups.length}</span>`);
-  if(chores.length)sub.push(`<span>잡무 ${chores.length}</span>`);
-  if(d.model)sub.push(`<span class="model">${esc(d.model)}</span>`);
-  h+=`<div class="rcsub">${sub.join('')}</div>`;
-  if(d.status==='failed')h+=`<div class="serr">${esc(d.error||'')} (시도 ${d.attempts}회)${d.count?' — 아래는 지난번 요약입니다':''}</div>`;
-  if(d.status==='none')h+=`<div class="rcnote">${d.day===today?'오늘':'이날'} 요약이 아직 없습니다. ✨ 지금 만들기를 누르면 지금까지의 세션으로 만듭니다.</div>`;
-  else if(d.status==='empty')h+=`<div class="rcnote">이날은 에이전트 세션이 없습니다.</div>`;
-  if(groups.length)h+=`<section class="rcsec">${groups.map(rcGroup).join('')}</section>`;
-  if(chores.length)h+=`<section class="rcsec"><h3>잡무<span class="n">${chores.length}</span></h3>`
-    +`<div class="rgroup rcchore">${chores.map(rcSession).join('')}</div></section>`;
-  return h;
-}
-function renderRecap(){
-  const board=document.getElementById('board');const top=board.scrollTop;
-  board.className='board stack';
-  const R=RECAP||{days:[]};
-  const days=[...(R.days||[])];
-  if(R.today&&!days.some(d=>d.day===R.today))days.unshift({day:R.today,status:'none',count:0,groups:[],chores:[]});
-  if(R.today&&RC_WANT){if(days.some(d=>d.day===RC_WANT))RC_DAY=RC_WANT;RC_WANT='';}
-  if(!days.some(d=>d.day===RC_DAY))RC_DAY=(days[0]||{}).day||'';
-  const d=days.find(x=>x.day===RC_DAY);
-  const on=!!R.enabled;
-  // 자동 요약 설정 줄은 날짜 탭과 따로, 그 위에 — 스위치를 맨 앞에 두고 그 뜻을 바로 옆에 쓴다.
-  // (날짜 탭 줄 오른쪽 끝에 붙이면 탭이 많을 때 밀려 내려가고, 탭과 설정이 한 덩어리로 읽혔다)
-  const desc=on?`<b>${esc(rcWhen(R))}</b> 에 자동으로 만들고 알림을 띄웁니다`
-    :`<b>자동으로 만들지 않습니다</b> — 필요할 때 ✨ 지금 만들기로 만드세요`;
-  let h=`<div class="rc"><div class="rcbar">`
-    +`<button class="rcsw${on?' on':''}" id="rcsw" role="switch" aria-checked="${on}" onclick="recapToggle()"`
-    +` title="${on?'누르면 자동 요약을 끕니다 — 만든 요약은 그대로 남습니다':'누르면 자동 요약을 켭니다'}">`
-    +`<span class="track"><span class="knob"></span></span>자동 요약 ${on?'켜짐':'꺼짐'}</button>`
-    +`<span class="rcdesc" title="${on?`슬롯 ${R.lead||0}분 전에 오늘 것을 갱신하고, 다음 날 첫 슬롯에 지난 날을 하루 전체로 확정합니다`:'꺼져 있어도 ✨ 지금 만들기 · ↻ 다시 만들기는 동작합니다'}">${desc}</span>`
-    +`<span class="grow"></span><span class="rcmodel"${rcFallback(R)?` title="고른 엔진(${escA(ENG_NAME[R.settings.engine]||'')})을 지금 쓸 수 없어 이 엔진으로 만듭니다"`:''}>`
-    +`${rcFallback(R)?'⚠ ':''}${esc(R.engine||'')}</span>`
-    +`<button class="rcmodelbtn" onclick="openRecapSettings()" title="요약에 쓸 엔진 · 모델 · effort">⚙ 엔진 · 모델</button></div>`
-    +`<div class="rcnav">${days.map(x=>rcChip(x,R.today)).join('')}</div>`;
-  if(d)h+=rcDayBody(d,R.today);
-  board.innerHTML=h+`</div>`;board.scrollTop=top;
-}
-function rcFallback(R){return !!(R.settings&&R.engine_used&&R.settings.engine!==R.engine_used);}
-function rcWhen(R){return (R.slots||[]).join(' · ')+(R.weekdays_only?' (평일)':'');}
-// 자동 요약 스위치 — 누르는 즉시 저장. 엔진 · 모델 · effort 는 그대로 둔다
-async function recapToggle(){
-  const s=(RECAP&&RECAP.settings)||null;if(!s){showToast('설정을 불러오는 중입니다 — 잠시 뒤 다시 눌러 주세요',false);return;}
-  const want=!s.enabled,b=document.getElementById('rcsw');if(b)b.disabled=true;
-  let j={};
-  try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({...s,action:'settings',enabled:want})});j=await r.json();}catch(err){}
-  if(!j.ok){if(b)b.disabled=false;showToast('바꾸지 못했습니다',false);return;}
-  try{RECAP=await (await fetch('/api/recap')).json();}catch(err){}
-  if(VIEW==='recap')renderRecap();
-  showToast(want?`자동 요약을 켰어요 — ${esc(rcWhen(RECAP))} 에 만들고 알림을 띄웁니다`
-    :'자동 요약을 껐어요 — 지금까지 만든 요약은 그대로 남아 있어요',false);}
-// ⚙ 엔진 · 모델 — 요약에 쓸 엔진과 엔진마다의 모델 · effort. 카드 · 목록 · 고르는 방식은 자동 리뷰 창과 같다
-const RC_ENGINES=['codex','claude','agy'];
-let RCS_DRAFT=null,RCS_CUSTOM={};
-function rcsSaved(){const s=(RECAP&&RECAP.settings)||{};
-  return JSON.parse(JSON.stringify({enabled:!!s.enabled,engine:s.engine||'codex',
-    ...Object.fromEntries(RC_ENGINES.map(e=>[e,s[e]||{model:'',effort:''}]))}));}
-function rcsDirty(){return JSON.stringify(RCS_DRAFT)!==JSON.stringify(rcsSaved());}
-function openRecapSettings(){
-  if(!RECAP||!RECAP.settings||!RD||!RD.options){showToast('설정을 불러오는 중입니다 — 잠시 뒤 다시 눌러 주세요',false);return;}
-  RCS_DRAFT=rcsSaved();RCS_CUSTOM={};renderRcs();document.getElementById('ov').classList.add('show');}
-function rcsCard(e){const d=RCS_DRAFT,on=d.engine===e,ok=engReady(e),cur=d[e];
-  const sel=(k,opts,v)=>`<select onchange="rcsSet('${e}.${k}',this.value)">`
-    +opts.map(([val,t])=>`<option value="${escA(val)}"${val===v?' selected':''}>${esc(t)}</option>`).join('')+'</select>';
-  const tag=on?(ok?'<span class="rdtag">요약에 사용</span>':`<span class="rdstate">${esc(engReason(e))} — 다른 엔진으로 만듭니다</span>`)
-    :(ok?'':`<span class="rdstate">${esc(engReason(e))}</span>`);
-  return `<div class="rdeng${on?' on':''}${ok?'':' off'}">
-    <label class="rdhead"><input type="radio" name="rcseng"${on?' checked':''}${ok?'':' disabled'} onchange="rcsSet('engine','${e}')">
-      <span class="rdname">${ENG_NAME[e]}</span>${tag}</label>
-    <div class="rdfields">
-      <label>모델${sel('model',rdModelOpts(e,cur.model),RCS_CUSTOM[e]?'__custom':cur.model)}${RCS_CUSTOM[e]
-        ?`<input class="rdin" value="${escA(cur.model)}" placeholder="${e==='claude'?'예: claude-sonnet-5-5':'모델 이름'}" spellcheck="false" oninput="rcsTyped('${e}',this.value)">`:''}</label>
-      <label>effort${sel('effort',rdEffortOpts(e,cur.model),cur.effort)}</label>
-    </div></div>`;}
-function renderRcs(){
-  const m=document.getElementById('modal');m.className='modal rdmodal';
-  m.innerHTML=`<span class="close" onclick="closeM()">✕ 닫기</span><h3>🗂 세션 요약 엔진 · 모델</h3>
-    <div class="rdlead">요약에 쓸 엔진을 하나 고르고, 엔진마다 쓸 모델과 effort 를 정합니다. 자동으로 만들 때도,
-      ✨ 지금 만들기 · ↻ 다시 만들기를 누를 때도 이걸 씁니다. 고른 엔진을 쓸 수 없으면(설치 · 로그인 안 됨) 쓸 수 있는 엔진으로 만듭니다.
-      자동 요약을 켜고 끄는 건 바깥의 <b>자동 요약</b> 스위치에서 합니다.</div>
-    ${RC_ENGINES.map(rcsCard).join('')}
-    <div class="rdfoot"><span class="rdhint">저장하면 다음에 만드는 요약부터 적용됩니다.</span>
-      <span class="rdbtns"><button onclick="closeM()">취소</button><button class="go" id="rcsSave"${rcsDirty()?'':' disabled'} onclick="saveRcs(event)">저장</button></span></div>`;}
-function rcsSet(path,v){const d=RCS_DRAFT;
-  if(path==='engine'){d.engine=v;renderRcs();return;}
-  const [e,k]=path.split('.');
-  if(k==='model'&&v==='__custom')RCS_CUSTOM[e]=true;   // 지금 값을 채운 입력 칸을 편다
-  else{if(k==='model')RCS_CUSTOM[e]=false;d[e][k]=v;}
-  if((e==='codex'||e==='agy')&&k==='model'&&d[e].effort&&!rdEfforts(e,d[e].model).includes(d[e].effort))
-    d[e].effort='';  // 새 모델이 지원하지 않는 effort 는 기본으로
-  renderRcs();}
-// 직접 입력은 글자마다 다시 그리면 커서가 날아가므로 저장 버튼만 고친다
-function rcsTyped(e,v){RCS_DRAFT[e].model=v.trim();const b=document.getElementById('rcsSave');if(b)b.disabled=!rcsDirty();}
-async function saveRcs(e){e.stopPropagation();
-  let j={};
-  try{const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({...RCS_DRAFT,action:'settings'})});j=await r.json();}catch(err){}
-  if(!j.ok){showToast('저장하지 못했습니다 — 모델 이름을 확인하세요',false);return;}
-  try{RECAP=await (await fetch('/api/recap')).json();}catch(err){}
-  closeM();if(VIEW==='recap')renderRecap();
-  showToast('저장됨 — 다음 요약부터 '+esc(RECAP.engine||''),false);}
-async function recapGenerate(day){
-  const d=(RECAP.days||[]).find(x=>x.day===day);
-  if(d&&d.status==='running'){showToast('이미 만드는 중입니다',false);return;}
-  try{
-    const r=await fetch('/api/recap',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action:'generate',day})});
-    if(!(await r.json()).ok){showToast('시작하지 못했습니다',false);return;}
-  }catch(e){showToast('시작하지 못했습니다',false);return;}
-  showToast(`${day.slice(5)} 요약을 만드는 중 — 30초~1분`,true);
-  setTimeout(load,1500);
-}
-async function recapCopy(day){
-  const text=((RECAP.days||[]).find(x=>x.day===day)||{}).text||'';let ok=false;
-  try{await navigator.clipboard.writeText(text);ok=true;}catch(e){}
-  if(!ok){
-    const ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();
-    try{ok=document.execCommand('copy');}catch(e){}
-    ta.remove();
-  }
-  showToast(ok?'복사됨':'복사 실패',false);
-}
-function renderFeedback(){
-  const list=viewFeedbackData();
-  const board=document.getElementById('board');board.className='board stack';board.innerHTML='';
-  const sec=document.createElement('div');sec.className='sec';
-  const inspect=list.filter(f=>f.needs_inspection).length;
-  sec.innerHTML=`<h2>🧭 리뷰 피드백 <span class="n">${list.length}</span>${inspect?`<span class="pill">확인 ${inspect}</span>`:''}</h2>`;
-  const cc=document.createElement('div');cc.className='mlist';
-  if(!list.length)cc.innerHTML='<div class="empty">아직 수집된 피드백 없음</div>';
-  list.forEach(f=>cc.appendChild(feedbackItem(f)));
-  sec.appendChild(cc);board.appendChild(sec);
-}
-function feedbackItem(f){
-  const el=document.createElement('div');el.className=`m ${f.needs_inspection?'':'read'}`;
-  const rc=repoColor(f.repo);const open=f.comment_url?`<a class="open" href="${f.comment_url}" target="_blank" onclick="event.stopPropagation()"><button>댓글↗</button></a>`:'';
-  el.innerHTML=`<span class="rdot" style="background:${rc};margin-top:5px"></span>
-    <div class="body"><div class="meta"><b>${esc(repoShort(f.repo))}#${f.pr}</b> · ${esc(f.profile)} · ${esc(f.snapshot_type)} · ${esc(f.status)}</div>
-    <div class="txt">${esc(f.title||'(제목없음)')}</div>
-    <div class="meta">👍 ${f.up||0} · 👎 ${f.down||0} · 😕 ${f.confused||0} · 💬 ${f.replies||0}</div></div>
-    <div class="acts">${open}</div>`;
-  el.onclick=()=>openFeedbackModal(f);
-  return el;
-}
-// 에픽별 — product-hub 이슈를 에픽 ▸ 태스크로 묶어 **보여주기만** 한다. 소속은 GitHub
-// 네이티브 sub-issue 관계(issue_type/parent)를 그대로 쓴다 — 제목 태그로 추정하지 않는다.
-// 에픽이 내게 할당되지 않아 카드가 없어도, 자식이 들고 온 parent 정보로 머리글을 세운다.
-// 티켓 진행상태 = GitHub Project 의 Status 필드(읽기 전용). 순서는 '지금 고를 것부터'다.
-const TICKET_ORDER=['Ready dev','Developing','Acceptance Test','Ready FV',
-  'Feature Verification','Ready RT','Regression Test','Ready Deploy','Done',
-  'In requirement','Backlog','NextPatch','Next Patch'];
-function trank(s){const i=TICKET_ORDER.indexOf(s);return i<0?99:i;}
-function tcolor(s){
-  if(s==='Ready dev')return '#4ade80';
-  if(s==='Backlog'||s==='In requirement')return '#6b7688';
-  if(s==='NextPatch'||s==='Next Patch')return '#a78bfa';
-  return s?'#60a5fa':'#6b7688';
-}
-function epicGroups(list){
-  const G=new Map();
-  const get=k=>{if(!G.has(k))G.set(k,{key:k,head:null,parent:null,rows:[]});return G.get(k);};
-  list.forEach(c=>{
-    if(c.issue_type==='Epic'){get('n'+c.pr).head=c;return;}   // 에픽은 머리글이지 행이 아니다
-    if(c.parent){const g=get('n'+c.parent.number);if(!g.parent)g.parent=c.parent;g.rows.push(c);return;}
-    get('none').rows.push(c);
-  });
-  const out=[...G.values()];
-  out.forEach(g=>{
-    g.num=g.head?g.head.pr:(g.parent?g.parent.number:0);
-    g.rows.sort((a,b)=>trank(a.ticket_status)-trank(b.ticket_status)||b.pr-a.pr);
-  });
-  // '소속 없음'은 항상 맨 아래, 나머지는 최신 에픽부터
-  out.sort((a,b)=>(a.key==='none')-(b.key==='none')||b.num-a.num);
-  return out;
-}
-function tpill(s){return s?`<span class="pill" style="${pill(tcolor(s))}">🎫 ${esc(s)}</span>`:'';}
-function epicHead(g){
-  if(g.key==='none')
-    return `<div class="ehead"><span>📄</span><span class="etitle">소속 없음</span>`
-      +`<span class="n">${g.rows.length}</span></div>`;
-  const e=g.head,p=g.parent;
-  const disp=e?e.display:p.display, title=(e?e.title:p.title)||'(제목없음)', url=(e?e.url:p.url)||'';
-  const sub=(e&&e.sub)||{};
-  const bits=[];
-  if(e)bits.push(tpill(e.ticket_status));
-  // GitHub 진행도와 보드 건수는 **다른 수**다(내게 할당 안 된 자식도 세므로) — 출처를 붙여 적는다
-  if(sub.total)bits.push(`<span class="pill" title="GitHub 기준 하위 이슈 진행 — 내게 할당되지 않은 것도 포함">GitHub ${sub.done||0}/${sub.total}</span>`);
-  if(!e)bits.push(`<span class="pill" title="에픽 자체는 내게 할당되지 않았습니다">보드 밖</span>`);
-  const inner=`<span>🎯</span><span class="enum">${esc(disp)}</span><span class="etitle">${esc(title)}</span>`
-    +`<span class="n" title="내게 할당된 하위 태스크">${g.rows.length}</span><span class="ebits">${bits.join('')}</span>`;
-  return url?`<a class="ehead" href="${esc(url)}" target="_blank">${inner}</a>`:`<div class="ehead">${inner}</div>`;
-}
-function issueRow(c){
-  const el=document.createElement(c.url?'a':'div');el.className='irow';
-  if(c.url){el.href=c.url;el.target='_blank';}
-  const who=(c.assignees||[]).join(', ');
-  el.innerHTML=`<span class="inum">${esc(c.display)}</span>`
-    +`<span class="ititle">${esc(c.title)||'(제목없음)'}</span>`
-    +`<span class="imeta">${tpill(c.ticket_status)}${c.issue_type&&c.issue_type!=='Task'?`<span class="pill">${esc(c.issue_type)}</span>`:''}`
-    +`${who?`<span>${esc(who)}</span>`:''}</span>`;
-  return el;
-}
-function renderEpics(){
-  const board=document.getElementById('board');
-  const top=board.scrollTop;
-  board.className='board stack';board.innerHTML='';
-  const groups=epicGroups(viewData());
-  if(!groups.length){
-    const sec=document.createElement('div');sec.className='sec';
-    sec.innerHTML='<div class="empty">가져온 이슈가 없습니다 — config 의 issue_repos 를 확인하세요</div>';
-    board.appendChild(sec);return;
-  }
-  for(const g of groups){
-    const sec=document.createElement('div');sec.className='esec';
-    sec.innerHTML=epicHead(g);
-    if(!g.rows.length){
-      const e=document.createElement('div');e.className='empty';e.textContent='내게 할당된 하위 태스크 없음';
-      sec.appendChild(e);
-    }else{
-      const cc=document.createElement('div');cc.className='erows';
-      g.rows.forEach(c=>cc.appendChild(issueRow(c)));
-      sec.appendChild(cc);
-    }
-    board.appendChild(sec);
-  }
-  board.scrollTop=top;
-}
-// 기한별 — 에픽별과 같은 ISSUES 를 Target date(org issue field)로 묶는다. 읽기 전용.
-// 태스크에 기한이 없으면 부모 에픽의 기한을 물려받되 '에픽 기한' 표시로 출처를 밝힌다 —
-// 섞어 놓고 말하지 않으면 내가 정한 날짜인지 에픽 일정인지 구분이 안 된다.
-const DUE_KEY='lookout_due_range';
-let DUE_RANGE=(()=>{try{return localStorage.getItem(DUE_KEY)||'all';}catch(e){return 'all';}})();
-function ymd(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
-function addDays(d,n){const x=new Date(d);x.setDate(x.getDate()+n);return x;}
-function dueOf(c){
-  if(c.target_date)return {date:c.target_date,inherited:false};
-  const p=c.parent&&c.parent.target_date;
-  return p?{date:p,inherited:true}:{date:'',inherited:false};
-}
-function dueRanges(){
-  const now=new Date();now.setHours(0,0,0,0);
-  const today=ymd(now);
-  const wkEnd=ymd(addDays(now,(7-now.getDay())%7));          // 이번 주 일요일까지
-  const nwkEnd=ymd(addDays(now,(7-now.getDay())%7+7));
-  const moEnd=ymd(new Date(now.getFullYear(),now.getMonth()+1,0));
-  return [
-    ['all','전체',d=>true],
-    ['late','지남',d=>d&&d<today],
-    ['week','이번 주',d=>d&&d>=today&&d<=wkEnd],
-    ['next','다음 주',d=>d&&d>wkEnd&&d<=nwkEnd],
-    ['month','이번 달',d=>d&&d>=today&&d<=moEnd],
-    ['later','그 뒤',d=>d&&d>nwkEnd],
-    ['none','미지정',d=>!d],
-  ];
-}
-function setDueRange(r){DUE_RANGE=r;try{localStorage.setItem(DUE_KEY,r);}catch(e){}render();}
-function dday(date){
-  const t=new Date();t.setHours(0,0,0,0);
-  const n=Math.round((new Date(date+'T00:00:00')-t)/86400000);
-  return n===0?'D-day':n>0?'D-'+n:'D+'+(-n);
-}
-function dueRow(c,d){
-  const el=issueRow(c);
-  const meta=el.querySelector('.imeta');
-  if(d.inherited)meta.insertAdjacentHTML('afterbegin',`<span class="pill" title="이 티켓엔 기한이 없어 부모 에픽의 Target date 를 썼습니다">에픽 기한</span>`);
-  if(c.parent)el.querySelector('.ititle').insertAdjacentHTML('afterend',
-    `<span class="iepic" title="${esc(c.parent.title)}">🎯 ${esc(c.parent.display)} ${esc(c.parent.title)}</span>`);
-  return el;
-}
-function renderDue(){
-  const board=document.getElementById('board');
-  const top=board.scrollTop;
-  board.className='board stack';board.innerHTML='';
-  const list=viewData().map(c=>({c,d:dueOf(c)}));
-  const ranges=dueRanges();
-  if(!ranges.some(r=>r[0]===DUE_RANGE))DUE_RANGE='all';
-  const bar=document.createElement('div');bar.className='duebar';
-  bar.innerHTML=ranges.map(([k,label,f])=>
-    `<button class="chip ${DUE_RANGE===k?'on':''}" onclick="setDueRange('${k}')">${label} <b>${list.filter(x=>f(x.d.date)).length}</b></button>`).join('');
-  board.appendChild(bar);
-  const keep=ranges.find(r=>r[0]===DUE_RANGE)[2];
-  const G=new Map();
-  list.filter(x=>keep(x.d.date)).forEach(x=>{const k=x.d.date||'';if(!G.has(k))G.set(k,[]);G.get(k).push(x);});
-  // 가까운 기한부터, 미지정은 맨 아래
-  const keys=[...G.keys()].sort((a,b)=>(!a)-(!b)||a.localeCompare(b));
-  if(!keys.length){
-    const e=document.createElement('div');e.className='empty';e.textContent='해당 기한의 이슈가 없습니다';
-    board.appendChild(e);board.scrollTop=top;return;
-  }
-  const today=ymd(new Date());
-  const WD='일월화수목금토';
-  for(const k of keys){
-    const rows=G.get(k);
-    rows.sort((a,b)=>(a.d.inherited-b.d.inherited)||trank(a.c.ticket_status)-trank(b.c.ticket_status)||b.c.pr-a.c.pr);
-    const sec=document.createElement('div');sec.className='esec';
-    const head=k
-      ?`<div class="ehead${k<today?' late':''}"><span>📅</span><span class="enum">${k} (${WD[new Date(k+'T00:00:00').getDay()]})</span>`
-        +`<span class="etitle"></span><span class="n">${rows.length}</span><span class="ebits"><span class="pill">${dday(k)}</span></span></div>`
-      :`<div class="ehead"><span>📄</span><span class="etitle">기한 미지정</span><span class="n">${rows.length}</span></div>`;
-    sec.innerHTML=head;
-    const cc=document.createElement('div');cc.className='erows';
-    rows.forEach(x=>cc.appendChild(dueRow(x.c,x.d)));
-    sec.appendChild(cc);board.appendChild(sec);
-  }
-  board.scrollTop=top;
-}
-function renderLanes(lanes){
-  lanes=lanes||LANES;
-  const board=document.getElementById('board');
-  LANE_SCROLL={left:board.scrollLeft};
-  board.querySelectorAll('.col .cards').forEach(cards=>LANE_SCROLL[cards.dataset.lane]=cards.scrollTop);
-  const byLane={};lanes.forEach(([k])=>byLane[k]=[]);
-  viewData().forEach(c=>{if(byLane[c.status])byLane[c.status].push(c)});
-  board.className='board';board.innerHTML='';
-  for(const [key,label] of lanes){
-    const list=byLane[key]||[];
-    const col=document.createElement('div');col.className='col';
-    col.innerHTML=`<h2><span class="lh"><span class="dot" style="background:${smeta(key).c}"></span>${label}</span><span class="n">${list.length}</span></h2>`;
-    const cc=document.createElement('div');cc.className='cards';cc.dataset.lane=key;
-    if(!list.length)cc.innerHTML='<div class="empty">—</div>';
-    list.forEach(c=>cc.appendChild(tile(c)));
-    col.appendChild(cc);board.appendChild(col);
-  }
-  board.scrollLeft=LANE_SCROLL.left||0;
-  board.querySelectorAll('.col .cards').forEach(cards=>cards.scrollTop=LANE_SCROLL[cards.dataset.lane]||0);
-}
-function renderByAuthor(){
-  const byA={};viewData().forEach(c=>{(byA[c.author||'(unknown)']=byA[c.author||'(unknown)']||[]).push(c)});
-  const board=document.getElementById('board');board.className='board stack';board.innerHTML='';
-  Object.keys(byA).sort((a,b)=>byA[b].length-byA[a].length).forEach(author=>{
-    const list=byA[author];
-    const sec=document.createElement('div');sec.className='sec';
-    sec.innerHTML=`<h2>👤 ${esc(author)} <span class="n">${list.length}</span><span class="h2r">${autoToggle(author)}</span></h2>`;
-    const cc=document.createElement('div');cc.className='cards';
-    list.forEach(c=>cc.appendChild(tile(c)));
-    sec.appendChild(cc);board.appendChild(sec);
-  });
-  // 다음 PR 부터 먹는 설정이라, 지금 카드가 없는 사람도 켜고 끌 수 있어야 한다
-  if(REPO==='all'){
-    const idle=AUTHORS.filter(a=>!byA[a.login]);
-    if(idle.length){
-      const sec=document.createElement('div');sec.className='sec';
-      sec.innerHTML=`<h2>👥 지금 카드 없음 <span class="n">${idle.length}</span></h2><div class="idle">${
-        idle.map(a=>`<span class="idlep">@${esc(a.login)} ${autoToggle(a.login)}</span>`).join('')}</div>`;
-      board.appendChild(sec);
-    }
-  }
-}
-function escA(s){return esc(s).replace(/"/g,'&quot;');}
-function autoToggle(login){
-  const a=AUTHORS.find(x=>x.login===login);if(!a)return '';
-  const tip=(a.auto_review?'자동 리뷰 켜짐 — 새 PR·새 커밋을 Triage 없이 바로 리뷰합니다':'자동 리뷰 꺼짐 — 새 PR 은 Triage 에서 기다립니다')
-    +'. repo 정책이 막은 곳(예: product-hub)은 켜도 Triage 로 갑니다. 설정은 DB 에 저장돼 재시작·업데이트 후에도 유지됩니다.';
-  return `<button class="artog ${a.auto_review?'on':''}" data-login="${escA(a.login)}" data-on="${a.auto_review?1:0}" title="${escA(tip)}" onclick="toggleAutoReview(event,this)">🤖 자동 리뷰 ${a.auto_review?'ON':'OFF'}</button>`;
-}
-async function toggleAutoReview(e,btn){e.stopPropagation();
-  const login=btn.dataset.login, next=btn.dataset.on!=='1';
-  if(next&&!confirm(`@${login} 의 새 PR·새 커밋을 Triage 없이 바로 리뷰할까요?\n리뷰가 끝나면 댓글이 자동으로 나갑니다(dry_run_comments 설정을 따름).\n지금 Triage 에 있는 카드는 그대로입니다 — 필요하면 카드에서 직접 시작하세요.`))return;
-  btn.disabled=true;
-  let j={};
-  try{const r=await fetch('/api/author-setting',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({login,auto_review:next})});j=await r.json();}catch(err){}
-  showToast(j.ok?(next?`@${login} 자동 리뷰 켬 — 다음 PR·커밋부터`:`@${login} 자동 리뷰 끔 — 다음 PR 부터 Triage 대기`):'바꿀 수 없습니다',false);
-  load();}
-function tile(c){
-  const el=document.createElement('div');el.className='card';
-  const dots=c.findings.map(f=>`<span class="dot ${f.severity||'low'}"></span>`).join('');
-  let btns='', xbtn='';
-  if(c.status==='triage'){
-    btns=reviewButtons(c.id);
-    xbtn=`<button class="xbtn" title="목록에서 제외" onclick="ignoreCard(event,${c.id})">✕</button>`;
-  }
-  if(c.status==='failed'){
-    btns=`<div class="btns"><button class="go" onclick="act(event,'retry',${c.id})">↻ 재시도</button></div>`;
-    xbtn=`<button class="xbtn" title="목록에서 제외" onclick="ignoreCard(event,${c.id})">✕</button>`;
-  }
-  if(c.status==='approve_blocked')btns=`<div class="btns"><button class="go" onclick="act(event,'unblock',${c.id})">🔓 승인(Unblock)</button></div>`;
-  if((c.kind==='review'&&['commented','lgtm','done'].includes(c.status))||(c.kind==='approve'&&['approve_blocked','done'].includes(c.status)))
-    btns+=`<div class="btns"><button class="go" onclick="reReview(event,${c.id})">🔄 재리뷰</button></div>`;
-  if(['intake','reviewing','verifying','commenting'].includes(c.status))
-    btns=`<div class="btns"><button class="stop" onclick="stopReview(event,${c.id})">🛑 리뷰 중지</button></div>`;
-  if(c.dryrun_pending)
-    btns+=`<div class="btns"><button class="go" onclick="publishDryRun(event,${c.id})">💬 dry-run 댓글 게시</button></div>`;
-  const sm=smeta(c.status);
-  el.style.borderLeftColor=stripe(sm.c);
-  const statusPill=`<span class="statuspill" style="${pill(sm.c)}">${c.pathway_audit_invalid&&c.status==='commented'?'⚠️ 경로 감사 실패 · 승인 차단':sm.ko}</span>`;
-  const enginePill=(c.status!=='triage')?`<span class="pill" title="${escA(rdLabel(c.engine,c))}">${esc(c.model?[c.model,c.effort].filter(Boolean).join(' · '):c.engine)}</span>`:'';
-  const clo=c.closure&&(c.closure.resolved||c.closure.dismissed||c.closure.deferred||c.closure.unresolved||c.closure.pending)?`<span class="pill">✅${c.closure.resolved} ↪️${c.closure.deferred||0} ⚠️${c.closure.unresolved} 🧑‍⚖️${c.closure.pending||0}</span>`:'';
-  const fb=c.feedback&&(c.feedback.up||c.feedback.down||c.feedback.confused||c.feedback.replies)
-    ?`<span class="pill" title="리뷰 피드백 스냅샷">👍${c.feedback.up||0} 👎${c.feedback.down||0} 💬${c.feedback.replies||0}</span>`:'';
-  const inspect=c.feedback&&c.feedback.needs_inspection?`<span class="pill" style="${pill('#fbbf24')}">피드백 확인</span>`:'';
-  // 운영자가 눌러야 넘어가는 카드는 숫자 하나로 묻히면 안 된다 — 다른 카운터 옆에
-  // 🧑‍⚖️2 로만 떠서 '댓글완료' 로 읽혔다(실사용 지적)
-  // 칩 하나로 '무엇이 내 차례고 나머지는 왜 조용한가' 를 같이 말한다. 둘로 나눴더니
-  // 같은 내용을 다른 말로 두 번 하는 꼴이었다.
-  const todo=c.closure&&c.closure.pending||0;
-  const dup=c.quiet&&c.quiet.postable||0;
-  const gate=(todo||dup)?`<span class="pill" style="${pill(todo?'#a78bfa':'#6b7688')}">${
-    todo?`🧑‍⚖️ 내 결정 ${todo}건`:''}${todo&&dup?' · ':''}${dup?`남이 올림 ${dup}`:''}</span>`:'';
-  const quiet='';
-  const rc=repoColor(c.repo);
-  const repoPill=`<span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(repoShort(c.repo))}</span>`;
-  el.innerHTML=`${xbtn}<div class="pr">${repoPill} <span class="num">#${c.pr}</span></div>
-    <div class="title">${esc(c.title)||'(제목없음)'}</div>
-    <div class="row">${statusPill}<span class="pill">${esc(c.author)}</span>${enginePill}${inspect}${gate}</div>
-    ${quiet?`<div class="row">${quiet}</div>`:''}
-    <div class="row"><span>@${c.head}</span>${dots?`<span class="row">${dots} ${c.findings.length}건</span>`:''}${clo}${fb}</div>
-    ${c.error?`<div class="errline ${c.status==='triage'?'warn':''}" title="${esc(c.error)}">${esc(c.error)}</div>`:''}${btns}`;
-  el.onclick=()=>openModal(c);
-  return el;
-}
-const SEVC={high:'#fb7185',medium:'#fbbf24',low:'#2dd4bf'};
-function openModal(c){
-  const m=document.getElementById('modal');const sm=smeta(c.status);
-  let html=`<span class="close" onclick="closeM()">✕ 닫기</span>
-    <h3>#${c.pr} ${esc(c.title)}</h3>
-    <div class="msub">${esc(c.repo)} · @${esc(c.author)} · <code>${c.head}</code>${c.status!=='triage'?' · '+esc(rdLabel(c.engine,c)):''}
-      <span class="statuspill" style="${pill(sm.c)}">${sm.ko}</span></div>`;
-  if(c.url)html+=`<div class="mlink"><a href="${c.url}" target="_blank">GitHub에서 열기 ↗</a></div>`;
-  if(c.error)html+=`<div class="lbl">실패 사유</div><div class="pre">${esc(c.error)}</div>`;
-  if(c.closure&&(c.closure.resolved||c.closure.dismissed||c.closure.deferred||c.closure.unresolved||c.closure.pending))
-    html+=`<div class="lbl">이전 지적 추적</div><div class="pre">✅ ${c.closure.resolved} 해결 · ⏭️ ${c.closure.dismissed||0} 해명 수용 · ↪️ ${c.closure.deferred||0} 후속 작업 · ⚠️ ${c.closure.unresolved} 미해결 · 🧑‍⚖️ ${c.closure.pending||0} 운영자 판단</div>`;
-  if(c.feedback&&(c.feedback.up||c.feedback.down||c.feedback.confused||c.feedback.replies)){
-    html+=`<div class="lbl">리뷰 피드백</div><div class="pre">👍 ${c.feedback.up||0} · 👎 ${c.feedback.down||0} · 😕 ${c.feedback.confused||0} · 💬 ${c.feedback.replies||0}${c.feedback.needs_inspection?' · 확인 필요':''}</div>`;
-  }
-  if(c.findings.length){
-    // 5건을 한 줄로 늘어놓고 전부에 🧑‍⚖️ 버튼을 달아 두면, 무엇이 내 차례인지
-    // 하나하나 읽어야 안다. '내가 할 일' 을 기준으로 묶는다.
-    const mine=f=>['dismiss_pending','defer_pending'].includes(f.status);
-    const others=f=>f.comment_id==='exists';
-    const groups=[
-      {k:'gate', t:'내 결정이 필요합니다', rows:c.findings.filter(mine)},
-      {k:'ours', t:'내가 올린 지적', rows:c.findings.filter(f=>!mine(f)&&!others(f))},
-      {k:'them', t:'남이 이미 올림 — 할 일 없음', rows:c.findings.filter(f=>!mine(f)&&others(f))},
-    ].filter(g=>g.rows.length);
-    html+=`<div class="lbl">리뷰 결과 · ${c.findings.length}건</div>`;
-    groups.forEach(g=>{
-      const open=g.k==='gate'?' open':'';
-      html+=`<details class="grp"${open}><summary>${g.k==='gate'?'🧑‍⚖️ ':''}${g.t} · ${g.rows.length}건</summary>`;
-      g.rows.forEach(f=>{const sc=SEVC[f.severity]||'#6b7688';
-        html+=`<div class="finding" style="border-left-color:${stripe(sc)}">
-          <div class="ft">${esc(f.title)}</div>
-          <div class="meta">
-            <span class="sevtag" style="${pill(sc)}">${esc(f.severity||'?')}</span>
-            <span>확신도 ${esc(f.confidence||'?')}</span><span>·</span>
-            <code>${esc(f.file||'')}${f.line?(':'+esc(f.line)):''}</code>
-            <span class="fstatus">${esc(f.status)}</span>
-          </div>
-          <div class="pre">${esc(f.problem)}</div>
-          ${f.fix?`<div class="lbl2">제안</div><div class="pre">${esc(f.fix)}</div>`:''}
-          ${g.k==='them'?`<div class="pre">다른 인스턴스가 같은 지적을 이미 올렸습니다. 같은 말을 반복하지 않으려고 이 묶음에서 뺐고, 작성자는 그쪽 댓글에 답하면 됩니다.</div>`:''}
-          ${g.k==='gate'?`<div class="lbl2">작성자가 이렇게 답했습니다</div><div class="pre">${esc(f.decision_evidence||'')}</div>${f.status==='defer_pending'?`<div class="lbl2">후속 참조</div><div class="pre">${esc(f.decision_follow_up||'후속 참조 없음')}</div>`:''}<div class="btns"><button class="go" onclick="acceptAuthorDecision(event,${f.id},'accept_author_decision')">🧑‍⚖️ 이 답변 수용</button></div>`:''}
-          ${f.status==='deferred'||f.status==='dismissed'?`<div class="lbl2">작성자 결정 근거</div><div class="pre">${esc(f.decision_evidence||'')}</div>`:''}
-          ${g.k==='ours'&&['posted','confirmed','unresolved'].includes(f.status)?`<div class="btns"><button class="go" onclick="acceptAuthorDecision(event,${f.id},'operator_dismiss')">🙅 내가 접기 (오탐·불필요)</button></div>`:''}
-        </div>`});
-      html+='</details>';
-    });
-  }else html+='<p class="sub">아직 finding 없음</p>';
-  if(c.comments.length){html+='<div class="lbl">게시된 / 게시될 댓글</div>';
-    c.comments.forEach(cm=>{const pending=(cm.type==='comment_dryrun'&&c.dryrun_pending);
-      html+=`<div class="cmt">${esc(cm.body)}</div>${cm.url?`<div class="msub"><a href="${cm.url}" target="_blank">${esc(cm.url)}</a></div>`:`<div class="msub">${pending?'(dry-run · 미게시)':'(dry-run preview)'}</div>`}`});
-    if(c.dryrun_pending)
-      html+=`<div class="btns"><button class="go" onclick="publishDryRun(event,${c.id})">💬 dry-run 댓글 게시</button></div>`;}
-  m.className='modal';
-  m.innerHTML=html;document.getElementById('ov').classList.add('show');
-}
-function openFeedbackModal(f){
-  const m=document.getElementById('modal');const rc=repoColor(f.repo);
-  let html=`<span class="close" onclick="closeM()">✕ 닫기</span>
-    <h3>${esc(repoShort(f.repo))}#${f.pr} 리뷰 피드백</h3>
-    <div class="msub">${esc(f.repo)} · card #${f.card_id} · snapshot #${f.id}
-      <span class="statuspill" style="${pill(f.needs_inspection?'#fbbf24':'#4ade80')}">${f.needs_inspection?'확인 필요':'수집됨'}</span></div>
-    <div class="row"><span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(f.profile)}</span><span class="pill">${esc(f.snapshot_type)}</span><span class="pill">${esc(f.status)}</span></div>
-    <div class="title" style="margin-top:12px">${esc(f.title)||'(제목없음)'}</div>
-    <div class="lbl">반응</div><div class="pre">👍 ${f.up||0} · 👎 ${f.down||0} · 😕 ${f.confused||0} · 💬 ${f.replies||0}</div>`;
-  if(f.comment_url)html+=`<div class="mlink"><a href="${f.comment_url}" target="_blank">GitHub 댓글 열기 ↗</a></div>`;
-  html+=`<div class="lbl">API</div><div class="pre">/api/feedback/${f.id}</div>`;
-  m.className='modal';
-  m.innerHTML=html;document.getElementById('ov').classList.add('show');
-}
-function closeM(){if(typeof closeGuidelinesModal==='function')closeGuidelinesModal();document.getElementById('ov').classList.remove('show')}
-document.getElementById('ov').onclick=e=>{if(e.target.id==='ov')closeM()};
-const ACT_MSG={start:'리뷰 시작 — 곧 분석을 시작합니다 ⏳',rereview:'재리뷰 시작 — 곧 분석을 시작합니다 🔄',unblock:'승인 진행 중 🔓',ignore:'목록에서 제외됨',stop:'리뷰 중지됨 🛑'};
-async function act(e,action,id,engine){e.stopPropagation();
-  showToast(ACT_MSG[action]||'처리됨', action!=='ignore');
-  let j={};
-  try{const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action,card_id:id,engine:engine||'claude'})});j=await r.json();}catch(err){}
-  if(['start','rereview'].includes(action)&&j&&j.ok===false)
-    showToast(action==='rereview'?'재리뷰를 시작할 수 없습니다 — PR/head 상태를 확인하세요':'시작할 수 없습니다 — '+(engine?engReason(engine)||'엔진 상태 확인':'엔진 상태 확인'),false);
-  load();}
-function showToast(msg,spin){
-  let t=document.getElementById('toast');
-  if(!t){t=document.createElement('div');t.id='toast';t.className='toast';document.body.appendChild(t);}
-  t.innerHTML=(spin?'<span class="spin"></span>':'')+msg;
-  t.classList.add('show');clearTimeout(window._tt);
-  window._tt=setTimeout(()=>t.classList.remove('show'),2600);
-}
-function stopReview(e,id){e.stopPropagation();
-  if(confirm('이 리뷰를 강제 중지할까요? (진행 중인 분석을 종료하고 목록에서 제외)'))act(e,'stop',id);}
-function reReview(e,id){e.stopPropagation();
-  if(confirm('커밋 변경 없이 현재 head를 다시 리뷰할까요? 기존 승인 대기 게이트는 취소됩니다.'))act(e,'rereview',id);}
-function ignoreCard(e,id){e.stopPropagation();
-  if(confirm('이 PR을 목록에서 제외할까요? (리뷰하지 않음)'))act(e,'ignore',id);}
-function publishDryRun(e,id){e.stopPropagation();
-  if(confirm('dry-run 댓글을 실제 GitHub PR 댓글로 게시할까요?'))act(e,'publish_dryrun',id);}
-async function acceptAuthorDecision(e,id,action){e.stopPropagation();
-  if(!confirm(action==='operator_dismiss'?'이 지적을 운영자 판단으로 직접 수용할까요?':'작성자의 미반영/후속 결정을 수용할까요? 이 지적은 더 이상 LGTM을 막지 않습니다.'))return;
-  const r=await fetch('/api/finding-action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},body:JSON.stringify({action,finding_id:id})});
-  const j=await r.json();showToast(j.ok?'작성자 결정 수용됨':'수용할 수 없습니다',false);closeM();load();}
-async function refresh(){
-  const b=document.getElementById('refreshBtn');const old=b.textContent;
-  b.textContent='가져오는 중…';b.disabled=true;
-  try{
-    const r=await fetch('/api/refresh',{method:'POST',
-      headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
-      body:JSON.stringify({scope:isIssueView()?'issues':'review'})});const j=await r.json();
-    await load();
-    b.textContent=j.added>0?`+${j.added}건 추가`:'최신 상태';
-  }catch(e){b.textContent='실패';}
-  setTimeout(()=>{b.textContent=old;b.disabled=false;},1800);
-}
-// 알림을 누르면 #recap(/YYYY-MM-DD) 으로 열린다 — 날짜가 있으면 그날을 연다.
-// Lookout.app 창이 이미 떠 있으면 페이지를 다시 읽지 않고 hash 만 바뀌므로 hashchange 도 본다.
-function openFromHash(){const m=location.hash.match(/^#recap(?:\/(\d{4}-\d{2}-\d{2}))?$/);if(m){if(m[1])RC_WANT=m[1];setView('recap');}}
-openFromHash();addEventListener('hashchange',openFromHash);
-load();setInterval(load,5000);
-</script><script src="/static/guidelines.js?v=__UI_VERSION__"></script></body></html>"""
+def build_ui_settings() -> dict:
+    """대시보드 외관 설정(테마 · 액센트 · 밀도 · 폰트 · 사이드바) — DB meta 저장소."""
+    try:
+        with db.connect() as c:
+            raw = db.get_meta(c, ui.UI_SETTINGS_KEY)
+        parsed = json.loads(raw) if raw else None
+    except (OSError, ValueError, TypeError):
+        parsed = None
+    return ui.normalize_ui_settings(parsed)
+
+
+def do_ui_settings(data):
+    """대시보드 외관 설정 저장 — 부분 패치를 기존 설정과 병합해 검증 후 meta 에 기록."""
+    if not isinstance(data, dict):
+        return None
+    with db.connect() as c:
+        raw = db.get_meta(c, ui.UI_SETTINGS_KEY)
+        try:
+            current = json.loads(raw) if raw else None
+        except (ValueError, TypeError):
+            current = None
+        saved = ui.normalize_ui_settings(data, base=current, stamp=True)
+        db.set_meta(c, ui.UI_SETTINGS_KEY, json.dumps(saved, ensure_ascii=False))
+    return saved
+
+
+def _json_for_script(obj) -> str:
+    return (json.dumps(obj, ensure_ascii=False)
+            .replace("</", r"<\/")
+            .replace("\u2028", r"\u2028")
+            .replace("\u2029", r"\u2029"))
+
+
+HTML = ui.build_html()
 # 화면 코드(HTML/JS) 버전 — 모든 응답 헤더에 싣는다. 열려 있던 창은 5초 폴링 때 자기 버전과 비교해
 # 다르면 스스로 새로 고친다. update.sh 가 데몬을 다시 띄워도 창은 옛 화면을 그대로 쓰고 있었다.
 def _compute_ui_version() -> str:
@@ -2092,6 +3294,7 @@ def _compute_ui_version() -> str:
 
 UI_VERSION = _compute_ui_version()
 
+
 _DIAGNOSTIC_ACTIONS = {
     "/api/diagnostic/start": "start",
     "/api/diagnostic/cancel": "cancel",
@@ -2103,6 +3306,18 @@ _DIGEST_ACTIONS = {
     "/api/comment-digest/start": "start",
     "/api/comment-digest/cancel": "cancel",
 }
+
+
+def _digest_post_kwargs(action, data):
+    if not isinstance(data, dict):
+        raise ValueError("expected an object")
+    if action == "start":
+        engine = data.get("engine", "")
+        force = data.get("force", False)
+        if not isinstance(engine, str) or (engine and engine not in engines.ENGINES) or type(force) is not bool:
+            raise ValueError("invalid engine or force setting")
+        return {"card_id": _diagnostic_id(data.get("card_id")), "engine": engine, "force": force}
+    return {"digest_id": _diagnostic_id(data.get("digest_id"))}
 
 
 def _diagnostic_id(value):
@@ -2131,18 +3346,6 @@ def _diagnostic_post_kwargs(action, data):
     return kwargs
 
 
-def _digest_post_kwargs(action, data):
-    if not isinstance(data, dict):
-        raise ValueError("expected an object")
-    if action == "start":
-        engine = data.get("engine", "")
-        force = data.get("force", False)
-        if not isinstance(engine, str) or (engine and engine not in engines.ENGINES) or type(force) is not bool:
-            raise ValueError("invalid engine or force setting")
-        return {"card_id": _diagnostic_id(data.get("card_id")), "engine": engine, "force": force}
-    return {"digest_id": _diagnostic_id(data.get("digest_id"))}
-
-
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -2169,8 +3372,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, '{"ok":false}')
                 return
         if path == "/" or path.startswith("/index"):
-            html = (HTML.replace("__LANES__", json.dumps(LANES, ensure_ascii=False))
-                    .replace("__UI_VERSION__", UI_VERSION))
+            html = (HTML.replace("__LANES__", _json_for_script(LANES))
+                    .replace("__UI_SETTINGS__", _json_for_script(build_ui_settings()))
+                    .replace("__UI_VERSION__", UI_VERSION)
+                    .replace("__FEEDBACK_PROMPT__", _json_for_script(feedback.AGENT_FEEDBACK_PROMPT)))
             self._send(200, html, "text/html; charset=utf-8")
         elif path == "/api/board":
             self._send(200, json.dumps(build_board(), ensure_ascii=False))
@@ -2180,10 +3385,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, '{"ok":false}')
                 return
             try:
-                keys_q = [key for key in ("id", "card_id") if key in params]
-                if len(keys_q) != 1 or len(params[keys_q[0]]) != 1:
+                keys = [key for key in ("id", "card_id") if key in params]
+                if len(keys) != 1 or len(params[keys[0]]) != 1:
                     raise ValueError("expected id or card_id")
-                key = keys_q[0]
+                key = keys[0]
                 value = _diagnostic_id(int(params[key][0]))
             except ValueError:
                 self._send(400, '{"ok":false,"error":"invalid_request"}')
@@ -2208,6 +3413,108 @@ class Handler(BaseHTTPRequestHandler):
             with db.connect() as c:
                 item = comment_digest.lookup(c, **{("digest_id" if k0 == "id" else k0): v0})
             self._send(item.pop("http_status", 200), json.dumps(item, ensure_ascii=False))
+        elif path == "/api/relax":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            repo_q = (params.get("repo") or [""])[0]
+            try:
+                pr_q = int((params.get("pr") or ["0"])[0])
+            except ValueError:
+                self._send(400, '{"ok":false,"reason":"invalid_pr"}')
+                return
+            if not repo_q or pr_q <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                relax_review.recover_orphans(c)
+                relax_infer.recover_orphans(c)
+                finding_review.recover_orphans(c)
+                card_ok, _why = relax.resolve_commented_card(c, repo_q, pr_q)
+                latest_card = c.execute(
+                    "SELECT head_sha FROM cards WHERE repo=? AND pr_number=? AND kind='review' ORDER BY id DESC LIMIT 1",
+                    (repo_q, pr_q),
+                ).fetchone()
+                cur_head = (latest_card["head_sha"] or "") if latest_card else ""
+                reqs = relax.list_pr_relax_requests(c, repo_q, pr_q)
+                rev_map = {int(r["id"]): int(r.get("revision") or 1) for r in reqs}
+                rv_map = relax_review.latest_reviews_by_request_ids(
+                    c, [int(r["id"]) for r in reqs], current_head=cur_head, revisions_by_id=rev_map
+                )
+                for r_item in reqs:
+                    r_item["latest_review"] = rv_map.get(int(r_item["id"]))
+                open_blk_fids = [
+                    int(row["id"])
+                    for row in c.execute(
+                        """SELECT id FROM findings
+                           WHERE repo=? AND pr_number=?
+                             AND status IN ('posted','confirmed','unresolved','dismiss_pending','defer_pending')
+                             AND (blocking_level IS NULL OR blocking_level='' OR blocking_level='blocking')""",
+                        (repo_q, pr_q),
+                    ).fetchall()
+                ]
+                fr_map = finding_review.latest_reviews_by_finding_ids(c, open_blk_fids, current_head=cur_head)
+                payload = {
+                    "ok": True,
+                    "summary": relax.pr_relax_summary(c, repo_q, pr_q),
+                    "requests": reqs,
+                    "inferred_sources": relax_infer.list_sources(c, repo_q, pr_q),
+                    "can_decide_finding": card_ok is not None,
+                    "finding_reviews": {str(k): v for k, v in fr_map.items()},
+                }
+            self._send(200, json.dumps(payload, ensure_ascii=False))
+        elif path == "/api/relax/template":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            try:
+                cid = int((params.get("card_id") or ["0"])[0])
+            except ValueError:
+                self._send(400, '{"ok":false,"reason":"invalid_card_id"}')
+                return
+            scope = (params.get("scope") or ["pr"])[0]
+            action = (params.get("action") or ["converge_only"])[0]
+            if scope not in relax.VALID_SCOPES or action not in relax.VALID_ACTIONS_BY_SCOPE[scope]:
+                self._send(400, '{"ok":false,"reason":"invalid_scope_or_action"}')
+                return
+            diag_url = (params.get("diag_url") or [""])[0]
+            fid_raw = (params.get("finding_id") or [""])[0]
+            with db.connect() as c:
+                card = c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+                if not card:
+                    self._send(404, '{"ok":false,"reason":"card_not_found"}')
+                    return
+                f_dict = None
+                if fid_raw.isdigit():
+                    fr = c.execute("SELECT * FROM findings WHERE id=?", (int(fid_raw),)).fetchone()
+                    if fr:
+                        f_dict = dict(fr)
+                tpl = relax.build_author_request_template(
+                    c, card, scope=scope, action=action, finding=f_dict, diag_url=diag_url,
+                )
+            self._send(200, json.dumps({"ok": True, "template": tpl}, ensure_ascii=False))
+        elif path == "/api/triage-brief":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            try:
+                cid = int((params.get("card_id") or ["0"])[0])
+                force = (params.get("refresh") or ["0"])[0] in ("1", "true")
+                brief = build_triage_brief(cid, force_refresh=force)
+            except ValueError:
+                brief = None
+            self._send(200 if brief else 404, json.dumps(brief or {}, ensure_ascii=False))
+        elif path == "/api/comment-body":
+            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
+                                    self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            repo_q = (params.get("repo") or [""])[0]
+            url_q = (params.get("url") or [""])[0]
+            self._send(200, json.dumps(fetch_comment_body(repo_q, url_q), ensure_ascii=False))
         elif path == "/api/issues":
             self._send(200, json.dumps(build_issues(), ensure_ascii=False))
         elif path == "/api/authors":
@@ -2221,6 +3528,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, "{}")
                 return
             self._send(200, body)
+        elif path == "/api/deferred":
+            self._send(200, json.dumps(build_deferred(params), ensure_ascii=False))
         elif path == "/api/feedback/export.csv":
             try:
                 body = build_feedback_csv(params)
@@ -2239,11 +3548,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/review-defaults":
             self._send(200, json.dumps(build_review_defaults(), ensure_ascii=False))
         elif path == "/api/settings":
-            if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
-                                    self.headers.get("Host", "")):
-                self._send(403, '{"ok":false}')
-                return
             self._send(200, json.dumps(build_settings(), ensure_ascii=False))
+        elif path == "/api/ui-settings":
+            self._send(200, json.dumps(build_ui_settings(), ensure_ascii=False))
         elif path == "/api/recap":
             self._send(200, json.dumps(build_recap(), ensure_ascii=False))
         elif path.startswith("/static/"):
@@ -2277,7 +3584,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers.get("Origin", ""), self.headers.get("Host", "")):
             self._send(403, '{"ok":false}')
             return
-        config.reload_if_changed()
         diagnostic_action = _DIAGNOSTIC_ACTIONS.get(self.path)
         if diagnostic_action:
             self._do_diagnostic_post(diagnostic_action)
@@ -2285,6 +3591,12 @@ class Handler(BaseHTTPRequestHandler):
         digest_action = _DIGEST_ACTIONS.get(self.path)
         if digest_action:
             self._do_digest_post(digest_action)
+            return
+        if self.path in ("/api/relax/review-start", "/api/relax/review-cancel"):
+            self._do_relax_review_post("start" if self.path.endswith("start") else "cancel")
+            return
+        if self.path in ("/api/finding-review/start", "/api/finding-review/cancel"):
+            self._do_finding_review_post("start" if self.path.endswith("start") else "cancel")
             return
         try:
             n = int(self.headers.get("Content-Length", 0))
@@ -2322,30 +3634,291 @@ class Handler(BaseHTTPRequestHandler):
             code, payload = guideline_api.post_guideline_test_cancel(data)
             self._send(code, json.dumps(payload, ensure_ascii=False))
             return
-        if self.path == "/api/settings":
-            ok = do_settings(data)
-            self._send(200 if ok else 400, json.dumps({"ok": ok, **(build_settings() if ok else {"error": "invalid_request"})}, ensure_ascii=False))
-            return
         if self.path == "/api/refresh":
             self._send(200, json.dumps(refresh_poll(data.get("scope", "review"))))
             return
         if self.path == "/api/action":
-            ok = do_action(data.get("action"), int(data.get("card_id", 0)),
-                           data.get("engine", "claude"))
+            self._send(200, json.dumps(do_action_detail(
+                data.get("action"), int(data.get("card_id", 0)), data.get("engine"),
+                model_tier=data.get("model_tier"), digest_id=data.get("digest_id"),
+                approve_note=data.get("approve_note")), ensure_ascii=False))
+            return
         elif self.path == "/api/finding-action":
-            ok = do_finding_action(data.get("action"), int(data.get("finding_id", 0)))
+            self._send(200, json.dumps(_finding_action_from_post(data)))
+            return
         elif self.path == "/api/mention-action":
             ok = do_mention_action(data.get("action"), int(data.get("mention_id", 0)))
+        elif self.path == "/api/feedback-action":
+            ok = do_feedback_action(data.get("action"), int(data.get("snapshot_id", 0)))
         elif self.path == "/api/author-setting":
             ok = do_author_setting(data.get("login"), data.get("auto_review"))
         elif self.path == "/api/review-defaults":
-            ok = do_review_defaults(data)
+            try:
+                ok = do_review_defaults(data)
+            except (DatabaseBusy, sqlite3.OperationalError):
+                self._send(503, json.dumps({"ok": False, "error": "database_locked", "retryable": True}))
+                return
+        elif self.path == "/api/settings":
+            ok = do_settings(data)
+            self._send(200 if ok else 400, json.dumps({"ok": ok, **(build_settings() if ok else {"error": "invalid_request"})}, ensure_ascii=False))
+            return
+        elif self.path == "/api/ui-settings":
+            saved = do_ui_settings(data)
+            if saved is None:
+                self._send(400, '{"ok":false}')
+                return
+            self._send(200, json.dumps({"ok": True, "settings": saved}, ensure_ascii=False))
+            return
         elif self.path == "/api/recap":
             ok = do_recap(data)
+        elif self.path == "/api/relax/sync":
+            try:
+                repo_q = str(data.get("repo") or "")
+                pr_q = int(data.get("pr") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            if not repo_q or pr_q <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            try:
+                with db.connect() as c:
+                    res = relax.sync_pr_relax_requests(c, repo_q, pr_q)
+                    relax_infer.dispatch_queued(c)
+                self._send(200, json.dumps({"ok": True, **res}, ensure_ascii=False))
+            except Exception as exc:  # noqa: BLE001
+                self._send(200, json.dumps({"ok": False, "reason": str(exc)[:200]}, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/decision":
+            try:
+                req_id = int(data.get("request_id") or 0)
+                fid_raw = data.get("finding_id")
+                fid_val = int(fid_raw) if fid_raw not in (None, "") else None
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.apply_manual_decision(
+                    c,
+                    req_id,
+                    decision=str(data.get("decision") or ""),
+                    applied_action=(str(data["applied_action"]) if data.get("applied_action") else None),
+                    finding_id=fid_val,
+                    note=str(data.get("note") or ""),
+                    follow_up_ref=str(data.get("follow_up_ref") or ""),
+                    follow_up_due=str(data.get("follow_up_due") or ""),
+                )
+            if res.get("transitioned"):
+                _kick_fast_stages()
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/reinterpret":
+            try:
+                repo_q = str(data.get("repo") or "")
+                pr_q = int(data.get("pr") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            if not repo_q or pr_q <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            try:
+                with db.connect() as c:
+                    res = relax_infer.reinterpret_pr(c, repo_q, pr_q)
+            except Exception as exc:  # noqa: BLE001
+                res = {"ok": False, "reason": str(exc)[:200]}
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/promote":
+            try:
+                req_id = int(data.get("request_id") or 0)
+            except (ValueError, TypeError):
+                req_id = 0
+            if req_id <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax_infer.promote_low_confidence(c, req_id)
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/source-ignore":
+            try:
+                src_id = int(data.get("source_id") or 0)
+            except (ValueError, TypeError):
+                src_id = 0
+            if src_id <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax_infer.ignore_source(c, src_id)
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/source-restore":
+            try:
+                src_id = int(data.get("source_id") or 0)
+            except (ValueError, TypeError):
+                src_id = 0
+            if src_id <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax_infer.restore_source(c, src_id)
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/batch-decision":
+            decisions = data.get("decisions")
+            try:
+                src_id = int(data.get("source_id") or 0)
+            except (ValueError, TypeError):
+                src_id = 0
+            if src_id <= 0 or not isinstance(decisions, list) or not decisions or len(decisions) > 20 \
+                    or not all(isinstance(d, dict) for d in decisions):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            clean = [{
+                "request_id": d.get("request_id"),
+                "decision": str(d.get("decision") or ""),
+                "applied_action": (str(d["applied_action"]) if d.get("applied_action") else None),
+                "note": str(d.get("note") or ""),
+                "follow_up_ref": str(d.get("follow_up_ref") or ""),
+                "follow_up_due": str(d.get("follow_up_due") or ""),
+            } for d in decisions]
+            with db.connect() as c:
+                res = relax_infer.decide(c, clean, source_id=src_id)
+            if res.get("transitioned"):
+                _kick_fast_stages()
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path in ("/api/relax/source-reply-publish", "/api/relax/source-reply-reconcile"):
+            try:
+                src_id = int(data.get("source_id") or 0)
+            except (ValueError, TypeError):
+                src_id = 0
+            if src_id <= 0:
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                if self.path.endswith("publish"):
+                    res = relax_infer.publish_source_reply(
+                        c, src_id, force_publish_dryrun=bool(data.get("force_publish_dryrun", False)))
+                else:
+                    res = relax_infer.reconcile_source_reply(c, src_id)
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/self":
+            try:
+                card_id = int(data.get("card_id") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.apply_self_relax(
+                    c,
+                    card_id,
+                    action=str(data.get("action") or "converge_only"),
+                    note=str(data.get("note") or ""),
+                )
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/publish-reply":
+            try:
+                req_id = int(data.get("request_id") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.publish_relax_reply(
+                    c,
+                    req_id,
+                    force_publish_dryrun=bool(data.get("force_publish_dryrun", False)),
+                )
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/reconcile-reply":
+            try:
+                req_id = int(data.get("request_id") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.reconcile_relax_reply(c, req_id)
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/relax/clear-mode":
+            try:
+                repo_q = str(data.get("repo") or "")
+                pr_q = int(data.get("pr") or 0)
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"reason":"invalid_request"}')
+                return
+            with db.connect() as c:
+                res = relax.clear_relax_mode(
+                    c,
+                    repo_q,
+                    pr_q,
+                    resume_triage=bool(data.get("resume_triage", False)),
+                )
+            if res.get("promoted_card_id"):
+                _kick_fast_stages()
+            self._send(200, json.dumps(res, ensure_ascii=False))
+            return
+        elif self.path == "/api/finding-disposition":
+            try:
+                fid_raw = data.get("finding_id")
+                if isinstance(fid_raw, bool) or fid_raw is None:
+                    raise ValueError("finding_id")
+                fid_val = int(fid_raw)
+                if fid_val <= 0:
+                    raise ValueError("finding_id")
+                hf_raw = data.get("hard_floor_flag", False)
+                if not isinstance(hf_raw, bool):
+                    raise ValueError("hard_floor_flag")
+                post_cmt_raw = data.get("post_comment", False)
+                inc_sum_raw = data.get("include_review_summary", False)
+                force_pub_raw = data.get("force_publish_dryrun", False)
+                if not all(isinstance(v, bool) for v in (post_cmt_raw, inc_sum_raw, force_pub_raw)):
+                    raise ValueError("post_comment_flags")
+            except (ValueError, TypeError):
+                self._send(400, '{"ok":false,"error":"invalid_request"}')
+                return
+            try:
+                with db.connect() as c:
+                    res = relax.record_finding_disposition(
+                        c,
+                        finding_id=fid_val,
+                        disposition=str(data.get("disposition") or ""),
+                        defect_status=str(data.get("defect_status") or "unverified"),
+                        reason=str(data.get("reason") or ""),
+                        follow_up_ref=str(data.get("follow_up_ref") or ""),
+                        follow_up_due=str(data.get("follow_up_due") or ""),
+                        decision_question=str(data.get("decision_question") or ""),
+                        verification_method=str(data.get("verification_method") or ""),
+                        reopen_condition=str(data.get("reopen_condition") or ""),
+                        hard_floor_flag=hf_raw,
+                        post_comment=post_cmt_raw,
+                        include_review_summary=inc_sum_raw,
+                        force_publish_dryrun=force_pub_raw,
+                    )
+            except sqlite3.OperationalError:
+                self._send(503, '{"ok":false,"error":"db_busy"}')
+                return
+            if res.get("transitioned"):
+                _kick_fast_stages()
+            err_code = res.get("error") or ""
+            status = 200 if res.get("ok") else (
+                404 if err_code == "finding_not_found" else (
+                    503 if err_code == "remote_unavailable" else (
+                        400 if err_code in ("invalid_disposition", "invalid_defect_status", "follow_up_required", "decision_question_required", "reason_required") else 409
+                    )
+                )
+            )
+            self._send(status, json.dumps(res, ensure_ascii=False))
+            return
         else:
             self._send(404, "{}")
             return
         self._send(200, json.dumps({"ok": ok}))
+
 
     def _do_diagnostic_post(self, action):
         try:
@@ -2356,12 +3929,79 @@ class Handler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, ValueError):
             self._send(400, '{"ok":false,"error":"invalid_request"}')
             return
-        fn = {
+        handler = {
             "start": diagnostic.start_diagnostic,
             "cancel": diagnostic.cancel_diagnostic,
             "post": diagnostic.post_diagnostic,
             "reconcile": diagnostic.reconcile_diagnostic,
         }[action]
+        try:
+            with db.connect() as c:
+                result = handler(c, **kwargs)
+        except sqlite3.OperationalError:
+            self._send(503, '{"ok":false,"error":"database_locked"}')
+            return
+        self._send(result.pop("http_status", 200), json.dumps(result, ensure_ascii=False))
+
+    def _do_relax_review_post(self, action):
+        """S3: Bounded JSON body, strict object/type validation, and DB busy handling for relax review APIs."""
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if not 0 < size <= 20000:
+                raise ValueError("invalid body size")
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                raise ValueError("expected JSON object")
+            if action == "start":
+                req_id = _diagnostic_id(payload.get("request_id"))
+                raw_eng = payload.get("engine")
+                if raw_eng is not None and not isinstance(raw_eng, str):
+                    raise ValueError("invalid engine type")
+                eng = (raw_eng or "").strip()
+                if eng and eng not in engines.ENGINES:
+                    raise ValueError("invalid engine")
+                kwargs = {"request_id": req_id, "engine": eng}
+            else:
+                kwargs = {"review_id": _diagnostic_id(payload.get("review_id"))}
+        except (UnicodeDecodeError, ValueError):
+            self._send(400, '{"ok":false,"error":"invalid_request"}')
+            return
+        fn = relax_review.start_relax_review if action == "start" else relax_review.cancel_relax_review
+        try:
+            with db.connect() as c:
+                result = fn(c, **kwargs)
+        except sqlite3.OperationalError:
+            self._send(503, '{"ok":false,"error":"database_locked"}')
+            return
+        self._send(result.pop("http_status", 200), json.dumps(result, ensure_ascii=False))
+
+    def _do_finding_review_post(self, action):
+        """Bounded JSON body, strict type validation, and DB busy handling for blocking finding review APIs."""
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if not 0 < size <= 20000:
+                raise ValueError("invalid body size")
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                raise ValueError("expected JSON object")
+            if action == "start":
+                fid = _diagnostic_id(payload.get("finding_id"))
+                raw_eng = payload.get("engine")
+                if raw_eng is not None and not isinstance(raw_eng, str):
+                    raise ValueError("invalid engine type")
+                eng = (raw_eng or "").strip()
+                if eng and eng not in engines.ENGINES:
+                    raise ValueError("invalid engine")
+                raw_force = payload.get("force", False)
+                if not isinstance(raw_force, bool):
+                    raise ValueError("invalid force flag")
+                kwargs = {"finding_id": fid, "engine": eng, "force": raw_force}
+            else:
+                kwargs = {"review_id": _diagnostic_id(payload.get("review_id"))}
+        except (UnicodeDecodeError, ValueError):
+            self._send(400, '{"ok":false,"error":"invalid_request"}')
+            return
+        fn = finding_review.start_finding_review if action == "start" else finding_review.cancel_finding_review
         try:
             with db.connect() as c:
                 result = fn(c, **kwargs)
@@ -2392,11 +4032,53 @@ class Handler(BaseHTTPRequestHandler):
         self._send(result.pop("http_status", 200), json.dumps(result, ensure_ascii=False))
 
 
+def _fast_sync_once():
+    """Run one Fast Loop pass (0 LLM calls, independent of slow review tick.lock),
+    then wake the Slow Loop worker if queued review cards are waiting and tick.lock is free."""
+    try:
+        config.reload_if_changed()
+    except Exception:  # noqa: BLE001
+        LOG.exception("fast_sync config reload failed")
+    try:
+        tick.run_fast_once(include_poll=True, include_monitor=True, blocking=False)
+    except Exception:  # noqa: BLE001
+        LOG.exception("fast_sync loop failed")
+    try:
+        with db.connect() as c:
+            diagnostic.recover_orphans(c)
+            comment_digest.recover_orphans(c)
+            relax_review.recover_orphans(c)
+            finding_review.recover_orphans(c)
+        if tick.has_pending_slow_work() and not tick.is_slow_busy():
+            kick_tick("slow")
+    except Exception:  # noqa: BLE001
+        LOG.exception("fast_sync orphan recovery failed")
+
+
+def _start_fast_sync_loop(stop_event: threading.Event | None = None):
+    interval = max(5, int(CFG.get("fast_sync_interval_seconds", 30)))
+    ev = stop_event or threading.Event()
+
+    def _loop():
+        if ev.wait(2.0):
+            return
+        while not ev.is_set():
+            _fast_sync_once()
+            ev.wait(interval)
+
+    t = threading.Thread(target=_loop, name="fast-sync-loop", daemon=True)
+    t.start()
+    return t
+
+
 def main():
     db.init()
     with db.connect() as c:
         diagnostic.recover_orphans(c)
         comment_digest.recover_orphans(c)
+        relax_review.recover_orphans(c)
+        finding_review.recover_orphans(c)
+    _start_fast_sync_loop()
     server = ThreadingHTTPServer((DASHBOARD_HOST, PORT), Handler)
     print(f"[dashboard] http://{DASHBOARD_HOST}:{PORT}")
     server.serve_forever()

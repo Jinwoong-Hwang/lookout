@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src import comment_digest, config, dashboard, db, engines, ghclient, health
+from src import comment_digest, config, dashboard, db, engines, ghclient, health, relax_review
 
 
 REPO = "zigbang/ceo-client"
@@ -461,8 +461,6 @@ class PassGapTest(unittest.TestCase):
         if not shutil.which("node"):
             self.skipTest("node not installed")
         html = dashboard.HTML
-        if "function renderProvenanceBadge(" not in html:
-            self.skipTest("modular dashboard UI lands in PR 5/5")
         script_blocks = []
         pos = 0
         while True:
@@ -572,8 +570,8 @@ console.log('PASS_GAP_JS_OK');
         self.assertEqual(settings.effective(self.c, "max_concurrent_digests"), 5)
         with self.assertRaises(ValueError):
             settings.apply_updates(self.c, {"max_concurrent_digests": 6})
-        if "max_concurrent_digests" in dashboard.HTML:
-            self.assertIn("요약 · 통과 간극 대조 동시 실행", dashboard.HTML)
+        self.assertIn("max_concurrent_digests", dashboard.HTML)
+        self.assertIn("요약 · 통과 간극 대조 동시 실행", dashboard.HTML)
 
 
 if __name__ == "__main__":

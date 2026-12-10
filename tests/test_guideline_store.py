@@ -299,8 +299,8 @@ class GuidelineStoreTest(unittest.TestCase):
         source, warning, budget = fresh_process()
         self.assertEqual((source, budget), ("lkg", 12))
         self.assertTrue(warning)
-        verify_file = self.builtin / "30-stages/verify.md"
-        verify_file.write_bytes(verify_file.read_bytes() + b"\n")
+        diagnostic = self.builtin / "30-stages/diagnostic.md"
+        diagnostic.write_bytes(diagnostic.read_bytes() + b"\n")
         source, warning, budget = fresh_process()
         self.assertEqual((source, budget), ("builtin_fallback", 8))
         self.assertTrue(warning)
