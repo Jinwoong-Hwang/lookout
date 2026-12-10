@@ -1,0 +1,80 @@
+README.md
+  h_f2387f3fa00215 13,33,116-119,139
+config.example.json
+  h_f2387f3fa00215 105-110
+guidelines/00-core/dedupe-and-ledger.md
+  h_f2387f3fa00215 7
+guidelines/00-core/scope-and-blocking.md
+  h_f2387f3fa00215 6,15,23-27,38
+guidelines/00-core/verification-and-closure.md
+  h_f2387f3fa00215 10
+guidelines/30-stages/verify.md
+  h_f2387f3fa00215 2
+guidelines/policy.json
+  h_f2387f3fa00215 10-11
+src/approver.py
+  h_f2387f3fa00215 380
+src/claude_runner.py
+  h_f2387f3fa00215 29-33,100,149
+src/comment_digest.py
+  h_f2387f3fa00215 534-535,544-545
+src/commenter.py
+  h_f2387f3fa00215 1296,2597-2598,2602,2919-2921,3012-3014,3154-3156
+src/config.py
+  h_f2387f3fa00215 164-174,176-177,189-191,195-216
+src/dashboard.py
+  h_f2387f3fa00215 1902-1921,1924-1925,2785-2797,3365-3369,3495-3498,3507-3510,4032-4035
+src/db.py
+  h_f2387f3fa00215 1777-1781,1783,1793
+src/diagnostic.py
+  h_f2387f3fa00215 729-731
+src/engines.py
+  h_f2387f3fa00215 97-124
+src/ghclient.py
+  h_f2387f3fa00215 299-303
+src/guideline_store.py
+  h_f2387f3fa00215 34
+src/guidelines.py
+  h_f2387f3fa00215 40-41,745
+src/handler.py
+  h_f2387f3fa00215 1061-1075,1094,1578,1581,1587-1588,1593-1605
+src/health.py
+  h_f2387f3fa00215 881-882,889-890,895-902
+src/review_store.py
+  h_f2387f3fa00215 1,33-34
+src/reviewer.py
+  h_f2387f3fa00215 1166
+src/settings.py
+  h_f2387f3fa00215 85
+src/tick.py
+  h_f2387f3fa00215 98,192-195,197-205,209
+src/ui/dev-app.js
+  h_f2387f3fa00215 5311
+src/verifier.py
+  h_f2387f3fa00215 53,56-59,61-63,73-76,343-348
+tests/test_handler.py
+  h_f2387f3fa00215 179,181,271,276,308,316,319-326,329,335,340-364
+tests/test_hybrid_integration.py
+  h_f2387f3fa00215 116,119-122,124-125,137,141,146
+tests/test_hybrid_regressions.py
+  h_f2387f3fa00215 992,994,1008,1010-1057,1369-1377,1381,1388,1395,1399-1400,1403-1411,1522,1526,1533,2931,2934
+tests/test_review_store.py
+  h_f2387f3fa00215 142,147-151
+tests/test_stale_conflict_triage.py
+  h_f2387f3fa00215 124,128,132,163
+tests/test_upstream_pr13_fixes.py
+  h_f2387f3fa00215 1-483
+update.sh
+  h_f2387f3fa00215 152
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "91c52edb6e8eca274743be90c0237c5074a5b757",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
