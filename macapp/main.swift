@@ -180,7 +180,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func recycleIfStale() {
         guard let w = window, let wv = webView, !recycling else { return }
         let age = Date().timeIntervalSince(webViewBorn)
-        guard age > 3600, !NSApp.isActive || !w.occlusionState.contains(.visible) else { return }
+        // 창을 하루 종일 앞에 띄워 두면 '안 볼 때'가 오지 않는다 → 키보드·마우스 입력이 10분 없으면 안 보는 것으로 친다
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        guard age > 3600, !NSApp.isActive || !w.occlusionState.contains(.visible) || idle > 600 else { return }
         recycling = true
         var done = false
         func swap(_ state: String?, _ why: String) {
