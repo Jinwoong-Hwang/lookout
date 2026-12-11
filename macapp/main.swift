@@ -34,6 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var window: NSWindow?
     var webView: WKWebView?
     var timer: Timer?
+    var webViewBorn = Date()     // 지금 WKWebView(=WebContent 프로세스)를 만든 시각
+    var recycling = false
 
     // 태그 뒤 커밋까지 붙은 LookoutBuild(v1.2.0-3-gabc1234)를 먼저 쓴다 — 메뉴에서
     // "내가 최신인가"를 보려면 태그 이름만으로는 부족하다.
@@ -60,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         refreshCount()
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.refreshCount()
+            self?.recycleIfStale()
         }
     }
 
@@ -138,14 +141,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             w.center()
             w.isReleasedWhenClosed = false
             w.minSize = NSSize(width: 720, height: 480)
-            let wv = WKWebView(frame: w.contentView!.bounds)
-            wv.autoresizingMask = [.width, .height]
-            wv.navigationDelegate = self
-            wv.uiDelegate = self
-            w.contentView?.addSubview(wv)
-            wv.load(URLRequest(url: url))
-            self.webView = wv
             self.window = w
+            installWebView(url: url, restore: nil)
         } else if target != nil {
             webView?.load(URLRequest(url: url))
         } else {
@@ -153,6 +150,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// 새 WKWebView 를 만들어 창에 넣는다. restore 는 페이지의 보기 상태 JSON({VIEW,REPO}) —
+    /// 페이지가 시작할 때 sessionStorage 'lookout_restore' 로 받아 되살린다.
+    func installWebView(url: URL, restore: String?) {
+        guard let w = window else { return }
+        let cfg = WKWebViewConfiguration()
+        if let r = restore {
+            // window.name 으로 한 번만: 이후 새로고침에선 옛 상태를 다시 넣지 않는다
+            let js = "if(!window.name){window.name='lookout';try{sessionStorage.setItem('lookout_restore',JSON.stringify(\(r)));}catch(e){}}"
+            cfg.userContentController.addUserScript(
+                WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        let wv = WKWebView(frame: w.contentView!.bounds, configuration: cfg)
+        wv.autoresizingMask = [.width, .height]
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        if let old = webView { old.stopLoading(); old.removeFromSuperview() }
+        w.contentView?.addSubview(wv)
+        wv.load(URLRequest(url: url))
+        webView = wv
+        webViewBorn = Date()
+    }
+
+    /// shortcut: WebContent 프로세스가 그래픽 메모리를 시간당 수백 MB씩 쌓고 놓지 않는다(macOS 26.5,
+    /// 원인 미확정 — JS 힙·DOM 은 일정, location.reload 로도 안 풀림). 1시간 넘은 WKWebView 를
+    /// 사용자가 안 볼 때 새로 만들어 프로세스째 버린다. 원인을 잡으면 지운다.
+    func recycleIfStale() {
+        guard let w = window, let wv = webView, !recycling else { return }
+        let age = Date().timeIntervalSince(webViewBorn)
+        guard age > 3600, !NSApp.isActive || !w.occlusionState.contains(.visible) else { return }
+        recycling = true
+        var done = false
+        func swap(_ state: String?, _ why: String) {
+            if done { return }
+            done = true; recycling = false
+            NSLog("Lookout: 화면 프로세스 교체 age=%ds %@", Int(age), why)
+            installWebView(url: URL(string: DASH_URL)!, restore: state)
+        }
+        // 쓰던 글(textarea)이 있으면 4시간까지는 기다린다. 페이지가 굳어 답이 없으면 5초 뒤 그냥 바꾼다.
+        let probe = "JSON.stringify({busy:[...document.querySelectorAll('textarea')].some(t=>t.value.trim()),s:{VIEW,REPO}})"
+        wv.evaluateJavaScript(probe) { res, _ in
+            guard !done else { return }
+            guard let str = res as? String, let d = str.data(using: .utf8),
+                  let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { swap(nil, "probe-fail"); return }
+            if (o["busy"] as? Bool) == true && age < 4 * 3600 { done = true; self.recycling = false; return }
+            let st = (o["s"]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+            swap(st, "ok")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { swap(nil, "probe-timeout") }
     }
 
     @objc func restartBackend() {
@@ -241,6 +288,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     // MARK: - WebView delegates
+    // WebContent 프로세스가 죽으면(메모리 압박으로 jetsam 등) 빈 화면으로 남는다 → 새로 띄운다
+    func webViewWebContentProcessDidTerminate(_ w: WKWebView) {
+        NSLog("Lookout: WebContent 프로세스 종료됨 → 다시 띄움")
+        guard w === webView else { return }
+        installWebView(url: URL(string: DASH_URL)!, restore: nil)
+    }
+
     // 외부 링크(github.com 등)는 기본 브라우저로, 로컬 대시보드는 webview 안에서
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationAction: WKNavigationAction,
