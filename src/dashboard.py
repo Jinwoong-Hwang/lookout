@@ -1341,6 +1341,7 @@ async function load(){
   try{RECAP=await rs.json();}catch(e){RECAP={days:[]};}
   try{ENGINES=await re.json();}catch(e){}
   try{RD=await rr.json();}catch(e){}
+  if(RESTORE_REPO){REPO=RESTORE_REPO;RESTORE_REPO=null;}
   document.getElementById('sub').textContent=
     isIssueView()?ISSUES.length+'개 이슈':DATA.length+'개 카드';
   renderRdBtn();
@@ -2074,6 +2075,13 @@ async function refresh(){
 // Lookout.app 창이 이미 떠 있으면 페이지를 다시 읽지 않고 hash 만 바뀌므로 hashchange 도 본다.
 function openFromHash(){const m=location.hash.match(/^#recap(?:\/(\d{4}-\d{2}-\d{2}))?$/);if(m){if(m[1])RC_WANT=m[1];setView('recap');}}
 openFromHash();addEventListener('hashchange',openFromHash);
+// 앱(macapp)이 화면 프로세스를 갈아 끼울 때 넘겨준 보기 상태(VIEW/REPO)를 되살린다.
+// JS 의 location.reload() 는 같은 WebContent 프로세스를 다시 써서 쌓인 그래픽 메모리가 안 풀렸다(2026-11-25 측정).
+let RESTORE_REPO=null;
+try{const s=JSON.parse(sessionStorage.getItem('lookout_restore')||'null');
+  sessionStorage.removeItem('lookout_restore');
+  // REPO 는 데이터가 온 뒤에 되돌린다 — 지금 setView 하면 빈 목록 기준 normalizeRepo 가 'all' 로 덮는다
+  if(s){RESTORE_REPO=s.REPO||null;setView(s.VIEW||'lane');}}catch(e){}
 load();setInterval(load,5000);
 </script><script src="/static/guidelines.js?v=__UI_VERSION__"></script></body></html>"""
 # 화면 코드(HTML/JS) 버전 — 모든 응답 헤더에 싣는다. 열려 있던 창은 5초 폴링 때 자기 버전과 비교해
