@@ -1,0 +1,16 @@
+src/guidelines.py
+  h_f2387f3fa00215 503-508
+tests/test_review_defaults.py
+  h_f2387f3fa00215 15,194-225
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "914d53f31c495404d8d9928c4f45230092046276",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
