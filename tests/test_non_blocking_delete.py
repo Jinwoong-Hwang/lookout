@@ -75,6 +75,112 @@ class NonBlockingDeleteTest(unittest.TestCase):
             )
             return rev_id, gate_id, fids
 
+    def _decision(self):
+        self.enterContext(mock.patch.dict(config.CFG, dry_run_comments=False, dry_run_approve=False))
+        _, gate, fids = self._seed_approve_with_non_blocking(count=1)
+        self.enterContext(mock.patch.object(ghclient, "my_approved", return_value=False))
+        self.pr = self.enterContext(mock.patch.object(ghclient, "pr_view", return_value={
+            "state": "OPEN", "headRefOid": HEAD1, "isDraft": False, "author": {"login": "writer"}}))
+        self.kick = self.enterContext(mock.patch.object(dashboard, "kick_approve_async"))
+        self.approve = self.enterContext(mock.patch.object(ghclient, "pr_approve", return_value="{}"))
+        self.post = self.enterContext(mock.patch.object(ghclient, "pr_review_comment", side_effect=self._receipt))
+        self.board_card = lambda: next(card for card in dashboard.build_board() if card["id"] == gate)
+        card = self.board_card()
+        return dict(action="review_comment", card_id=gate, revision=card["review_submission"]["revision"],
+                    head_sha=HEAD1)
+
+    @staticmethod
+    def _receipt(repo, pr, body, head):
+        return dict(state="COMMENTED", commit_id=head, body=body, id=92,
+                    html_url=f"https://github.com/{repo}/pull/{pr}#pullrequestreview-92")
+
+    def test_submission_failure_returns_safe_error_without_approval(self):
+        req = self._decision()
+        self.pr.side_effect = RuntimeError("private detail")
+        with self.assertLogs(dashboard.__name__, level="WARNING") as logs:
+            result = dashboard.submit_review(req)
+        self.assertFalse(result["ok"])
+        self.assertIn("게시 기록", result["reason"])
+        self.assertNotIn("private detail", str(logs.output) + str(result))
+        self.post.assert_not_called()
+        self.kick.assert_not_called()
+
+    def test_comment_then_explicit_approval(self):
+        req = self._decision()
+        plan = self.board_card()["review_submission"]
+        self.assertEqual(plan["comment"].split("\n")[0], "검토한 범위에서 차단할 문제는 발견하지 못했습니다.")
+        self.assertEqual(plan["comment"].partition("\n")[1:], plan["approve"].partition("\n")[1:])
+        out = dashboard.submit_review(req)
+        self.assertTrue(out["ok"], out)
+        body = self.post.call_args.args[2]
+        self.assertTrue(body.startswith(plan["comment"] + "\n\n<!-- lookout:review-comment:"))
+        self.assertIn("비차단 지적 #1", body)
+        self.assertNotIn("LGTM", body)
+        self.assertNotIn("검수자 승인", body)
+        self.assertFalse(dashboard.submit_review(req)["ok"])
+        self.assertEqual(self.post.call_count, 1)
+        self.kick.assert_not_called()
+        self.approve.assert_not_called()
+        card = self.board_card()
+        self.assertEqual(card["status"], "done")
+        self.assertEqual(card["done_mode"], "comment_only")
+        self.assertTrue(card["review_submission"]["after_comment"])
+        self.assertNotIn("비차단 지적 #1", card["review_submission"]["approve"])
+        approve = dict(req, action="review_approve", note="", revision=card["review_submission"]["revision"])
+        self.assertFalse(dashboard.submit_review(approve)["ok"])
+        self.assertTrue(dashboard.submit_review(dict(approve, confirm_approval=True))["ok"])
+        self.kick.assert_called_once_with(card["id"])
+        with db.connect() as c:
+            gate = c.execute("SELECT * FROM cards WHERE id=?", (card["id"],)).fetchone()
+            approver.process_gate(c, gate)
+        self.assertEqual(self.approve.call_count, 1)
+        self.assertNotIn("비차단 지적 #1", self.approve.call_args.args[2])
+        self.assertEqual(self.board_card()["done_mode"], "approved")
+
+    def test_comment_timeout_reconciles_without_repost(self):
+        req = self._decision()
+        self.post.side_effect = TimeoutError()
+        self.assertFalse(dashboard.submit_review(req)["ok"])
+        self.assertEqual(self.board_card()["status"], "review_posting")
+        self.assertFalse(dashboard.do_action("unblock", req["card_id"]))
+        self.assertFalse(dashboard.submit_review(req)["ok"])
+        receipt = self._receipt(*self.post.call_args.args)
+        with mock.patch.object(ghclient, "find_review_comment", return_value=receipt):
+            self.assertTrue(dashboard.submit_review(dict(req, action="review_check"))["ok"])
+        self.assertEqual(self.board_card()["done_mode"], "comment_only")
+        self.assertEqual(self.post.call_count, 1)
+        self.kick.assert_not_called()
+        self.approve.assert_not_called()
+
+    def test_comment_refuses_stale_head_body_draft_blocker_and_pause(self):
+        req = self._decision()
+        for patch in ({"head_sha": HEAD0}, {"revision": "outdated"}, {"note": "이전 게시 창에서 보낸 문구"}):
+            self.assertFalse(dashboard.submit_review({**req, **patch})["ok"])
+        for patch in ({"headRefOid": HEAD0}, {"isDraft": True}, {"state": "CLOSED"}):
+            with mock.patch.dict(self.pr.return_value, patch):
+                self.assertFalse(dashboard.submit_review(req)["ok"])
+        with mock.patch.dict(config.CFG, dry_run_comments=True):
+            self.assertFalse(dashboard.submit_review(req)["ok"])
+        with mock.patch.object(approver.settings, "is_post_paused", return_value=True):
+            self.assertFalse(dashboard.submit_review(req)["ok"])
+        with mock.patch.object(approver, "current_blockers", return_value=["partial_review"]):
+            self.assertFalse(dashboard.submit_review(req)["ok"])
+        self.post.assert_not_called()
+        self.approve.assert_not_called()
+        self.kick.assert_not_called()
+        self.assertEqual(self.board_card()["status"], "approve_blocked")
+
+    def test_comment_event_pinned_and_does_not_cancel_existing_approval(self):
+        with mock.patch.object(ghclient, "_run", return_value=mock.Mock(stdout="{}", returncode=0)) as run:
+            ghclient.pr_review_comment("org/repo", 123, "text", HEAD1)
+            self.assertEqual(json.loads(run.call_args.kwargs["input_text"]),
+                             {"event": "COMMENT", "commit_id": HEAD1, "body": "text"})
+            self.assertIn("repos/org/repo/pulls/123/reviews", run.call_args.args[0])
+            run.return_value.stdout = "\n".join(json.dumps(dict(state=s, commit_id=HEAD1, user=dict(login="me")))
+                                               for s in ("APPROVED", "COMMENTED"))
+            with mock.patch.object(ghclient, "my_login", return_value="me"):
+                self.assertTrue(ghclient.my_approved("org/repo", 123, HEAD1))
+
     def test_delete_non_blocking_on_approve_blocked_updates_preview_and_board_without_gh_call(self):
         _, gate_id, fids = self._seed_approve_with_non_blocking(count=2)
 

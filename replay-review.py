@@ -191,6 +191,7 @@ def main():
 
     orig_pr_comment = ghclient.pr_comment
     orig_pr_approve = ghclient.pr_approve
+    orig_pr_review_comment = ghclient.pr_review_comment
     orig_notify_send = notify.send
     orig_prompt_render = getattr(prompt_tpl, "_orig_render", None)
     orig_prdiff_fetch = prdiff.fetch
@@ -212,6 +213,7 @@ def main():
 
     ghclient.pr_comment = blocked
     ghclient.pr_approve = blocked
+    ghclient.pr_review_comment = blocked
     notify.send = lambda *_a, **_k: None  # S8c: suppress macOS notifications during replay
 
     local_repo = os.path.abspath(args.local_repo) if args.local_repo else ""
@@ -396,6 +398,7 @@ def main():
     finally:
         ghclient.pr_comment = orig_pr_comment
         ghclient.pr_approve = orig_pr_approve
+        ghclient.pr_review_comment = orig_pr_review_comment
         ghclient.pr_view = orig_pr_view
         ghclient.pr_author_identity = orig_pr_author_identity
         ghclient.collect_author_replies = orig_collect_author_replies
