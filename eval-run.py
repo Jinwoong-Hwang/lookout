@@ -19,10 +19,14 @@ Security boundary:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import json
 import os
+import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +41,12 @@ if HOME not in sys.path:
     sys.path.insert(0, HOME)
 
 from src import eval_metrics  # noqa: E402
+
+MAX_REPEATS = 5
+DEFAULT_CASE_TIMEOUT_SEC = 1800
+GH_TIMEOUT_SEC = 30
+_TARGET_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
+_WORKING_TREE_REFS = (".", "WORKING_TREE", "WORKTREE")
 
 
 class WriteViolation(AssertionError):
@@ -107,6 +117,9 @@ def _parse_target_spec(spec: str, default_pipeline: str) -> dict[str, str]:
     rest = rest.strip()
     if not name or not rest:
         raise SystemExit(f"--target 이름 또는 ref가 비어 있습니다: {spec}")
+    # The name becomes part of temp-dir and run-file paths.
+    if not _TARGET_NAME_RE.fullmatch(name) or name in (".", ".."):
+        raise SystemExit(f"--target 이름에는 영문·숫자·`.`·`_`·`-`만 쓸 수 있습니다: {name}")
     pipeline = default_pipeline
     git_ref = rest
     if ":" in rest:
@@ -114,17 +127,13 @@ def _parse_target_spec(spec: str, default_pipeline: str) -> dict[str, str]:
         if pipe_part in ("legacy", "hybrid"):
             git_ref = ref_part.strip()
             pipeline = pipe_part.strip()
+    if git_ref in _WORKING_TREE_REFS:
+        # The working tree would run with the operator's config.json, custom guidelines and LKG.
+        raise SystemExit(f"작업 트리(`{git_ref}`)는 대상으로 쓸 수 없습니다. 변경을 커밋한 뒤 커밋 ref로 지정하세요.")
     return {"name": name, "git_ref": git_ref, "pipeline": pipeline}
 
 
 def _git_rev_parse(ref: str) -> str:
-    if ref in (".", "WORKING_TREE", "WORKTREE"):
-        proc = subprocess.run(
-            ["git", "-C", HOME, "rev-parse", "HEAD"],
-            capture_output=True, text=True,
-        )
-        sha = proc.stdout.strip() if proc.returncode == 0 else "working-tree"
-        return f"{sha}-dirty"
     proc = subprocess.run(
         ["git", "-C", HOME, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
         capture_output=True, text=True,
@@ -252,12 +261,8 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
         config.CFG["worktree_dir"] = os.path.join(scratch_dir, "worktrees")
         config.CFG["reviews_dir"] = os.path.join(scratch_dir, "reviews")
         if args.share_repo_cache:
-            for cand in (os.path.join(HOME, "repos"), os.path.expanduser("~/hermes-pr/repos")):
-                if os.path.isdir(cand):
-                    config.CFG["repo_cache_dir"] = cand
-                    break
-            else:
-                config.CFG["repo_cache_dir"] = os.path.join(scratch_dir, "repos")
+            # Shared only between eval runs (serialized by the run lock), never the live cache.
+            config.CFG["repo_cache_dir"] = str(_eval_root() / "cache" / "repos")
         else:
             config.CFG["repo_cache_dir"] = os.path.join(scratch_dir, "repos")
 
@@ -302,7 +307,7 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
         def _counting_run(*a: Any, **kw: Any) -> Any:
             llm_call_counter["n"] += 1
             eng_arg = kw.get("engine") or (a[1] if len(a) > 1 else config.CFG.get("default_review_engine"))
-            mod_arg = kw.get("model") or args.model or ""
+            mod_arg = kw.get("model") or ""
             if args.model and args.engine and eng_arg == args.engine:
                 kw["model"] = args.model
                 mod_arg = args.model
@@ -346,9 +351,9 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                         "api", f"repos/{repo}/pulls/{pr}",
                         "-q", "{updated_at, comments, review_comments}",
                     ],
-                    capture_output=True, text=True, env=config.subprocess_env(),
+                    capture_output=True, text=True, env=config.subprocess_env(), timeout=GH_TIMEOUT_SEC,
                 )
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 return {}
             if proc.returncode != 0 or not proc.stdout.strip():
                 return {}
@@ -373,11 +378,11 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
             try:
                 p_base = subprocess.run(
                     [config.resolve_bin(config.CFG["gh_bin"]), "api", f"repos/{repo}/pulls/{pr}", "-q", ".base.sha"],
-                    capture_output=True, text=True, env=config.subprocess_env(),
+                    capture_output=True, text=True, env=config.subprocess_env(), timeout=GH_TIMEOUT_SEC,
                 )
                 if p_base.returncode == 0 and _is_sha(p_base.stdout.strip()):
                     base_sha = p_base.stdout.strip()
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 pass
         if not base_sha and isinstance(pr_info, dict):
             base_sha = str(pr_info.get("baseRefName") or "")
@@ -497,7 +502,8 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
 
         after_fp = _pr_fp()
         if before_fp and after_fp and before_fp != after_fp:
-            raise WriteViolation(f"PR externally modified during eval: before={before_fp} after={after_fp}")
+            # Writes are already stubbed above; a change here usually comes from people or the live bot.
+            result["external_change"] = {"before": before_fp, "after": after_fp}
 
         # Extract normalized findings & draft comments from scratch DB
         with db.connect() as c:
@@ -517,9 +523,6 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                 bl = str(f["blocking_level"] or "blocking") if "blocking_level" in keys else "blocking"
                 st = str(f["status"] or "")
                 body_obj = eval_metrics._safe_json_loads(f["body"], {})
-                cits = body_obj.get("code_citations") or []
-                v_cit = sum(1 for x in cits if isinstance(x, dict) and x.get("verified"))
-                r_cit = int(body_obj.get("rejected_citation_count") or 0)
                 norm_findings.append({
                     "fp": str(f["fp"] or ""),
                     "title": str(f["title"] or ""),
@@ -530,9 +533,7 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                     "status": st,
                     "blocking_level": bl,
                     "problem": str(body_obj.get("problem") or body_obj.get("summary") or ""),
-                    "suggestion": str(body_obj.get("suggestion") or ""),
-                    "verified_citations": v_cit,
-                    "rejected_citations": r_cit,
+                    "suggestion": str(body_obj.get("fix") or body_obj.get("suggestion") or ""),
                 })
                 if st == "rejected":
                     rej_cnt += 1
@@ -580,6 +581,58 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
 # ── Subcommand: run (Track B Orchestrator) ────────────────────────────────────
 
 
+@contextlib.contextmanager
+def _exclusive_run():
+    """Allow one eval run at a time; turn SIGTERM/SIGHUP into SystemExit so cleanup runs."""
+    lock_path = _ensure_dir(_eval_root()) / "run.lock"
+    with open(lock_path, "a", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"다른 평가 실행이 진행 중입니다 (잠금: {lock_path}).") from None
+
+        def _exit(signum: int, _frame: Any) -> None:
+            raise SystemExit(128 + signum)
+
+        saved = {sig: signal.signal(sig, _exit) for sig in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            yield
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Stop the worker and everything it started (LLM CLIs share its process group)."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.wait()
+        return
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()
+
+
+def _run_case_worker(cmd: list[str], *, timeout: int, capture: bool) -> int | None:
+    """Run one case worker in its own session. Returns None on timeout."""
+    pipe = subprocess.PIPE if capture else None
+    with subprocess.Popen(cmd, text=True, stdout=pipe, stderr=pipe, start_new_session=True) as proc:
+        try:
+            proc.communicate(timeout=timeout)
+            return proc.returncode
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            _kill_group(proc)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     ds_path = _resolve_dataset_path(args.suite)
     dataset = _read_json(ds_path)
@@ -592,6 +645,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         cases = cases[: args.limit]
     if not cases:
         raise SystemExit("실행할 케이스가 없습니다.")
+    if args.model and not args.engine:
+        raise SystemExit("--model은 --engine과 함께 지정해야 적용됩니다.")
+    if not 1 <= args.repeats <= MAX_REPEATS:
+        raise SystemExit(f"--repeats는 1~{MAX_REPEATS} 사이여야 합니다.")
+    if args.case_timeout <= 0:
+        raise SystemExit("--case-timeout은 1초 이상이어야 합니다.")
 
     targets = [_parse_target_spec(spec, args.pipeline) for spec in args.target]
     if args.blind and (len(targets) != 2 or targets[0]["name"] == targets[1]["name"]):
@@ -613,37 +672,46 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"  - {c['case_id']} ({c['repo']}#{c['pr_number']} @{c['head_sha'][:10]}, heads={len(c.get('replay_heads') or [1])})")
         return 0
 
+    with _exclusive_run():
+        return _execute_runs(args, dataset, ds_path, cases, targets, batch_id)
+
+
+def _execute_runs(
+    args: argparse.Namespace,
+    dataset: dict[str, Any],
+    ds_path: Path,
+    cases: list[dict[str, Any]],
+    targets: list[dict[str, str]],
+    batch_id: str,
+) -> int:
     runs_dir = _ensure_dir(Path(os.path.expanduser(args.out_dir)) if args.out_dir else (_eval_root() / "runs"))
     reports_dir = _ensure_dir(_eval_root() / "reports")
     saved_runs: list[tuple[Path, dict[str, Any]]] = []
 
     for t in targets:
         run_id = f"{batch_id}__{t['name']}"
-        is_working = t["git_ref"] in (".", "WORKING_TREE", "WORKTREE")
         tmp_wt: str | None = None
-        target_dir = HOME
         try:
-            if not is_working:
-                tmp_root = _ensure_dir(_eval_root() / "tmp_wt")
-                tmp_wt = tempfile.mkdtemp(prefix=f"{t['name']}_", dir=str(tmp_root))
-                subprocess.run(
-                    ["git", "-C", HOME, "worktree", "add", "--detach", "--force", tmp_wt, t["git_sha"]],
-                    check=True, capture_output=True, text=True,
-                )
-                # Start with the target's defaults. Do not copy credentials or webhook settings.
-                target_config = Path(tmp_wt) / "config.json"
-                if not target_config.exists():
-                    cfg = _read_json(Path(tmp_wt) / "config.example.json")
-                    host_config = Path(HOME) / "config.json"
-                    if host_config.is_file():
-                        host = _read_json(host_config)
-                        for key in ("gh_bin", "claude_bin", "codex_bin", "agy_bin",
-                                    "claude_timeout", "codex_timeout", "agy_timeout"):
-                            if key in host:
-                                cfg[key] = host[key]
-                    cfg.update(dry_run_comments=True, dry_run_approve=True, notify_enabled=False)
-                    _write_json(target_config, cfg)
-                target_dir = tmp_wt
+            tmp_root = _ensure_dir(_eval_root() / "tmp_wt")
+            tmp_wt = tempfile.mkdtemp(prefix=f"{t['name']}_", dir=str(tmp_root))
+            subprocess.run(
+                ["git", "-C", HOME, "worktree", "add", "--detach", "--force", tmp_wt, t["git_sha"]],
+                check=True, capture_output=True, text=True,
+            )
+            # Start with the target's defaults. Do not copy credentials or webhook settings.
+            target_config = Path(tmp_wt) / "config.json"
+            if not target_config.exists():
+                cfg = _read_json(Path(tmp_wt) / "config.example.json")
+                host_config = Path(HOME) / "config.json"
+                if host_config.is_file():
+                    host = _read_json(host_config)
+                    for key in ("gh_bin", "claude_bin", "codex_bin", "agy_bin",
+                                "claude_timeout", "codex_timeout", "agy_timeout"):
+                        if key in host:
+                            cfg[key] = host[key]
+                cfg.update(dry_run_comments=True, dry_run_approve=True, notify_enabled=False)
+                _write_json(target_config, cfg)
+            target_dir = tmp_wt
 
             case_results: list[dict[str, Any]] = []
             for rep in range(1, args.repeats + 1):
@@ -674,8 +742,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         if args.share_repo_cache:
                             cmd.append("--share-repo-cache")
 
-                        proc = subprocess.run(cmd, text=True, capture_output=args.blind)
-                        if c_out.is_file():
+                        rc = _run_case_worker(cmd, timeout=args.case_timeout, capture=args.blind)
+                        if rc is not None and c_out.is_file():
                             cres = _read_json(c_out)
                         else:
                             cres = {
@@ -685,8 +753,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                                 "category": c.get("category") or "unknown",
                                 "head_sha": c.get("head_sha") or "",
                                 "pass_index": rep,
-                                "status": "error",
-                                "error": f"worker exited with code {proc.returncode} without writing result",
+                                "status": "timeout" if rc is None else "error",
+                                "error": (
+                                    f"case timed out after {args.case_timeout}s" if rc is None
+                                    else f"worker exited with code {rc} without writing result"
+                                ),
                                 "findings": [],
                             }
                         case_results.append(cres)
@@ -885,8 +956,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--effort", default="", choices=("", "low", "medium", "high"), help="고정 effort")
     p_run.add_argument("--case", action="append", default=[], help="특정 case_id 또는 repo#pr만 실행")
     p_run.add_argument("--limit", type=int, default=0, help="앞에서 N개 케이스만 실행")
-    p_run.add_argument("--repeats", type=int, default=1, help="비결정성 제어 반복 횟수 (기본: 1)")
-    p_run.add_argument("--share-repo-cache", action="store_true", help="기존 repos/ 클론 캐시 공유")
+    p_run.add_argument("--repeats", type=int, default=1, help=f"비결정성 제어 반복 횟수 (기본: 1, 최대: {MAX_REPEATS})")
+    p_run.add_argument("--case-timeout", type=int, default=DEFAULT_CASE_TIMEOUT_SEC,
+                       help=f"케이스당 실행 제한 시간(초, 기본: {DEFAULT_CASE_TIMEOUT_SEC})")
+    p_run.add_argument("--share-repo-cache", action="store_true", help="평가 전용 클론 캐시(.eval/cache/repos)를 실행 간 공유")
     p_run.add_argument("--blind", action="store_true", help="두 대상의 실명 성적표 대신 블라인드 검수 시트 생성")
     p_run.add_argument("--out-dir", default="", help="원시 실행 결과 저장 디렉토리")
     p_run.add_argument("--dry-plan", action="store_true", help="LLM 호출 없이 실행 계획만 출력")

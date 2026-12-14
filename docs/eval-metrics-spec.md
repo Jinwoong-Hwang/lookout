@@ -16,6 +16,9 @@
 2. **트랙 B — 격리 오프라인 A/B 벤치마크 (오프라인, 동일 모델 통제)**
    - `python3 eval-run.py run --suite <name> --target A=<ref>:<pipeline> --target B=<ref>:<pipeline> --engine <eng> --model <model> --share-repo-cache --blind`
    - 빈 스크래치 DB(콜드스타트) + 과거 커밋 시점 격리(`state=OPEN`, 미래 댓글 차단) + 3중 GitHub 쓰기 차단(`WriteViolation`)으로 공정 비교합니다.
+   - 대상은 커밋 ref만 받습니다. 작업 트리(`.`)는 운영 `config.json`·사용자 지침을 그대로 쓰므로 거부합니다. `--model`은 `--engine`과 함께 지정해야 합니다.
+   - 실행은 `.eval/run.lock`으로 한 번에 하나만 허용하고, `--repeats`는 최대 5회입니다. 케이스가 `--case-timeout`(기본 1800초)을 넘거나 실행 중 종료 신호(SIGINT·SIGTERM·SIGHUP)를 받으면 worker 프로세스 그룹을 종료하고 임시 worktree를 정리합니다.
+   - `--share-repo-cache`는 평가 전용 캐시(`.eval/cache/repos`)만 실행 간 공유하며 운영 `repos/`는 쓰지 않습니다.
    - 원시 정규화 결과(`NormalizedReviewRun`)를 로컬에 영구 보존해, **지표 산식(`v1 → v2`)이나 루브릭이 개선되어도 LLM 재실행 없이 비용 0으로 과거 결과를 재채점(`rescore`)**합니다.
 
 ---
@@ -38,8 +41,9 @@
 | **실행 성공률 (`success_rate`)** | `100%` (`cases_ok == cases_total`) | 실패 케이스는 게이트 일치·가드레일 통과로 집계 금지 |
 | **과잉차단·오탐률 (`fp_overblock_rate`)** | `<= 20.0%` | `judged_fp_or_overblock / judged_total` |
 | **필수 결함 누락률 (`must_catch_miss_rate`)** | `<= 20.0%` | `1 - must_catch_recall` |
-| **코드 근거 실존율 (`citation_grounding_rate`)** | `>= 85.0%` | `verified_citations / (verified + rejected)` (인용 존재 시 적용) |
 | **P90 소요 시간 (`p90_duration_sec`)** | `<= 900s` (15분) | 지연·비용 폭주 방지 |
+
+- 코드 근거 실존율은 리뷰 지적에 코드 인용이 저장되지 않아 실행 채점에서 측정하지 않습니다(성적표 `미측정`). 라이브 텔레메트리의 `citation_grounding_rate`로만 확인합니다.
 
 ### 2.3 Tier 1 (0-LLM 결정론 지표)
 - `gate_accuracy`: 기대 게이트(`block` vs `pass_or_note`) 일치율
