@@ -111,12 +111,103 @@ def _open_ro_sqlite(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return default
+
+
 def _is_foreign_finding(row: Any) -> bool:
-    fp = str(row["fp"] or "")
-    if fp.startswith("foreign:"):
-        return True
-    body = _safe_json_loads(row["body"], {})
-    return bool(body.get("foreign_blocker") or body.get("source") == "foreign" or body.get("foreign_comment_url"))
+    cid = str(_row_get(row, "comment_id") or "").strip()
+    if cid:
+        return cid == "exists"
+    body = _safe_json_loads(_row_get(row, "body"), {})
+    return bool(body.get("foreign_comment_url"))
+
+
+def _resolve_digest_result_json(
+    c: sqlite3.Connection,
+    row: Any,
+    *,
+    has_reused_col: bool,
+    orig_cache: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    raw = _row_get(row, "result_json")
+    if raw:
+        return _safe_json_loads(raw, {})
+    if has_reused_col:
+        reused_id = _row_get(row, "reused_from_id")
+        if reused_id:
+            oid = int(reused_id)
+            if oid not in orig_cache:
+                orig = c.execute(
+                    "SELECT result_json FROM pr_comment_digests WHERE id = ?",
+                    (oid,),
+                ).fetchone()
+                orig_cache[oid] = _safe_json_loads(orig["result_json"], {}) if orig else {}
+            return orig_cache[oid]
+    return {}
+
+
+def _latest_pass_gap_digests_by_pr(
+    c: sqlite3.Connection,
+    *,
+    cutoff: float | None = None,
+) -> tuple[int, dict[tuple[str, int], tuple[Any, dict[str, Any]]]]:
+    """Return (ready_rows_count, {(repo, pr_number): (row, parsed_result_json)}) for latest ready pass_gap per PR."""
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(pr_comment_digests)").fetchall()}
+    has_reused = "reused_from_id" in cols
+    sel_cols = "id, repo, pr_number, head_sha, result_json" + (", reused_from_id" if has_reused else "")
+    dg_where = " WHERE status='ready'" + (" AND created_at >= ?" if cutoff is not None else "")
+    dg_args = (cutoff,) if cutoff is not None else ()
+    rows = c.execute(
+        f"SELECT {sel_cols} FROM pr_comment_digests{dg_where} ORDER BY id DESC",
+        dg_args,
+    ).fetchall()
+    orig_cache: dict[int, dict[str, Any]] = {}
+    latest_by_pr: dict[tuple[str, int], tuple[Any, dict[str, Any]]] = {}
+    for d in rows:
+        key = (str(d["repo"]), int(d["pr_number"]))
+        if key in latest_by_pr:
+            continue
+        rj = _resolve_digest_result_json(c, d, has_reused_col=has_reused, orig_cache=orig_cache)
+        pg = rj.get("pass_gap")
+        if not isinstance(pg, dict) or not pg:
+            continue
+        if rj.get("mode") not in (None, "", "pass_gap"):
+            continue
+        latest_by_pr[key] = (d, rj)
+    return len(rows), latest_by_pr
+
+
+def _extract_group_files(grp: dict[str, Any]) -> list[str]:
+    files: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        p = str(raw or "").strip().replace("\\", "/")
+        while p.startswith("./"):
+            p = p[2:]
+        if p and p not in seen:
+            seen.add(p)
+            files.append(p)
+
+    aff = grp.get("affected_files")
+    if isinstance(aff, list):
+        for path in aff:
+            if isinstance(path, str):
+                _add(path)
+    if not files:
+        for key in ("code_citations", "sources"):
+            items = grp.get(key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        _add(item.get("path"))
+    return files
 
 
 # ── Track A: Online Live Telemetry (Read-Only) ────────────────────────────────
@@ -213,17 +304,14 @@ def compute_live_telemetry(db_path: str, *, days: int | None = None) -> dict[str
             for r in c.execute(f"SELECT disposition FROM pr_finding_dispositions{w_sql}", w_args).fetchall():
                 dispositions[str(r["disposition"] or "unknown")] += 1
 
-        # Pass-gap recall signal
+        # Pass-gap recall signal (latest ready pass_gap digest per PR)
         digests_ready = 0
         digests_with_pass_gap = 0
         pass_gap_verdicts: Counter[str] = Counter()
         pass_gap_actions: Counter[str] = Counter()
         if "pr_comment_digests" in tables:
-            dg_where = " WHERE status='ready'" + (" AND created_at >= ?" if cutoff is not None else "")
-            dg_args = (cutoff,) if cutoff is not None else ()
-            for d in c.execute(f"SELECT result_json FROM pr_comment_digests{dg_where}", dg_args).fetchall():
-                digests_ready += 1
-                rj = _safe_json_loads(d["result_json"], {})
+            digests_ready, latest_pg_by_pr = _latest_pass_gap_digests_by_pr(c, cutoff=cutoff)
+            for _d, rj in latest_pg_by_pr.values():
                 pg = rj.get("pass_gap")
                 if not isinstance(pg, dict) or not pg:
                     continue
@@ -237,7 +325,7 @@ def compute_live_telemetry(db_path: str, *, days: int | None = None) -> dict[str
                     ra_s = str(ra or "unknown")
                 pass_gap_actions[ra_s] += 1
 
-        # Convergence & Latency
+        # Convergence & Latency (completed attempts only for round counts & durations)
         rounds_dist: Counter[int] = Counter()
         durations: list[float] = []
         attempts_total = 0
@@ -246,8 +334,10 @@ def compute_live_telemetry(db_path: str, *, days: int | None = None) -> dict[str
             att_by_pr: dict[tuple[str, int], int] = defaultdict(int)
             for a in c.execute(f"SELECT repo, pr_number, status, created_at, updated_at FROM review_attempts{w_sql}", w_args).fetchall():
                 attempts_total += 1
+                if a["status"] != "completed":
+                    continue
                 att_by_pr[(str(a["repo"]), int(a["pr_number"]))] += 1
-                if a["status"] == "completed" and a["created_at"] and a["updated_at"] and float(a["updated_at"]) >= float(a["created_at"]):
+                if a["created_at"] and a["updated_at"] and float(a["updated_at"]) >= float(a["created_at"]):
                     durations.append(float(a["updated_at"]) - float(a["created_at"]))
             unique_attempt_prs = len(att_by_pr)
             for cnt in att_by_pr.values():
@@ -346,6 +436,7 @@ def format_telemetry_markdown(t: dict[str, Any]) -> str:
     lines = [
         f"# Lookout 라이브 리뷰 품질 텔레메트리 ({win})",
         f"- 생성 시각: `{t['generated_at']}` · 지표 스키마: `{t['metric_schema_version']}`",
+        *([f"- DB: `{t['db_path']}`"] if t.get("db_path") else []),
         f"- 관측 기간: `{ov['period_start']}` ~ `{ov['period_end']}` · 고유 PR **{ov['unique_prs']}건** · 리뷰 카드 **{ov['review_cards']}건** · 지적 **{ov['total_findings']}건**",
         "",
         "## 핵심 4축 요약",
@@ -407,41 +498,43 @@ def build_dataset_draft(
         for f in findings:
             f_by_pr[(str(f["repo"]), int(f["pr_number"]))].append(f)
 
-        # Pass-gap missed blockers by PR
+        # Pass-gap missed blockers by PR (evaluate only each PR's latest ready pass_gap digest)
         pg_missed_by_pr: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
         if "pr_comment_digests" in tables:
-            for d in c.execute(
-                "SELECT repo, pr_number, head_sha, result_json FROM pr_comment_digests "
-                "WHERE status='ready' AND result_json LIKE '%pass_gap%' ORDER BY id DESC"
-            ).fetchall():
-                key = (str(d["repo"]), int(d["pr_number"]))
-                if key in pg_missed_by_pr:
-                    continue
-                rj = _safe_json_loads(d["result_json"], {})
+            _ready_cnt, latest_pg_by_pr = _latest_pass_gap_digests_by_pr(c)
+            for key, (d, rj) in latest_pg_by_pr.items():
                 pg = rj.get("pass_gap")
                 if not isinstance(pg, dict):
                     continue
                 vc = pg.get("verdict_counts") or {}
                 if int(vc.get("likely_missed_blocker") or 0) <= 0:
                     continue
-                # Extract missed topics from groups if available
+                # Extract missed topics from groups matching comment_digest.py pass_gap schema
                 missed_entries: list[dict[str, Any]] = []
                 for grp in (rj.get("groups") or []):
                     if not isinstance(grp, dict):
                         continue
-                    gv = str(grp.get("pass_gap_verdict") or grp.get("gap_verdict") or "")
+                    gv = str(grp.get("gap_verdict") or "").strip()
                     if gv == "likely_missed_blocker":
-                        title = str(grp.get("title") or grp.get("topic") or "").strip()
-                        reason = str(grp.get("pass_gap_reason") or grp.get("summary") or "").strip()
+                        title = str(grp.get("plain_title") or "").strip()
+                        problem = str(grp.get("plain_problem") or "").strip()
+                        reason = str(grp.get("gap_reason") or "").strip()
+                        notes_parts: list[str] = []
+                        for part in (problem, reason):
+                            if part and part not in notes_parts:
+                                notes_parts.append(part)
+                        notes = " — ".join(notes_parts)
+                        files = _extract_group_files(grp)
+                        file_val = files[0] if len(files) == 1 else ""
                         missed_entries.append({
                             "id": f"pg-{d['pr_number']}-{len(missed_entries) + 1}",
                             "source": "pass_gap_likely_missed_blocker",
-                            "file": str(grp.get("file") or "").strip(),
+                            "file": file_val,
                             "line": "",
                             "title": title or "타 리뷰어 차단 쟁점",
                             "fp": "",
-                            "keywords": sorted(_tokenize(f"{title} {reason}"))[:12],
-                            "notes": reason[:240],
+                            "keywords": sorted(_tokenize(f"{title} {problem} {reason}"))[:12],
+                            "notes": notes[:240],
                         })
                 if not missed_entries:
                     missed_entries.append({

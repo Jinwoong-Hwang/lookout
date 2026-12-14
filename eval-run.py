@@ -37,6 +37,21 @@ def _default_live_db() -> str:
     return local_db
 
 
+def _resolve_live_db(arg_db: str) -> tuple[str, bool]:
+    if arg_db:
+        return os.path.abspath(os.path.expanduser(arg_db)), False
+    local_db = os.path.abspath(os.path.join(HOME, "db", "kanban.sqlite"))
+    chosen = os.path.abspath(os.path.expanduser(_default_live_db()))
+    return chosen, (os.path.realpath(chosen) != os.path.realpath(local_db))
+
+
+def _notify_db_source(db_path: str, *, used_fallback: bool, always_stderr: bool = False) -> None:
+    if used_fallback:
+        print(f"체크아웃 DB가 없어 기본 경로를 읽습니다: {db_path}", file=sys.stderr)
+    elif always_stderr:
+        print(f"읽은 DB: {db_path}", file=sys.stderr)
+
+
 def _ensure_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -53,8 +68,13 @@ def _write_json(path: Path, data: Any) -> None:
 
 
 def cmd_telemetry(args: argparse.Namespace) -> int:
-    db_path = args.db or _default_live_db()
+    db_path, used_fallback = _resolve_live_db(args.db)
     data = eval_metrics.compute_live_telemetry(db_path, days=args.days)
+    _notify_db_source(
+        data["db_path"],
+        used_fallback=used_fallback,
+        always_stderr=bool(args.json and not args.out),
+    )
     out_text = (
         json.dumps(data, ensure_ascii=False, indent=2)
         if args.json
@@ -64,7 +84,7 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         out_p = Path(os.path.expanduser(args.out))
         _ensure_dir(out_p.parent)
         out_p.write_text(out_text + "\n", encoding="utf-8")
-        print(f"텔레메트리 저장 완료: {out_p}")
+        print(f"텔레메트리 저장 완료: {out_p} (DB: {data['db_path']})")
     else:
         print(out_text)
     return 0
@@ -74,14 +94,15 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
 
 
 def cmd_init_dataset(args: argparse.Namespace) -> int:
-    db_path = args.db or _default_live_db()
+    db_path, used_fallback = _resolve_live_db(args.db)
     suite = args.suite or "core-v1"
     out_path = Path(os.path.expanduser(args.out)) if args.out else (_eval_root() / "datasets" / f"{suite}.json")
     if out_path.exists() and not args.force:
         raise SystemExit(f"이미 데이터셋이 존재합니다: {out_path} (덮어쓰려면 --force 사용)")
     ds = eval_metrics.build_dataset_draft(db_path, suite_name=suite, per_category=args.per_category)
+    _notify_db_source(ds["source_db"], used_fallback=used_fallback)
     _write_json(out_path, ds)
-    print(f"로컬 데이터셋 초안 생성 완료: {out_path} (총 {len(ds['cases'])}건)")
+    print(f"로컬 데이터셋 초안 생성 완료: {out_path} (총 {len(ds['cases'])}건 · DB: {ds['source_db']})")
     for c in ds["cases"]:
         mc = len(c["rubric"]["must_catch"])
         mnb = len(c["rubric"]["must_not_block"])
