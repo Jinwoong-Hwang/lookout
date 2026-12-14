@@ -45,21 +45,24 @@ def is_coverage_exempt(path: str, policy: dict) -> bool:
     p = PurePosixPath(path)
     if p.name.upper() in {"AGENTS.MD", "CLAUDE.MD", "SKILL.MD", "GEMINI.MD", "AGENTS.OVERRIDE.MD"}:
         return False
-    if p.suffix.lower() in (".md", ".mdx") and any(
-        part.lower() in {"prompt", "prompts", "instructions", "guidelines", "rules"} for part in p.parts[:-1]
-    ):
-        return False
+    globs = policy.get("coverage_exempt_globs")
+    if globs is None:
+        tests = (policy.get("types", {}).get("test_only") or {}).get("path_globs", [])
+        globs = [*tests, "**/docs/*.md", "**/docs/*.rst", "**/docs/*.adoc", "**/docs/*.svg",
+                 "**/README.md", "**/CHANGELOG.md", "**/CONTRIBUTING.md", "*.md", "*.mdx"]
+    protected = {part.lower() for part in p.parts[:-1]} & {
+        "prompt", "prompts", "instructions", "guidelines", "rules", "commands", "agents",
+    }
+    if p.suffix.lower() in (".md", ".mdx") and protected:
+        # Broad globs never reach instruction directories; only a glob naming each of them opts in.
+        return any(protected <= {part.lower() for part in PurePosixPath(g).parts} and match_glob(path, g)
+                   for g in globs)
     # Canonicalize only standard document names, after protecting instruction paths.
     # Keep the exemption opt-in through the corresponding policy glob.
     doc = re.fullmatch(
         r"(README|CHANGELOG|CONTRIBUTING)(?:\.[a-z]{2,3}(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|[0-9]{3}))?)?\.md",
         p.name, re.IGNORECASE | re.ASCII,
     )
-    globs = policy.get("coverage_exempt_globs")
-    if globs is None:
-        tests = (policy.get("types", {}).get("test_only") or {}).get("path_globs", [])
-        globs = [*tests, "**/docs/*.md", "**/docs/*.mdx", "**/docs/*.rst", "**/docs/*.adoc",
-                 "**/README.md", "**/CHANGELOG.md", "**/CONTRIBUTING.md", "*.md", "*.mdx"]
     if doc and f"**/{doc[1].upper()}.md" in globs:
         return True
     return any(match_glob(path, g) if "/" in g else
@@ -170,7 +173,15 @@ def classify_pr(
     text_globs = (types_cfg.get("text_only") or {}).get("path_globs") or []
     test_globs = (types_cfg.get("test_only") or {}).get("path_globs") or []
 
-    prod_entries = [e for e in included_entries if not is_coverage_exempt(e[0], policy)]
+    # Tiering keeps text and test files out of production even when approval still requires them.
+    def _is_non_prod(path: str) -> bool:
+        return (
+            is_coverage_exempt(path, policy)
+            or _matches_any_glob(path, test_globs)
+            or _matches_any_glob(path, text_globs)
+        )
+
+    prod_entries = [e for e in included_entries if not _is_non_prod(e[0])]
     prod_changed_lines = sum(e[2] + e[3] for e in prod_entries)
     prod_changed_files_count = len(prod_entries)
 
@@ -242,11 +253,11 @@ def classify_pr(
     trivial_types = [t for t in matched_types if t in ("text_only", "test_only")]
     uncertain = (len(matched_types) == 0) or (bool(trivial_types) and bool(non_trivial_types))
 
-    # Risk first, then required files, related tests, other tests and documentation.
+    # Risk first, then production files, related tests, other tests and text.
     stems = {PurePosixPath(e[0]).stem.lower() for e in prod_entries}
 
     def priority(path: str) -> int:
-        if not is_coverage_exempt(path, policy):
+        if not _is_non_prod(path):
             return 0
         if _matches_any_glob(path, test_globs):
             stem = re.sub(r"^test_|(?:_test|\.test|\.spec)$", "", PurePosixPath(path).stem.lower())
