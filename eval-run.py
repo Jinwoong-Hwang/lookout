@@ -127,39 +127,62 @@ def cmd_init_dataset(args: argparse.Namespace) -> int:
 # ── Subcommand: score / rescore ───────────────────────────────────────────────
 
 
+def _write_blind(stem: Path, runs: list[dict], dataset: dict, *, diff_only: bool = True) -> None:
+    import hashlib
+
+    # Keep the decoder outside the directory handed to reviewers.
+    key_dir = _eval_root() / "keys"
+    if stem.parent.resolve().is_relative_to(key_dir.resolve()):
+        raise SystemExit("검수 시트는 .eval/keys와 분리된 전용 폴더에 저장하세요.")
+    digest = hashlib.sha256(str(stem.resolve()).encode()).hexdigest()[:12]
+    key_path = key_dir / f"{stem.name}-{digest}.keymap.json"
+    packet, key, markdown = eval_metrics.build_blind_comparison(*runs, dataset, diff_only=diff_only)
+    _write_json(key_path, key)
+    _write_json(Path(f"{stem}.json"), packet)
+    Path(f"{stem}.md").write_text(markdown + "\n", encoding="utf-8")
+    print(f"블라인드 검수 시트 생성: {stem}.md (키맵: {key_path})")
+
+
+def _audits_for_run(audits: dict, run: dict) -> dict | None:
+    if "human_audits_a" not in audits and "human_audits_b" not in audits:
+        return audits
+    # Older unblind results only recorded target names.
+    by_id = bool(audits.get("run_id_a") or audits.get("run_id_b"))
+    field = "run_id" if by_id else "target"
+    value = run.get("run_id" if by_id else "target_name")
+    matches = [side for side in ("a", "b") if value and audits.get(f"{field}_{side}") == value]
+    if len(matches) > 1:
+        raise SystemExit(f"검수 결과의 대상이 중복됩니다: {value}")
+    return audits[f"human_audits_{matches[0]}"] if matches else None
+
+
 def cmd_score(args: argparse.Namespace) -> int:
     dataset = _read_json(_resolve_dataset_path(args.suite))
     runs = [_read_json(Path(os.path.expanduser(p))) for p in args.runs]
-    audits = _read_json(Path(os.path.expanduser(args.audits))) if args.audits else None
+    if args.blind:
+        if len(runs) != 2 or args.out or args.audits:
+            raise SystemExit("--blind는 두 실행에만 사용하며 --out, --audits와 함께 사용할 수 없습니다.")
+        _write_blind(Path(args.blind).expanduser(), runs, dataset, diff_only=not args.all_cases)
+        return 0
 
+    audits = _read_json(Path(os.path.expanduser(args.audits))) if args.audits else {}
+    labels = [_audits_for_run(audits, run) for run in runs]
+    if all(label is None for label in labels):
+        raise SystemExit("검수 라벨과 일치하는 실행이 없습니다.")
+    scores = [
+        eval_metrics.score_run(run, dataset, metric_version=args.metric_version, human_audits=audit)
+        for run, audit in zip(runs, labels)
+    ]
     if len(runs) == 1:
-        sc = eval_metrics.score_run(runs[0], dataset, metric_version=args.metric_version, human_audits=audits)
-        out_txt = json.dumps(sc, ensure_ascii=False, indent=2)
+        out_txt = json.dumps(scores[0], ensure_ascii=False, indent=2)
     elif len(runs) == 2:
-        aud_a = audits.get("human_audits_a") if isinstance(audits, dict) and "human_audits_a" in audits else audits
-        aud_b = audits.get("human_audits_b") if isinstance(audits, dict) and "human_audits_b" in audits else audits
-        sa = eval_metrics.score_run(runs[0], dataset, metric_version=args.metric_version, human_audits=aud_a)
-        sb = eval_metrics.score_run(runs[1], dataset, metric_version=args.metric_version, human_audits=aud_b)
+        sa, sb = scores
         out_txt = (
             json.dumps({"target_a": sa, "target_b": sb}, ensure_ascii=False, indent=2)
             if args.json
             else eval_metrics.format_score_comparison_markdown(sa, sb)
         )
-        if args.blind:
-            pkt, kmap, bmd = eval_metrics.build_blind_comparison(
-                runs[0], runs[1], dataset, diff_only=not args.all_cases,
-            )
-            stem = Path(args.blind).expanduser()
-            _write_json(stem.with_suffix(".json"), pkt)
-            _write_json(stem.with_suffix(".keymap.json"), kmap)
-            stem.with_suffix(".md").write_text(bmd + "\n", encoding="utf-8")
-            print(f"블라인드 검수 시트 생성: {stem.with_suffix('.md')} (키맵: {stem.with_suffix('.keymap.json')})")
     else:
-        # Multi-run leaderboard rescore table (0-LLM)
-        scores = [
-            eval_metrics.score_run(r, dataset, metric_version=args.metric_version, human_audits=audits)
-            for r in runs
-        ]
         if args.json:
             out_txt = json.dumps(scores, ensure_ascii=False, indent=2)
         else:

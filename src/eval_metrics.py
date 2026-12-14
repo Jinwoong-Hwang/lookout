@@ -472,7 +472,7 @@ def _finding_rubric_entry(f: Any, *, source: str) -> dict[str, Any]:
         "line": str(f["line"] or "").strip(),
         "title": str(f["title"] or "").strip(),
         "fp": str(f["fp"] or "").strip(),
-        "keywords": sorted(_tokenize(f"{f['title'] or ''} {problem} {f['fp'] or ''}"))[:12],
+        "keywords": sorted(_tokenize(f"{f['title'] or ''} {problem}"))[:12],
         "notes": problem[:240],
     }
 
@@ -739,49 +739,28 @@ def _norm_path(path: str) -> str:
     p = str(path or "").strip().replace("\\", "/")
     while p.startswith("./"):
         p = p[2:]
-    return p.lower()
+    return p
 
 
 def _finding_matches_rubric_item(finding: dict[str, Any], item: dict[str, Any]) -> bool:
     """Deterministic file + token overlap match between an emitted finding and a rubric entry."""
-    f_fp = str(finding.get("fp") or "").strip().lower()
-    r_fp = str(item.get("fp") or "").strip().lower()
-    if f_fp and r_fp and f_fp == r_fp:
-        return True
-
     f_file = _norm_path(finding.get("file") or "")
     r_file = _norm_path(item.get("file") or "")
-    same_file = False
-    if f_file and r_file:
-        same_file = (
-            f_file == r_file
-            or f_file.endswith("/" + r_file)
-            or r_file.endswith("/" + f_file)
-            or os.path.basename(f_file) == os.path.basename(r_file)
-        )
-        if not same_file:
-            return False
+    if f_file and r_file and f_file != r_file:
+        return False
 
-    f_text = " ".join([
-        str(finding.get("title") or ""),
-        str(finding.get("problem") or ""),
-        str(finding.get("fp") or ""),
-    ])
-    r_text = " ".join([
-        str(item.get("title") or ""),
-        str(item.get("notes") or ""),
-        " ".join(str(k) for k in (item.get("keywords") or [])),
-    ])
-    f_toks = _tokenize(f_text)
-    r_toks = _tokenize(r_text)
+    # Older mined rubrics included fingerprint metadata in their keyword list.
+    # Keep words independently supported by the description, even if also in fp.
+    f_toks = _tokenize(f"{finding.get('title') or ''} {finding.get('problem') or ''}")
+    r_toks = _tokenize(f"{item.get('title') or ''} {item.get('notes') or ''} {item.get('problem') or ''}")
+    keywords = _tokenize(" ".join(map(str, item.get("keywords") or [])))
+    r_toks |= keywords - _tokenize(f"{item.get('fp') or ''} {r_file}")
     if not f_toks or not r_toks:
-        return same_file and bool(f_file and r_file)
+        return False
     overlap = len(f_toks & r_toks)
-    min_len = max(1, min(len(f_toks), len(r_toks)))
-    containment = overlap / float(min_len)
-    if same_file:
-        return overlap >= 2 or containment >= 0.35
-    return overlap >= 3 and containment >= 0.40
+    if f_file and r_file:
+        return overlap >= 2 or f_toks == r_toks
+    return overlap >= 3 and overlap / min(len(f_toks), len(r_toks)) >= 0.40
 
 
 def _finding_audit_key(case_id: str, finding: dict[str, Any], idx: int) -> str:
@@ -823,6 +802,12 @@ def score_run(
     ds_by_id = {str(c["case_id"]): c for c in (dataset.get("cases") or [])}
     case_runs = list(run.get("cases") or [])
 
+    expected = Counter({cid: run.get("repeats", 1) for cid in ds_by_id})
+    observed = Counter(str(c.get("case_id") or "") for c in case_runs)
+    coverage = {
+        "missing": dict(expected - observed),
+        "unexpected": dict(observed - expected),
+    }
     ok_cases = 0
     durations: list[float] = []
     llm_calls_list: list[int] = []
@@ -1016,7 +1001,8 @@ def score_run(
         },
     }
     guardrails_all_pass = (
-        ok_cases == len(case_runs)
+        observed == expected
+        and ok_cases == len(case_runs)
         and ok_cases > 0
         and all(g["status"] in ("pass", "na") for g in guardrail_results.values())
     )
@@ -1039,6 +1025,7 @@ def score_run(
             "must_catch_recall": must_catch_recall,
         },
         "tier1_deterministic": {
+            "case_coverage": coverage,
             "cases_total": len(case_runs),
             "cases_ok": ok_cases,
             "success_rate": _ratio(ok_cases, len(case_runs)),
@@ -1211,13 +1198,13 @@ def build_blind_comparison(
             "Y": "run_a" if flip else "run_b",
         }
 
-        def _strip_slot(cr: dict[str, Any]) -> dict[str, Any]:
+        def _strip_slot(slot: str, cr: dict[str, Any]) -> dict[str, Any]:
             blk = _active_blocking_findings(cr)
             return {
                 "actual_gate": cr.get("actual_gate") or ("block" if blk else "pass_or_note"),
                 "blocking_findings": [
                     {
-                        "audit_key": _finding_audit_key(cid, f, idx),
+                        "audit_key": f"{slot}::{_finding_audit_key(cid, f, idx)}",
                         "file": f.get("file") or "",
                         "line": f.get("line") or "",
                         "title": f.get("title") or "",
@@ -1238,8 +1225,8 @@ def build_blind_comparison(
             "category": ca.get("category") or ds_case.get("category"),
             "disagrees": disagrees,
             "expected_gate": (ds_case.get("rubric") or {}).get("expected_gate"),
-            "slot_X": _strip_slot(slot_x),
-            "slot_Y": _strip_slot(slot_y),
+            "slot_X": _strip_slot("X", slot_x),
+            "slot_Y": _strip_slot("Y", slot_y),
             "human_verdict": {
                 "winner": "",  # "X" | "Y" | "tie"
                 "finding_labels": {},  # audit_key -> "TP-Block" | "TP-Note" | "Over-block" | "FP"
@@ -1308,6 +1295,11 @@ def unblind_audit_results(
             wins["tie"] += 1
 
         labels = hv.get("finding_labels") or {}
+        # Reject ambiguous legacy packets instead of assigning one verdict twice.
+        keys = [f.get("audit_key") for slot in ("slot_X", "slot_Y")
+                for f in bc[slot]["blocking_findings"]]
+        if any(count > 1 and key in labels for key, count in Counter(keys).items()):
+            raise ValueError(f"Ambiguous audit key in {cid}. Regenerate the blind packet.")
         for slot_letter, slot_key in (("X", "slot_X"), ("Y", "slot_Y")):
             real_ref = mapping[slot_letter]
             target_audits = audits_a if real_ref == "run_a" else audits_b
@@ -1316,6 +1308,7 @@ def unblind_audit_results(
                 lbl = str(labels.get(akey) or "").strip()
                 if lbl not in AUDIT_LABELS:
                     continue
+                akey = akey.removeprefix(f"{slot_letter}::")
                 target_audits[akey] = lbl
                 entry = {
                     "id": f"audit-{hashlib.sha256(akey.encode('utf-8')).hexdigest()[:8]}",
@@ -1334,6 +1327,8 @@ def unblind_audit_results(
 
     return {
         "unblinded_at": _utc_now_iso(),
+        "run_id_a": key_map["run_a"].get("run_id"),
+        "run_id_b": key_map["run_b"].get("run_id"),
         "target_a": name_a,
         "target_b": name_b,
         "wins": {

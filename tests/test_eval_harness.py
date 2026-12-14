@@ -848,6 +848,9 @@ class EvalHarnessTest(unittest.TestCase):
             ],
         }
 
+        for run in (run_origin, run_fork):
+            run["cases"].append({"case_id": by_cat["convergence"]["case_id"], "status": "ok"})
+
         s_orig = eval_metrics.score_run(run_origin, ds)
         s_fork = eval_metrics.score_run(run_fork, ds)
 
@@ -880,13 +883,89 @@ class EvalHarnessTest(unittest.TestCase):
         decoded = eval_metrics.unblind_audit_results(pkt, kmap)
         self.assertEqual(decoded["wins"]["fork"], 1)
         self.assertEqual(decoded["wins"]["origin"], 0)
-        self.assertEqual(decoded["human_audits_a"][orig_finding_key], "Over-block")
+        self.assertEqual(decoded["human_audits_a"][orig_finding_key.split("::", 1)[1]], "Over-block")
 
         enriched_ds, added = eval_metrics.merge_rubric_additions(ds, decoded["rubric_additions"])
         self.assertEqual(added, 1)
         # Re-merging the same addition is deduplicated (idempotent)
         _, added_again = eval_metrics.merge_rubric_additions(enriched_ds, decoded["rubric_additions"])
         self.assertEqual(added_again, 0)
+
+    def test_match_requires_description_and_full_path(self) -> None:
+        ds = eval_metrics.build_dataset_draft(str(self.db_path))
+        item = next(c for c in ds["cases"] if c["category"] == "recall_bug")["rubric"]["must_catch"][0]
+        self.assertFalse({"org", "app", "src", "auth", "ts"} & set(item["keywords"]))
+        item["keywords"].extend(["org", "app", "src", "auth", "ts"])
+        matches = eval_metrics._finding_matches_rubric_item
+        genuine = dict(file="./src/auth.ts", title=item["title"])
+        self.assertTrue(matches(genuine, item))
+        for path in ("other/auth.ts", "extra/src/auth.ts", "src/Auth.ts"):
+            self.assertFalse(matches(dict(genuine, file=path, fp=item["fp"]), item))
+        for title in ("로그 레벨 오타", "", "src auth"):
+            unrelated = dict(file=item["file"], fp=item["fp"], title=title)
+            self.assertFalse(matches(unrelated, item))
+            self.assertTrue(eval_metrics._case_disagrees({"findings": [unrelated]}, {"findings": [item]}))
+
+    def test_coverage_requires_every_case_each_repeat(self) -> None:
+        ds = {"cases": [{"case_id": x} for x in "abcde"]}
+        for ids, repeats, passes in [("a", 1, False), ("aabcd", 1, False), ("abcde", 1, True),
+                                     ("abcde", 2, False), ("abcdeabcde", 2, True)]:
+            run = {"cases": [{"case_id": x, "status": "ok"} for x in ids], "repeats": repeats}
+            score = eval_metrics.score_run(run, ds)
+            self.assertEqual(score["guardrails_all_pass"], passes, ids)
+            self.assertEqual(set(score["tier1_deterministic"]["case_coverage"]["missing"]),
+                             {x for x in "abcde" if ids.count(x) < repeats})
+
+    def test_blind_cli_and_run_specific_audits(self) -> None:
+        import contextlib
+        import io
+        import runpy
+
+        cli = runpy.run_path(str(ROOT / "eval-run.py"))
+        cli["cmd_score"].__globals__["HOME"] = str(self.tmp)
+        ds = {"cases": [{"case_id": "c", "rubric": {"expected_gate": "block"}}]}
+        finding = {"fp": "shared", "title": "토큰 만료", "file": "src/auth.ts"}
+        for name in ("Alpha", "Beta", "Other"):
+            run = {"run_id": name, "target_name": name,
+                   "cases": [{"case_id": "c", "status": "ok", "findings": [finding]}]}
+            (self.tmp / name).write_text(json.dumps(run))
+        suite = self.tmp / "suite.json"
+        suite.write_text(json.dumps(ds))
+
+        def score(names, *opts):
+            args = cli["build_parser"]().parse_args([
+                "rescore", "--suite", str(suite), *(str(self.tmp / n) for n in names), *opts])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                args.func(args)
+            return buf.getvalue()
+
+        stem = self.tmp / "reports" / "run-v1.2"
+        output = score(["Alpha", "Beta"], "--blind", str(stem), "--all-cases", "--json")
+        packet = json.loads(Path(f"{stem}.json").read_text())
+        for name in ("Alpha", "Beta"):
+            self.assertNotIn(name, output + json.dumps(packet) + Path(f"{stem}.md").read_text())
+        self.assertFalse(list(stem.parent.glob("*.keymap.json")))
+        key = json.loads(next((self.tmp / ".eval/keys").glob("run-v1.2-*.keymap.json")).read_text())
+        case = packet["cases"][0]
+        slot = next(k for k, v in key["case_slots"]["c"].items() if v == "run_a")
+        label = case[f"slot_{slot}"]["blocking_findings"][0]["audit_key"]
+        case["human_verdict"]["finding_labels"][label] = "FP"
+        decoded = eval_metrics.unblind_audit_results(packet, key)
+        self.assertEqual(decoded["human_audits_b"], {})
+        audits = self.tmp / "audits.json"
+        audits.write_text(json.dumps(decoded))
+        for names in (["Alpha"], ["Beta", "Alpha"], ["Other", "Alpha", "Beta"]):
+            result = json.loads(score(names, "--audits", str(audits), "--json"))
+            if len(names) == 1:
+                rows = [result]
+            elif len(names) == 2:
+                rows = [result["target_a"], result["target_b"]]
+            else:
+                rows = result
+            self.assertEqual([row["run_id"] for row in rows], names)
+            for row in rows:
+                self.assertEqual(row["tier2_rubric"]["judged_fp_or_overblock"], int(row["run_id"] == "Alpha"))
 
     def test_failed_case_never_passes_gate_or_guardrails(self) -> None:
         ds = eval_metrics.build_dataset_draft(str(self.db_path), suite_name="unit-v1", per_category=2)
