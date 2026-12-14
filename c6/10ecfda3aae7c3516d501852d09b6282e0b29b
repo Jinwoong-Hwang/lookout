@@ -1,0 +1,16 @@
+tests/test_agy_runner.py
+  h_f2387f3fa00215 458
+tests/test_hybrid_regressions.py
+  h_f2387f3fa00215 2344
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "c610ecfda3aae7c3516d501852d09b6282e0b29b",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
