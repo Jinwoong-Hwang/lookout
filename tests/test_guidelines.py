@@ -179,18 +179,36 @@ class GuidelinesTest(unittest.TestCase):
 
     def test_builtin_review_contract_is_identical_across_auto_engines(self):
         # Domain trimming must not remove the core checks for partial failures.
-        for types in (["logic_state_async", "ui_a11y_compat"],
-                      ["security_auth", "structure_refactor", "logic_state_async", "ui_a11y_compat"]):
-            with self.subTest(types=types):
-                prompts = [
-                    guidelines.assemble_review_prompt(
-                        self.policy, engine=engine, pr_types=types, context_tokens=_sample_context()
+        cases = (
+            ["logic_state_async", "ui_a11y_compat"],
+            ["security_auth", "structure_refactor", "logic_state_async", "ui_a11y_compat"],
+        )
+        root = Path(guidelines.default_guidelines_dir())
+        for types, large, deep in product(cases, (False, True), (False, True)):
+            with self.subTest(types=types, large=large, deep=deep):
+                contracts = []
+                for engine in ("claude", "codex", "agy"):
+                    prompt = guidelines.assemble_review_prompt(
+                        self.policy, engine=engine, pr_types=types,
+                        context_tokens=_sample_context(OPEN_BLOCKING="(없음)"),
+                        include_large_pr=large, converge_deep=deep,
                     )["prompt"]
-                    for engine in ("claude", "codex", "agy")
-                ]
-                self.assertEqual(len(set(prompts)), 1)
+                    notes = (root / self.policy["engine_guidelines"][engine]).read_text(encoding="utf-8").strip()
+                    self.assertEqual(prompt.count(notes), 1)
+                    contracts.append(prompt.replace(notes, "", 1))
+                self.assertEqual(len(set(contracts)), 1)
                 for check in ("부분 실패", "복구 경로", "전역 메모리"):
-                    self.assertIn(check, prompts[0])
+                    self.assertIn(check, contracts[0])
+
+    def test_exploration_budget_is_only_in_agy_review_prompts(self):
+        for engine in ("agy", "claude", "codex"):
+            with self.subTest(engine=engine):
+                prompt = guidelines.assemble_review_prompt(
+                    self.policy, engine=engine, pr_types=["logic_state_async"],
+                    context_tokens=_sample_context(),
+                )["prompt"]
+                for marker in ("추가 읽기 최대 6–8회", "±40줄", "테스트 파일 전체 정독 금지", "즉시 JSON"):
+                    self.assertEqual(marker in prompt, engine == "agy", marker)
 
     def test_assemble_review_prompt_single_schema_and_budget_trimming(self):
         out = guidelines.assemble_review_prompt(
