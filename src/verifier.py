@@ -95,15 +95,16 @@ def _evaluate_signal_gate(
     *,
     cur_bl: str,
     sg_cfg: dict | None,
+    allow_demote: bool | None = None,
 ) -> tuple[str, int | None, str]:
-    """Evaluate 3-band verifier signal_score gate.
+    """Evaluate verifier signal_score gate for a confirmed finding.
 
     Returns (action, score, rule) where action is one of:
       - 'noop': keep current status/blocking_level (disabled, missing/invalid score fail-closed, or >= blocking_min)
-      - 'veto': HIGH_HARM_CLASSES finding protected from demotion/rejection while confirmed=True
-      - 'reject': score < reject_below (non-HIGH_HARM Effective FP dropped)
-      - 'demote': reject_below <= score < blocking_min for blocking finding -> demote to non_blocking
-    Never upgrades non_blocking to blocking.
+      - 'veto': protect finding from demotion/rejection (HIGH_HARM_CLASSES, contradiction confirmed+low score,
+                allow_verifier_demote=False, missing/unknown harm_class, or invalid rare_recoverable_edge)
+      - 'demote': reject_below <= score < blocking_min for blocking finding when allow_verifier_demote=True
+    Never upgrades non_blocking to blocking and never rejects a confirmed=True verdict.
     """
     score = _parse_signal_score(verdict)
     if not isinstance(sg_cfg, dict) or not sg_cfg.get("enabled"):
@@ -113,24 +114,35 @@ def _evaluate_signal_gate(
     harm = str(verdict.get("harm_class") or "").strip().lower()
     reject_below = int(sg_cfg.get("reject_below", 70))
     blocking_min = int(sg_cfg.get("blocking_min", 85))
+    demote_allowed = (
+        bool(config.CFG.get("allow_verifier_demote", False))
+        if allow_demote is None
+        else bool(allow_demote)
+    )
     if verdict.get("demote_category") == _RARE_EDGE and harm != "security_privacy":
         return "veto", score, "signal_gate_invalid_rare_edge"
     if harm in HIGH_HARM_CLASSES:
         if (harm == "security_privacy" and cur_bl == "blocking"
                 and reject_below <= score < blocking_min and _verified_rare_edge(verdict)):
+            if not demote_allowed:
+                return "veto", score, "signal_gate_veto_demote_disabled"
             return "demote", score, "signal_gate_rare_recoverable_edge"
         if (cur_bl == "blocking" and score < blocking_min) or score < reject_below:
             return "veto", score, "signal_gate_veto_high_harm"
         return "noop", score, ""
-    # S2: fail closed when harm_class is missing/unknown so unlabelled security/data-loss
-    # findings are never silently rejected; cap at demote for blocking and noop for non_blocking.
+    # Fail closed on contradictory verdicts (confirmed=True with score < reject_below):
+    # prompt requires 0..69 to return confirmed=False, so never silently reject or demote here.
+    if score < reject_below:
+        return "veto", score, "signal_gate_contradiction_kept"
+    # Fail closed when harm_class is missing/unknown so unlabelled security/data-loss
+    # findings are never silently rejected or demoted.
     if harm not in VALID_HARM_CLASSES:
         if cur_bl == "blocking" and score < blocking_min:
-            return "demote", score, "signal_gate_demoted_missing_harm"
+            return "veto", score, "signal_gate_missing_harm_class"
         return "noop", score, "signal_gate_missing_harm_class"
-    if score < reject_below:
-        return "reject", score, "signal_gate_rejected_low_signal"
     if cur_bl == "blocking" and score < blocking_min:
+        if not demote_allowed:
+            return "veto", score, "signal_gate_veto_demote_disabled"
         return "demote", score, "signal_gate_demoted_low_impact"
     return "noop", score, ""
 
@@ -292,19 +304,18 @@ def _apply_verify_result(
             updated_detail["signal_score"] = sig_score
         if harm_cls in VALID_HARM_CLASSES:
             updated_detail["harm_class"] = harm_cls
-        if status == "confirmed":
-            if verdict.get("drop_regression_risk") is True:
-                updated_detail["regression_risk"] = ""
-            refuted_callers = handler.normalize_refuted_callers(verdict.get("refuted_callers"))
-            if refuted_callers:
-                updated_detail["refuted_callers"] = refuted_callers
-            sg_cfg = guidelines.signal_gate_config(gpolicy)
-            sg_action, _, sg_rule = _evaluate_signal_gate(verdict, cur_bl=cur_bl, sg_cfg=sg_cfg)
-            posted = _has_existing_thread(f)
-            if posted and sg_action in ("reject", "demote"):
-                sg_action, sg_rule = "veto", "signal_gate_veto_posted"
-            if sg_action == "reject":
-                status = "rejected"
+        sg_cfg = guidelines.signal_gate_config(gpolicy)
+        posted = _has_existing_thread(f)
+        if status == "rejected":
+            reject_below = int(sg_cfg.get("reject_below", 70))
+            if (
+                sg_cfg.get("enabled")
+                and not posted
+                and sig_score is not None
+                and 50 <= sig_score < reject_below
+                and harm_cls not in HIGH_HARM_CLASSES
+            ):
+                sg_action, sg_rule = "reject", "signal_gate_rejected_low_signal"
                 updated_detail["rejected_reason"] = sg_rule
                 pending_events.append(("finding_signal_gate_rejected", {
                     "fp": f["fp"],
@@ -313,73 +324,86 @@ def _apply_verify_result(
                     "blocking_level": cur_bl,
                     "rule": sg_rule,
                 }))
-            else:
-                if sg_action == "veto":
-                    veto_rule = sg_rule
-                    pending_events.append(("finding_signal_gate_vetoed", {
-                        "fp": f["fp"],
-                        "signal_score": sig_score,
-                        "harm_class": harm_cls,
-                        "blocking_level": cur_bl,
-                        "veto_rule": sg_rule,
-                    }))
-                if not posted and cur_bl == "blocking" and str(verdict.get("demote_to") or "").strip().lower() == "non_blocking":
-                    vetoed, r6b_veto_rule = _evaluate_r6b_demote_veto(verdict)
-                    demote_cat = str(verdict.get("demote_category") or "").strip().lower()
-                    demote_ev = str(verdict.get("demote_evidence") or "").strip()
-                    demote_rsn = str(verdict.get("demote_reason") or verdict.get("reason") or "").strip()
-                    if vetoed:
-                        r6b_veto_logged = r6b_veto_rule
-                        # Nit 1: avoid contradictory vetoed->demoted audit pair when signal_gate takes over
-                        if sg_action != "demote":
-                            veto_rule = veto_rule or r6b_veto_rule
-                            pending_events.append(("finding_verifier_demote_vetoed", {
-                                "fp": f["fp"], "veto_rule": r6b_veto_rule,
-                                "demote_category": demote_cat, "harm_class": harm_cls,
-                                "demote_evidence": demote_ev, "demote_reason": demote_rsn,
-                            }))
-                    else:
-                        # S-3: persist demote provenance in finding body so commenter can display it
-                        updated_detail["blocking_level"] = "non_blocking"
-                        updated_detail["demoted_from"] = "blocking"
-                        updated_detail["demote_category"] = demote_cat
-                        # Only publish the validated location and category explanation.
-                        # The original free text stays in the private verification event.
-                        updated_detail["demote_evidence"] = _FILE_LINE_RE.search(demote_ev).group()
-                        updated_detail["demote_reason"] = _PUBLIC_DEMOTE_REASONS[demote_cat]
-                        final_bl = "non_blocking"
-                        demoted = True
-                        pending_events.append(("finding_verifier_demoted", {
-                            "fp": f["fp"], "from": "blocking", "to": "non_blocking",
-                            "rule": "R6b_verifier_demoted",
+        elif status == "confirmed":
+            if verdict.get("drop_regression_risk") is True:
+                updated_detail["regression_risk"] = ""
+            refuted_callers = handler.normalize_refuted_callers(verdict.get("refuted_callers"))
+            if refuted_callers:
+                updated_detail["refuted_callers"] = refuted_callers
+            sg_action, _, sg_rule = _evaluate_signal_gate(verdict, cur_bl=cur_bl, sg_cfg=sg_cfg)
+            if posted and sg_action == "demote":
+                sg_action, sg_rule = "veto", "signal_gate_veto_posted"
+            if sg_action == "veto":
+                veto_rule = sg_rule
+                pending_events.append(("finding_signal_gate_vetoed", {
+                    "fp": f["fp"],
+                    "signal_score": sig_score,
+                    "harm_class": harm_cls,
+                    "blocking_level": cur_bl,
+                    "veto_rule": sg_rule,
+                }))
+            if (
+                not posted
+                and cur_bl == "blocking"
+                and sg_rule != "signal_gate_contradiction_kept"
+                and str(verdict.get("demote_to") or "").strip().lower() == "non_blocking"
+            ):
+                vetoed, r6b_veto_rule = _evaluate_r6b_demote_veto(verdict)
+                demote_cat = str(verdict.get("demote_category") or "").strip().lower()
+                demote_ev = str(verdict.get("demote_evidence") or "").strip()
+                demote_rsn = str(verdict.get("demote_reason") or verdict.get("reason") or "").strip()
+                if vetoed:
+                    r6b_veto_logged = r6b_veto_rule
+                    # Nit 1: avoid contradictory vetoed->demoted audit pair when signal_gate takes over
+                    if sg_action != "demote":
+                        veto_rule = veto_rule or r6b_veto_rule
+                        pending_events.append(("finding_verifier_demote_vetoed", {
+                            "fp": f["fp"], "veto_rule": r6b_veto_rule,
                             "demote_category": demote_cat, "harm_class": harm_cls,
                             "demote_evidence": demote_ev, "demote_reason": demote_rsn,
                         }))
-                if not demoted and sg_action == "demote" and cur_bl == "blocking":
-                    # M1: store fixed Korean demote_reason for GitHub comments so verifier score text never leaks
-                    raw_reason = str(verdict.get("reason") or "").strip()
+                else:
+                    # S-3: persist demote provenance in finding body so commenter can display it
                     updated_detail["blocking_level"] = "non_blocking"
                     updated_detail["demoted_from"] = "blocking"
-                    rare = sg_rule == "signal_gate_rare_recoverable_edge"
-                    updated_detail["demote_category"] = _RARE_EDGE if rare else SIGNAL_GATE_DEMOTE_CATEGORY
-                    updated_detail["demote_reason"] = (
-                        "발생 조건이 드물고 영향이 제한적이며 쉽게 복구할 수 있습니다."
-                        if rare else SIGNAL_GATE_DEMOTE_REASON
-                    )
-                    if raw_reason:
-                        updated_detail["verify_reason"] = raw_reason
+                    updated_detail["demote_category"] = demote_cat
+                    # Only publish the validated location and category explanation.
+                    # The original free text stays in the private verification event.
+                    updated_detail["demote_evidence"] = _FILE_LINE_RE.search(demote_ev).group()
+                    updated_detail["demote_reason"] = _PUBLIC_DEMOTE_REASONS[demote_cat]
                     final_bl = "non_blocking"
                     demoted = True
                     pending_events.append(("finding_verifier_demoted", {
                         "fp": f["fp"], "from": "blocking", "to": "non_blocking",
-                        "rule": sg_rule,
-                        "demote_category": updated_detail["demote_category"],
-                        "assessment_evidence": verdict.get("assessment_evidence") if rare else None,
-                        "harm_class": harm_cls,
-                        "signal_score": sig_score,
-                        "demote_reason": updated_detail["demote_reason"],
-                        "verify_reason": raw_reason,
+                        "rule": "R6b_verifier_demoted",
+                        "demote_category": demote_cat, "harm_class": harm_cls,
+                        "demote_evidence": demote_ev, "demote_reason": demote_rsn,
                     }))
+            if not demoted and sg_action == "demote" and cur_bl == "blocking":
+                # M1: store fixed Korean demote_reason for GitHub comments so verifier score text never leaks
+                raw_reason = str(verdict.get("reason") or "").strip()
+                updated_detail["blocking_level"] = "non_blocking"
+                updated_detail["demoted_from"] = "blocking"
+                rare = sg_rule == "signal_gate_rare_recoverable_edge"
+                updated_detail["demote_category"] = _RARE_EDGE if rare else SIGNAL_GATE_DEMOTE_CATEGORY
+                updated_detail["demote_reason"] = (
+                    "발생 조건이 드물고 영향이 제한적이며 쉽게 복구할 수 있습니다."
+                    if rare else SIGNAL_GATE_DEMOTE_REASON
+                )
+                if raw_reason:
+                    updated_detail["verify_reason"] = raw_reason
+                final_bl = "non_blocking"
+                demoted = True
+                pending_events.append(("finding_verifier_demoted", {
+                    "fp": f["fp"], "from": "blocking", "to": "non_blocking",
+                    "rule": sg_rule,
+                    "demote_category": updated_detail["demote_category"],
+                    "assessment_evidence": verdict.get("assessment_evidence") if rare else None,
+                    "harm_class": harm_cls,
+                    "signal_score": sig_score,
+                    "demote_reason": updated_detail["demote_reason"],
+                    "verify_reason": raw_reason,
+                }))
 
     # S5: commit final status, blocking_level, and body atomically in a single UPDATE
     if hybrid and (demoted or updated_detail != detail):

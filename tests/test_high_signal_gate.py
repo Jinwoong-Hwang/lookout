@@ -123,71 +123,131 @@ class HighSignalGateTest(unittest.TestCase):
     def test_evaluate_signal_gate_3_bands_high_harm_veto_and_fail_closed(self):
         sg = {"enabled": True, "reject_below": 70, "blocking_min": 85}
 
-        # Non-HIGH_HARM 3 bands
+        # Contradictory confirmed=True with score < reject_below fails closed (never silently rejected)
         self.assertEqual(
-            verifier._evaluate_signal_gate({"signal_score": 55, "harm_class": "functional"}, cur_bl="blocking", sg_cfg=sg)[:2],
-            ("reject", 55),
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 55, "harm_class": "functional"},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+            ),
+            ("veto", 55, "signal_gate_contradiction_kept"),
         )
         self.assertEqual(
-            verifier._evaluate_signal_gate({"signal_score": 69, "harm_class": "ux"}, cur_bl="non_blocking", sg_cfg=sg)[:2],
-            ("reject", 69),
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 69, "harm_class": "ux"},
+                cur_bl="non_blocking", sg_cfg=sg, allow_demote=True,
+            ),
+            ("veto", 69, "signal_gate_contradiction_kept"),
+        )
+
+        # Default allow_demote=False forbids verifier solo blocking->non_blocking demotion
+        self.assertEqual(
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 70, "harm_class": "functional"},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=False,
+            ),
+            ("veto", 70, "signal_gate_veto_demote_disabled"),
         )
         self.assertEqual(
-            verifier._evaluate_signal_gate({"signal_score": 70, "harm_class": "functional"}, cur_bl="blocking", sg_cfg=sg)[:2],
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 84, "harm_class": "ux"},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=False,
+            ),
+            ("veto", 84, "signal_gate_veto_demote_disabled"),
+        )
+
+        # Opt-in allow_demote=True allows 70..84 blocking->non_blocking demotion for non-HIGH_HARM
+        self.assertEqual(
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 70, "harm_class": "functional"},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+            )[:2],
             ("demote", 70),
         )
         self.assertEqual(
-            verifier._evaluate_signal_gate({"signal_score": 84, "harm_class": "ux"}, cur_bl="blocking", sg_cfg=sg)[:2],
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 84, "harm_class": "ux"},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+            )[:2],
             ("demote", 84),
         )
         # Never upgrades non_blocking
         self.assertEqual(
-            verifier._evaluate_signal_gate({"signal_score": 95, "harm_class": "functional"}, cur_bl="non_blocking", sg_cfg=sg)[:2],
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 95, "harm_class": "functional"},
+                cur_bl="non_blocking", sg_cfg=sg, allow_demote=True,
+            )[:2],
             ("noop", 95),
         )
         self.assertEqual(
-            verifier._evaluate_signal_gate({"signal_score": 85, "harm_class": "functional"}, cur_bl="blocking", sg_cfg=sg)[:2],
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 85, "harm_class": "functional"},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+            )[:2],
             ("noop", 85),
         )
 
-        # HIGH_HARM_CLASSES asymmetric safety net
+        # HIGH_HARM_CLASSES asymmetric safety net even with allow_demote=True
         for harm in ("security_privacy", "data_loss_or_duplicate", "unrecoverable_state"):
             self.assertEqual(
-                verifier._evaluate_signal_gate({"signal_score": 50, "harm_class": harm}, cur_bl="blocking", sg_cfg=sg)[:2],
+                verifier._evaluate_signal_gate(
+                    {"confirmed": True, "signal_score": 50, "harm_class": harm},
+                    cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+                )[:2],
                 ("veto", 50),
             )
             self.assertEqual(
-                verifier._evaluate_signal_gate({"signal_score": 78, "harm_class": harm}, cur_bl="blocking", sg_cfg=sg)[:2],
+                verifier._evaluate_signal_gate(
+                    {"confirmed": True, "signal_score": 78, "harm_class": harm},
+                    cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+                )[:2],
                 ("veto", 78),
             )
             self.assertEqual(
-                verifier._evaluate_signal_gate({"signal_score": 50, "harm_class": harm}, cur_bl="non_blocking", sg_cfg=sg)[:2],
+                verifier._evaluate_signal_gate(
+                    {"confirmed": True, "signal_score": 50, "harm_class": harm},
+                    cur_bl="non_blocking", sg_cfg=sg, allow_demote=True,
+                )[:2],
                 ("veto", 50),
             )
 
         # Fail-closed on missing / non-int / bool / out-of-range signal_score
         for bad in (None, True, False, "75", 75.5, -1, 101):
             action, score, _ = verifier._evaluate_signal_gate(
-                {"signal_score": bad, "harm_class": "functional"}, cur_bl="blocking", sg_cfg=sg,
+                {"confirmed": True, "signal_score": bad, "harm_class": "functional"},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=True,
             )
             self.assertEqual((action, score), ("noop", None), f"bad={bad!r}")
 
-        # S2: missing/unknown harm_class fails closed against silent rejection
+        # Missing/unknown harm_class fails closed (never silently rejected or demoted)
         self.assertEqual(
-            verifier._evaluate_signal_gate({"signal_score": 55}, cur_bl="blocking", sg_cfg=sg)[:2],
-            ("demote", 55),
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 55},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+            ),
+            ("veto", 55, "signal_gate_contradiction_kept"),
         )
         self.assertEqual(
-            verifier._evaluate_signal_gate({"signal_score": 55, "harm_class": "unknown"}, cur_bl="non_blocking", sg_cfg=sg)[:2],
-            ("noop", 55),
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 84},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+            ),
+            ("veto", 84, "signal_gate_missing_harm_class"),
+        )
+        self.assertEqual(
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 84, "harm_class": "unknown"},
+                cur_bl="non_blocking", sg_cfg=sg, allow_demote=True,
+            ),
+            ("noop", 84, "signal_gate_missing_harm_class"),
         )
 
         # Disabled gate does nothing
         self.assertEqual(
             verifier._evaluate_signal_gate(
-                {"signal_score": 20, "harm_class": "functional"},
+                {"confirmed": True, "signal_score": 20, "harm_class": "functional"},
                 cur_bl="blocking",
                 sg_cfg={"enabled": False, "reject_below": 70, "blocking_min": 85},
+                allow_demote=True,
             )[:2],
             ("noop", 20),
         )
@@ -201,10 +261,14 @@ class HighSignalGateTest(unittest.TestCase):
                        boundary_violation=False, core_path_failure=False, unverified_assumptions=[],
                        assessment_evidence={k: f"settings.ts:18 {k}" for k in fields}, **fields)
 
-        def action(v):
-            return verifier._evaluate_signal_gate(v, cur_bl="blocking", sg_cfg=self.policy["signal_gate"])[0]
+        def action(v, *, allow_demote=True):
+            return verifier._evaluate_signal_gate(
+                v, cur_bl="blocking", sg_cfg=self.policy["signal_gate"], allow_demote=allow_demote
+            )[0]
 
-        self.assertEqual(action(verdict), "demote")
+        # Default allow_verifier_demote=False vetoes rare_recoverable_edge demotion too
+        self.assertEqual(action(verdict, allow_demote=False), "veto")
+        self.assertEqual(action(verdict, allow_demote=True), "demote")
         for key in verdict:
             with self.subTest(omitted=key):
                 self.assertNotEqual(action({k: v for k, v in verdict.items() if k != key}), "demote")
@@ -214,6 +278,67 @@ class HighSignalGateTest(unittest.TestCase):
                          dict(harm_class="unrecoverable_state"), dict(harm_class="data_loss_or_duplicate"),
                          dict(signal_score=69), dict(signal_score=85)):
             self.assertNotEqual(action({**verdict, **override}), "demote")
+
+    def test_default_allow_verifier_demote_false_and_contradiction_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            config.CFG, {"db_path": os.path.join(tmp, "test.sqlite"), "allow_verifier_demote": False}
+        ):
+            db.init()
+            with db.connect() as c:
+                cid = db.upsert_card(c, "o/r#37", "review", "o/r", 37, "verifying", "abc", "main", payload={})
+                card = {"id": cid, "key": "o/r#37"}
+
+                # All 4 reviewer-reproduced cases stay confirmed + blocking under default allow_verifier_demote=False
+                cases = [
+                    ("func-80", dict(confirmed=True, harm_class="functional", signal_score=80)),
+                    ("no-harm-84", dict(confirmed=True, signal_score=84)),
+                    ("func-60", dict(confirmed=True, harm_class="functional", signal_score=60)),
+                    ("ux-75", dict(confirmed=True, harm_class="ux", signal_score=75)),
+                ]
+                for fp, verdict in cases:
+                    db.upsert_finding(c, cid, "o/r", 37, "abc", fp, fp, "{}", "app.py", 10,
+                                      "high", "high", "pending_verify", blocking_level="blocking")
+                    f = c.execute("SELECT * FROM findings WHERE fp=?", (fp,)).fetchone()
+                    item = dict(finding=f, detail={}, engine="claude", opts={}, blocking_level="blocking")
+                    verifier._apply_verify_result(c, card, item, verdict, 0.2, hybrid=True,
+                                                  done_count=1, total=1, item_durs=[], gpolicy=self.policy)
+                    row = c.execute("SELECT status, blocking_level FROM findings WHERE fp=?", (fp,)).fetchone()
+                    self.assertEqual(tuple(row), ("confirmed", "blocking"), fp)
+
+                # Prompt-compliant confirmed=False distinguishes low-signal Effective FP (50..69) vs FP (0..49)
+                for fp, verdict, expect_reason in (
+                    ("reject-low-55", dict(confirmed=False, harm_class="functional", signal_score=55), "signal_gate_rejected_low_signal"),
+                    ("reject-fp-30", dict(confirmed=False, harm_class="functional", signal_score=30), None),
+                    ("reject-sec-30", dict(confirmed=False, harm_class="security_privacy", signal_score=30), None),
+                ):
+                    db.upsert_finding(c, cid, "o/r", 37, "abc", fp, fp, "{}", "app.py", 12,
+                                      "medium", "high", "pending_verify", blocking_level="blocking")
+                    f = c.execute("SELECT * FROM findings WHERE fp=?", (fp,)).fetchone()
+                    item = dict(finding=f, detail={}, engine="claude", opts={}, blocking_level="blocking")
+                    verifier._apply_verify_result(c, card, item, verdict, 0.2, hybrid=True,
+                                                  done_count=1, total=1, item_durs=[], gpolicy=self.policy)
+                    row = c.execute("SELECT status, body FROM findings WHERE fp=?", (fp,)).fetchone()
+                    self.assertEqual(row["status"], "rejected", fp)
+                    self.assertEqual(json.loads(row["body"]).get("rejected_reason"), expect_reason, fp)
+
+            # Even with allow_verifier_demote=True, contradictory confirmed=True + score<70 is neither rejected nor R6b-demoted
+            with mock.patch.dict(config.CFG, {"allow_verifier_demote": True}), db.connect() as c:
+                cid = c.execute("SELECT id FROM cards WHERE key='o/r#37'").fetchone()["id"]
+                card = {"id": cid, "key": "o/r#37"}
+                fp = "contradict-r6b"
+                db.upsert_finding(c, cid, "o/r", 37, "abc", fp, fp, "{}", "app.py", 15,
+                                  "high", "high", "pending_verify", blocking_level="blocking")
+                f = c.execute("SELECT * FROM findings WHERE fp=?", (fp,)).fetchone()
+                item = dict(finding=f, detail={}, engine="claude", opts={}, blocking_level="blocking")
+                verdict = dict(
+                    confirmed=True, harm_class="functional", signal_score=60,
+                    demote_to="non_blocking", demote_category="base_unexpanded",
+                    demote_evidence="app.py:15", reason="모순 응답",
+                )
+                verifier._apply_verify_result(c, card, item, verdict, 0.2, hybrid=True,
+                                              done_count=1, total=1, item_durs=[], gpolicy=self.policy)
+                row = c.execute("SELECT status, blocking_level FROM findings WHERE fp=?", (fp,)).fetchone()
+                self.assertEqual(tuple(row), ("confirmed", "blocking"))
 
     def test_non_blocking_cap_only_suppresses_unposted_rows(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -251,7 +376,7 @@ class HighSignalGateTest(unittest.TestCase):
 
     def test_score_alone_cannot_close_or_demote_posted_blockers(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
-            config.CFG, {"db_path": os.path.join(tmp, "test.sqlite")}
+            config.CFG, {"db_path": os.path.join(tmp, "test.sqlite"), "allow_verifier_demote": True}
         ):
             db.init()
             with db.connect() as c:
@@ -293,6 +418,17 @@ class HighSignalGateTest(unittest.TestCase):
                                                   done_count=1, total=1, item_durs=[], gpolicy=self.policy)
                     row = c.execute("SELECT * FROM findings WHERE fp=?", (fp,)).fetchone()
                     self.assertEqual(row["blocking_level"], "non_blocking")
+                    # N5: valid R6b category takes precedence over signal_gate low_practical_impact demotion
+                    self.assertEqual(json.loads(row["body"])["demote_category"], "base_unexpanded")
+                    dem_evs = [
+                        json.loads(e["detail"])
+                        for e in c.execute(
+                            "SELECT detail FROM events WHERE key=? AND type='finding_verifier_demoted'",
+                            (card["key"],),
+                        ).fetchall()
+                        if json.loads(e["detail"]).get("fp") == fp
+                    ]
+                    self.assertEqual([e["rule"] for e in dem_evs], ["R6b_verifier_demoted"])
                     rendered = commenter._hybrid_non_blocking_item(row, "o/r", "abc")
                     self.assertNotIn("signal_score", rendered)
                     self.assertNotIn("내부 판정", rendered)
@@ -306,7 +442,7 @@ class HighSignalGateTest(unittest.TestCase):
             old_conc = config.CFG.get("verify_concurrency")
             config.CFG["db_path"] = os.path.join(tmp, "test.sqlite")
             config.CFG["reviews_dir"] = os.path.join(tmp, "reviews")
-            config.CFG["allow_verifier_demote"] = False
+            config.CFG["allow_verifier_demote"] = True
             config.CFG["verify_concurrency"] = 1
             try:
                 db.init()
@@ -350,11 +486,11 @@ class HighSignalGateTest(unittest.TestCase):
                     if "PAT 권한 확대" in target_sec:
                         return {"confirmed": True, "signal_score": 65, "harm_class": "security_privacy", "reason": "보안 경로"}
                     if "3중 조건 현미경 엣지" in target_sec:
-                        return {"confirmed": True, "signal_score": 55, "harm_class": "functional", "reason": "현미경 엣지"}
+                        return {"confirmed": False, "signal_score": 55, "harm_class": "functional", "reason": "현미경 엣지"}
                     if "오류 제보 중복" in target_sec:
                         return {
                             "confirmed": True, "signal_score": 78, "harm_class": "ux",
-                            "demote_to": "non_blocking", "demote_category": "documented_intended_tradeoff",
+                            "demote_to": "non_blocking", "demote_category": "invalid_cat",
                             "demote_evidence": "report.tsx:30",
                             "reason": "signal_score 78점 — 경미 UX 중복",
                         }
@@ -478,8 +614,8 @@ class HighSignalGateTest(unittest.TestCase):
                     config.CFG["verify_concurrency"] = old_conc
 
 
-    def test_handler_risk_files_prioritized_under_max_findings_4_cap(self):
-        """S3: security/risk_files blocking findings survive max_findings=4 ahead of alphabetical files."""
+    def test_handler_blocking_exempt_from_max_findings_and_non_blocking_prioritizes_risk_files(self):
+        """Blocking candidates bypass pre-verify max_findings=4; non_blocking keeps cap=4 & risk_files priority."""
         files = ["a.ts", "b.ts", "c.ts", "d.ts", "z_auth.ts"]
         raw_diff = "".join(
             f"diff --git a/src/{name} b/src/{name}\n--- a/src/{name}\n+++ b/src/{name}\n@@ -1,2 +1,3 @@\n+const x = 1;\n"
@@ -491,7 +627,7 @@ class HighSignalGateTest(unittest.TestCase):
             "reviewers": [{"slot": "primary"}], "approval_state": {},
             "meta": {"title": "feat: mixed", "risk_files": ["src/z_auth.ts"]},
         }
-        cands = [
+        blocking_cands = [
             {
                 "file": f"src/{name}", "line": "1", "rule": f"bug-{name}",
                 "blocking_level": "blocking", "severity": "high", "confidence": "high",
@@ -501,19 +637,59 @@ class HighSignalGateTest(unittest.TestCase):
             }
             for name in files
         ]
-        syn = handler.synthesize_review(
-            self.policy, plan, {"primary": {"findings": cands}}, raw_diff=raw_diff,
+        nb_extra = [
+            {
+                "file": f"src/{name}", "line": "2", "rule": f"nb-{name}",
+                "blocking_level": "non_blocking", "severity": "high", "confidence": "high",
+                "evidence_level": "code_verified", "unverified_assumptions": [],
+                "exit_criteria": "fix", "title": f"nb in {name}",
+                "evidence": "const x = 1;", "problem": "p", "fix": "f",
+            }
+            for name in ("a.ts", "b.ts")
+        ]
+        # 5 blocking + 2 non_blocking under max_findings=4 -> all 5 blocking survive, non_blocking capped
+        syn_blk = handler.synthesize_review(
+            self.policy, plan, {"primary": {"findings": blocking_cands + nb_extra}},
+            raw_diff=raw_diff, defer_non_blocking_cap=True,
         )
-        kept = [f["file"] for f in syn["findings"]]
-        self.assertEqual(len(kept), 4)
-        self.assertEqual(kept[0], "src/z_auth.ts")
-        plan["meta"]["risk_files"] = ["src/" + name for name in files[:-1]]
-        for candidate in cands[:-1]:
-            candidate["severity"] = "medium"
-        syn = handler.synthesize_review(
-            self.policy, plan, {"primary": {"findings": cands}}, raw_diff=raw_diff,
+        self.assertEqual(len(syn_blk["findings"]), 5)
+        self.assertTrue(all(f["blocking_level"] == "blocking" for f in syn_blk["findings"]))
+        self.assertEqual(syn_blk["findings"][0]["file"], "src/z_auth.ts")
+        self.assertEqual([r["reason"] for r in syn_blk["rejected"]], ["max_findings_cap", "max_findings_cap"])
+
+        # 5 non_blocking under max_findings=4 -> capped to 4 with risk_files prioritized
+        nb_cands = [{**c, "blocking_level": "non_blocking", "rule": f"nb-{i}"} for i, c in enumerate(blocking_cands)]
+        syn_nb = handler.synthesize_review(
+            self.policy, plan, {"primary": {"findings": nb_cands}},
+            raw_diff=raw_diff, defer_non_blocking_cap=True,
         )
-        self.assertEqual(syn["findings"][0]["file"], "src/z_auth.ts")
+        self.assertEqual(len(syn_nb["findings"]), 4)
+        self.assertEqual(syn_nb["findings"][0]["file"], "src/z_auth.ts")
+        self.assertEqual([r["reason"] for r in syn_nb["rejected"]], ["max_findings_cap"])
+
+        # 2 blocking + 4 non_blocking under max_findings=4 -> 2 blocking + 2 non_blocking (total 4)
+        syn_mix = handler.synthesize_review(
+            self.policy, plan, {"primary": {"findings": blocking_cands[:2] + nb_cands[:4]}},
+            raw_diff=raw_diff, defer_non_blocking_cap=True,
+        )
+        self.assertEqual(len(syn_mix["findings"]), 4)
+        self.assertEqual(sum(1 for f in syn_mix["findings"] if f["blocking_level"] == "blocking"), 2)
+        self.assertEqual(sum(1 for f in syn_mix["findings"] if f["blocking_level"] == "non_blocking"), 2)
+
+        # S1: review prompt wording matches blocking exemption from max_findings=4 cap
+        assembled = guidelines.assemble_review_prompt(
+            self.policy,
+            engine="codex",
+            pr_types=["logic_state_async"],
+            context_tokens={
+                "REPO": "o/r", "PR": 37, "TITLE": "feat: gate", "AUTHOR": "dev",
+                "HEAD": "abc1234", "DIFF": "+x", "FILES": "a.ts",
+                "PRIOR_FINDINGS": "(none)", "AUTHOR_NOTES": "(none)",
+            },
+        )
+        self.assertIn("`blocking`은 빠짐없이 보고", assembled["prompt"])
+        self.assertNotIn("상한: 전체 최대 `4`건,", assembled["prompt"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(assembled["prompt"]), [])
 
 
 if __name__ == "__main__":

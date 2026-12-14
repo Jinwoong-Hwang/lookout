@@ -1584,10 +1584,10 @@ def synthesize_review(
     non_blocking_count = 0
     nit_count = 0
     for f in merged:
-        if len(final_findings) >= max_findings:
+        bl = f["blocking_level"]
+        if bl != "blocking" and len(final_findings) >= max_findings:
             rejected.append({"fp": f["fp"], "reason": "max_findings_cap"})
             continue
-        bl = f["blocking_level"]
         if bl == "nit":
             if nit_count >= max_nits:
                 rejected.append({"fp": f["fp"], "reason": "max_nit_cap"})
