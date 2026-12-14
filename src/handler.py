@@ -1304,6 +1304,7 @@ def synthesize_review(
     slot_outputs: dict[str, dict],
     *,
     raw_diff: str,
+    defer_non_blocking_cap: bool = False,
     existing_findings: list[dict] | None = None,
     previous_file_hashes: dict[str, str] | None = None,
     legacy_hash_aliases: prdiff.FileHashAliases | None = None,
@@ -1560,14 +1561,16 @@ def synthesize_review(
 
     merged = [c for idx, c in enumerate(candidates) if idx not in dropped_indices]
 
-    # Sort: blocking -> non_blocking -> nit, then severity (high->medium->low), then confidence
+    # Prioritize risk files within the same blocking level and severity.
     bl_rank = {"blocking": 0, "non_blocking": 1, "nit": 2}
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     conf_rank = {"high": 0, "medium": 1, "low": 2}
+    risk_files = set((plan.get("meta") or {}).get("risk_files") or [])
     merged.sort(
         key=lambda f: (
             bl_rank.get(f["blocking_level"], 1),
             sev_rank.get(str(f.get("severity") or "medium").lower(), 1),
+            0 if f["file"] in risk_files else 1,
             conf_rank.get(str(f.get("confidence") or "medium").lower(), 1),
             f["file"],
             f["rule"],
@@ -1599,7 +1602,7 @@ def synthesize_review(
             if conf != "high" and sev != "high":
                 rejected.append({"fp": f["fp"], "reason": "non_blocking_low_confidence_dropped"})
                 continue
-            if non_blocking_count >= max_non_blocking:
+            if non_blocking_count >= max_non_blocking and (not defer_non_blocking_cap or max_non_blocking == 0):
                 rejected.append({"fp": f["fp"], "reason": "max_non_blocking_cap"})
                 continue
             non_blocking_count += 1

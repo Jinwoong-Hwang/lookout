@@ -13,6 +13,8 @@ direct-review-exit-loses-import-edits 와 import-review-edits-not-persisted 가
   · 남의 인스턴스 코멘트의 마커 — 제목·위치만. 상태는 우리가 알 수 없다.
     #10066 은 인스턴스 4대가 붙어 원장 55행 중 41행이 남의 것이었다.
 """
+import json
+
 from . import ghclient
 
 # 상태 → 리뷰어가 읽을 한 마디. 내부 이름을 그대로 노출하면 모델이 오해한다.
@@ -45,11 +47,21 @@ def rows(c, repo: str, pr: int, foreign=None):
             "SELECT * FROM findings WHERE repo=? AND pr_number=? ORDER BY id", (repo, pr)):
         rule = f["fp"].rsplit(":", 1)[-1]
         seen.add(rule)
+        state = PHRASE.get(f["status"], f["status"])
+        if f["status"] == "rejected" and f["body"]:
+            try:
+                det = json.loads(f["body"])
+                if isinstance(det, dict) and det.get("suppressed_reason") == "post_verify_non_blocking_cap":
+                    state = "예산 초과로 미게시(재확인 필요)"
+                elif isinstance(det, dict) and det.get("rejected_reason") == "signal_gate_rejected_low_signal":
+                    state = "실무 영향이 낮아 미게시"
+            except ValueError:
+                pass
         mine.append({
             "rule": rule,
             "where": f"{(f['file'] or '?').split('/')[-1]}:{f['line'] or ''}",
             "title": _cell(f["title"]),
-            "state": PHRASE.get(f["status"], f["status"]),
+            "state": state,
             "note": _cell(f["decision_evidence"] or "", EVIDENCE_CHARS),
         })
     for x in (foreign or []):

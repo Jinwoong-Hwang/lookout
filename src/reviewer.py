@@ -1337,6 +1337,7 @@ def _process_hybrid(c, card, repo_policy: dict):
     ).fetchall()]
     syn = handler.synthesize_review(
         gpolicy, plan, slot_outputs,
+        defer_non_blocking_cap=True,
         raw_diff=raw_diff,
         existing_findings=existing_rows,
         previous_file_hashes=prev_hashes,

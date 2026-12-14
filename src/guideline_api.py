@@ -165,6 +165,7 @@ def get_guidelines_overview() -> dict:
         "files": files,
         "perspectives": perspectives,
         "budgets": policy.get("budgets") or {},
+        "signal_gate": policy.get("signal_gate") or {},
         "comment_intros": policy.get("comment_intros") or {},
         "validation": issues,
     }

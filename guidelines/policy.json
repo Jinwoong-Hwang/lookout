@@ -6,9 +6,14 @@
     "max_diff_chars": 120000,
     "max_author_notes_chars": 24000,
     "max_domain_guidelines": 3,
-    "max_findings": 8,
-    "max_non_blocking_findings": 3,
+    "max_findings": 4,
+    "max_non_blocking_findings": 1,
     "max_nit_findings": 0
+  },
+  "signal_gate": {
+    "enabled": true,
+    "reject_below": 70,
+    "blocking_min": 85
   },
   "large_pr": {
     "max_changed_lines": 1000,

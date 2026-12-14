@@ -22,7 +22,7 @@ LOG = logging.getLogger(__name__)
 MAX_OVERRIDE_BYTES = 128 * 1024
 OVERRIDE_POLICY = "policy.override.json"
 _OVERRIDE_KEYS = frozenset({
-    "budgets", "large_pr", "exclude_globs", "coverage_exempt_globs",
+    "budgets", "large_pr", "signal_gate", "exclude_globs", "coverage_exempt_globs",
     "types", "domain_priority", "comment_intros", "risk_signals",
 })
 _LAYER_DIRS = frozenset({"00-core", "10-domains", "20-engines", "30-stages"})
@@ -218,6 +218,15 @@ def _effective_policy(builtin, override_text, issues):
                 _issue(issues, OVERRIDE_POLICY, key, "must be a list of type ids")
         elif not isinstance(value, dict):
             _issue(issues, OVERRIDE_POLICY, key, "must be an object")
+        elif key == "signal_gate":
+            base_sg = policy.get("signal_gate")
+            if not isinstance(base_sg, dict):
+                policy["signal_gate"] = copy.deepcopy(guidelines.DEFAULT_SIGNAL_GATE)
+            for field, field_value in value.items():
+                if field in guidelines._SIGNAL_GATE_FIELDS:
+                    policy["signal_gate"][field] = field_value
+                else:
+                    _issue(issues, OVERRIDE_POLICY, f"{key}.{field}", "unknown policy field")
         else:
             allowed = guidelines._POLICY_LIMITS.get(key, policy[key])
             for field, field_value in value.items():

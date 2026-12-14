@@ -42,11 +42,13 @@ _POLICY_LIMITS = {
     },
     "large_pr": {"max_changed_lines": (50, 5_000), "max_changed_files": (5, 200)},
 }
+DEFAULT_SIGNAL_GATE = {"enabled": True, "reject_below": 70, "blocking_min": 85}
+_SIGNAL_GATE_FIELDS = frozenset({"enabled", "reject_below", "blocking_min"})
 STAGE_TOKENS = {
     "verify": {
         "required": frozenset("REPO PR HEAD FILE PROBLEM DIFF".split()),
         "allowed": frozenset(
-            ("REPO PR HEAD MERGE_BASE FILE LINE BLOCKING_LEVEL EVIDENCE_LEVEL "
+            ("REPO PR PR_TITLE HEAD MERGE_BASE FILE LINE BLOCKING_LEVEL EVIDENCE_LEVEL "
              "UNVERIFIED_ASSUMPTIONS EXIT_CRITERIA REGRESSION_RISK TITLE PROBLEM FIX DIFF "
              "FILES PRIOR_FINDINGS AUTHOR_NOTES").split()
         ),
@@ -246,6 +248,22 @@ def _validate_policy(data: dict, base_dir: str | Mapping, *, issues: list | None
             value = limits.get(key)
             check(type(value) is int and low <= value <= high, f"{section}.{key}",
                   f"must be an integer in [{low}, {high}]")
+
+    if "signal_gate" in data:
+        sg = mapping(data.get("signal_gate"), "signal_gate")
+        unknown_sg = sorted(set(sg) - _SIGNAL_GATE_FIELDS)
+        if unknown_sg:
+            check(False, "signal_gate", f"unknown field(s): {unknown_sg}")
+        if "enabled" in sg:
+            check(type(sg["enabled"]) is bool, "signal_gate.enabled", "must be a boolean")
+        rb = sg.get("reject_below", DEFAULT_SIGNAL_GATE["reject_below"])
+        bm = sg.get("blocking_min", DEFAULT_SIGNAL_GATE["blocking_min"])
+        rb_ok = check(type(rb) is int and 0 <= rb <= 100, "signal_gate.reject_below",
+                      "must be an integer in [0, 100]")
+        bm_ok = check(type(bm) is int and 0 <= bm <= 100, "signal_gate.blocking_min",
+                      "must be an integer in [0, 100]")
+        if rb_ok and bm_ok:
+            check(rb <= bm, "signal_gate.reject_below", "must be <= signal_gate.blocking_min")
 
     excluded = strings(data.get("exclude_globs"), "exclude_globs")
     for pattern in excluded:
@@ -877,6 +895,25 @@ def assemble_merge_prompt(
     }
 
 
+def signal_gate_config(policy: dict | None) -> dict:
+    """Return normalized signal_gate settings from a guideline policy (disabled when absent)."""
+    sg = policy.get("signal_gate") if isinstance(policy, dict) else None
+    if not isinstance(sg, dict):
+        return {"enabled": False, "reject_below": 70, "blocking_min": 85}
+    enabled = sg.get("enabled")
+    rb = sg.get("reject_below", DEFAULT_SIGNAL_GATE["reject_below"])
+    bm = sg.get("blocking_min", DEFAULT_SIGNAL_GATE["blocking_min"])
+    rb_i = rb if (type(rb) is int and 0 <= rb <= 100) else DEFAULT_SIGNAL_GATE["reject_below"]
+    bm_i = bm if (type(bm) is int and 0 <= bm <= 100) else DEFAULT_SIGNAL_GATE["blocking_min"]
+    if rb_i > bm_i:
+        rb_i, bm_i = DEFAULT_SIGNAL_GATE["reject_below"], DEFAULT_SIGNAL_GATE["blocking_min"]
+    return {
+        "enabled": bool(enabled) if type(enabled) is bool else True,
+        "reject_below": rb_i,
+        "blocking_min": bm_i,
+    }
+
+
 def assemble_verify_prompt(
     policy: dict,
     *,
@@ -888,7 +925,8 @@ def assemble_verify_prompt(
     shared_rel = policy["portable_bundles"]["shared_verify_closure"]
     rel = policy["stage_guidelines"]["verify"]
     shared_body = _read_guideline(base_dir, shared_rel)
-    stage_body = _render_stage("verify", _read_guideline(base_dir, rel), tokens)
+    render_tokens = {"PR_TITLE": "(미기재)", **tokens}
+    stage_body = _render_stage("verify", _read_guideline(base_dir, rel), render_tokens)
     prompt = f"{shared_body}\n\n---\n\n{stage_body}"
     return {
         "prompt": prompt,
