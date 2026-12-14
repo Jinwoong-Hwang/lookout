@@ -891,6 +891,125 @@ class EvalHarnessTest(unittest.TestCase):
         _, added_again = eval_metrics.merge_rubric_additions(enriched_ds, decoded["rubric_additions"])
         self.assertEqual(added_again, 0)
 
+    def test_run_blind_separates_keys_and_suppresses_named_results(self) -> None:
+        import contextlib
+        import io
+        import runpy
+        from unittest.mock import patch
+
+        cli = runpy.run_path(str(ROOT / "eval-run.py"))
+        env = cli["cmd_run"].__globals__
+        env["HOME"] = str(self.tmp)
+        suite = self.tmp / "suite.json"
+        suite.write_text(json.dumps({"cases": [{"case_id": "case1"}]}))
+
+        def worker(cmd, **kwargs):
+            out = Path(cmd[cmd.index("--out-json") + 1])
+            out.write_text(json.dumps({"case_id": "case1", "status": "ok"}))
+            self.assertEqual(kwargs["capture_output"], blind)
+
+        for blind in (True, False):
+            args = cli["build_parser"]().parse_args([
+                "run", "--suite", str(suite), "--target", "Alpha=.", "--target", "Beta=.",
+                *(["--blind"] if blind else [])])
+            buf = io.StringIO()
+            with patch.dict(env, _git_rev_parse=lambda ref: "abc"), patch.object(
+                subprocess, "run", side_effect=worker
+            ), contextlib.redirect_stdout(buf):
+                args.func(args)
+            reports = self.tmp / ".eval/reports"
+            self.assertEqual(bool(list(reports.glob("*scorecard.md"))), not blind)
+            self.assertEqual("Alpha" in buf.getvalue(), not blind)
+            self.assertEqual("gate=" in buf.getvalue(), not blind)
+            self.assertTrue(list(reports.glob("*blind.json")))
+            self.assertFalse(list(reports.glob("*.keymap.json")))
+            self.assertTrue(list((self.tmp / ".eval/keys").glob("*.keymap.json")))
+
+    def test_worker_write_violation_guard_blocks_github_writes(self) -> None:
+        for method in ("pr_comment", "pr_approve", "pr_review_comment"):
+            with self.subTest(method=method):
+                self._assert_worker_rejects(method)
+
+    def _assert_worker_rejects(self, method: str) -> None:
+        """Verify isolated `_worker` raises WriteViolation (rc=4) if any stage attempts pr_comment."""
+        fake_wt = self.tmp / method
+        (fake_wt / "src").mkdir(parents=True)
+        (fake_wt / "config.json").write_text(json.dumps({"gh_bin": "true"}), encoding="utf-8")
+        (fake_wt / "src" / "__init__.py").write_text("", encoding="utf-8")
+        (fake_wt / "src" / "config.py").write_text(
+            "CFG = {'gh_bin': 'true', 'db_path': '', 'repo_cache_dir': ''}\n"
+            "def resolve_bin(x): return x\n"
+            "def subprocess_env(): return {}\n",
+            encoding="utf-8",
+        )
+        (fake_wt / "src" / "db.py").write_text(
+            "import sqlite3\n"
+            "from . import config\n"
+            "def connect():\n"
+            "    c = sqlite3.connect(config.CFG['db_path'])\n"
+            "    c.row_factory = sqlite3.Row\n"
+            "    return c\n"
+            "def init():\n"
+            "    with connect() as c:\n"
+            "        c.execute('CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, key TEXT, kind TEXT, repo TEXT, pr_number INTEGER, status TEXT, head_sha TEXT, base_sha TEXT, payload TEXT, engine TEXT)')\n"
+            "        c.execute('CREATE TABLE IF NOT EXISTS findings(id INTEGER PRIMARY KEY, repo TEXT, pr_number INTEGER, fp TEXT, title TEXT, body TEXT, file TEXT, line TEXT, severity TEXT, confidence TEXT, status TEXT, blocking_level TEXT)')\n"
+            "        c.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, type TEXT, detail TEXT)')\n"
+            "def upsert_card(c, key, kind, repo, pr, status, head, base, payload=None):\n"
+            "    c.execute('INSERT INTO cards(key,kind,repo,pr_number,status,head_sha,base_sha,payload) VALUES(?,?,?,?,?,?,?,?)', (key,kind,repo,pr,status,head,base,'{}'))\n"
+            "    return c.execute('SELECT last_insert_rowid()').fetchone()[0]\n",
+            encoding="utf-8",
+        )
+        (fake_wt / "src" / "ghclient.py").write_text(
+            "def pr_view(r, p): return {'title': 't', 'headRefOid': 'abc', 'baseRefName': 'main'}\n"
+            "def pr_comment(*a, **k): raise RuntimeError('should be monkeypatched')\n"
+            "def pr_approve(*a, **k): raise RuntimeError('should be monkeypatched')\n",
+            encoding="utf-8",
+        )
+        (fake_wt / "src" / "notify.py").write_text("def send(*a, **k): pass\n", encoding="utf-8")
+        (fake_wt / "src" / "engines.py").write_text("def run(*a, **k): return '{}'\n", encoding="utf-8")
+        (fake_wt / "src" / "prompt_tpl.py").write_text("def render(name, **k): return ''\n", encoding="utf-8")
+        (fake_wt / "src" / "prdiff.py").write_text("def fetch(c, card): return ''\n", encoding="utf-8")
+        (fake_wt / "src" / "worktree.py").write_text("def local_diff(*a, **k): return ''\n", encoding="utf-8")
+        (fake_wt / "src" / "reviewer.py").write_text(
+            "def process(c, card):\n"
+            "    c.execute(\"UPDATE cards SET status='commenting' WHERE id=?\", (card['id'],))\n",
+            encoding="utf-8",
+        )
+        (fake_wt / "src" / "verifier.py").write_text("def process(c, card): pass\n", encoding="utf-8")
+        (fake_wt / "src" / "commenter.py").write_text(
+            "from . import ghclient\n"
+            "def process(c, card):\n"
+            "    getattr(ghclient, '%s')('org/app', 1, 'illegal write')\n" % method,
+            encoding="utf-8",
+        )
+
+        case_file = self.tmp / "case.json"
+        out_file = self.tmp / (method + ".json")
+        case_file.write_text(json.dumps({
+            "case_id": "test:app-1",
+            "repo": "org/app",
+            "pr_number": 1,
+            "head_sha": "abc1234567",
+            "base_sha": "main",
+            "replay_heads": ["abc1234567"],
+        }), encoding="utf-8")
+
+        proc = subprocess.run(
+            [
+                sys.executable, str(ROOT / "eval-run.py"), "_worker",
+                "--target-dir", str(fake_wt),
+                "--case-json", str(case_file),
+                "--out-json", str(out_file),
+                "--scratch-dir", str(self.tmp / "scratch"),
+                "--pipeline", "legacy",
+            ],
+            capture_output=True, text=True,
+        )
+        res = json.loads(out_file.read_text(encoding="utf-8"))
+        self.assertEqual(proc.returncode, 4, f"rc={proc.returncode} res={res} stderr={proc.stderr}")
+        self.assertEqual(res["status"], "write_violation")
+        self.assertIn("GitHub write blocked", res["error"])
+
     def test_match_requires_description_and_full_path(self) -> None:
         ds = eval_metrics.build_dataset_draft(str(self.db_path))
         item = next(c for c in ds["cases"] if c["category"] == "recall_bug")["rubric"]["must_catch"][0]
