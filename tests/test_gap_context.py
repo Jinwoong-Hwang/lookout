@@ -1,11 +1,12 @@
 """Offline pass-gap fixtures. All GitHub access is mocked."""
 import json
+import tempfile
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from src import comment_digest as digest, config, gap_context as context
+from src import comment_digest as digest, config, db, gap_context as context
 
 
 class ContextTest(unittest.TestCase):
@@ -157,6 +158,97 @@ class ContextTest(unittest.TestCase):
         self.assertIn("다시 허용하기", issue["text"])
         self.data["gap_context"] = ctx
         self.assertEqual(self.judge(dict(self.group, defer_quote=line))["groups"][0]["disposition"], "deferred")
+
+    def test_budget_limit_only_blocks_dependent_groups(self):
+        # First pull consumes issue, pull and compare. The second consumes
+        # issue and pull, leaving no GET for the unrelated third document.
+        def fetch(path, deadline):
+            if "/compare/" in path:
+                return {"status": "ahead"}
+            n = int(path.split("/")[-1])
+            return dict(url="https://api.github.com/" + path, number=n, state="closed",
+                        pull_request={}, merged=n == 10583, merge_commit_sha="b"*40)
+
+        with patch.object(context, "_get", side_effect=fetch) as calls, \
+             patch.object(context.code_citations, "_mirror_dir", return_value=""):
+            ctx = self.collect("#10584\n#10585")
+        self.assertEqual(calls.call_count, 5)
+        self.assertEqual(ctx["documents"][-1]["lookup"], "limit")
+        self.data["gap_context"] = ctx
+        blocker = dict(self.group, gap_verdict="likely_missed_blocker", harm_class="core_goal_incomplete",
+                       context_ref_ids=["pr", "team/app#10583"])
+        old = self.judge(blocker)["groups"][0]
+        self.assertIn("lens_key", old)
+        self.data["lens_clearance"] = dict(digest_id=51, head_sha=self.head, keys=[old["lens_key"]])
+        self.assertEqual(self.judge(blocker)["pass_gap"]["cleared_by_digest"], 51)
+        dependent = dict(blocker, context_ref_ids=["pr", ctx["documents"][-1]["id"]])
+        self.assertNotIn("lens_key", self.judge(dependent)["groups"][0])
+        ctx["documents"][-1].update(lookup="ok", kind="issue", state="open")
+        self.assertEqual(self.judge(blocker)["pass_gap"]["cleared_by_digest"], 51)
+        ctx["documents"][1]["inclusion"] = "absent"
+        self.assertEqual(self.judge(blocker)["pass_gap"]["focus_ids"], ["g1"])
+
+    def test_timestamp_only_changes_preserve_clearance(self):
+        blocker = dict(self.group, gap_verdict="likely_missed_blocker", harm_class="core_goal_incomplete")
+        old = self.judge(blocker)["groups"][0]
+        self.data["lens_clearance"] = dict(digest_id=51, head_sha=self.head, keys=[old["lens_key"]])
+        issue = next(d for d in self.data["gap_context"]["documents"] if d["kind"] == "issue")
+        issue["updated"] = "later"
+        self.assertEqual(self.judge(blocker)["pass_gap"]["cleared_by_digest"], 51)
+        issue["state"] = "closed"
+        self.assertEqual(self.judge(blocker)["pass_gap"]["focus_ids"], ["g1"])
+        issue.update(state="open", lookup="limit")
+        self.assertNotIn("lens_key", self.judge(blocker)["groups"][0])
+
+    @patch.object(digest, "_contract_text", return_value="fixture")
+    def test_previous_v5_key_requires_exact_evidence(self, _contract):
+        # Captured from a02f72c with the fixed contract above.
+        key = "b12a5eca1e4f463f455252668998c29697a287a4dff56817fa1f394bf2cd90fe"
+        self.data["lens_clearance"] = dict(digest_id=51, head_sha=self.head, keys=[key])
+        blocker = dict(self.group, gap_verdict="likely_missed_blocker", harm_class="core_goal_incomplete")
+        self.assertEqual(self.judge(blocker)["pass_gap"]["cleared_by_digest"], 51)
+        self.data["gap_context"]["documents"][0]["text"] += " edited"
+        self.assertIsNone(self.judge(blocker)["pass_gap"]["cleared_by_digest"])
+
+    def test_refresh_reuses_only_equivalent_inputs(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(config.CFG, db_path=tmp + "/cache.sqlite"))
+        db.init()
+        c = self.enterContext(db.connect())
+        cid = db.upsert_card(c, "approve:team/app#10289", "approve", "team/app", 10289,
+                             "approve_blocked", head_sha=self.head, payload={})
+        finding = dict(id=7, status="resolved", blocking_level="non_blocking", signal_score="1")
+        self.data.update(our_ledger_findings=[finding], comments_total=1, reviews_total=1)
+        issue = next(d for d in self.data["gap_context"]["documents"] if d["kind"] == "issue")
+        self.enterContext(patch.object(digest, "collect_and_prepare", return_value=self.data))
+        model = self.enterContext(patch.object(digest.engines, "run_json", return_value={"groups": [self.group]}))
+
+        def refresh(force=False):
+            now = db.now()
+            did = c.execute("""INSERT INTO pr_comment_digests
+                (card_id, repo, pr_number, head_sha, status, engine, model, effort,
+                 run_token, lease_until, created_at, updated_at)
+                VALUES(?, 'team/app', 10289, ?, 'running', 'agy', 'm', 'high', 'test', ?, ?, ?)""",
+                (cid, self.head, now+900, now, now)).lastrowid
+            digest.run_digest_job(did, mode="pass_gap", force=force)
+            row = digest._get(c, did)
+            self.assertEqual(row["status"], "ready", row["error"])
+
+        refresh()
+        prompt = digest._build_prompt(self.data)
+        issue["updated"] = "later"
+        finding["signal_score"] = "2"
+        refresh()
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(digest._build_prompt(self.data), prompt)
+        issue["text"] += " changed"
+        refresh()
+        self.assertEqual(model.call_count, 2)
+        finding["decision_evidence"] = "new evidence"
+        refresh()
+        self.assertEqual(model.call_count, 3)
+        refresh(force=True)
+        self.assertEqual(model.call_count, 4)
 
     def test_same_evidence_retains_with_new_digest_but_changes_reopen(self):
         blocker = dict(self.group, gap_verdict="likely_missed_blocker", harm_class="core_goal_incomplete")

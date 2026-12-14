@@ -205,6 +205,26 @@ def _hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def evidence_context(ctx):
+    """GitHub updated_at can move without any change to the evidence."""
+    if not ctx:
+        return {}
+    return {**ctx, "documents": [
+        {k: v for k, v in doc.items() if k != "updated"} for doc in ctx.get("documents", [])
+    ]}
+
+
+def _group_context(ctx, sources, refs):
+    # Keep the PR and replies, plus server-bound citations and direct dependencies.
+    # A model cannot hide a dependency explicitly named by a source or its reply.
+    docs = ctx.get("documents", [])
+    origins = sources.union(d["id"] for d in docs if d["kind"] == "author_reply"
+                            and sources.intersection(d["for"]))
+    relevant = [d for d in docs if d["kind"] in {"pr_body", "author_reply"}
+                or d["id"] in refs or origins.intersection(d.get("origins", []))]
+    return {**ctx, "documents": relevant}
+
+
 def apply_clearance(collected, groups, contract):
     """Only verified identical issues can inherit a previous focused review.
 
@@ -215,17 +235,23 @@ def apply_clearance(collected, groups, contract):
     ctx = collected.get("gap_context") or {}
     candidates = sorted((c["ref_id"], c.get("body_sha"), c.get("updated_at"), c.get("review_state"),
                          c.get("is_resolved"), c.get("is_outdated")) for c in collected["candidates"])
-    snapshot = _hash([collected["repo"], collected["pr_number"], collected["head_sha"], contract,
-                      collected.get("diff_sha"), collected.get("file_context_sha"), candidates, ctx,
+
+    def snapshot(context):
+        return _hash([collected["repo"], collected["pr_number"], collected["head_sha"], contract,
+                      collected.get("diff_sha"), collected.get("file_context_sha"), candidates, context,
                       collected.get("comments_total"), collected.get("reviews_total"),
                       collected.get("threads_unavailable"), collected.get("threads_truncated")])
+
     active = any(f["blocking_level"] == "blocking" and f["status"] in
                  {"open", "posted", "confirmed", "unresolved"} for f in collected.get("our_ledger_findings", []))
     if (active or collected.get("local_dryrun_blocking_count") or collected.get("candidates_omitted")
             or collected.get("threads_unavailable") or collected.get("threads_truncated")
-            or any(doc.get("lookup", "ok") != "ok" for doc in ctx.get("documents", []))):
+            or any(doc.get("lookup", "ok") not in {"ok", "limit"} for doc in ctx.get("documents", []))):
         return
     reusable = set(previous.get("keys", [])) if previous.get("head_sha") == collected["head_sha"] else set()
+    evidence = evidence_context(ctx)
+    # Pre-change v5 keys are reusable only on an exact full-context match.
+    original = snapshot(ctx) if reusable else None
     for group in groups:
         if (group["gap_verdict"] not in {"likely_missed_blocker", "needs_check"}
                 or group["external_only"] or group["gap_verdict_downgraded"]):
@@ -233,14 +259,21 @@ def apply_clearance(collected, groups, contract):
         locations = sorted((c["path"], c["start_line"], c["end_line"]) for c in group["code_citations"])
         if not locations:
             continue
-        key = _hash([snapshot, sorted(s["ref_id"] for s in group["sources"]), locations,
-                     sorted(group["affected_files"]), group["harm_class"], group["gap_verdict"],
-                     sorted(group["related_finding_ids"]), group["category"],
-                     sorted(d["id"] for d in group["context_refs"])])
-        group["lens_key"] = key
-        if key not in reusable:
+        sources = sorted(s["ref_id"] for s in group["sources"])
+        refs = sorted(d["id"] for d in group["context_refs"])
+        relevant = _group_context(evidence, set(sources), refs)
+        if any(d.get("lookup") == "limit" for d in relevant["documents"]):
             continue
-        reusable.remove(key)
+        identity = [sources, locations, sorted(group["affected_files"]), group["harm_class"],
+                    group["gap_verdict"], sorted(group["related_finding_ids"]), group["category"], refs]
+        key = _hash([snapshot(relevant), *identity])
+        group["lens_key"] = key
+        if not reusable:
+            continue
+        match = key if key in reusable else _hash([original, *identity])
+        if match not in reusable:
+            continue
+        reusable.remove(match)
         group.update(prior_gap_verdict=group["gap_verdict"], prior_gap_reason=group["gap_reason"],
                      cleared_by_digest=previous["digest_id"], gap_verdict="contract_non_blocking",
                      disposition="lens_cleared", disposition_label=LABELS["lens_cleared"],

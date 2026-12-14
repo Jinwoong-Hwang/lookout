@@ -1514,6 +1514,13 @@ def _contract_text() -> str:
         return ""
 
 
+def _gap_ledger_evidence(collected):
+    # The ranking score is bookkeeping. Keep decisions, rationale and locations
+    # identical in the model input and cache key.
+    return [{k: v for k, v in finding.items() if k != "signal_score"}
+            for finding in collected.get("our_ledger_findings") or []]
+
+
 def compute_input_sha256(
     collected: dict,
     *,
@@ -1560,11 +1567,11 @@ def compute_input_sha256(
             "review_completed_iso": str(collected.get("review_completed_iso") or ""),
             "diff_sha": str(collected.get("diff_sha") or ""),
             "file_context_sha": str(collected.get("file_context_sha") or "none"),
-            "context": collected.get("gap_context", {}),
+            "context": gap_context.evidence_context(collected.get("gap_context")),
             "lens_clearance": collected.get("lens_clearance"),
             "local_blockers": collected.get("local_dryrun_blocking_count"),
             "activity_counts": [collected.get("comments_total"), collected.get("reviews_total")],
-            "ledger_sha": hashlib.sha256(json.dumps(collected.get("our_ledger_findings") or [], sort_keys=True).encode("utf-8")).hexdigest()[:16],
+            "ledger_sha": hashlib.sha256(json.dumps(_gap_ledger_evidence(collected), sort_keys=True).encode("utf-8")).hexdigest()[:16],
         })
     return hashlib.sha256(json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -1602,8 +1609,8 @@ def _build_prompt(collected: dict) -> str:
     }
     if mode == "pass_gap":
         llm_payload["review_completed_at"] = str(collected.get("review_completed_iso") or "")
-        llm_payload["our_ledger_findings"] = list(collected.get("our_ledger_findings") or [])
-        llm_payload["gap_context"] = collected.get("gap_context", {})
+        llm_payload["our_ledger_findings"] = _gap_ledger_evidence(collected)
+        llm_payload["gap_context"] = gap_context.evidence_context(collected.get("gap_context"))
     safe_json = _escape_untrusted_tags(json.dumps(llm_payload, ensure_ascii=False, indent=2))
     values = {"__TIMELINE_JSON__": safe_json}
     if mode == "pass_gap":
