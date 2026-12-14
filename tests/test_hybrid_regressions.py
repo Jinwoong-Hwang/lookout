@@ -2341,6 +2341,7 @@ class HybridRegressionsTest(unittest.TestCase):
             ],
         }
         with db.connect() as c, \
+             mock.patch.object(router, "WATCH_AUTHORS", set()), \
              mock.patch.object(ghclient, "pr_view", return_value=pr_info):
             router.ensure_pr_cards(c, repo, pr, source="poll")
             c.commit()
