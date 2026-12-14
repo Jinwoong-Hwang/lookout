@@ -299,7 +299,7 @@ def _monitor_github_state():
          "monitor_active_stale", "review"),
         (["commented"], monitor.process_commented, "monitor_commented", "review"),
         (["triage", "failed"], monitor.process_triage, "monitor_triage", "review"),
-        (["approve_blocked"], monitor.process_approve_stale,
+        (["approve_blocked", "review_posting"], monitor.process_approve_stale,
          "monitor_approve_stale", "approve"),
         (["done"], monitor.process_done, "monitor_done", None),
     ]

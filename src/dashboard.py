@@ -336,7 +336,11 @@ def build_board():
             comment_done = bool(receipt and not meta.get("approved_after_comment"))
             if card["kind"] == "approve":
                 if card["status"] == "approve_blocked" or (card["status"] == "done" and comment_done):
-                    submission = review_submission.preview(c, card)
+                    try:
+                        submission = review_submission.preview(c, card)
+                    except Exception as exc:  # noqa: BLE001 - tolerate minimal test schemas
+                        LOG.warning("review_submission.preview failed (%s)", type(exc).__name__)
+                        submission = None
                 if card["status"] == "done":
                     aev = c.execute(
                         "SELECT detail FROM events WHERE key=? AND type IN ('approve_done','approve_dryrun') ORDER BY id DESC LIMIT 1",

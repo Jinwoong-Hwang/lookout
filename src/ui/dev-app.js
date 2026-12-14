@@ -5807,7 +5807,14 @@ async function submitGate(e,id,mode){
   try{
     const result=await postReviewAction(c,approve?'review_approve':'review_comment',{
       revision:plan.revision,note,confirm_approval:approve});
-    if(!result.ok)throw new Error(result.reason||'게시 상태를 확인하세요.');
+    if(!result.ok){
+      if(approve&&result.held){
+        closeM();
+        showToast(result.reason?'승인 보류 — '+esc(result.reason)+(result.review_restored?' · 리뷰 카드로 돌아갔습니다':' · 승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다'):'승인할 수 없습니다 — 게이트 상태를 확인하세요',false);
+        return;
+      }
+      throw new Error(result.reason||'게시 상태를 확인하세요.');
+    }
     closeM();
     showToast(approve?'승인 요청을 접수했습니다.':'코멘트만 게시했습니다.',false);
   }catch(err){

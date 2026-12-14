@@ -1,4 +1,5 @@
 """Tests for deleting/excluding non-blocking findings from dashboard cards."""
+from contextlib import contextmanager
 import json
 import os
 import shutil
@@ -7,7 +8,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from src import approver, commenter, config, dashboard, db, ghclient, review_store
+from src import (approver, commenter, config, dashboard, db, feedback, ghclient,
+                 monitor, poller, review_store, review_submission, tick)
 
 
 HEAD1 = "a" * 40
@@ -180,6 +182,308 @@ class NonBlockingDeleteTest(unittest.TestCase):
                                                for s in ("APPROVED", "COMMENTED"))
             with mock.patch.object(ghclient, "my_login", return_value="me"):
                 self.assertTrue(ghclient.my_approved("org/repo", 123, HEAD1))
+
+    def _add_foreign_blocker(self, rev_id, *, repo="acme/web-app", pr=4201, fp_suffix="foreign-1"):
+        with db.connect() as c:
+            fp = f"{repo}#{pr}:ci/a.yml:{fp_suffix}"
+            db.upsert_finding(
+                c, rev_id, repo, pr, HEAD1, fp,
+                "타 리뷰어 차단 지적",
+                json.dumps({"problem": "외부 차단", "fix": "수정"}, ensure_ascii=False),
+                "ci/a.yml", "12", "high", "high", "posted",
+                blocking_level="blocking",
+            )
+            c.execute("UPDATE findings SET comment_id='exists' WHERE fp=?", (fp,))
+
+    def test_blocked_hybrid_approve_holds_and_restores_review_card_while_disabling_comment(self):
+        self.enterContext(mock.patch.dict(config.CFG, dry_run_comments=False, dry_run_approve=False))
+        rev_id, gate_id, _ = self._seed_approve_with_non_blocking(count=1)
+        self._add_foreign_blocker(rev_id)
+        self.enterContext(mock.patch.object(ghclient, "my_approved", return_value=False))
+        self.enterContext(mock.patch.object(ghclient, "pr_view", return_value={
+            "state": "OPEN", "headRefOid": HEAD1, "isDraft": False, "author": {"login": "writer"}}))
+        kick = self.enterContext(mock.patch.object(dashboard, "kick_approve_async"))
+        post = self.enterContext(mock.patch.object(ghclient, "pr_review_comment", side_effect=self._receipt))
+        approve_api = self.enterContext(mock.patch.object(ghclient, "pr_approve", return_value="{}"))
+
+        card = next(x for x in dashboard.build_board() if x["id"] == gate_id)
+        plan = card["review_submission"]
+        self.assertTrue(plan["can_approve"])
+        self.assertTrue(plan["comment_disabled"])
+        self.assertIn("foreign_blocking_open", card["approve_blockers"])
+
+        # review_comment refuses without closing the gate
+        comment_res = dashboard.submit_review({
+            "action": "review_comment", "card_id": gate_id,
+            "head_sha": HEAD1, "revision": plan["revision"],
+        })
+        self.assertFalse(comment_res["ok"])
+        self.assertNotIn("held", comment_res)
+        post.assert_not_called()
+
+        # unconfirmed review_approve must not mutate gate state
+        unconfirmed = dashboard.submit_review({
+            "action": "review_approve", "card_id": gate_id,
+            "head_sha": HEAD1, "revision": plan["revision"], "confirm_approval": False,
+        })
+        self.assertFalse(unconfirmed["ok"])
+        self.assertNotIn("held", unconfirmed)
+        with db.connect() as c:
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (gate_id,)).fetchone()["status"],
+                             "approve_blocked")
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (rev_id,)).fetchone()["status"],
+                             "archived")
+
+        # confirmed review_approve performs hold + restores review card to commented
+        res = dashboard.submit_review({
+            "action": "review_approve", "card_id": gate_id,
+            "head_sha": HEAD1, "revision": "stale-after-blocker", "confirm_approval": True,
+        })
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("held"))
+        self.assertTrue(res.get("review_restored"))
+        self.assertIn("미해결 타 리뷰어 차단 1건", res["reason"])
+        kick.assert_not_called()
+        approve_api.assert_not_called()
+        with db.connect() as c:
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (gate_id,)).fetchone()["status"],
+                             "archived")
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (rev_id,)).fetchone()["status"],
+                             "commented")
+
+    def test_blocked_hybrid_unknown_source_holds_without_restoring_and_after_comment_refuses(self):
+        self.enterContext(mock.patch.dict(config.CFG, dry_run_comments=False, dry_run_approve=False))
+        # A) gate_source_unknown keeps gate in approve_blocked with review_restored=False
+        rev_id, gate_id, _ = self._seed_approve_with_non_blocking(pr=4202, count=1)
+        with db.connect() as c:
+            db.merge_payload(c, gate_id, {"review_attempt_id": "other-attempt"})
+        kick = self.enterContext(mock.patch.object(dashboard, "kick_approve_async"))
+        card = next(x for x in dashboard.build_board() if x["id"] == gate_id)
+        self.assertTrue(card["review_submission"]["comment_disabled"])
+        res = dashboard.submit_review({
+            "action": "review_approve", "card_id": gate_id,
+            "head_sha": HEAD1, "revision": card["review_submission"]["revision"], "confirm_approval": True,
+        })
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("held"))
+        self.assertFalse(res.get("review_restored"))
+        kick.assert_not_called()
+        with db.connect() as c:
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (gate_id,)).fetchone()["status"],
+                             "approve_blocked")
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (rev_id,)).fetchone()["status"],
+                             "archived")
+
+        # B) done(after_comment) refuses without reviving archived review card (prevents duplicate live cards)
+        req = self._decision()
+        self.assertTrue(dashboard.submit_review(req)["ok"])
+        done_card = self.board_card()
+        self.assertEqual(done_card["status"], "done")
+        with db.connect() as c:
+            rev_row = c.execute(
+                "SELECT id FROM cards WHERE kind='review' AND repo='acme/web-app' AND pr_number=4201"
+            ).fetchone()
+        self._add_foreign_blocker(rev_row["id"], fp_suffix="foreign-after-comment")
+        res_after = dashboard.submit_review({
+            "action": "review_approve", "card_id": done_card["id"],
+            "head_sha": HEAD1, "revision": done_card["review_submission"]["revision"], "confirm_approval": True,
+        })
+        self.assertFalse(res_after["ok"])
+        self.assertNotIn("held", res_after)
+        with db.connect() as c:
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (done_card["id"],)).fetchone()["status"],
+                             "done")
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (rev_row["id"],)).fetchone()["status"],
+                             "archived")
+
+    def test_legacy_and_doc_approve_gates_not_blocked_by_foreign_finding(self):
+        self.enterContext(mock.patch.dict(config.CFG, dry_run_comments=False, dry_run_approve=False))
+        kick = self.enterContext(mock.patch.object(dashboard, "kick_approve_async"))
+        for idx, (pipeline, profile_type) in enumerate((("legacy", "code"), ("hybrid", "doc"))):
+            pr = 4300 + idx
+            repo = "acme/web-app"
+            with db.connect() as c:
+                rev_id = db.upsert_card(
+                    c, f"pr-auto-review:{repo}#{pr}:review:{HEAD1}", "review", repo, pr, "archived", HEAD1,
+                    payload={"review_pipeline": pipeline, "review_policy": {
+                        "profile_type": profile_type, "comment_policy": "global", "approval_allowed": True}},
+                )
+                gate_id = db.upsert_card(
+                    c, f"pr-auto-review:{repo}#{pr}:approve:{HEAD1}", "approve", repo, pr, "approve_blocked", HEAD1,
+                    blocked=1,
+                    payload={"review_pipeline": pipeline, "review_card_id": rev_id, "review_policy": {
+                        "profile_type": profile_type, "comment_policy": "global", "approval_allowed": True}},
+                )
+            self._add_foreign_blocker(rev_id, repo=repo, pr=pr, fp_suffix=f"legacy-{idx}")
+            card = next(x for x in dashboard.build_board() if x["id"] == gate_id)
+            self.assertEqual(card["approve_blockers"], [])
+            self.assertFalse(card["review_submission"]["comment_disabled"])
+            res = dashboard.submit_review({
+                "action": "review_approve", "card_id": gate_id, "head_sha": HEAD1,
+                "revision": card["review_submission"]["revision"], "confirm_approval": True,
+            })
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["mode"], "approve")
+            with db.connect() as c:
+                self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (gate_id,)).fetchone()["status"],
+                                 "approving")
+        self.assertEqual(kick.call_count, 2)
+
+    def test_review_posting_auto_cleanup_in_poller_and_monitor_respects_lock(self):
+        repo = "acme/web-app"
+        self.enterContext(mock.patch.dict(config.CFG, allowlist=[repo], dry_run_comments=False, dry_run_approve=False))
+        self.enterContext(mock.patch.object(feedback, "snapshot_pr"))
+
+        # 1) poller archives review_posting for closed PR and leaves OPEN PR alone
+        with db.connect() as c:
+            db.set_meta(c, f"onboarded:{repo}", "1")
+            closed_id = db.upsert_card(c, f"pr-auto-review:{repo}#4401:approve:{HEAD1}", "approve",
+                                       repo, 4401, "review_posting", HEAD1, blocked=1, payload={})
+            open_id = db.upsert_card(c, f"pr-auto-review:{repo}#4402:approve:{HEAD1}", "approve",
+                                     repo, 4402, "review_posting", HEAD1, blocked=1, payload={})
+            raced_id = db.upsert_card(c, f"pr-auto-review:{repo}#4403:approve:{HEAD1}", "approve",
+                                      repo, 4403, "review_posting", HEAD1, blocked=1, payload={})
+            db.mark_seen_head(c, repo, 4402, HEAD1)
+
+        @contextmanager
+        def finish_raced_on_lock():
+            with db.connect() as c2:
+                c2.execute("UPDATE cards SET status='done' WHERE id=? AND status='review_posting'", (raced_id,))
+            yield
+
+        with mock.patch.object(ghclient, "pr_list_open", return_value=[{"number": 4402, "headRefOid": HEAD1}]), \
+             mock.patch.object(approver, "_approve_lock", side_effect=finish_raced_on_lock):
+            with db.connect() as c:
+                poller.poll(c)
+        with db.connect() as c:
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (closed_id,)).fetchone()["status"],
+                             "archived")
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (open_id,)).fetchone()["status"],
+                             "review_posting")
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (raced_id,)).fetchone()["status"],
+                             "done")
+
+        # 2) monitor.process_approve_stale lock-race check (must not overwrite a card that just completed to done)
+        with db.connect() as c:
+            mon_raced_id = db.upsert_card(c, f"pr-auto-review:{repo}#4406:approve:{HEAD1}", "approve",
+                                          repo, 4406, "review_posting", HEAD1, blocked=1, payload={})
+            mon_raced = c.execute("SELECT * FROM cards WHERE id=?", (mon_raced_id,)).fetchone()
+
+        @contextmanager
+        def finish_mon_raced():
+            with db.connect() as c2:
+                c2.execute("UPDATE cards SET status='done' WHERE id=? AND status='review_posting'", (mon_raced_id,))
+            yield
+
+        with mock.patch.object(approver, "_approve_lock", side_effect=finish_mon_raced):
+            with db.connect() as c:
+                monitor.process_approve_stale(c, mon_raced, {"state": "MERGED", "headRefOid": HEAD1})
+        with db.connect() as c:
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (mon_raced_id,)).fetchone()["status"],
+                             "done")
+
+        # 3) tick._monitor_github_state archives MERGED & stale-head review_posting, keeps OPEN same-head
+        with db.connect() as c:
+            merged_id = db.upsert_card(c, f"pr-auto-review:{repo}#4404:approve:{HEAD1}", "approve",
+                                       repo, 4404, "review_posting", HEAD1, blocked=1, payload={})
+            stale_id = db.upsert_card(c, f"pr-auto-review:{repo}#4405:approve:{HEAD1}", "approve",
+                                      repo, 4405, "review_posting", HEAD1, blocked=1, payload={})
+
+        states = {
+            (repo, 4402): {"state": "OPEN", "headRefOid": HEAD1},
+            (repo, 4403): {"state": "OPEN", "headRefOid": HEAD1},
+            (repo, 4404): {"state": "MERGED", "headRefOid": HEAD1},
+            (repo, 4405): {"state": "OPEN", "headRefOid": HEAD0},
+            (repo, 4406): {"state": "OPEN", "headRefOid": HEAD1},
+        }
+        with mock.patch.object(ghclient, "pr_states", return_value=states), \
+             mock.patch.object(ghclient, "pr_view", side_effect=AssertionError("unexpected pr_view")), \
+             mock.patch.object(monitor.health, "observe_scalar_state"), \
+             mock.patch.object(monitor.health, "observe_live_pr_meta"):
+            tick._monitor_github_state()
+        with db.connect() as c:
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (open_id,)).fetchone()["status"],
+                             "review_posting")
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (merged_id,)).fetchone()["status"],
+                             "archived")
+            self.assertEqual(c.execute("SELECT status FROM cards WHERE id=?", (stale_id,)).fetchone()["status"],
+                             "archived")
+
+    def test_build_board_tolerates_preview_exception_without_failing_board(self):
+        _, gate_id, _ = self._seed_approve_with_non_blocking(pr=4501, count=1)
+        with mock.patch.object(review_submission, "preview", side_effect=RuntimeError("sensitive-payload")):
+            with self.assertLogs(dashboard.__name__, level="WARNING") as logs:
+                board = dashboard.build_board()
+        card = next(x for x in board if x["id"] == gate_id)
+        self.assertIsNone(card["review_submission"])
+        self.assertIn("RuntimeError", "\n".join(logs.output))
+        self.assertNotIn("sensitive-payload", "\n".join(logs.output))
+
+    def test_approve_note_truncates_over_limit_and_rejects_non_string(self):
+        req = self._decision()
+        base_approve = dict(req, action="review_approve", confirm_approval=True)
+        # Non-string note rejected
+        self.assertFalse(dashboard.submit_review({**base_approve, "note": 123})["ok"])
+        self.assertFalse(dashboard.submit_review({**base_approve, "note": ["x"]})["ok"])
+        # Non-empty note on review_comment still rejected
+        self.assertFalse(dashboard.submit_review({**req, "note": "memo"})["ok"])
+        # Over-1200-char note succeeds and is truncated to MAX_APPROVE_NOTE_CHARS like main
+        long_note = "A" * (approver.MAX_APPROVE_NOTE_CHARS + 250)
+        res = dashboard.submit_review({**base_approve, "note": long_note})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["mode"], "approve")
+        with db.connect() as c:
+            gate = c.execute("SELECT payload FROM cards WHERE id=?", (req["card_id"],)).fetchone()
+            saved = json.loads(gate["payload"])["operator_approve_note"]
+        self.assertEqual(len(saved), approver.MAX_APPROVE_NOTE_CHARS)
+        self.assertEqual(saved, "A" * approver.MAX_APPROVE_NOTE_CHARS)
+
+    def test_submit_gate_js_hold_toast_matches_unblock_contract(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        html = dashboard.HTML
+        start = html.index("const submittingGates=new Set();")
+        end = html.index("function mergeApproveBodyWithNote(")
+        submit_src = html[start:end]
+        esc_src = html[html.index("function esc("):html.index("\n", html.index("function esc("))]
+        harness = esc_src + "\n" + submit_src + r"""
+const calls = [];
+let closed = 0, loaded = 0, nextResult = null;
+function closeSplitMenu(){}
+function closeM(){closed++;}
+function load(){loaded++;}
+function showToast(msg, spin){calls.push({msg, spin});}
+function buildApproveConfirmMsg(){return '';}
+function confirm(){return true;}
+function reviewTarget(){return {id: 7, review_head: 'a'.repeat(40), review_submission: {revision: 'r1', can_approve: true, approval_dry_run: false, after_comment: false, comment_disabled: false}};}
+async function postReviewAction(){return nextResult;}
+const document = {getElementById(){return null;}};
+(async () => {
+  nextResult = {ok: false, held: true, reason: '미해결 타 리뷰어 차단 1건', review_restored: true};
+  await submitGate({stopPropagation(){}}, 7, 'approve');
+  const first = {closed, loaded, toast: calls.at(-1)};
+
+  nextResult = {ok: false, held: true, reason: '승인 근거 리뷰 미확인(재리뷰 필요)', review_restored: false};
+  await submitGate({stopPropagation(){}}, 7, 'approve');
+  const second = {closed, loaded, toast: calls.at(-1)};
+
+  nextResult = {ok: false, reason: '일반 오류'};
+  await submitGate({stopPropagation(){}}, 7, 'approve');
+  const third = {closed, loaded, toast: calls.at(-1)};
+
+  console.log(JSON.stringify({first, second, third}));
+})();
+"""
+        proc = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["first"]["closed"], 1)
+        self.assertIn("승인 보류 — 미해결 타 리뷰어 차단 1건 · 리뷰 카드로 돌아갔습니다", out["first"]["toast"]["msg"])
+        self.assertEqual(out["second"]["closed"], 2)
+        self.assertIn("승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다",
+                      out["second"]["toast"]["msg"])
+        self.assertEqual(out["third"]["closed"], 2)  # non-held error does not close modal
+        self.assertIn("일반 오류 카드 상태를 확인하세요.", out["third"]["toast"]["msg"])
 
     def test_delete_non_blocking_on_approve_blocked_updates_preview_and_board_without_gh_call(self):
         _, gate_id, fids = self._seed_approve_with_non_blocking(count=2)
