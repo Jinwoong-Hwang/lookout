@@ -1,0 +1,22 @@
+guidelines/policy.json
+  h_f2387f3fa00215 41
+src/pr_classifier.py
+  h_f2387f3fa00215 48-59,176-184,256,260
+tests/test_handler.py
+  h_f2387f3fa00215 119-138
+tests/test_pr_classifier.py
+  h_f2387f3fa00215 49-63
+tests/test_review_coverage.py
+  h_f2387f3fa00215 20-21,24-27,31-45
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "db74b6f339a5e5d8618b4823f414445aa6862c50",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
