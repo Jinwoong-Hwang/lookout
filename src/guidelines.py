@@ -500,7 +500,12 @@ def _check_spec_available(
             # require_verified_model 슬롯(고급 · 차단 검증 Neon-high)은 보류한다.
             listed = (agy_models_fn or engines.agy_models_verified)() or []
             if listed and run_model not in listed:
-                return False, f"model_not_found:{eng}:{run_model}", {}
+                # 단일 모드는 계열과 effort를 분리하지만 agy models는 접미사 ID를 준다.
+                # 검증에만 전체 ID를 사용하고 runner에는 원래 선택한 두 인자를 유지한다.
+                candidate = f"{run_model}-{run_effort}"
+                if not run_effort or engines.is_agy_suffix_model(run_model) or candidate not in listed:
+                    return False, f"model_not_found:{eng}:{run_model}", {}
+                run_model, run_effort = candidate, ""
             if not listed and (require_verified or run_model.startswith(engines.AGY_ADVANCED_PREFIX)):
                 return False, f"model_list_unverified:{eng}:{run_model}", {}
     elif eng == "claude":
