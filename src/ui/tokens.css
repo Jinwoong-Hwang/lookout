@@ -1,0 +1,134 @@
+/* ==========================================================================
+   Lookout Design System — Primitive & Layout Tokens (dev integrated)
+   ========================================================================== */
+@layer tokens, themes, base, legacy, controls, layout, components, views, utilities;
+
+@layer tokens {
+  :root {
+    /* Typography families */
+    --font-sans-pretendard: "Pretendard Variable", "Pretendard", -apple-system, BlinkMacSystemFont,
+      "Apple SD Gothic Neo", "Noto Sans KR", "Segoe UI", Roboto, sans-serif;
+    --font-sans-system: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo",
+      "Segoe UI", Roboto, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco,
+      Consolas, monospace;
+
+    --font-ui: var(--font-sans-pretendard);
+    --font-code: var(--font-mono);
+
+    /* Type scale (scaled by data-font-size) */
+    --font-scale: 1;
+    --text-2xs: calc(10.5px * var(--font-scale));
+    --text-xs: calc(11.5px * var(--font-scale));
+    --text-sm: calc(12.5px * var(--font-scale));
+    --text-base: calc(13.5px * var(--font-scale));
+    --text-md: calc(15px * var(--font-scale));
+    --text-lg: calc(17px * var(--font-scale));
+    --text-xl: calc(20px * var(--font-scale));
+
+    --leading-tight: 1.25;
+    --leading-snug: 1.42;
+    --leading-normal: 1.55;
+    --leading-relaxed: 1.66;
+
+    --weight-regular: 400;
+    --weight-medium: 500;
+    --weight-semibold: 600;
+    --weight-bold: 700;
+
+    /* Primitive spacing */
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+
+    /* Radii */
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 11px;
+    --radius-xl: 14px;
+    --radius-pill: 9999px;
+
+    /* Layout & density dimensions (comfortable defaults) */
+    --sidebar-w: 224px;
+    --sidebar-w-collapsed: 58px;
+    --topbar-h: 52px;
+    --col-min-w: 282px;
+    --col-max-w: 312px;
+    --pad-board: 16px;
+    --gap-board: 12px;
+    --pad-card: 12px 13px;
+    --gap-card: 9px;
+    --pad-row: 9px 13px;
+    --pad-nav: 0 10px;
+    --nav-h: 34px;
+    --btn-py: 6px;
+    --btn-px: 11px;
+
+    /* Z-index hierarchy */
+    --z-sticky: 15;
+    --z-topbar: 20;
+    --z-toast: 140;
+    --z-modal: 1000;
+    --z-menu: 1100;
+
+    /* Motion */
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --dur-fast: 110ms;
+    --dur-base: 170ms;
+  }
+
+  /* Font presets */
+  :root[data-font="pretendard"] { --font-ui: var(--font-sans-pretendard); }
+  :root[data-font="system"]     { --font-ui: var(--font-sans-system); }
+  :root[data-font="mono"]       { --font-ui: var(--font-mono); }
+
+  /* Font size presets */
+  :root[data-font-size="sm"] { --font-scale: 0.92; }
+  :root[data-font-size="md"] { --font-scale: 1; }
+  :root[data-font-size="lg"] { --font-scale: 1.08; }
+
+  /* Density presets */
+  :root[data-density="compact"] {
+    --topbar-h: 46px;
+    --col-min-w: 262px;
+    --col-max-w: 288px;
+    --pad-board: 12px;
+    --gap-board: 9px;
+    --pad-card: 9px 11px;
+    --gap-card: 7px;
+    --pad-row: 7px 11px;
+    --nav-h: 30px;
+    --btn-py: 4px;
+    --btn-px: 9px;
+  }
+  :root[data-density="comfortable"] {
+    --topbar-h: 52px;
+    --col-min-w: 282px;
+    --col-max-w: 312px;
+    --pad-board: 16px;
+    --gap-board: 12px;
+    --pad-card: 12px 13px;
+    --gap-card: 9px;
+    --pad-row: 9px 13px;
+    --nav-h: 34px;
+    --btn-py: 6px;
+    --btn-px: 11px;
+  }
+  :root[data-density="spacious"] {
+    --topbar-h: 58px;
+    --col-min-w: 304px;
+    --col-max-w: 338px;
+    --pad-board: 20px;
+    --gap-board: 16px;
+    --pad-card: 15px 16px;
+    --gap-card: 12px;
+    --pad-row: 12px 15px;
+    --nav-h: 38px;
+    --btn-py: 7px;
+    --btn-px: 13px;
+  }
+}
