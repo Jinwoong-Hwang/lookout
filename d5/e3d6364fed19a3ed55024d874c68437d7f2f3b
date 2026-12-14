@@ -1,0 +1,20 @@
+src/dashboard.py
+  h_03b13cada2edad 1675
+src/ui/dev-app.js
+  h_03b13cada2edad 345-353,429,507-510,512,871,907,1535-1541,1669-1729,1760,1773,1784,1792-1794,1797,1913-1921,1972,1979-1983,2498,2949-2953,2957
+src/ui/shell.css
+  h_03b13cada2edad 975-1032
+tests/test_diagnostic_and_health_slice2.py
+  h_03b13cada2edad 955
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "d5e3d6364fed19a3ed55024d874c68437d7f2f3b",
+  "prompts": {},
+  "humans": {
+    "h_03b13cada2edad": {
+      "author": "woong@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
