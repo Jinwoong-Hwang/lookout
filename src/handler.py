@@ -455,6 +455,8 @@ def format_gap_lens_focus(gap_lens: dict | None) -> list[str]:
                 ln = f":L{ci['start_line']}-L{ci['end_line']}" if ci.get("start_line") else ""
                 cites.append(f"`{ci['path']}{ln}`")
         parts = [f"[집중 쟁점 {idx} · {gv}] {title}"]
+        if t.get("context_refs"):
+            parts.append("참고 항목 (외부 조회 금지) " + ", ".join(t["context_refs"][:3]))
         if files:
             parts.append(f"대상 파일: {files}")
         if cites:

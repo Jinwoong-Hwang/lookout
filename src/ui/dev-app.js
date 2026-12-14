@@ -5906,7 +5906,7 @@ function reReview(e,id,kind,status){e.stopPropagation();
     const fg=cObj&&cObj.foreign_gap;
     const pgd=fg&&fg.pass_gap_digest;
     const glrActive=Boolean(fg&&fg.gap_lens_resolution&&fg.gap_lens_resolution.active);
-    const focusN=(pgd&&!pgd.stale_head&&!pgd.stale_activity)?(Number(pgd.missed_count||0)+Number(pgd.needs_check_count||0)):0;
+    const focusN=(pgd&&!pgd.stale_head&&!pgd.stale_activity)?(pgd.focus_count??(Number(pgd.missed_count||0)+Number(pgd.needs_check_count||0))):0;
     if(!glrActive&&focusN>0){
       const promptFocus=`최신 통과 간극 대조에 미해결 대상 쟁점 ${focusN}건이 있습니다.\n\n[확인] 🎯 대상 쟁점 ${focusN}건만 집중 렌즈 재리뷰 (권장 — 심층 타 계열 우선)\n[취소] 다음 창에서 전체 PR 재리뷰 선택`;
       if(confirm(promptFocus)){act(e,'gap_lens_rereview',id,null,null,pgd.id||0);return;}
