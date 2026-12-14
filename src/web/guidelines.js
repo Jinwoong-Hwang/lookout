@@ -203,10 +203,10 @@
    * ------------------------------------------------------------------ */
   const GL_PERSP_LABELS = {
     security_auth: '보안 · 인증 · 환경설정',
-    logic_state_async: '기능 · 상태 · 비동기 경합',
+    logic_state_async: '기능 · 상태 · 비동기 핵심 결함',
     domain_spec: '도메인 정책 · 스펙 대조',
-    ui_a11y_compat: 'UI · 접근성 · 플랫폼 호환성',
-    structure_refactor: '구조 변경 · 리팩터 · 타입 경계',
+    ui_a11y_compat: 'UI · 플랫폼 핵심 사용성 결함',
+    structure_refactor: '아키텍처 · 계약 경계 · 복잡도',
     test_only: '테스트 보강 · 단언 검증',
     text_only: '단순 텍스트 · 번역 · 문서',
     large_pr: '대형 PR 핵심 경로 우선 검토',
@@ -222,7 +222,7 @@
     '20-engines/claude.md': 'Claude 도구 사용법',
     '20-engines/codex.md': 'Codex 도구 사용법',
     '20-engines/agy.md': 'AGY 도구 사용법',
-    '30-stages/review-lens.md': '사전 리뷰 렌즈 브리프',
+    '30-stages/review-lens.md': '사전 리뷰 렌즈 브리프 (Macro-First)',
     '30-stages/handler-merge.md': '다중 슬롯 후보 병합 판정',
     '30-stages/verify.md': '반증 검증기 (Verifier)',
     '30-stages/closure.md': '기존 지적 해소 판정 (Closure)',
