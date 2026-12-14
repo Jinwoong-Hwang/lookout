@@ -438,6 +438,10 @@ def _is_card_eligible(card) -> bool:
     return bool(card) and card["kind"] in ("review", "approve") and card["status"] in ELIGIBLE_STATUSES
 
 
+def _is_legacy_pass_gap(pg) -> bool:
+    return not isinstance(pg, dict) or pg.get("version") != PASS_GAP_PROMPT_VERSION
+
+
 def lookup(c, *, card_id: int | None = None, digest_id: int | None = None) -> dict:
     """0-LLM, 0-GitHub-API read of latest comment digest state for a card/PR."""
     if digest_id is not None:
@@ -511,6 +515,8 @@ def lookup(c, *, card_id: int | None = None, digest_id: int | None = None) -> di
     item_mode = ""
     if item and isinstance(item.get("result"), dict):
         item_mode = str(item["result"].get("mode") or "standard")
+        if item_mode == "pass_gap":
+            item["legacy"] = _is_legacy_pass_gap(item["result"].get("pass_gap"))
     mode_mismatch = bool(
         item is not None
         and item["status"] == "ready"
@@ -562,7 +568,7 @@ def bulk_latest_pass_gap_digests(c, pr_keys: set[tuple[str, int]]) -> dict[tuple
             "verdict_counts": dict(pg.get("verdict_counts") or {}),
             "pending_count": pg.get("pending_count", 0),
             "cleared_by_digest": pg.get("cleared_by_digest"),
-            "legacy": pg.get("version") != PASS_GAP_PROMPT_VERSION,
+            "legacy": _is_legacy_pass_gap(pg),
             "focus_count": len(pg["focus_ids"]) if "focus_ids" in pg else None,
             "focus_remaining": pg.get("focus_remaining", 0),
             "external_count": sum(bool(g.get("external_only")) and g.get("gap_verdict") == "needs_check"

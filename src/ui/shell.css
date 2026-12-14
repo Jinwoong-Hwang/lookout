@@ -829,7 +829,6 @@
     border-radius: calc(var(--radius-xl) - 1px);
   }
   #digestPanelHost.gap-panel[hidden],
-  #digestPanelHost.gap-panel.cd-collapsed .cd-ctrl,
   #digestPanelHost.gap-panel.cd-collapsed #gapContext,
   #digestPanelHost.gap-panel .cd-ctrl [hidden],
   #gapContext:empty { display: none; }

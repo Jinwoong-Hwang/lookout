@@ -3028,7 +3028,7 @@ function gapPanelState(card,data={}){
   const missed=Number(res?vc.likely_missed_blocker:last?.missed_count)||0;
   const needs=Number(res?vc.needs_check:last?.needs_check_count)||0;
   const pending=res?Math.max(Number(pg?.pending_count||0),(res.needs_review||[]).length+(res.unclassified||[]).length):Number(last?.pending_count||0);
-  const legacy=res?pg?.version!=='v5':last?.legacy;
+  const legacy=res?d.legacy!==false:last?.legacy;
   const requests=fg.changes_requested_reviewers||[];
   const blockers=card.approve_blockers||[];
   const reasons=[], notes=[];
@@ -3092,7 +3092,7 @@ function syncForeignGapFromDigest(card,data){
   const staleHead=Boolean(data.stale_head);
   const staleAct=Boolean(data.stale_activity);
   const pending=Math.max(Number(pg.pending_count||0),(res.needs_review||[]).length+(res.unclassified||[]).length);
-  const legacy=pg.version!=='v5';
+  const legacy=d.legacy!==false;
   card.foreign_gap.pass_gap_digest={
     pending_count:pending,legacy,focus_count:pg.focus_ids?.length,
     id:d.id,
@@ -3323,7 +3323,11 @@ function renderDigestPanel(card,data){
   if(bnd.candidates_omitted)barBits.push(`후보 ${Number(bnd.candidates_omitted)}건 생략`);
   let out=`<div class="cd-bar"><div><b>기준</b>: ${barBits.join(' · ')}</div>${bnd.anchor_reason?`<div style="margin-top:3px">${esc(bnd.anchor_reason)}</div>`:''}${localNote}</div>`;
 
-  if(isPassGapResult&&pgInfo){
+  // The latest digest belongs to the PR and can predate this card's review.
+  const historicalGap=isPassGapResult&&!isPassGapCard;
+  if(historicalGap){
+    out+='<div class="cd-warnbox"><b>이전 대조 결과</b> · 현재 리뷰 상태는 최신화 버튼으로 다시 확인하세요.</div>';
+  }else if(gap&&pgInfo){
     const vc=pgInfo.verdict_counts||{};
     const missedN=Number(vc.likely_missed_blocker||0);
     const dc=pgInfo.disposition_counts;
@@ -3377,7 +3381,7 @@ function renderDigestPanel(card,data){
     out+=`<div class="cd-warnbox" style="margin-top:0;margin-bottom:10px"><b>ℹ️ 경량 요약 캐시 표시 중</b> — 이전 리뷰 단계에서 생성된 요약입니다. 우측 상단 <b>✨ 통과 간극 대조</b>를 눌러 PR diff · 원장 · 계약 기준 비교를 실행하세요.</div>`;
   }
 
-  if(!reviewed&&!(gap?.urgent&&isPassGapResult))out+=`<div class="cd-headline">${esc(res.headline||'')}</div>`;
+  if(!historicalGap&&!reviewed&&!(gap?.urgent&&isPassGapResult))out+=`<div class="cd-headline">${esc(res.headline||'')}</div>`;
 
   const evMeta={
     strong:['✅ 코드 근거 명확','#4ade80','ev-strong'],
@@ -3466,7 +3470,7 @@ function renderDigestPanel(card,data){
           already_in_ledger:'권장: 내 통과 판단 유지 (원장 기처리)',
           needs_check:'권장: 승인 전 해당 코드 직접 확인 후 결정',
         };
-        const gActLbl=cleared?'집중 재리뷰에서 차단 사유 없음 · 아래는 이전 대조 근거':g.group_action_label||gActFallback[g.gap_verdict]||'';
+        const gActLbl=historicalGap?'이전 대조 근거':cleared?'집중 재리뷰에서 차단 사유 없음 · 아래는 이전 대조 근거':g.group_action_label||gActFallback[g.gap_verdict]||'';
         const citesHtml=renderCodeCitationsHtml(g.code_citations,g.rejected_citation_count);
         gapBoxHtml=`<div class="cd-gap-box ${gm[2]}">
           <div class="cd-gap-head"><span>${esc(gActLbl||'내 리뷰 통과 간극 분석')}</span>${downNote}</div>
@@ -3519,7 +3523,7 @@ function renderDigestPanel(card,data){
 
   body.innerHTML=out;
   syncDigestGroupToggle(body);
-  if(isPassGapResult)syncForeignGapFromDigest(card,data);
+  if(gap&&isPassGapResult)syncForeignGapFromDigest(card,data);
   if(!userToggled)setDigestCollapsed(!expand,false);
 }
 function syncDigestGroupToggle(body){

@@ -442,6 +442,24 @@ class PassGapTest(unittest.TestCase):
         self.assertEqual(lk["recommended_mode"], "pass_gap")
         self.assertTrue(lk["mode_mismatch"])
 
+    def test_lookup_and_board_share_pass_gap_version_check(self):
+        rcid, acid, *_ = self._seed_approve_pair()
+        db.set_status(self.c, rcid, "commented")
+        for version, legacy in [("future", False), ("v5", True), (None, True)]:
+            result = {"mode": "pass_gap", "pass_gap": {"version": version}}
+            self.c.execute(
+                """INSERT INTO pr_comment_digests(card_id, repo, pr_number, head_sha, status, engine,
+                                                  group_count, result_json, created_at, updated_at)
+                   VALUES(?, ?, ?, ?, 'ready', 'agy', 0, ?, ?, ?)""",
+                (acid, REPO, PR, HEAD, json.dumps(result), db.now(), db.now()),
+            )
+            with patch.object(comment_digest, "PASS_GAP_PROMPT_VERSION", "future"):
+                detail = comment_digest.lookup(self.c, card_id=rcid)
+                board = comment_digest.bulk_latest_pass_gap_digests(self.c, {(REPO, PR)})
+            self.assertEqual(detail["recommended_mode"], "standard")
+            self.assertIs(detail["digest"]["legacy"], legacy)
+            self.assertIs(board[REPO, PR]["legacy"], legacy)
+
     def test_build_prompt_escapes_untrusted_diff_and_includes_contract(self):
         collected = {
             "mode": "pass_gap",
@@ -545,12 +563,12 @@ if (!cmsg1.includes('내 리뷰 완료 후 작성: 1건')) throw new Error('conf
 renderDigestPanel(card, {{
   eligible: true, recommended_mode: 'pass_gap', mode_mismatch: false, stale_head: false, stale_activity: false,
   digest: {{
-    id: 77, status: 'ready', group_count: 1,
+    id: 77, status: 'ready', legacy: false, group_count: 1,
     result: {{
       mode: 'pass_gap', headline: '비차단 1건',
       boundary: {{ anchor_sha: 'a2431eec20', current_candidates: 1, carried_candidates: 0 }},
       pass_gap: {{
-        version:'v5', summary: '우리 기준 비차단으로 확인됨', review_completed_at: '2026-12-09T01:52:37Z',
+        version:'future', summary: '우리 기준 비차단으로 확인됨', review_completed_at: '2026-12-09T01:52:37Z',
         diff_available: true, diff_omitted_count: 0,
         verdict_counts: {{ likely_missed_blocker: 0, contract_non_blocking: 1, already_in_ledger: 0, needs_check: 0 }},
       }},
@@ -583,12 +601,12 @@ if (!card.foreign_gap.verified_clean || card.foreign_gap.needs_confirm) throw ne
 if (buildApproveConfirmMsg(card) !== '') throw new Error('Q9 confirm should be empty after clean verify');
 if (!els.digestHeadBadges.innerHTML.includes('차단 의견 차이 없음')||!els.digestPanelBody.hidden) throw new Error('clean state');
 for (const extra of [{{unclassified:[{{}}]}},{{needs_review:[{{}}]}},{{pass_gap:{{version:'v3'}}}}]) {{
-  syncForeignGapFromDigest(card,{{digest:{{id:77,status:'ready',result:{{mode:'pass_gap',pass_gap:{{version:'v5'}},...extra}}}}}});
+  syncForeignGapFromDigest(card,{{digest:{{id:77,status:'ready',legacy:Boolean(extra.pass_gap),result:{{mode:'pass_gap',pass_gap:{{version:'v5'}},...extra}}}}}});
   if(card.foreign_gap.verified_clean || !card.foreign_gap.needs_confirm)throw new Error('incomplete verification');
 }}
 if (els.digestForceBtn.textContent!=='🔄 간극 재대조')throw new Error('comparison action missing');
 card.foreign_gap.gap_lens_resolution={{active:true,digest_id:52,target_count:1}};
-const oldData={{eligible:true,recommended_mode:'pass_gap',digest:{{id:52,status:'ready',result:{{
+const oldData={{eligible:true,recommended_mode:'pass_gap',digest:{{id:52,status:'ready',legacy:true,result:{{
   mode:'pass_gap',headline:'승인 보류',boundary:{{}},groups:[{{group_id:'g1',gap_verdict:'likely_missed_blocker'}}],
   pass_gap:{{version:'v4',focus_ids:['g1'],verdict_counts:{{likely_missed_blocker:1}}}}
 }}}}}};
@@ -607,12 +625,12 @@ if(!els.digestPanelBody.hidden||!els.digestHeadBadges.innerHTML.includes('누락
 const base={{...card,foreign_gap:{{health_state:'fresh',has_signal:false}}}};
 renderDigestPanel(base,{{eligible:true}});
 if(!els.digestPanelHost.hidden)throw new Error('empty panel');
-const ready=pg=>({{eligible:true,digest:{{id:91,status:'ready',result:{{mode:'pass_gap',pass_gap:{{version:'v5',...pg}}}}}}}});
+const ready=pg=>({{eligible:true,digest:{{id:91,status:'ready',legacy:false,result:{{mode:'pass_gap',pass_gap:{{version:'v5',...pg}}}}}}}});
 for(const [patch,data,label] of [
   [{{}},ready({{verdict_counts:{{needs_check:1}}}}),'확인 필요'],
   [{{}},ready({{pending_count:2}}),'미검토'],
   [{{}},ready({{focus_remaining:1}}),'집중 검토 잔여'],
-  [{{}},ready({{version:'v4'}}),'이전 기준'],
+  [{{}},{{digest:{{...ready().digest,legacy:true}}}},'이전 기준'],
   [{{}},{{...ready(),stale_head:true}},'새 커밋'],
   [{{}},{{...ready(),stale_activity:true}},'새 댓글'],
   [{{}},{{digest:{{status:'failed',error:'failed'}}}},'대조 실패'],
@@ -626,6 +644,17 @@ for(const [patch,data,label] of [
 }}
 renderDigestPanel(base,{{digest:{{status:'running'}}}});
 if(!els.digestPanelBody.hidden||!els.digestHeadBadges.innerHTML.includes('대조 중'))throw new Error('running');
+const review={{id:420,kind:'review',status:'commented',foreign_gap:{{verified_clean:false}}}};
+const previous=ready({{summary:'승인 가능'}});
+previous.recommended_mode='standard';
+previous.digest.result.headline='승인 가능';
+previous.digest.result.groups=[{{plain_title:'근거 보존',gap_verdict:'contract_non_blocking'}}];
+renderDigestPanel(review,previous);
+const html=els.digestPanelBody.innerHTML;
+if(!html.includes('이전 대조 결과')||!html.includes('근거 보존')||html.includes('승인 가능')||
+   html.includes('통과 판단 유지')||review.foreign_gap.verified_clean)throw new Error('historical gap');
+renderDigestPanel(review,{{digest:{{status:'ready',result:{{mode:'standard',headline:'일반 요약'}}}}}});
+if(!els.digestPanelBody.innerHTML.includes('일반 요약'))throw new Error('standard digest');
 console.log('PASS_GAP_JS_OK');
 """
         proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15)
