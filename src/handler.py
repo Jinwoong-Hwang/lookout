@@ -100,11 +100,17 @@ def _stable_rule(finding: dict) -> str:
     return slug
 
 
-def _count_non_excluded(paths: list[str], exclude_globs: list[str]) -> list[str]:
+def non_excluded_paths(paths: list[str], exclude_globs: list[str]) -> list[str]:
     return [p for p in paths if not any(pr_classifier.match_glob(p, g) for g in exclude_globs)]
 
 
 _is_coverage_exempt = pr_classifier.is_coverage_exempt
+
+
+def coverage_targets_for(paths: list[str], policy: dict) -> tuple[list[str], bool]:
+    """Tests and docs become required when they are the entire review scope."""
+    required = [path for path in paths if not _is_coverage_exempt(path, policy)]
+    return required or paths, bool(required)
 
 
 def _build_coverage_manifest(
@@ -505,7 +511,7 @@ def plan_review(
     exclude_globs = policy.get("exclude_globs") or []
     classification_policy = policy
     changed_paths = list(current_hashes)
-    if changed_paths and exclude_globs and not _count_non_excluded(changed_paths, exclude_globs):
+    if changed_paths and exclude_globs and not non_excluded_paths(changed_paths, exclude_globs):
         LOG.warning("Ignoring exclude_globs for %s#%s because they exclude every changed file", repo, pr_number)
         exclude_globs = []
         classification_policy = {**policy, "exclude_globs": exclude_globs}
@@ -534,11 +540,7 @@ def plan_review(
     # M-1 Stage 0 + A-1 Drain: separate cumulative reviewed coverage from last_file_diff_hashes
     all_chunks = prdiff.split_by_file(raw_diff or "")
     chunk_lens = {p: len(ch) for p, ch, _a, _d in all_chunks if p}
-    has_prod_files = any(not _is_coverage_exempt(p, policy) for p in meta["changed_files"])
-    coverage_targets = [
-        p for p in meta["priority_ordered_files"]
-        if (not has_prod_files) or (not _is_coverage_exempt(p, policy))
-    ]
+    coverage_targets, has_prod_files = coverage_targets_for(meta["priority_ordered_files"], policy)
     coverage_target_set = set(coverage_targets)
 
     # Backward-compat: callers that only pass previous_file_hashes without reviewed_file_hashes
@@ -710,7 +712,7 @@ def plan_review(
     included_set = set(included_files)
     # Coverage invariant (M-1 Stage 0): any coverage target not reviewed/waived and not packed this turn stays omitted
     omitted_code_files = [p for p in pending_before if p not in included_set]
-    omitted_non_excluded = _count_non_excluded(omitted_files, exclude_globs)
+    omitted_non_excluded = non_excluded_paths(omitted_files, exclude_globs)
     omitted_test_doc_files = [
         p for p in omitted_non_excluded
         if has_prod_files and _is_coverage_exempt(p, policy)

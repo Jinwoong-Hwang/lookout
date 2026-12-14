@@ -110,6 +110,34 @@ console.log('TIER_REASON_KO_OK');
             self.assertEqual(proc.returncode, 0, f"node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
             self.assertIn("TIER_REASON_KO_OK", proc.stdout)
 
+    def test_coverage_uses_completed_head_and_saved_policy_for_approval(self):
+        from src import guidelines, review_store
+
+        repo, pr, head = "owner/repo", 23, "b" * 40
+        attempt = "review:coverage"
+        policy = guidelines.load_policy()
+        with mock.patch.dict(config.CFG, reviews_dir=self.dir):
+            review_store.write_guidelines_snapshot(repo, pr, policy)
+            with db.connect() as c:
+                cid = db.upsert_card(c, attempt, "review", repo, pr, head_sha=head, status="archived")
+                db.reserve_attempt(c, attempt, cid, repo, pr, head, guidelines_hash=guidelines.guidelines_hash(policy))
+                db.complete_attempt(c, attempt,
+                                    file_diff_hashes={"core.py": "1", "docs/run.sh": "2", "docs/help.md": "3",
+                                                      "pkg/readme.ko.md": "4", "yarn.lock": "5"},
+                                    included_file_hashes={"core.py": "1", "docs/run.sh": "old", "gone": "old",
+                                                          "docs/help.md": "3"})
+                db.set_partial_review_override(c, repo, pr, head_sha=head, waived_hashes={"docs/run.sh": "2"})
+                meta = {"review_pipeline": "hybrid", "review_attempt_id": attempt, "review_card_id": cid}
+                db.upsert_card(c, "approve:coverage", "approve", repo, pr, "approve_blocked", head, payload=meta)
+            summary = dashboard.build_board()[0]["coverage"]
+            self.assertEqual(summary, {"required_total": 2, "required_reviewed": 1,
+                                       "waived": ["docs/run.sh"], "optional_reviewed": 1,
+                                       "excluded": ["yarn.lock"], "required_pending": [],
+                                       "optional_omitted": ["pkg/readme.ko.md"]})
+            with db.connect() as c:
+                c.execute("UPDATE pr_review_state SET last_completed_head='older'")
+            self.assertIsNone(dashboard.build_board()[0]["coverage"])
+
     def test_detail_modal_unifies_findings_ledger_and_separates_digest_brief(self):
         import json
         import subprocess
@@ -193,10 +221,28 @@ openModal({
   ],
   comments: []
 });
-console.log(JSON.stringify({html: modalEl.innerHTML}));
+const html=modalEl.innerHTML;
+const gate={id:502,kind:'approve',status:'approve_blocked',pipeline:'hybrid',repo:'owner/repo',pr:23,
+  title:'coverage',findings:[],comments:[],omitted_code_files:['docs/run.sh'],
+  coverage:{required_reviewed:1,required_total:2,waived:['docs/run.sh'],optional_reviewed:1,
+            optional_omitted:['docs/<tag>.md'],excluded:['yarn.lock']}};
+openModal(gate);
+const approved=modalEl.innerHTML;
+openModal({...gate,approve_blockers:['foreign_blocking_open']});
+console.log(JSON.stringify({html,approved,held:modalEl.innerHTML}));
 """
         proc = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=True)
-        rendered = json.loads(proc.stdout)["html"]
+        result = json.loads(proc.stdout)
+        rendered = result["html"]
+        self.assertIn("필수 검토 1/2개", result["approved"])
+        self.assertIn("정책 제외 1개", result["approved"])
+        self.assertIn("선택 파일 1개 생략", result["approved"])
+        self.assertIn("필수 파일 1개 수동 생략", result["approved"])
+        self.assertIn("docs/&lt;tag&gt;.md", result["approved"])
+        self.assertNotIn("미검토 파일 목록", result["approved"])
+        self.assertIn("차단 없음", result["approved"])
+        self.assertIn("승인 보류", result["held"])
+        self.assertNotIn("차단 없음", result["held"])
         self.assertIn("내 지적 · 1건 (차단 1)", rendered)
         self.assertEqual(rendered.count("현재 카드에서 철회된 지적"), 1)
         self.assertIn("이전 라운드 해결 지적", rendered)

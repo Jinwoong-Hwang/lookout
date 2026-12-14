@@ -625,6 +625,8 @@ button.btn-withdraw:hover{background:rgba(251,113,133,.20);border-color:var(--ba
 .md-tbl th{background:var(--panel);font-weight:700;color:var(--muted)}
 .tmore{margin-top:8px}
 .tmore summary{cursor:pointer;font-size:11.5px;font-weight:650;color:var(--accent);user-select:none}
+.coverage-more .coverage-group{margin-top:8px;font-size:12px;color:var(--muted)}
+.coverage-more .pre{margin-top:5px;padding:8px 10px;max-height:160px;overflow:auto;overflow-wrap:anywhere;background:var(--panel2);border-radius:7px;font-size:11.5px}
 .tmore .md-full{margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
 .tpurpose-sum{font-size:13px;line-height:1.58;font-weight:600;color:var(--ink);padding:8px 10px;border-radius:8px;background:var(--panel);border-left:3px solid var(--accent)}
 .tmeta-chips{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-top:8px}

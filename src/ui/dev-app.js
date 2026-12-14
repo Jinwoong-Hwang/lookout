@@ -2502,8 +2502,9 @@ function openModal(c,focus){
   const hasRelaxInfo=Boolean(c.relax&&(c.relax.pending_count||c.relax.total_accept_count||c.relax.mode||c.relax.unpublished_reply_count));
   const hasActiveRelax=Boolean(c.relax&&(c.relax.pending_count||c.relax.mode));
 
-  const mblk=Array.isArray(c.lgtm_blockers)?c.lgtm_blockers:[];
-  const hasRealCov=Boolean(c.hybrid_tier||c.reviewed_files_count||(c.omitted_code_files||[]).length||(c.circuit_breaker_files||[]).length||turns);
+  const mblk=c.kind==='approve'?(c.approve_blockers||[]):(c.lgtm_blockers||[]);
+  const coverage=c.coverage;
+  const hasRealCov=Boolean(coverage||c.hybrid_tier||c.reviewed_files_count||(c.omitted_code_files||[]).length||(c.circuit_breaker_files||[]).length||turns);
   const showCov=c.pipeline==='hybrid'&&(hasRealCov||(!isInProgress&&mblk.length));
   if(showCov){
     const openBlkLbl=c.open_blocking?`미해결 차단 ${c.open_blocking}건`:'미해결 차단';
@@ -2520,24 +2521,45 @@ function openModal(c,focus){
         covParts.push(`<span class="tf-size" title="${escA(reasonTitle)}">근거: ${esc(reasonKo)}</span>`);
     }
     if(turns)covParts.push(`<span class="tf-mod">${turns}회차${c.roundtrip_count?` (왕복 ${c.roundtrip_count}회)`:''}</span>`);
-    if(c.reviewed_files_count||c.waived_files_count)
-      covParts.push(`<span class="tf-size">검토 ${c.reviewed_files_count||0}개${c.waived_files_count?` · 검토 생략 ${c.waived_files_count}`:''}</span>`);
+    if(coverage){
+      covParts.push(`<span class="tf-mod">필수 검토 ${coverage.required_reviewed}/${coverage.required_total}개</span>`);
+      if(coverage.optional_reviewed)
+        covParts.push(`<span class="tf-size">선택 검토 ${coverage.optional_reviewed}개</span>`);
+    }else if(c.reviewed_files_count||c.waived_files_count){
+      covParts.push(`<span class="tf-size">누적 검토 ${c.reviewed_files_count||0}개${c.waived_files_count?` · 수동 생략 ${c.waived_files_count}개`:''}</span>`);
+    }
     const blkChips=mblk.length
       ?mblk.map(b=>`<span class="stag" style="${pill('#fbbf24')}">${esc(blkLabels[b]||b)}</span>`).join(' ')
+      :isInProgress?'<span>검토 중</span>'
       :`<span style="color:var(--good);font-weight:700;font-size:12px">차단 없음</span>`;
-    const omitFiles=c.omitted_code_files||[];
+    const waived=new Set(coverage?.waived||[]);
+    const omitFiles=coverage?.required_pending||(c.omitted_code_files||[]).filter(p=>!waived.has(p));
     const extraBoxes=[];
+    const optional=coverage?.optional_omitted||[];
+    const excluded=coverage?.excluded||[];
+    if(optional.length||waived.size||excluded.length){
+      const fileList=(label,reason,files)=>files.length?`<div class="coverage-group">
+        <b>${label} ${files.length}개</b> · ${reason}
+        <div class="pre">${esc(files.join('\n'))}</div></div>`:'';
+      const counts=[excluded.length?`정책 제외 ${excluded.length}개`:'',optional.length?`선택 파일 ${optional.length}개 생략`:'',waived.size?`필수 파일 ${waived.size}개 수동 생략`:''].filter(Boolean);
+      extraBoxes.push(`<details class="tmore coverage-more"><summary>${counts.join(' · ')} · 파일과 사유 보기</summary>
+        ${fileList('선택 파일','미검토 상태여도 승인을 보류하지 않습니다.',optional)}
+        ${fileList('필수 파일','부분검토 통과로 생략했습니다. 검토 완료 수에 포함되지 않습니다.',[...waived])}
+        ${fileList('정책 제외','리뷰 당시 제외 규칙에 해당해 검토 대상에서 빠졌습니다.',excluded)}
+      </details>`);
+    }
     if(omitFiles.length){
       const areas=groupAreasJS(omitFiles,4);
       const areaChips=areas.map(([a,n])=>`<span class="mchip" style="font-size:11px;padding:2px 8px">📁 ${esc(a)} <b>${n}</b></span>`).join('');
       extraBoxes.push(`<div class="msec-box" style="margin-top:8px">
-        <div style="font-size:12px;color:var(--ink);line-height:1.5">📦 변경량이 커서 <b>${omitFiles.length}개 파일</b>은 diff 예산으로 생략되었습니다 · 완료 후 남은 파일 이어서 리뷰 또는 부분검토 통과가 필요합니다.</div>
+        <div style="font-size:12px;color:var(--ink);line-height:1.5">📦 <b>필수 파일 ${omitFiles.length}개</b>가 남았습니다.${mblk.includes('partial_review')&&c.kind==='review'&&c.status==='commented'?' 이어서 리뷰하거나 부분검토 통과를 선택하세요.':''}</div>
         ${areaChips?`<div class="mchips" style="margin-top:8px">${areaChips}</div>`:''}
         <details class="tmore"><summary>미검토 파일 목록 보기 (${omitFiles.length}개)</summary><div class="pre" style="margin-top:6px;font-size:11.5px;color:var(--muted)">${esc(omitFiles.join('\n'))}</div></details>
       </div>`);
     }
-    if((c.oversize_files||[]).length)
-      extraBoxes.push(`<div class="msec-box" style="margin-top:8px;font-size:12px"><b>예산 초과(단일 파일 대형):</b> ${esc(c.oversize_files.join(', '))}</div>`);
+    const oversized=(c.oversize_files||[]).filter(p=>!waived.has(p));
+    if(oversized.length)
+      extraBoxes.push(`<div class="msec-box" style="margin-top:8px;font-size:12px"><b>예산 초과(단일 파일 대형):</b> ${esc(oversized.join(', '))}</div>`);
     if((c.circuit_breaker_files||[]).length)
       extraBoxes.push(`<div class="msec-box err" style="margin-top:8px;font-size:12px"><b>⚠️ 반복 수정 구간 경고:</b> ${esc(c.circuit_breaker_files.join(', '))}</div>`);
     let mbtns='';
