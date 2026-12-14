@@ -1,0 +1,30 @@
+guidelines/00-core/scope-and-blocking.md
+  h_f2387f3fa00215 3-12
+guidelines/20-engines/agy.md
+  h_f2387f3fa00215 1
+guidelines/20-engines/claude.md
+  h_f2387f3fa00215 1
+guidelines/20-engines/codex.md
+  h_f2387f3fa00215 1
+guidelines/policy.json
+  h_f2387f3fa00215 186,189
+src/guidelines.py
+  h_f2387f3fa00215 7,723,1116-1117
+src/web/guidelines.js
+  h_f2387f3fa00215 222-224,523-524
+tests/test_guidelines.py
+  h_f2387f3fa00215 122,127,180-194,333,341-348
+tests/test_guidelines_dashboard.py
+  h_f2387f3fa00215 413-414,432-433
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "13913eaa23f895b9bb45ff5c0cd8fb3aaa7538c7",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
