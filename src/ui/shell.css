@@ -828,6 +828,18 @@
     border-bottom: none;
     border-radius: calc(var(--radius-xl) - 1px);
   }
+  #digestPanelHost.gap-panel[hidden],
+  #digestPanelHost.gap-panel.cd-collapsed .cd-ctrl,
+  #digestPanelHost.gap-panel.cd-collapsed #gapContext,
+  #digestPanelHost.gap-panel .cd-ctrl [hidden],
+  #gapContext:empty { display: none; }
+  #digestPanelHost.gap-panel .cd-ctrl { flex-basis: 100%; justify-content: flex-end; }
+  #digestPanelHost.gap-panel #digestHeadBadges { min-width: 0; flex-wrap: wrap; }
+  .gap-status { font-size: 12px; font-weight: 650; white-space: normal; overflow-wrap: anywhere; }
+  .gap-status.gap-hold { color: var(--bad); }
+  .gap-status.gap-verify { color: var(--warn); }
+  .gap-status.gap-clean { color: var(--good); }
+  #gapContext, .review-model { display: block; margin: 6px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   .mtrack-row {
     background: var(--bg-surface);
     border-color: var(--border-subtle);

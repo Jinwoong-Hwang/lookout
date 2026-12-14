@@ -844,6 +844,8 @@ const baseCard = {
 };
 openModal(baseCard);
 const htmlApproveBlocked = modalEl.innerHTML;
+if(htmlApproveBlocked.split('id="digestPanelHost"').length!==2 || htmlApproveBlocked.includes('foreignGapBannerSlot') || htmlApproveBlocked.indexOf('digestPanelHost')>htmlApproveBlocked.indexOf('apPreviewBody_'))throw Error('digest placement');
+if(!renderApprovalPreview('LGTM\n<sub>리뷰 모델: sample</sub>').includes('<small class="review-model">리뷰 모델: sample</small>'))throw Error('model preview');
 const promptSingle = buildFindingVerifyPrompt(baseCard, [baseCard.findings[0]]);
 const promptAll = buildFindingVerifyPrompt(baseCard, window._OPEN_COPY_FINDINGS);
 openModal({...baseCard, status: 'done'});

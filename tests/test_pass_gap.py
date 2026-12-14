@@ -516,14 +516,14 @@ const makeEl = (id) => ({{
   dataset: {{}}, classList: {{ _s: new Set(), toggle(c,v){{ v?this._s.add(c):this._s.delete(c); }}, contains(c){{ return this._s.has(c); }} }},
   setAttribute(){{}}, querySelector(){{ return null; }}, querySelectorAll(){{ return []; }},
 }});
-['digestPanelHost','digestPanelBody','digestHeadBadges','digestStartBtn','digestRefreshBtn','digestForceBtn','digestCancelBtn','digestEngine','digestTitleToggle','foreignGapBannerSlot'].forEach(id => els[id] = makeEl(id));
+['digestPanelHost','digestPanelBody','digestHeadBadges','digestStartBtn','digestRefreshBtn','digestForceBtn','digestCancelBtn','digestEngine','digestTitleToggle','gapContext'].forEach(id => els[id] = makeEl(id));
 const document = {{ getElementById: id => els[id] || null }};
 {snippet}
 
 // 1) Host HTML differs between approve_blocked and commented
 const hostPass = renderDigestHostHtml({{ status: 'approve_blocked' }});
 const hostStd = renderDigestHostHtml({{ status: 'commented' }});
-if (!hostPass.includes('타 리뷰어 지적 · 내 통과 간극 대조') || !hostPass.includes('자동(심층)')) throw new Error('pass host mismatch');
+if (!hostPass.includes('타 리뷰어 지적 대조') || !hostPass.includes('자동(심층)')) throw new Error('pass host mismatch');
 if (!hostStd.includes('전체 리뷰어 미해결 쟁점 요약') || !hostStd.includes('자동(경량)')) throw new Error('std host mismatch');
 
 // 2) Stage 1 banner & confirm gate
@@ -536,8 +536,8 @@ const card = {{
   }},
 }};
 DATA = [card];
-const b1 = renderForeignGapBannerInner(card);
-if (!b1.includes('타 리뷰어 활동 2건 감지') || !b1.includes('내 리뷰 후 +1건')) throw new Error('banner alert mismatch: ' + b1);
+renderDigestPanel(card,{{eligible:true}});
+if(!els.digestHeadBadges.innerHTML.includes('지적 2건')||!els.gapContext.textContent.includes('내 리뷰 후 +1건'))throw new Error('signal missing');
 const cmsg1 = buildApproveConfirmMsg(card);
 if (!cmsg1.includes('내 리뷰 완료 후 작성: 1건')) throw new Error('confirm msg mismatch');
 
@@ -550,7 +550,7 @@ renderDigestPanel(card, {{
       mode: 'pass_gap', headline: '비차단 1건',
       boundary: {{ anchor_sha: 'a2431eec20', current_candidates: 1, carried_candidates: 0 }},
       pass_gap: {{
-        summary: '우리 기준 비차단으로 확인됨', review_completed_at: '2026-12-09T01:52:37Z',
+        version:'v5', summary: '우리 기준 비차단으로 확인됨', review_completed_at: '2026-12-09T01:52:37Z',
         diff_available: true, diff_omitted_count: 0,
         verdict_counts: {{ likely_missed_blocker: 0, contract_non_blocking: 1, already_in_ledger: 0, needs_check: 0 }},
       }},
@@ -581,7 +581,51 @@ if (!els.digestPanelBody.innerHTML.includes('export const COPY')) throw new Erro
 if (!els.digestPanelBody.innerHTML.includes('실제 코드 확인 (1건)')) throw new Error('provenance badge missing');
 if (!card.foreign_gap.verified_clean || card.foreign_gap.needs_confirm) throw new Error('Q9 live-sync failed');
 if (buildApproveConfirmMsg(card) !== '') throw new Error('Q9 confirm should be empty after clean verify');
-if (!els.foreignGapBannerSlot.innerHTML.includes('통과 간극 대조 완료')) throw new Error('live banner update failed');
+if (!els.digestHeadBadges.innerHTML.includes('차단 의견 차이 없음')||!els.digestPanelBody.hidden) throw new Error('clean state');
+for (const extra of [{{unclassified:[{{}}]}},{{needs_review:[{{}}]}},{{pass_gap:{{version:'v3'}}}}]) {{
+  syncForeignGapFromDigest(card,{{digest:{{id:77,status:'ready',result:{{mode:'pass_gap',pass_gap:{{version:'v5'}},...extra}}}}}});
+  if(card.foreign_gap.verified_clean || !card.foreign_gap.needs_confirm)throw new Error('incomplete verification');
+}}
+if (els.digestForceBtn.textContent!=='🔄 간극 재대조')throw new Error('comparison action missing');
+card.foreign_gap.gap_lens_resolution={{active:true,digest_id:52,target_count:1}};
+const oldData={{eligible:true,recommended_mode:'pass_gap',digest:{{id:52,status:'ready',result:{{
+  mode:'pass_gap',headline:'승인 보류',boundary:{{}},groups:[{{group_id:'g1',gap_verdict:'likely_missed_blocker'}}],
+  pass_gap:{{version:'v4',focus_ids:['g1'],verdict_counts:{{likely_missed_blocker:1}}}}
+}}}}}};
+renderDigestPanel(card,oldData);
+if(!card.foreign_gap.verified_clean||card.foreign_gap.needs_confirm)throw new Error('exact focused review lost');
+if(els.digestPanelBody.innerHTML.includes('승인 보류')||els.digestPanelBody.innerHTML.includes('startGapLensRereview'))throw new Error('stale hold');
+if(els.digestForceBtn.hidden||!els.digestHeadBadges.innerHTML.includes('집중 재리뷰 통과 · 1건')||!els.digestPanelBody.hidden)throw new Error('focused result');
+oldData.digest.id=53;
+renderDigestPanel(card,oldData);
+if(card.foreign_gap.verified_clean||!card.foreign_gap.needs_confirm)throw new Error('wrong digest');
+if(els.digestForceBtn.hidden||els.digestPanelBody.innerHTML.includes('간극 재대조')||!els.digestPanelBody.innerHTML.includes('startGapLensRereview'))throw new Error('actions duplicated or unavailable');
+if(els.digestPanelBody.hidden||!els.digestHeadBadges.innerHTML.includes('승인 보류'))throw new Error('hold hidden');
+toggleDigestPanel();
+renderDigestPanel(card,oldData);
+if(!els.digestPanelBody.hidden||!els.digestHeadBadges.innerHTML.includes('누락 의심'))throw new Error('manual fold');
+const base={{...card,foreign_gap:{{health_state:'fresh',has_signal:false}}}};
+renderDigestPanel(base,{{eligible:true}});
+if(!els.digestPanelHost.hidden)throw new Error('empty panel');
+const ready=pg=>({{eligible:true,digest:{{id:91,status:'ready',result:{{mode:'pass_gap',pass_gap:{{version:'v5',...pg}}}}}}}});
+for(const [patch,data,label] of [
+  [{{}},ready({{verdict_counts:{{needs_check:1}}}}),'확인 필요'],
+  [{{}},ready({{pending_count:2}}),'미검토'],
+  [{{}},ready({{focus_remaining:1}}),'집중 검토 잔여'],
+  [{{}},ready({{version:'v4'}}),'이전 기준'],
+  [{{}},{{...ready(),stale_head:true}},'새 커밋'],
+  [{{}},{{...ready(),stale_activity:true}},'새 댓글'],
+  [{{}},{{digest:{{status:'failed',error:'failed'}}}},'대조 실패'],
+  [{{}},{{mode_mismatch:true}},'경량 요약'],
+  [{{approve_blockers:['foreign_blocking_open']}},ready(),'승인 보류'],
+  [{{triage_hold:{{is_conflict:true}}}},ready(),'머지 충돌'],
+  [{{foreign_gap:{{changes_requested_reviewers:['alice']}}}},ready(),'변경 요청'],
+]){{
+  renderDigestPanel({{...base,...patch}},data);
+  if(els.digestPanelHost.hidden||els.digestPanelBody.hidden||!els.digestHeadBadges.innerHTML.includes(label)||els.digestPanelBody.innerHTML.includes('승인 가능'))throw new Error('warning '+label);
+}}
+renderDigestPanel(base,{{digest:{{status:'running'}}}});
+if(!els.digestPanelBody.hidden||!els.digestHeadBadges.innerHTML.includes('대조 중'))throw new Error('running');
 console.log('PASS_GAP_JS_OK');
 """
         proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15)
