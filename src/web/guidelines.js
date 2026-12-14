@@ -219,9 +219,9 @@
     '00-core/output-schema-converge.md': '3-2. 출력 JSON 스키마 (심층 수렴)',
     '00-core/verification-and-closure.md': '4. 검증 · 3갈래 판정 · 회신 처리 원칙',
     '00-core/author-response-protocol.md': '5. 작성자 PR 리뷰 대응 프로토콜',
-    '20-engines/claude.md': 'Claude 보정 (구체 값 트레이스 · 자가 반박)',
-    '20-engines/codex.md': 'Codex 보정 (diff 외부 대조 · 4대 경계)',
-    '20-engines/agy.md': 'AGY 보정 (확인 사실 압축 보고)',
+    '20-engines/claude.md': 'Claude 도구 사용법',
+    '20-engines/codex.md': 'Codex 도구 사용법',
+    '20-engines/agy.md': 'AGY 도구 사용법',
     '30-stages/review-lens.md': '사전 리뷰 렌즈 브리프',
     '30-stages/handler-merge.md': '다중 슬롯 후보 병합 판정',
     '30-stages/verify.md': '반증 검증기 (Verifier)',
@@ -520,7 +520,8 @@
         '<div><div class="gl-sec-h"><span>핵심 계약</span></div><div class="gl-list">' +
           coreFiles.map(function (f) { return fileBtn(f, f.path.replace(/^00-core\//, '')); }).join('') +
         '</div></div>' +
-        '<div><div class="gl-sec-h"><span>엔진 보정</span></div><div class="gl-list">' +
+        '<div><div class="gl-sec-h"><span>엔진별 도구 사용법</span></div>' +
+          '<div class="gl-note">도구 사용법만 작성하세요. 리뷰 판정 기준은 핵심 계약에서 관리합니다.</div><div class="gl-list">' +
           engineFiles.map(function (f) { return fileBtn(f, f.path.replace(/^20-engines\//, '')); }).join('') +
         '</div></div>' +
         '<div><div class="gl-sec-h"><span>단계 지침</span></div><div class="gl-list">' +

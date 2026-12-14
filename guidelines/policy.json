@@ -183,10 +183,10 @@
   ],
   "domain_priority": [
     "security_auth",
-    "logic_state_async",
-    "ui_a11y_compat",
-    "domain_spec",
     "structure_refactor",
+    "logic_state_async",
+    "domain_spec",
+    "ui_a11y_compat",
     "test_only",
     "text_only"
   ],

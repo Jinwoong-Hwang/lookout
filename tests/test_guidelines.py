@@ -119,12 +119,12 @@ class GuidelinesTest(unittest.TestCase):
             selected,
             [
                 "10-domains/security-auth-env.md",
+                "10-domains/structure-refactor.md",
                 "10-domains/logic-state-async.md",
-                "10-domains/ui-a11y-compat.md",
                 "10-domains/large-pr.md",
             ],
         )
-        self.assertEqual(omitted, ["structure_refactor", "text_only"])
+        self.assertEqual(omitted, ["ui_a11y_compat", "text_only"])
 
         with self.assertRaises(guidelines.GuidelineError):
             guidelines.select_domain_guidelines(self.policy, ["not_a_real_type"])
@@ -176,6 +176,21 @@ class GuidelinesTest(unittest.TestCase):
         # Unknown explicit engine -> GuidelineError
         with self.assertRaises(guidelines.GuidelineError):
             guidelines.resolve_slot_model(slot, explicit_engine="bogus", availability_fn=avail_both)
+
+    def test_builtin_review_contract_is_identical_across_auto_engines(self):
+        # Domain trimming must not remove the core checks for partial failures.
+        for types in (["logic_state_async", "ui_a11y_compat"],
+                      ["security_auth", "structure_refactor", "logic_state_async", "ui_a11y_compat"]):
+            with self.subTest(types=types):
+                prompts = [
+                    guidelines.assemble_review_prompt(
+                        self.policy, engine=engine, pr_types=types, context_tokens=_sample_context()
+                    )["prompt"]
+                    for engine in ("claude", "codex", "agy")
+                ]
+                self.assertEqual(len(set(prompts)), 1)
+                for check in ("부분 실패", "복구 경로", "전역 메모리"):
+                    self.assertIn(check, prompts[0])
 
     def test_assemble_review_prompt_single_schema_and_budget_trimming(self):
         out = guidelines.assemble_review_prompt(
@@ -315,7 +330,7 @@ class GuidelinesTest(unittest.TestCase):
             self.assertNotIn("JSON ONLY", res_skill["skill_md"])
             self.assertEqual(guidelines._PLACEHOLDER_RE.findall(res_skill["skill_md"]), [])
 
-            # 2) --format rules with explicit --target agy / claude / codex includes engine calibration
+            # 2) Target-specific exports keep tool notes without assigning review duties.
             for eng in ("claude", "codex", "agy"):
                 out_file = os.path.join(tmp, f"rules-{eng}.md")
                 res_rules = guidelines.export_agent_bundle(
@@ -323,6 +338,14 @@ class GuidelinesTest(unittest.TestCase):
                     domains="security_auth,logic_state_async", out_path=out_file,
                 )
                 self.assertIn(f"20-engines/{eng}.md", res_rules["files_included"])
+                for role in ("author", "reviewer", "both"):
+                    skill = guidelines.export_agent_bundle(
+                        self.policy, fmt="skill", role=role, target=eng, domains="core-only"
+                    )["skill_md"]
+                    ref = f"references/20-{eng}.md"
+                    self.assertEqual(skill.count(ref), 1)
+                    self.assertIn(f"`{ref}` — 도구 사용법을 확인할 때만 참조", skill)
+                    self.assertNotIn("엔진 보정", skill)
                 self.assertIn("10-domains/security-auth-env.md", res_rules["files_included"])
                 self.assertNotIn("00-core/author-response-protocol.md", res_rules["files_included"])
                 self.assertEqual(guidelines._PLACEHOLDER_RE.findall(res_rules["content"]), [])
