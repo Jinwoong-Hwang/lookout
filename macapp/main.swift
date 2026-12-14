@@ -167,7 +167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         wv.autoresizingMask = [.width, .height]
         wv.navigationDelegate = self
         wv.uiDelegate = self
-        if let old = webView { old.stopLoading(); old.removeFromSuperview() }
+        // 클릭받은(first responder) 옛 WKWebView 는 창에서 떼어도 창이 계속 붙잡아 WebContent 가 안 죽었다(2026-12-11 재현)
+        if let old = webView { w.makeFirstResponder(nil); old.stopLoading(); old.removeFromSuperview() }
         w.contentView?.addSubview(wv)
         wv.load(URLRequest(url: url))
         webView = wv
@@ -191,8 +192,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             NSLog("Lookout: 화면 프로세스 교체 age=%ds %@", Int(age), why)
             installWebView(url: URL(string: DASH_URL)!, restore: state)
         }
-        // 쓰던 글(textarea)이 있으면 4시간까지는 기다린다. 페이지가 굳어 답이 없으면 5초 뒤 그냥 바꾼다.
-        let probe = "JSON.stringify({busy:[...document.querySelectorAll('textarea')].some(t=>t.value.trim()),s:{VIEW,REPO}})"
+        // 저장 안 한 입력이나 돌고 있는 지침 실행이 있으면 4시간까지는 기다린다(판정은 페이지의 lookoutBusy,
+        // textarea 검사는 lookoutBusy 가 없는 옛 대시보드용). 페이지가 굳어 답이 없으면 5초 뒤 그냥 바꾼다.
+        let probe = "JSON.stringify({busy:window.lookoutBusy?!!lookoutBusy():[...document.querySelectorAll('textarea')].some(t=>t.value.trim()),s:{VIEW,REPO}})"
         wv.evaluateJavaScript(probe) { res, _ in
             guard !done else { return }
             guard let str = res as? String, let d = str.data(using: .utf8),

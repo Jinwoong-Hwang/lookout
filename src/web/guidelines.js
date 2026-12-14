@@ -122,7 +122,8 @@
           : '';
       }
       const initial = res.data.custom != null ? res.data.custom : { version: 1, extra_models: {}, effort_contracts: {} };
-      ta.value = JSON.stringify(initial, null, 2);
+      // defaultValue 도 맞춘다 — 페이지의 lookoutBusy 가 '불러온 뒤 고쳤나'를 이 값과 비교한다
+      ta.value = ta.defaultValue = JSON.stringify(initial, null, 2);
     } catch (err) {
       badge.textContent = '로드 실패';
       badge.className = 'gl-badge bad';
@@ -285,6 +286,7 @@
     previewRes: null,
     previewBusy: false,
     testRun: null,
+    testStarting: false, // 시작 요청이 응답하기 전 — 이때는 testRun·run_id 가 아직 없다
     pollTimer: null,
     sideScrollTop: 0,
     pgScrollTop: 0,
@@ -1238,7 +1240,9 @@
       engine: GL.engine || null,
       draft_files: GL.includeDrafts && Object.keys(GL.drafts).length ? GL.drafts : null,
     };
-    const res = await _glPost('/api/guidelines/test/start', payload);
+    let res;
+    GL.testStarting = true;
+    try { res = await _glPost('/api/guidelines/test/start', payload); } finally { GL.testStarting = false; }
     if (!res.data.ok) {
       _glToast('테스트 시작 실패: ' + (res.data.error || ('HTTP ' + res.status)), false);
       GL.testRun = { status: 'failed', error: res.data.error || ('HTTP ' + res.status) };
@@ -1288,6 +1292,13 @@
   window.glToggleNewForm = glToggleNewForm;
   window.glSaveFile = glSaveFile;
   window.glResetFile = glResetFile;
+  // 페이지의 lookoutBusy 가 묻는다 — 초안·직접 Diff 는 창을 닫거나 모드를 바꿔 입력칸이 사라져도 이 페이지에만 남는다
+  window.glBusy = function () {
+    // 창을 닫으면 상태 조회가 멈춰 status 가 'running' 에 굳는다 — 아직 조회 중인 실행만 센다
+    const s = GL.pollTimer && GL.testRun && GL.testRun.status;
+    return Object.keys(GL.drafts).length > 0 || !!(GL.inlineTitle.trim() || GL.inlineDiff.trim()) ||
+      GL.testStarting || s === 'running' || s === 'starting';
+  };
   window.glTogglePerspective = glTogglePerspective;
   window.glCreatePerspective = glCreatePerspective;
   window.glSetTargetMode = glSetTargetMode;

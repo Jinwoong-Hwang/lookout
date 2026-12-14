@@ -2082,6 +2082,13 @@ try{const s=JSON.parse(sessionStorage.getItem('lookout_restore')||'null');
   sessionStorage.removeItem('lookout_restore');
   // REPO 는 데이터가 온 뒤에 되돌린다 — 지금 setView 하면 빈 목록 기준 normalizeRepo 가 'all' 로 덮는다
   if(s){RESTORE_REPO=s.REPO||null;setView(s.VIEW||'lane');}}catch(e){}
+// 앱이 화면 프로세스를 갈아 끼우기 전에 묻는다 — 저장 안 한 입력이 페이지 어디에든 있으면 미룬다.
+// 글자 칸은 그려진 값(defaultValue)에서 바뀌었는지로 본다 — 접힌 패널에 숨은 칸도 다시 펼치면 그대로라 센다.
+// 체크박스·라디오와 화면에 없는 초안은 각 기능의 dirty 판정으로 본다. 설정 창은 열려 있을 때만 — 닫으면 버린 것이다.
+window.lookoutBusy=()=>{
+  const shown=id=>{const e=document.getElementById(id);return !!e&&e.getClientRects().length>0;};
+  return [...document.querySelectorAll('textarea,input')].some(e=>(e.tagName==='TEXTAREA'||/^(text|search|url|email|number|tel)$/.test(e.type))&&e.value!==e.defaultValue)
+    ||(shown('rdSave')&&rdDirty())||(shown('rcsSave')&&rcsDirty())||!!(window.glBusy&&window.glBusy());};
 load();setInterval(load,5000);
 </script><script src="/static/guidelines.js?v=__UI_VERSION__"></script></body></html>"""
 # 화면 코드(HTML/JS) 버전 — 모든 응답 헤더에 싣는다. 열려 있던 창은 5초 폴링 때 자기 버전과 비교해

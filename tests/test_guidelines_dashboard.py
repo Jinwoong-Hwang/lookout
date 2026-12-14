@@ -402,9 +402,12 @@ class GuidelinesDashboardTest(unittest.TestCase):
             "  window:{},"
             "  document:{getElementById(id){return id==='modal'?modal:(id==='ov'?ov:null);}},"
             "  console,"
+            # 실행 상태 조회는 돌지 않는 가짜 타이머 — 조회 중(pollTimer 있음)인지만 본다
+            "  setInterval:()=>1, clearInterval(){},"
             "  fetch: async (url)=>({"
             "    status:200,"
-            "    json: async ()=> url.includes('/api/guidelines/file')"
+            "    json: async ()=> url.includes('/api/guidelines/test/start') ? {ok:true,run_id:'r1',status:'running'}"
+            "      : url.includes('/api/guidelines/file')"
             "      ? {ok:true,path:'00-core/scope-and-blocking.md',source:'builtin',"
             "         content:'# 계약 제목\\n\\n- **스코프 (`base` 구분)**: 항목 `code` **bold**\\n- <script>x()</script> [bad](javascript:alert(1))',"
             "         builtin_content:'# 계약 제목',stage_tokens:null}"
@@ -436,10 +439,61 @@ class GuidelinesDashboardTest(unittest.TestCase):
             "  if(modal.innerHTML.includes('<script>x()')||modal.innerHTML.includes('href=\"javascript:')) process.exit(11);"
             "  ctx.window.glSetViewMode('edit');"
             "  if(!modal.innerHTML.includes('<textarea id=\"glTextarea\"')) process.exit(12);"
+            # 앱이 화면을 갈아 끼우기 전에 묻는 glBusy — textarea 가 없는 보기 모드여도 저장 안 한 초안이 있으면 busy
+            "  if(ctx.window.glBusy()) process.exit(17);"
+            "  ctx.window.glSetInline('diff','+ x');if(!ctx.window.glBusy()) process.exit(19);"
+            "  ctx.window.glSetInline('diff','');if(ctx.window.glBusy()) process.exit(20);"
+            # 드라이런 시작 요청이 응답하기 전(testRun·run_id 없음)에도, 응답 뒤 상태를 조회하는 동안에도 busy.
+            # 창을 닫으면 조회가 멈춰 'running' 이 굳는다 — 그 굳은 상태로 교체를 막으면 안 된다
+            "  ctx.window.glSetCard('7');const started=ctx.window.glStartTest(false);"
+            "  if(!ctx.window.glBusy()) process.exit(21);"
+            "  return started.then(()=>{"
+            "    if(!ctx.window.glBusy()) process.exit(22);"
+            "    ctx.window.closeGuidelinesModal();"
+            "    if(ctx.window.glBusy()) process.exit(23);"
+            "    return ctx.window.openGuidelinesModal();"
+            "  }).then(()=>{"
+            "    ctx.window.glSetViewMode('edit');ctx.window.glOnEdit('unsaved');ctx.window.glSetViewMode('view');"
+            "    if(modal.innerHTML.includes('<textarea id=\"glTextarea\"')||!ctx.window.glBusy()) process.exit(18);"
+            "  });"
             "}).catch((e)=>{console.error(e);process.exit(8);});"
         )
         cp2 = subprocess.run([node, "-e", smoke, str(js_path)], capture_output=True, text=True, check=False)
         self.assertEqual(cp2.returncode, 0, f"XSS smoke failed: rc={cp2.returncode} {cp2.stderr}")
+
+    def test_lookout_busy_sees_unsaved_input_anywhere(self) -> None:
+        # 앱이 화면 프로세스를 갈아 끼우기 전에 묻는 페이지 판정 — 저장 안 한 입력을 하나라도 놓치면 교체 때 날아간다
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        html = dashboard.HTML
+        start = html.index("window.lookoutBusy=")
+        line = html[start:html.index("\nload();setInterval", start)]
+        harness = (
+            "let FIELDS=[],SAVE={},RD=false,RCS=false;const window={};"
+            "const document={querySelectorAll:()=>FIELDS,getElementById:id=>SAVE[id]||null};"
+            "const rdDirty=()=>RD,rcsDirty=()=>RCS;"
+            "const f=(tagName,type,value,defaultValue)=>({tagName,type,value,defaultValue});"
+            # shown=false 는 닫힌 모달 안(display:none)이라 그려진 상자가 없는 요소
+            "const el=shown=>({getClientRects:()=>({length:shown?1:0})});"
+            + line +
+            "\nconst cases=["
+            "  ['빈 페이지',()=>{},false],"
+            "  ['그린 값 그대로인 입력칸',()=>{FIELDS=[f('INPUT','text','gpt','gpt')];},false],"
+            "  ['고친 입력칸',()=>{FIELDS=[f('INPUT','text','gpt-x','gpt')];},true],"
+            "  ['value 속성 없는 체크박스·라디오',()=>{FIELDS=[f('INPUT','checkbox','on',''),f('INPUT','radio','on','')];},false],"
+            "  ['내용이 그려진 채 손대지 않은 textarea',()=>{FIELDS=[f('TEXTAREA','textarea','{}','{}')];},false],"
+            "  ['고친 textarea(접힌 패널에 숨어 있어도)',()=>{FIELDS=[f('TEXTAREA','textarea','{\"x\":1}','{}')];},true],"
+            "  ['닫힌 설정 창의 dirty 는 무시',()=>{FIELDS=[];SAVE={rdSave:el(false),rcsSave:el(false)};RD=true;RCS=true;},false],"
+            "  ['열린 리뷰 엔진 창 dirty',()=>{SAVE={rdSave:el(true)};RCS=false;},true],"
+            "  ['열린 요약 설정 창 dirty',()=>{SAVE={rcsSave:el(true)};RD=false;RCS=true;},true],"
+            "  ['지침 편집기 초안',()=>{SAVE={};window.glBusy=()=>true;},true],"
+            "];"
+            "for(const [name,setup,want] of cases){setup();const got=window.lookoutBusy();"
+            "  if(got!==want){console.error(name,'want',want,'got',got);process.exit(1);}}"
+        )
+        cp = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=False)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
 
 
 if __name__ == "__main__":
