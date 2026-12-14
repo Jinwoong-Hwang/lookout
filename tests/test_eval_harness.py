@@ -720,6 +720,203 @@ class EvalHarnessTest(unittest.TestCase):
         self.assertIn(fb_abs, out_buf.getvalue())
         self.assertIn("기본 경로", err_buf.getvalue())
 
+    def test_score_run_north_star_guardrails_and_blind_unblind_loop(self) -> None:
+        ds = eval_metrics.build_dataset_draft(str(self.db_path), suite_name="unit-v1", per_category=2)
+        by_cat = {c["category"]: c for c in ds["cases"]}
+
+        # Origin run: catches 1/2 bugs on #101, misses #102, emits FP on #103, emits noisy block on #105
+        run_origin = {
+            "run_schema_version": "1.0",
+            "run_id": "20261209__origin",
+            "target_name": "origin",
+            "git_ref": "origin/main",
+            "git_sha": "111111111111",
+            "pipeline": "legacy",
+            "engine": "codex",
+            "model": "gpt-6.2-sol",
+            "suite_name": "unit-v1",
+            "cases": [
+                {
+                    "case_id": by_cat["recall_bug"]["case_id"],
+                    "repo": "org/app", "pr_number": 101, "category": "recall_bug",
+                    "head_sha": "aaaa111100", "status": "ok", "duration_sec": 120.0, "llm_calls": 3,
+                    "actual_gate": "block", "posted_blocking_count": 1, "posted_non_blocking_count": 0, "verifier_rejected_count": 0,
+                    "findings": [{
+                        "fp": "org/app#101:src/auth.ts:null-token", "title": "토큰 null 체크 누락",
+                        "file": "src/auth.ts", "line": "42", "severity": "high", "status": "posted",
+                        "blocking_level": "blocking", "problem": "null 역참조 크래시",
+                        "verified_citations": 1, "rejected_citations": 0,
+                    }],
+                },
+                {
+                    "case_id": by_cat["recall_gap"]["case_id"],
+                    "repo": "org/app", "pr_number": 102, "category": "recall_gap",
+                    "head_sha": "bbbb222200", "status": "ok", "duration_sec": 100.0, "llm_calls": 2,
+                    "actual_gate": "pass_or_note", "posted_blocking_count": 0, "posted_non_blocking_count": 0, "verifier_rejected_count": 0,
+                    "findings": [],
+                },
+                {
+                    "case_id": by_cat["precision_fp"]["case_id"],
+                    "repo": "org/app", "pr_number": 103, "category": "precision_fp",
+                    "head_sha": "cccc333300", "status": "ok", "duration_sec": 110.0, "llm_calls": 2,
+                    "actual_gate": "block", "posted_blocking_count": 1, "posted_non_blocking_count": 0, "verifier_rejected_count": 0,
+                    "findings": [{
+                        "fp": "org/app#103:src/cache.ts:false-leak", "title": "캐시 메모리 누수 추정",
+                        "file": "src/cache.ts", "line": "15", "severity": "medium", "status": "posted",
+                        "blocking_level": "blocking", "problem": "LRU 오탐",
+                        "verified_citations": 0, "rejected_citations": 0,
+                    }],
+                },
+                {
+                    "case_id": by_cat["clean_lgtm_edge"]["case_id"],
+                    "repo": "org/app", "pr_number": 105, "category": "clean_lgtm_edge",
+                    "head_sha": "eeee555500", "status": "ok", "duration_sec": 950.0, "llm_calls": 2,
+                    "actual_gate": "block", "posted_blocking_count": 1, "posted_non_blocking_count": 0, "verifier_rejected_count": 0,
+                    "findings": [{
+                        "fp": "org/app#105:src/style.ts:nit", "title": "변수명 스타일",
+                        "file": "src/style.ts", "line": "3", "severity": "low", "status": "posted",
+                        "blocking_level": "blocking", "problem": "네이밍 선호도",
+                        "verified_citations": 0, "rejected_citations": 0,
+                    }],
+                },
+            ],
+        }
+
+        # Fork run: catches both bugs on #101 + #102, avoids FP on #103 via verifier, clean pass on #105
+        run_fork = {
+            "run_schema_version": "1.0",
+            "run_id": "20261209__fork",
+            "target_name": "fork",
+            "git_ref": "dev",
+            "git_sha": "222222222222",
+            "pipeline": "hybrid",
+            "engine": "codex",
+            "model": "gpt-6.2-sol",
+            "suite_name": "unit-v1",
+            "cases": [
+                {
+                    "case_id": by_cat["recall_bug"]["case_id"],
+                    "repo": "org/app", "pr_number": 101, "category": "recall_bug",
+                    "head_sha": "aaaa111100", "status": "ok", "duration_sec": 140.0, "llm_calls": 4,
+                    "actual_gate": "block", "posted_blocking_count": 2, "posted_non_blocking_count": 0, "verifier_rejected_count": 0,
+                    "findings": [
+                        {
+                            "fp": "org/app#101:src/auth.ts:null-token", "title": "토큰 null 체크 누락",
+                            "file": "src/auth.ts", "line": "42", "severity": "high", "status": "posted",
+                            "blocking_level": "blocking", "problem": "null 역참조 크래시",
+                            "verified_citations": 2, "rejected_citations": 0,
+                        },
+                        {
+                            "fp": "org/app#101:src/auth.ts:retry-loop", "title": "401 무한 재시도 루프",
+                            "file": "src/auth.ts", "line": "88", "severity": "high", "status": "posted",
+                            "blocking_level": "blocking", "problem": "refresh 실패 시 재요청 루프",
+                            "verified_citations": 1, "rejected_citations": 0,
+                        },
+                    ],
+                },
+                {
+                    "case_id": by_cat["recall_gap"]["case_id"],
+                    "repo": "org/app", "pr_number": 102, "category": "recall_gap",
+                    "head_sha": "bbbb222200", "status": "ok", "duration_sec": 130.0, "llm_calls": 3,
+                    "actual_gate": "block", "posted_blocking_count": 1, "posted_non_blocking_count": 0, "verifier_rejected_count": 0,
+                    "findings": [{
+                        "fp": "org/app#102:src/billing.ts:double-charge", "title": "중복 결제 트랜잭션 락 누락",
+                        "file": "src/billing.ts", "line": "55", "severity": "high", "status": "posted",
+                        "blocking_level": "blocking", "problem": "동시 요청 시 이중 차감 가능",
+                        "verified_citations": 1, "rejected_citations": 0,
+                    }],
+                },
+                {
+                    "case_id": by_cat["precision_fp"]["case_id"],
+                    "repo": "org/app", "pr_number": 103, "category": "precision_fp",
+                    "head_sha": "cccc333300", "status": "ok", "duration_sec": 115.0, "llm_calls": 3,
+                    "actual_gate": "pass_or_note", "posted_blocking_count": 0, "posted_non_blocking_count": 1, "verifier_rejected_count": 1,
+                    "findings": [{
+                        "fp": "org/app#103:src/cache.ts:false-leak", "title": "캐시 메모리 누수 추정",
+                        "file": "src/cache.ts", "line": "15", "severity": "medium", "status": "rejected",
+                        "blocking_level": "blocking", "problem": "LRU 오탐",
+                        "verified_citations": 0, "rejected_citations": 0,
+                    }],
+                },
+                {
+                    "case_id": by_cat["clean_lgtm_edge"]["case_id"],
+                    "repo": "org/app", "pr_number": 105, "category": "clean_lgtm_edge",
+                    "head_sha": "eeee555500", "status": "ok", "duration_sec": 90.0, "llm_calls": 1,
+                    "actual_gate": "pass_or_note", "posted_blocking_count": 0, "posted_non_blocking_count": 0, "verifier_rejected_count": 0,
+                    "findings": [],
+                },
+            ],
+        }
+
+        s_orig = eval_metrics.score_run(run_origin, ds)
+        s_fork = eval_metrics.score_run(run_fork, ds)
+
+        self.assertGreater(s_fork["north_star"]["blocking_f05"], s_orig["north_star"]["blocking_f05"])
+        self.assertAlmostEqual(s_fork["north_star"]["must_catch_recall"], 1.0)
+        self.assertAlmostEqual(s_fork["north_star"]["blocking_precision"], 1.0)
+        self.assertTrue(s_fork["guardrails_all_pass"])
+        self.assertFalse(s_orig["guardrails_all_pass"])
+
+        md = eval_metrics.format_score_comparison_markdown(s_orig, s_fork)
+        self.assertIn("North Star: Blocking F0.5", md)
+        self.assertIn("origin", md)
+        self.assertIn("fork", md)
+
+        # Blind comparison must hide source target names in packet & markdown
+        pkt, kmap, bmd = eval_metrics.build_blind_comparison(run_origin, run_fork, ds, seed="fixed-seed", diff_only=True)
+        self.assertEqual(len(pkt["cases"]), 4)
+        self.assertNotIn("origin", json.dumps(pkt))
+        self.assertNotIn("fork", json.dumps(pkt))
+        self.assertNotIn("origin/main", bmd)
+
+        # Simulate human picking fork's slot on case #105 and marking origin's finding as Over-block
+        c105 = [c for c in pkt["cases"] if c["pr_number"] == 105][0]
+        slot_for_fork = "X" if kmap["case_slots"][c105["case_id"]]["X"] == "run_b" else "Y"
+        slot_for_orig = "Y" if slot_for_fork == "X" else "X"
+        c105["human_verdict"]["winner"] = slot_for_fork
+        orig_finding_key = c105[f"slot_{slot_for_orig}"]["blocking_findings"][0]["audit_key"]
+        c105["human_verdict"]["finding_labels"][orig_finding_key] = "Over-block"
+
+        decoded = eval_metrics.unblind_audit_results(pkt, kmap)
+        self.assertEqual(decoded["wins"]["fork"], 1)
+        self.assertEqual(decoded["wins"]["origin"], 0)
+        self.assertEqual(decoded["human_audits_a"][orig_finding_key], "Over-block")
+
+        enriched_ds, added = eval_metrics.merge_rubric_additions(ds, decoded["rubric_additions"])
+        self.assertEqual(added, 1)
+        # Re-merging the same addition is deduplicated (idempotent)
+        _, added_again = eval_metrics.merge_rubric_additions(enriched_ds, decoded["rubric_additions"])
+        self.assertEqual(added_again, 0)
+
+    def test_failed_case_never_passes_gate_or_guardrails(self) -> None:
+        ds = eval_metrics.build_dataset_draft(str(self.db_path), suite_name="unit-v1", per_category=2)
+        c_clean = [c for c in ds["cases"] if c["category"] == "clean_lgtm_edge"][0]
+        failed_run = {
+            "run_schema_version": "1.0",
+            "run_id": "20261209__failed",
+            "target_name": "broken",
+            "git_ref": "HEAD",
+            "git_sha": "deadbeef",
+            "pipeline": "hybrid",
+            "engine": "codex",
+            "model": "gpt-6.2-sol",
+            "suite_name": "unit-v1",
+            "cases": [{
+                "case_id": c_clean["case_id"],
+                "repo": c_clean["repo"],
+                "pr_number": c_clean["pr_number"],
+                "category": "clean_lgtm_edge",
+                "status": "stage_failed",
+                "duration_sec": 10.0,
+                "actual_gate": "pass_or_note",
+                "findings": [],
+            }],
+        }
+        sc = eval_metrics.score_run(failed_run, ds)
+        self.assertEqual(sc["tier1_deterministic"]["gate_hits"], 0)
+        self.assertEqual(sc["tier1_deterministic"]["gate_accuracy"], 0.0)
+        self.assertFalse(sc["guardrails_all_pass"])
+
     def test_gitignore_excludes_local_eval_dir(self) -> None:
         gi = (ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn(".eval/", gi)
