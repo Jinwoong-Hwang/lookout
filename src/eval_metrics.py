@@ -1118,7 +1118,19 @@ def format_score_comparison_markdown(
 # ── Track B (Tier 3): Blind Diff-Only Human Audit & Rubric Enrichment ─────────
 
 
+def _blind_failed(case: dict[str, Any]) -> bool:
+    # Older runs omit status and rely on the gate or findings alone.
+    return case.get("status", "ok") != "ok" or case.get("actual_gate") == "error"
+
+
 def _case_disagrees(ca: dict[str, Any], cb: dict[str, Any]) -> bool:
+    failed_a, failed_b = _blind_failed(ca), _blind_failed(cb)
+    if failed_a or failed_b:
+        return failed_a != failed_b
+    return _gate_disagrees(ca, cb)
+
+
+def _gate_disagrees(ca: dict[str, Any], cb: dict[str, Any]) -> bool:
     ga = ca.get("actual_gate") or ("block" if _active_blocking_findings(ca) else "pass_or_note")
     gb = cb.get("actual_gate") or ("block" if _active_blocking_findings(cb) else "pass_or_note")
     if ga != gb:
@@ -1168,9 +1180,14 @@ def build_blind_comparison(
         if not ca or not cb:
             continue
         disagrees = _case_disagrees(ca, cb)
-        if diff_only and not disagrees:
+        failed = _blind_failed(ca) or _blind_failed(cb)
+        if diff_only and not (disagrees or failed):
             continue
-        flip = bool(rng.getrandbits(1))
+        # Newly visible failures must not consume a draw from the original X/Y sequence.
+        if diff_only and failed and not _gate_disagrees(ca, cb):
+            flip = bool(hashlib.sha256(f"{seed_val}:failure:{cid}".encode()).digest()[0] & 1)
+        else:
+            flip = bool(rng.getrandbits(1))
         slot_x, slot_y = (cb, ca) if flip else (ca, cb)
         key_map["case_slots"][cid] = {
             "X": "run_b" if flip else "run_a",
@@ -1178,6 +1195,8 @@ def build_blind_comparison(
         }
 
         def _strip_slot(slot: str, cr: dict[str, Any]) -> dict[str, Any]:
+            if _blind_failed(cr):
+                return {"actual_gate": "error", "blocking_findings": []}
             blk = _active_blocking_findings(cr)
             return {
                 "actual_gate": cr.get("actual_gate") or ("block" if blk else "pass_or_note"),
@@ -1221,18 +1240,25 @@ def build_blind_comparison(
         "cases": blind_cases,
     }
 
+    has_errors = any(bc[slot]["actual_gate"] == "error" for bc in blind_cases for slot in ("slot_X", "slot_Y"))
+    scope = "판정이 엇갈린 케이스 및 실행 실패" if has_errors else "판정이 엇갈린 케이스만 추출"
     md_lines = [
         f"# 블라인드 A/B 검수 시트 (`{blind_packet['suite_name']}`)",
         f"- 출처(Origin/Fork 등)는 케이스마다 무작위로 `안 X` / `안 Y`에 배치되었습니다.",
-        f"- 검수 대상: **{len(blind_cases)}건** ({'판정이 엇갈린 케이스만 추출' if diff_only else '전체 케이스'})",
+        f"- 검수 대상: **{len(blind_cases)}건** ({scope if diff_only else '전체 케이스'})",
         "- 각 차단 지적에 대해 `TP-Block` / `TP-Note` / `Over-block` / `FP` 중 하나를 선택하고, 케이스별 승자(`X` / `Y` / `tie`)를 기록하세요.",
         "",
     ]
     for bc in blind_cases:
         md_lines.append(f"## `{bc['case_id']}` — {bc['repo']}#{bc['pr_number']} (`{str(bc['head_sha'] or '')[:10]}`)")
         md_lines.append(f"- 유형: `{bc['category']}` · 기대 게이트: `{bc['expected_gate'] or '-'}`")
+        if any(bc[slot]["actual_gate"] == "error" for slot in ("slot_X", "slot_Y")):
+            md_lines.append("- **실행 실패로 승자 검수 불가** — 승자는 비워 두고 실패한 실행을 다시 진행하세요.")
         for slot_label, slot_key in (("안 X", "slot_X"), ("안 Y", "slot_Y")):
             sl = bc[slot_key]
+            if sl["actual_gate"] == "error":
+                md_lines.append(f"### {slot_label} — 실행 실패 (`error`)")
+                continue
             md_lines.append(f"### {slot_label} — 게이트: `{sl['actual_gate']}` (차단 {len(sl['blocking_findings'])}건)")
             if not sl["blocking_findings"]:
                 md_lines.append("- *(차단 지적 없음)*")

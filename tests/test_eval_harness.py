@@ -1320,6 +1320,44 @@ def process(c, card):
                     self.assertEqual(args.func(args), 0)
         self.assertFalse((self.tmp / "sheet.json").exists())
 
+    def test_blind_failures_are_visible_without_exposing_errors(self) -> None:
+        passed = {"status": "ok", "actual_gate": "pass_or_note"}
+        blocked = {"status": "ok", "actual_gate": "block", "findings": [{"fp": "real"}]}
+        timeout = {"status": "timeout", "error": "private detail"}
+        failed = {"status": "stage_failed", "actual_gate": "pass_or_note",
+                  "findings": [{"title": "private detail"}]}
+        for left, right, gates in [
+            (passed, timeout, ("pass_or_note", "error")),
+            (failed, passed, ("error", "pass_or_note")),
+            (blocked, failed, ("block", "error")),
+            (timeout, failed, ("error", "error")),
+            ({"status": "error"}, {}, ("error", "pass_or_note")),
+        ]:
+            for diff_only in (True, False):
+                with self.subTest(gates=gates, diff_only=diff_only):
+                    runs = [{"cases": [dict(row, case_id="c")]} for row in (left, right)]
+                    packet, key, md = eval_metrics.build_blind_comparison(*runs, {}, diff_only=diff_only)
+                    self.assertEqual(len(packet["cases"]), 1)
+                    case = packet["cases"][0]
+                    self.assertEqual(case["disagrees"], gates[0] != gates[1])
+                    for slot, target in key["case_slots"]["c"].items():
+                        result = case["slot_" + slot]
+                        self.assertEqual(result["actual_gate"], gates[0 if target == "run_a" else 1])
+                        self.assertEqual(len(result["blocking_findings"]), int(result["actual_gate"] == "block"))
+                    self.assertIn("검수 불가", md)
+                    self.assertNotIn("private detail", json.dumps(packet) + md)
+                    self.assertIn("`error`", md)
+
+    def test_blind_failure_preserves_later_slot_mapping(self) -> None:
+        passed = {"case_id": "first", "status": "ok"}
+        a = {"cases": [passed, {"case_id": "second", "actual_gate": "block"}]}
+        b = {"cases": [dict(passed), {"case_id": "second"}]}
+        _, baseline, _ = eval_metrics.build_blind_comparison(a, b, {}, seed="fixed")
+        b["cases"][0]["status"] = "timeout"
+        packet, key, _ = eval_metrics.build_blind_comparison(a, b, {}, seed="fixed")
+        self.assertEqual([c["case_id"] for c in packet["cases"]], ["first", "second"])
+        self.assertEqual(key["case_slots"]["second"], baseline["case_slots"]["second"])
+
     def test_failed_case_never_passes_gate_or_guardrails(self) -> None:
         ds = eval_metrics.build_dataset_draft(str(self.db_path), suite_name="unit-v1", per_category=2)
         c_clean = [c for c in ds["cases"] if c["category"] == "clean_lgtm_edge"][0]
