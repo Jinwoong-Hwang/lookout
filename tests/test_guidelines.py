@@ -472,6 +472,67 @@ class GuidelinesTest(unittest.TestCase):
         self.assertIn("명시되지 않은 기능·비기능 요구사항", verify_md)
         self.assertIn("과도한 엣지케이스", verify_md)
 
+    def test_impact_domain_guidelines_double_submit_and_export_triggers(self):
+        gdir = guidelines.default_guidelines_dir()
+        with open(os.path.join(gdir, "10-domains", "logic-state-async.md"), encoding="utf-8") as f:
+            logic_md = f.read()
+        self.assertIn("중복 클릭·동시 진입", logic_md)
+        self.assertIn("이중 요청·이중 제출", logic_md)
+        self.assertIn("입력 검증·응답 가드·필터링", logic_md)
+        self.assertIn("2단계 이상 드문 타이밍", logic_md)
+
+        assembled = guidelines.assemble_review_prompt(
+            self.policy,
+            engine="codex",
+            pr_types=["logic_state_async"],
+            context_tokens={
+                "REPO": "o/r", "PR": 36, "TITLE": "fix: submit", "AUTHOR": "dev",
+                "HEAD": "abc1234", "DIFF": "+submit()", "FILES": "a.ts",
+                "PRIOR_FINDINGS": "(none)", "AUTHOR_NOTES": "(none)",
+            },
+        )
+        self.assertIn("이중 요청·이중 제출", assembled["prompt"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(assembled["prompt"]), [])
+
+        exported = guidelines.export_agent_bundle(
+            self.policy, fmt="skill", role="both", target="generic", domains="all"
+        )
+        self.assertIn("이중 요청·이중 제출", exported["references"]["10-logic-state-async.md"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(exported["references"]["10-logic-state-async.md"]), [])
+        skill_md = exported["skill_md"]
+        self.assertIn(
+            "`references/10-logic-state-async.md` — 기능·상태·비동기 핵심 결함(침묵 실패·이중 제출·입력 검증·재시도) 변경 시",
+            skill_md,
+        )
+        self.assertIn(
+            "`references/10-ui-a11y-compat.md` — UI 핵심 사용자 흐름·모달·웹뷰·플랫폼 호환성 변경 시",
+            skill_md,
+        )
+        self.assertIn(
+            "`references/10-structure-refactor.md` — 아키텍처·공용 타입·API/브리지 계약·복잡도 변경 시",
+            skill_md,
+        )
+        for stale in (
+            "비동기·상태 전이·동시성·재시도·에러 경계 변경 시",
+            "UI 레이아웃·모달·접근성·모바일/웹뷰 호환성 변경 시",
+            "공용 타입·브리지 계약·리팩터·모듈 경계 변경 시",
+        ):
+            self.assertNotIn(stale, skill_md)
+
+        # Custom trigger_summary continues to take precedence over built-in ref_triggers.
+        custom_policy = copy.deepcopy(self.policy)
+        custom_policy["types"]["ui_a11y_compat"]["trigger_summary"] = "커스텀 UI 트리거"
+        custom_skill = guidelines.export_agent_bundle(
+            custom_policy, fmt="skill", role="reviewer", target="generic", domains="ui_a11y_compat"
+        )["skill_md"]
+        self.assertIn("`references/10-ui-a11y-compat.md` — 커스텀 UI 트리거", custom_skill)
+
+        # Author-only rules export must not include domain checklists.
+        author_rules = guidelines.export_agent_bundle(
+            self.policy, fmt="rules", role="author", target="generic", domains="all"
+        )["content"]
+        self.assertNotIn("이중 요청·이중 제출", author_rules)
+
 
 if __name__ == "__main__":
     unittest.main()
