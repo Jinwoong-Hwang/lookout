@@ -148,6 +148,12 @@ class PassGapTest(unittest.TestCase):
         self.assertTrue(sig_clean["verified_clean"])
         self.assertFalse(sig_clean["needs_confirm"])
 
+        for extra in ({"pending_count": 1}, {"legacy": True}, {"needs_review_count": 1}):
+            sig = health.evaluate_foreign_gap_signal(self.c, card, hrow, latest_pass_gap={**clean_pg, **extra})
+            self.assertTrue(sig["needs_confirm"])
+        active = dict(hrow, metrics_json=json.dumps({"foreign_activity": dict(fa, changes_requested_reviewers=["r"])}))
+        self.assertTrue(health.evaluate_foreign_gap_signal(self.c, card, active, latest_pass_gap=clean_pg)["needs_confirm"])
+
         # 3) Clean digest but new comment arrived (comments_total 5 -> 6) -> confirm restored!
         self.c.execute("UPDATE pr_health_signals SET comments_total=6 WHERE repo=? AND pr_number=?", (REPO, PR))
         hrow2 = health.get(self.c, REPO, PR)
@@ -167,6 +173,29 @@ class PassGapTest(unittest.TestCase):
         sig_done = health.evaluate_foreign_gap_signal(self.c, done_card, hrow)
         self.assertTrue(sig_done["has_signal"])
         self.assertFalse(sig_done["needs_confirm"])
+
+    def test_gap_only_uses_pr_author_inline_in_same_thread(self):
+        writer, assignee = {"login": "writer"}, {"login": "assignee"}
+        info = {"head": {"sha": HEAD}, "state": "open", "user": writer, "assignees": [assignee], "body": "후속 계획"}
+        entries = {"inline": [
+            {"id": i, "created_at": f"2026-12-01T00:00:0{i}Z", "user": user, "body": f"review text {i}",
+             "path": "src/a.ts", "line": 10, "commit_id": HEAD, "in_reply_to_id": 1 if i != 1 else None}
+            for i, user in enumerate([{"login": "reviewer"}, assignee, writer], 1)
+        ]}
+        self.enterContext(patch.object(health, "_activity", return_value=(info, [], entries)))
+        self.enterContext(patch.object(ghclient, "pr_view", return_value={"state": "OPEN", "headRefOid": HEAD}))
+        self.enterContext(patch.object(ghclient, "my_login", return_value="me"))
+        self.enterContext(patch.object(comment_digest, "fetch_review_thread_states", return_value=({}, False, False)))
+        self.enterContext(patch.object(comment_digest, "_compute_floor", return_value=("2026-11-01", HEAD, "")))
+        self.enterContext(patch.object(relax_review, "_fetch_readonly_diff", return_value=("", "diff_unavailable")))
+        self.enterContext(patch.object(comment_digest.code_citations, "_mirror_dir", return_value=""))
+        self.enterContext(patch.object(health, "review_completed_timestamp", return_value=1))
+        data = comment_digest.collect_and_prepare(self.c, REPO, PR, HEAD, 9999999999, mode="pass_gap")
+        docs = data["gap_context"]["documents"]
+        self.assertEqual([x["id"] for x in docs], ["pr", "inline:3"])
+        self.assertEqual(docs[1]["for"], ["inline:1"])
+        standard = comment_digest.collect_and_prepare(self.c, REPO, PR, HEAD, 9999999999)
+        self.assertNotIn("gap_context", standard)
 
     def test_pass_gap_server_validation_and_anti_rationalization_downgrades(self):
         collected = {

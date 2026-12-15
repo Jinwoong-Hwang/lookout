@@ -20,6 +20,7 @@ def _sample_pass_gap_result(*, missed: int = 1, needs: int = 1, non_blocking: in
     if missed:
         groups.append({
             "group_id": "g1",
+            "lens_key": "example-key",
             "gap_verdict": "likely_missed_blocker",
             "plain_title": "온라인 인증 서버 연결 장애가 오프라인으로 오분류되어 Sentry 보고 누락",
             "plain_problem": "CONNECTION_FAILURE가 isInternetReachable 확인 없이 즉시 true 반환",
@@ -188,6 +189,24 @@ class GapLensRereviewTest(unittest.TestCase):
         restored = self.c.execute("SELECT status, blocked FROM cards WHERE id=?", (app_id,)).fetchone()
         self.assertEqual((restored["status"], restored["blocked"]), ("approve_blocked", 1))
 
+    def test_reused_result_external_only_and_stale_digest(self):
+        _, _, original = self._seed_approve_and_digest(missed=1, needs=1, non_blocking=0)
+        row = self.c.execute("SELECT * FROM pr_comment_digests WHERE id=?", (original,)).fetchone()
+        result = json.loads(row["result_json"])
+        result["groups"][1]["external_only"] = True
+        self.c.execute("UPDATE pr_comment_digests SET result_json=? WHERE id=?", (json.dumps(result), original))
+        reused = self.c.execute(
+            """INSERT INTO pr_comment_digests
+               (repo, pr_number, head_sha, status, engine, comments_total, reviews_total, reused_from_id, created_at, updated_at)
+               VALUES (?, ?, ?, 'ready', 'agy', 5, 2, ?, ?, ?)""",
+            (REPO, PR, HEAD1, original, db.now(), db.now())).lastrowid
+        self.assertIsNone(router.extract_gap_lens_spec(self.c, REPO, PR, HEAD1, original))
+        spec = router.extract_gap_lens_spec(self.c, REPO, PR, HEAD1, reused)
+        self.assertEqual(spec["target_count"], 1)
+        self.assertEqual(spec["digest_id"], reused)
+        self.c.execute("UPDATE pr_health_signals SET comments_total=6")
+        self.assertIsNone(router.extract_gap_lens_spec(self.c, REPO, PR, HEAD1, reused))
+
     def test_create_rereview_refuses_when_pass_gap_has_no_actionable_targets(self):
         _, app_id, digest_id = self._seed_approve_and_digest(missed=0, needs=0, non_blocking=2)
         pr_info = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD1, "baseRefName": "master",
@@ -311,6 +330,7 @@ class GapLensRereviewTest(unittest.TestCase):
         self.assertEqual(rev_meta["gap_lens_resolution"]["status"], "cleared")
         self.assertEqual(rev_meta["gap_lens_resolution"]["digest_id"], digest_id)
         self.assertEqual(rev_meta["gap_lens_resolution"]["target_count"], 2)
+        self.assertEqual(rev_meta["gap_lens_resolution"]["lens_keys"], ["example-key"])
         outcomes = rev_meta["gap_lens_resolution"]["outcomes"]
         self.assertEqual(len(outcomes), 1)
         self.assertEqual(outcomes[0]["outcome"], "non_blocking")
@@ -338,6 +358,25 @@ class GapLensRereviewTest(unittest.TestCase):
         self.assertFalse(fg["needs_confirm"])
         self.assertTrue(fg["gap_lens_resolution"]["active"])
         self.assertIn("5초 대기 구간 내 왕복", fg["gap_lens_resolution"]["outcomes"][0]["rationale"])
+
+        legacy = dict(latest_pg, legacy=True)
+        exact = health.evaluate_foreign_gap_signal(self.c, gate, hrow, latest_pass_gap=legacy)
+        self.assertTrue(exact["gap_lens_resolution"]["active"])
+        self.assertTrue(exact["verified_clean"])
+        for delta in ({"id": digest_id+1}, {"pending_count": 1}, {"focus_remaining": 1},
+                      {"external_count": 1}, {"verdict_counts": {"likely_missed_blocker": 1}}):
+            invalid = health.evaluate_foreign_gap_signal(self.c, gate, hrow, latest_pass_gap={**legacy, **delta})
+            self.assertFalse(invalid["gap_lens_resolution"]["active"])
+            self.assertTrue(invalid["needs_confirm"])
+        matched_pg = dict(latest_pg, id=digest_id+1, cleared_by_digest=digest_id,
+                          verdict_counts={"contract_non_blocking": 2})
+        retained = health.evaluate_foreign_gap_signal(self.c, gate, hrow, latest_pass_gap=matched_pg)
+        self.assertTrue(retained["gap_lens_resolution"]["active"])
+        self.assertTrue(retained["verified_clean"])
+        changed = dict(latest_pg, id=digest_id+1)
+        reopened = health.evaluate_foreign_gap_signal(self.c, gate, hrow, latest_pass_gap=changed)
+        self.assertFalse(reopened["gap_lens_resolution"]["active"])
+        self.assertTrue(reopened["needs_confirm"])
 
         # Simulate legacy card without saved `outcomes` -> retroactively backfilled from review_card_id
         legacy_payload = json.loads(gate["payload"])

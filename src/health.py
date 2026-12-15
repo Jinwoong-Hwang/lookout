@@ -867,6 +867,8 @@ def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | 
     # Determine whether Stage 2 pass_gap digest already verified current head clean with no new comments (Q9)
     verified_clean = False
     gap_digest_summary = None
+    pending = 0
+    incomplete = False
     if isinstance(latest_pass_gap, dict) and latest_pass_gap.get("status") == "ready":
         cur_cm = current["comments_total"] if current is not None else None
         cur_rv = current["reviews_total"] if current is not None else None
@@ -880,7 +882,12 @@ def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | 
         needs_n = int(counts.get("needs_check") or 0)
         needs_review_n = int(latest_pass_gap.get("needs_review_count") or 0)
         unclassified_n = int(latest_pass_gap.get("unclassified_count") or 0)
+        pending = max(int(latest_pass_gap.get("pending_count") or 0), needs_review_n + unclassified_n)
+        incomplete = bool(pending or stale_head or stale_act)
         gap_digest_summary = {
+            "pending_count": pending,
+            "focus_count": latest_pass_gap.get("focus_count"),
+            "legacy": bool(latest_pass_gap.get("legacy")),
             "id": latest_pass_gap.get("id"),
             "stale_head": stale_head,
             "stale_activity": stale_act,
@@ -893,8 +900,9 @@ def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | 
             "total_groups": int(latest_pass_gap.get("group_count") or 0),
         }
         if (
-            not stale_head
-            and not stale_act
+            not incomplete
+            and not latest_pass_gap.get("legacy")
+            and not cr_reviewers
             and missed_n == 0
             and needs_n == 0
             and needs_review_n == 0
@@ -923,6 +931,22 @@ def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | 
             or (cur_rv is not None and raw_glr.get("reviews_total") is not None and int(cur_rv) > int(raw_glr["reviews_total"]))
             or (latest_at and res_iso and latest_at > res_iso)
         )
+        if gap_digest_summary:
+            # An older digest alone cannot clear a gate. A completed review of its
+            # exact targets is independent evidence, even after a prompt upgrade.
+            legacy = latest_pass_gap.get("legacy")
+            legacy_mismatch = legacy and (
+                raw_glr.get("digest_id") != latest_pass_gap.get("id")
+                or not res_head or not res_at or not current
+                or not (missed_n + needs_n)
+                or raw_glr.get("target_count") != missed_n + needs_n
+                or any(current[k] is None or current[k] != latest_pass_gap.get(k)
+                       or current[k] != raw_glr.get(k) for k in ("comments_total", "reviews_total")))
+            glr_stale_act = bool(glr_stale_act or incomplete or legacy_mismatch or latest_pass_gap.get("focus_remaining")
+                                 or latest_pass_gap.get("external_count")
+                                 or not raw_glr.get("digest_id")
+                                 or raw_glr["digest_id"] not in (latest_pass_gap.get("id"),
+                                                                latest_pass_gap.get("cleared_by_digest")))
         glr_active = bool(not glr_stale_head and not glr_stale_act)
         raw_outcomes = raw_glr.get("outcomes")
         if not isinstance(raw_outcomes, list) and raw_glr.get("review_card_id"):
@@ -945,7 +969,7 @@ def evaluate_foreign_gap_signal(c, card, health_row, *, latest_pass_gap: dict | 
             "rejected_count": int(raw_glr.get("rejected_count") or 0),
             "outcomes": list(raw_outcomes or [])[:6],
         }
-        if glr_active:
+        if glr_active and not cr_reviewers:
             verified_clean = True
 
     needs_confirm = bool(
@@ -981,6 +1005,8 @@ _DEMOTE_CAT_KO = {
     "base_unexpanded": "기존 동작 · 범위 미확대",
     "debug_or_test_only_caller": "디버그·테스트 전용 호출자",
     "documented_intended_tradeoff": "문서화된 의도적 트레이드오프",
+    "low_practical_impact": "실무 실익 부족 · 경계선 참고",
+    "rare_recoverable_edge": "드물고 복구 가능한 제한적 영향",
     "verified": "검증 확인",
 }
 
@@ -1107,6 +1133,7 @@ def build_gap_lens_resolution(c, card, meta: dict, *, outcome: str) -> dict | No
         "status": "cleared" if outcome == "cleared" else "blocked",
         "head_sha": head,
         "digest_id": gl.get("digest_id"),
+        "lens_keys": list(gl.get("carried_keys") or []) + [t["lens_key"] for t in gl["targets"] if t.get("lens_key")],
         "comments_total": comments_total,
         "reviews_total": reviews_total,
         "target_count": len(gl.get("targets") or []),

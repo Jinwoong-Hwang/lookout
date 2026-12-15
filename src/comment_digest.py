@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import code_citations, config, db, engines, ghclient, guidelines, health, prdiff, profiles, settings, worktree
+from . import code_citations, config, db, engines, gap_context, ghclient, guidelines, health, prdiff, profiles, settings, worktree
 
 _RO_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
@@ -56,7 +56,7 @@ PROMPT_PATH = "guidelines/30-stages/comment-digest.md"
 PASS_GAP_PROMPT_PATH = "guidelines/30-stages/comment-digest-pass-gap.md"
 CONTRACT_PATH = "guidelines/00-core/scope-and-blocking.md"
 PROMPT_VERSION = "v2"
-PASS_GAP_PROMPT_VERSION = "v3"
+PASS_GAP_PROMPT_VERSION = "v5"
 SCHEMA_VERSION = "v1"
 REDACTION_VERSION = "v1"
 
@@ -75,13 +75,13 @@ GAP_VERDICT_LABELS = {
     "likely_missed_blocker": "내 리뷰 누락 의심 · 차단 재검토",
     "contract_non_blocking": "우리 기준 비차단 · 범위 밖",
     "already_in_ledger": "기존 원장 처리됨",
-    "needs_check": "코드 확인 필요",
+    "needs_check": "확인 필요",
 }
 GROUP_ACTION_LABELS = {
     "likely_missed_blocker": "권장: 승인 보류 · 차단 전환 검토",
     "contract_non_blocking": "권장: 내 통과 판단 유지 (우리 기준 비차단)",
     "already_in_ledger": "권장: 내 통과 판단 유지 (원장 기처리)",
-    "needs_check": "권장: 승인 전 해당 코드 직접 확인 후 결정",
+    "needs_check": "권장: 승인 전 확인 사항 검토",
 }
 _CAMEL_SYM_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9]{4,40}|use[A-Z][A-Za-z0-9]{3,35})(?![A-Za-z0-9_])")
 VALID_CATEGORIES = frozenset({
@@ -560,6 +560,13 @@ def bulk_latest_pass_gap_digests(c, pr_keys: set[tuple[str, int]]) -> dict[tuple
             "comments_total": row["comments_total"],
             "reviews_total": row["reviews_total"],
             "verdict_counts": dict(pg.get("verdict_counts") or {}),
+            "pending_count": pg.get("pending_count", 0),
+            "cleared_by_digest": pg.get("cleared_by_digest"),
+            "legacy": pg.get("version") != PASS_GAP_PROMPT_VERSION,
+            "focus_count": len(pg["focus_ids"]) if "focus_ids" in pg else None,
+            "focus_remaining": pg.get("focus_remaining", 0),
+            "external_count": sum(bool(g.get("external_only")) and g.get("gap_verdict") == "needs_check"
+                                  for g in result.get("groups", [])),
             "needs_review_count": len(needs_review_items),
             "unclassified_count": len(unclassified_items),
         }
@@ -825,7 +832,7 @@ def _collect_ledger_findings(c, repo: str, pr: int, *, limit: int = 40) -> tuple
     """Collect recent Lookout ledger findings (all statuses, incl. rejected/non_blocking/closed) for pass-gap comparison."""
     rows = c.execute(
         """SELECT id, head_sha, file, line, title, status, COALESCE(blocking_level, 'blocking') AS bl,
-                  severity, confidence, body, decision_kind, decision_evidence, comment_id
+                  severity, confidence, body, decision_kind, decision_evidence, decision_follow_up, comment_id
            FROM findings
            WHERE repo=? AND pr_number=?
            ORDER BY id DESC
@@ -854,6 +861,9 @@ def _collect_ledger_findings(c, repo: str, pr: int, *, limit: int = 40) -> tuple
             "demote_reason": _sanitize_output_text(body_obj.get("demote_reason"), 160),
             "decision_kind": str(r["decision_kind"] or ""),
             "decision_evidence": _sanitize_output_text(r["decision_evidence"], 160),
+            "follow_up": redact_secrets(r["decision_follow_up"], 160),
+            "signal_score": _sanitize_output_text(str(body_obj.get("signal_score", "")), 8),
+            "decision_reason": _sanitize_output_text(body_obj.get("rejected_reason") or body_obj.get("suppressed_reason"), 160),
         }
         items.append(rec)
         by_id[rec["id"]] = rec
@@ -944,6 +954,7 @@ def collect_and_prepare(
     )
 
     # Pass 1: Identify author replies & latest review state per non-author reviewer (S6/D29)
+    pr_author = health._author_matcher({"user": info.get("user")})
     author_comments: list[dict] = []
     author_inline_by_root: dict[str, list[dict]] = {}
     latest_review_by_actor: dict[str, dict] = {}
@@ -959,6 +970,7 @@ def collect_and_prepare(
                 "ref_id": f"{source}:{item.get('id')}",
                 "date": date,
                 "body": body,
+                "is_pr_author": pr_author(actor),
                 "url": _strict_pr_url(repo, pr, item.get("html_url")),
             }
             author_comments.append(rec)
@@ -1399,7 +1411,28 @@ def collect_and_prepare(
             per_file_limit=PASS_GAP_PER_FILE_LIMIT,
             redact_fn=redact_secrets,
         )
+        replies = {}
+        for candidate in candidates:
+            if candidate["source"] != "inline":
+                continue
+            cid = candidate["ref_id"].split(":")[-1]
+            root = _inline_root_id(inline_by_id.get(cid, {}), inline_by_id)
+            for reply in author_inline_by_root.get(root, []):
+                if reply["is_pr_author"] and candidate["created_at"] < reply["date"]:
+                    bound = replies.setdefault(reply["ref_id"], {**reply, "for": []})
+                    bound["for"].append(candidate["ref_id"])
+        context = gap_context.collect(
+            repo, pr, head_sha, (info.get("title") or "") + "\n" + (info.get("body") or observed.get("body") or ""),
+            sorted(replies.values(), key=lambda x: x["date"], reverse=True), candidates, deadline, redact_secrets,
+        ) if candidates else {}
+        previous = health._object(card["payload"]).get("gap_lens_resolution") if card else None
+        if (isinstance(previous, dict) and previous.get("status") == "cleared" and previous.get("lens_keys")
+                and previous.get("head_sha") == head_sha and previous.get("digest_id")
+                and all(previous.get(k) == result_obj[k] for k in ("comments_total", "reviews_total"))):
+            result_obj["lens_clearance"] = {"digest_id": previous["digest_id"], "head_sha": head_sha,
+                                            "keys": previous["lens_keys"]}
         result_obj.update({
+            "gap_context": context,
             "review_completed_at": rev_ts,
             "review_completed_iso": rev_iso,
             "our_ledger_findings": ledger_items,
@@ -1481,6 +1514,13 @@ def _contract_text() -> str:
         return ""
 
 
+def _gap_ledger_evidence(collected):
+    # The ranking score is bookkeeping. Keep decisions, rationale and locations
+    # identical in the model input and cache key.
+    return [{k: v for k, v in finding.items() if k != "signal_score"}
+            for finding in collected.get("our_ledger_findings") or []]
+
+
 def compute_input_sha256(
     collected: dict,
     *,
@@ -1520,10 +1560,6 @@ def compute_input_sha256(
     }
     if mode == "pass_gap":
         contract_sha = hashlib.sha256(_contract_text().encode("utf-8")).hexdigest()[:16]
-        ledger_sig = [
-            (f["id"], f["status"], f["blocking_level"], f["decision_kind"], f["head"])
-            for f in (collected.get("our_ledger_findings") or [])
-        ]
         key_obj.update({
             "mode": "pass_gap",
             "pass_gap_prompt_version": PASS_GAP_PROMPT_VERSION,
@@ -1531,7 +1567,11 @@ def compute_input_sha256(
             "review_completed_iso": str(collected.get("review_completed_iso") or ""),
             "diff_sha": str(collected.get("diff_sha") or ""),
             "file_context_sha": str(collected.get("file_context_sha") or "none"),
-            "ledger_sha": hashlib.sha256(json.dumps(ledger_sig, sort_keys=True).encode("utf-8")).hexdigest()[:16],
+            "context": gap_context.evidence_context(collected.get("gap_context")),
+            "lens_clearance": collected.get("lens_clearance"),
+            "local_blockers": collected.get("local_dryrun_blocking_count"),
+            "activity_counts": [collected.get("comments_total"), collected.get("reviews_total")],
+            "ledger_sha": hashlib.sha256(json.dumps(_gap_ledger_evidence(collected), sort_keys=True).encode("utf-8")).hexdigest()[:16],
         })
     return hashlib.sha256(json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -1569,16 +1609,20 @@ def _build_prompt(collected: dict) -> str:
     }
     if mode == "pass_gap":
         llm_payload["review_completed_at"] = str(collected.get("review_completed_iso") or "")
-        llm_payload["our_ledger_findings"] = list(collected.get("our_ledger_findings") or [])
-    # SF4: Escape angle brackets so untrusted comment/diff text can never close wrapper tags
+        llm_payload["our_ledger_findings"] = _gap_ledger_evidence(collected)
+        llm_payload["gap_context"] = gap_context.evidence_context(collected.get("gap_context"))
     safe_json = _escape_untrusted_tags(json.dumps(llm_payload, ensure_ascii=False, indent=2))
-    out = template.replace("__TIMELINE_JSON__", safe_json)
+    values = {"__TIMELINE_JSON__": safe_json}
     if mode == "pass_gap":
-        out = out.replace("__CONTRACT_TEXT__", _contract_text())
-        out = out.replace("__DIFF_MANIFEST__", _escape_untrusted_tags(str(collected.get("diff_manifest") or "")))
-        out = out.replace("__DIFF_TEXT__", _escape_untrusted_tags(str(collected.get("diff_text") or "")))
-        fctx = str(collected.get("file_context_text") or "").strip() or "(로컬 미러 원본 파일 없음 — diff 기준으로만 보수 판정하세요.)"
-        out = out.replace("__FILE_CONTEXT_TEXT__", _escape_untrusted_tags(fctx))
+        values.update({
+            "__CONTRACT_TEXT__": _contract_text(),
+            "__DIFF_MANIFEST__": _escape_untrusted_tags(str(collected.get("diff_manifest") or "")),
+            "__DIFF_TEXT__": _escape_untrusted_tags(str(collected.get("diff_text") or "")),
+            "__FILE_CONTEXT_TEXT__": _escape_untrusted_tags(str(collected.get("file_context_text") or "").strip()
+                                                            or "(로컬 미러 원본 파일 없음 — diff 기준으로만 보수 판정하세요.)"),
+        })
+    # One pass: a document containing a placeholder cannot expand another input.
+    out = re.sub("|".join(values), lambda m: values[m.group()], template)
     return out
 
 
@@ -1797,7 +1841,18 @@ def validate_and_rebind(raw_llm: dict, collected: dict) -> dict:
                 has_comment_sources=bool(rebound_sources),
             )
             has_any_code_ctx = diff_available or bool(file_ctx_set)
-            if gap_verdict == "already_in_ledger" and not rel_ids:
+            details, error = gap_context.evaluate(
+                g, collected, seen_in_group, rel_findings, verified_cites, _sanitize_output_text)
+            if error == "blocking_code":
+                gap_verdict = "likely_missed_blocker"
+            elif error:
+                gap_verdict, gap_downgrade_reason = "needs_check", error
+                next_check_point = next_check_point or (
+                    "선행 PR의 병합 커밋이 현재 HEAD에 포함되는지 확인하세요." if details["external_only"]
+                    else "현재 HEAD의 실행 경로와 제시된 근거가 일치하는지 확인하세요.")
+            if details["disposition"] == "prerequisite_met" and gap_verdict == "contract_non_blocking":
+                gap_reason = "병합 커밋이 현재 HEAD에 포함됩니다. 선행 조건만 확인했습니다."
+            elif gap_verdict == "already_in_ledger" and not rel_ids:
                 gap_verdict = "needs_check"
                 gap_downgrade_reason = "no_matching_ledger_finding"
             elif gap_verdict in ("likely_missed_blocker", "contract_non_blocking"):
@@ -1817,11 +1872,24 @@ def validate_and_rebind(raw_llm: dict, collected: dict) -> dict:
                     gap_verdict = "needs_check"
                     gap_downgrade_reason = "no_code_evidence"
 
+            if gap_verdict != "contract_non_blocking":
+                details["disposition"] = ""
+            if gap_downgrade_reason:
+                gap_reason = "제출된 근거만으로 최종 판정을 확인할 수 없습니다."
+            if gap_downgrade_reason and not next_check_point:
+                next_check_point = "현재 커밋에서 해당 파일의 실행 경로와 영향을 확인하세요."
+            if error == "blocking_code" and not gap_downgrade_reason:
+                gap_reason = "코드에서 확인된 차단 사유는 이관과 별도로 재검토해야 합니다."
+            if details.get("followup_unverified") and gap_verdict == "contract_non_blocking":
+                gap_reason = "후속 이슈의 범위와 상태는 확인되지 않았습니다. 코드 영향만 평가했습니다."
             group_entry.update({
+                **details,
+                "disposition_label": gap_context.LABELS.get(details["disposition"], ""),
                 "timing_vs_review": timing_vs_review,
                 "gap_verdict": gap_verdict,
                 "gap_verdict_label": GAP_VERDICT_LABELS[gap_verdict],
-                "group_action_label": GROUP_ACTION_LABELS[gap_verdict],
+                "group_action_label": ("기존 리뷰 유지 · " + gap_context.LABELS[details["disposition"]]
+                                       if details["disposition"] else GROUP_ACTION_LABELS[gap_verdict]),
                 "gap_verdict_downgraded": bool(gap_downgrade_reason),
                 "gap_downgrade_reason": gap_downgrade_reason,
                 "gap_reason": gap_reason,
@@ -1950,6 +2018,7 @@ def validate_and_rebind(raw_llm: dict, collected: dict) -> dict:
         "excluded": valid_excluded,
     }
     if collected.get("mode") == "pass_gap":
+        gap_context.apply_clearance(collected, groups_out, _contract_text())
         vcounts = {k: 0 for k in ("likely_missed_blocker", "contract_non_blocking", "already_in_ledger", "needs_check")}
         tcounts = {"after_review": 0, "before_review": 0, "both": 0, "unknown": 0}
         for grp in groups_out:
@@ -1959,21 +2028,38 @@ def validate_and_rebind(raw_llm: dict, collected: dict) -> dict:
             tv = grp.get("timing_vs_review") or "unknown"
             if tv in tcounts:
                 tcounts[tv] += 1
-        pg_summary = _sanitize_output_text(raw_llm.get("pass_gap_summary"), 320)
-        if not pg_summary:
-            if not groups_out:
-                pg_summary = "내 리뷰 통과 이후에도 남아 있는 타 리뷰어 차단 쟁점이 없습니다."
-            elif vcounts["likely_missed_blocker"]:
-                pg_summary = f"타 리뷰어 지적 중 내 리뷰 누락 의심 {vcounts['likely_missed_blocker']}건이 발견되어 재검토가 권장됩니다."
-            elif vcounts["needs_check"]:
-                pg_summary = f"코드·원장만으로 확정하기 어려운 타 리뷰어 지적 {vcounts['needs_check']}건의 직접 확인이 필요합니다."
-            else:
-                pg_summary = "타 리뷰어 지적은 모두 우리 기준 비차단·범위 밖이거나 기존 원장에서 처리된 항목으로 확인되었습니다."
-        rec_action = _build_recommended_action(vcounts)
+        pending = len(needs_review) + len(unclassified) + int(collected.get("candidates_omitted") or 0)
+        counts = {k: sum(g["disposition"] == k for g in groups_out) for k in gap_context.LABELS}
+        focus = [g["group_id"] for g in groups_out if g["gap_verdict"] in ("likely_missed_blocker", "needs_check")
+                 and not g["external_only"]]
+        context = collected.get("gap_context", {})
+        partial = int(context.get("omitted") or 0) + sum(
+            d.get("lookup", "ok") != "ok" or bool(d.get("truncated")) for d in context.get("documents", []))
+        rec_action = _build_recommended_action(dict(vcounts, needs_check=vcounts["needs_check"] + pending))
+        if pending and not vcounts["likely_missed_blocker"]:
+            rec_action["summary"] = "미검토 후보와 남은 확인 사항을 검토한 뒤 승인 여부를 판단하세요."
+        if rec_action["action"] == "keep_pass":
+            rec_action.update(label="기존 리뷰 유지 권장", summary="검토한 범위에서 추가 차단 근거가 없습니다.")
+        parts = [f"{label} {vcounts[k]}건" for k, label in (
+            ("likely_missed_blocker", "누락 의심"), ("needs_check", "확인 필요"), ("already_in_ledger", "원장 처리"))
+                 if vcounts[k]]
+        parts += [f"{gap_context.LABELS[k]} {n}건" for k, n in counts.items() if n]
+        if pending:
+            parts.append(f"미검토 후보 {pending}건")
+        out["headline"] = rec_action["label"]
         out["mode"] = "pass_gap"
         out["pass_gap"] = {
+            "version": PASS_GAP_PROMPT_VERSION,
+            "cleared_by_digest": (collected.get("lens_clearance") or {}).get("digest_id")
+                if counts["lens_cleared"] and rec_action["action"] == "keep_pass" else None,
+            "checked_at": health.epoch_to_iso_utc(db.now()),
+            "pending_count": pending,
+            "partial_context_count": partial,
+            "focus_ids": focus[:8],
+            "focus_remaining": max(0, len(focus) - 8),
+            "disposition_counts": counts,
             "recommended_action": rec_action,
-            "summary": pg_summary,
+            "summary": " · ".join(parts) or "대조할 쟁점이 없습니다.",
             "review_completed_at": str(collected.get("review_completed_iso") or ""),
             "diff_available": bool(collected.get("diff_available")),
             "diff_omitted_count": int(collected.get("diff_omitted_count") or 0),

@@ -245,36 +245,28 @@ def extract_gap_lens_spec(
     verified code citations, foreign source references, and prior review engines to avoid repeating
     the same model family's blind spot (Q2).
     """
-    row = None
+    from . import comment_digest
+
     try:
-        if digest_id is not None and int(digest_id) > 0:
-            row = c.execute(
-                """SELECT id, repo, pr_number, head_sha, status, comments_total, reviews_total, result_json
-                   FROM pr_comment_digests
-                   WHERE id=? AND repo=? AND pr_number=? AND status='ready'""",
-                (int(digest_id), repo, pr),
-            ).fetchone()
+        rows = c.execute(
+            """SELECT * FROM pr_comment_digests
+               WHERE repo=? AND pr_number=? AND status='ready' ORDER BY id DESC""", (repo, pr))
+        for row in rows:
+            res, _ = comment_digest._resolve_result_json(c, row)
+            if res and res.get("mode") == "pass_gap":
+                break
         else:
-            row = c.execute(
-                """SELECT id, repo, pr_number, head_sha, status, comments_total, reviews_total, result_json
-                   FROM pr_comment_digests
-                   WHERE repo=? AND pr_number=? AND head_sha=? AND status='ready'
-                     AND result_json LIKE '%"mode": "pass_gap"%'
-                   ORDER BY id DESC LIMIT 1""",
-                (repo, pr, head_sha),
-            ).fetchone()
-    except Exception:  # noqa: BLE001 - tolerate minimal test schemas without pr_comment_digests
+            return None
+    except Exception:  # Compatibility with databases without the digest table.
         return None
-    if not row or not row["result_json"]:
+    if row["head_sha"] != head_sha or (digest_id and int(digest_id) != row["id"]):
         return None
-    if head_sha and (row["head_sha"] or "") != head_sha:
+    signal = health.get(c, repo, pr)
+    if signal and (signal["head_sha"] != head_sha or any(
+            signal[k] is not None and row[k] is not None and signal[k] > row[k]
+            for k in ("comments_total", "reviews_total"))):
         return None
-    try:
-        res = json.loads(row["result_json"])
-    except ValueError:
-        return None
-    if not isinstance(res, dict) or res.get("mode") != "pass_gap":
-        return None
+    focus_ids = (res.get("pass_gap") or {}).get("focus_ids")
 
     targets: list[dict] = []
     affected_files: list[str] = []
@@ -290,7 +282,8 @@ def extract_gap_lens_spec(
         if not isinstance(g, dict):
             continue
         gv = str(g.get("gap_verdict") or "").strip().lower()
-        if gv not in _GAP_LENS_TARGET_VERDICTS:
+        if (gv not in _GAP_LENS_TARGET_VERDICTS or g.get("external_only")
+                or (focus_ids is not None and g.get("group_id") not in focus_ids)):
             continue
         g_files: list[str] = []
         for af in (g.get("affected_files") or []):
@@ -329,6 +322,8 @@ def extract_gap_lens_spec(
         targets.append({
             "group_id": str(g.get("group_id") or f"g{len(targets) + 1}")[:32],
             "gap_verdict": gv,
+            "lens_key": g.get("lens_key"),
+            "context_refs": [d["id"] for d in g.get("context_refs", []) if d.get("kind") in ("pull", "issue")],
             "plain_title": str(g.get("plain_title") or "")[:180],
             "plain_problem": str(g.get("plain_problem") or "")[:400],
             "plain_done_criteria": str(g.get("plain_done_criteria") or "")[:300],
@@ -347,6 +342,8 @@ def extract_gap_lens_spec(
 
     return {
         "digest_id": int(row["id"]),
+        "carried_keys": [g["lens_key"] for g in res.get("groups", [])
+                         if g.get("disposition") == "lens_cleared" and g.get("lens_key")],
         "head_sha": head_sha,
         "comments_total": row["comments_total"],
         "reviews_total": row["reviews_total"],
