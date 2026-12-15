@@ -402,9 +402,12 @@ class GuidelinesDashboardTest(unittest.TestCase):
             "  window:{},"
             "  document:{getElementById(id){return id==='modal'?modal:(id==='ov'?ov:null);}},"
             "  console,"
+            # 실행 상태 조회는 돌지 않는 가짜 타이머 — 조회 중(pollTimer 있음)인지만 본다
+            "  setInterval:()=>1, clearInterval(){},"
             "  fetch: async (url)=>({"
             "    status:200,"
-            "    json: async ()=> url.includes('/api/guidelines/file')"
+            "    json: async ()=> url.includes('/api/guidelines/test/start') ? {ok:true,run_id:'r1',status:'running'}"
+            "      : url.includes('/api/guidelines/file')"
             "      ? {ok:true,path:'00-core/scope-and-blocking.md',source:'builtin',"
             "         content:'# 계약 제목\\n\\n- **스코프 (`base` 구분)**: 항목 `code` **bold**\\n- <script>x()</script> [bad](javascript:alert(1))',"
             "         builtin_content:'# 계약 제목',stage_tokens:null}"
@@ -436,11 +439,140 @@ class GuidelinesDashboardTest(unittest.TestCase):
             "  if(modal.innerHTML.includes('<script>x()')||modal.innerHTML.includes('href=\"javascript:')) process.exit(11);"
             "  ctx.window.glSetViewMode('edit');"
             "  if(!modal.innerHTML.includes('<textarea id=\"glTextarea\"')) process.exit(12);"
+            # 앱이 화면을 갈아 끼우기 전에 묻는 glBusy — textarea 가 없는 보기 모드여도 저장 안 한 초안이 있으면 busy
+            "  if(ctx.window.glBusy()) process.exit(17);"
+            "  ctx.window.glSetInline('diff','+ x');if(!ctx.window.glBusy()) process.exit(19);"
+            "  ctx.window.glSetInline('diff','');if(ctx.window.glBusy()) process.exit(20);"
+            # 드라이런 시작 요청이 응답하기 전(testRun·run_id 없음)에도, 응답 뒤 상태를 조회하는 동안에도 busy.
+            # 창을 닫으면 조회가 멈춰 'running' 이 굳는다 — 그 굳은 상태로 교체를 막으면 안 된다
+            "  ctx.window.glSetCard('7');const started=ctx.window.glStartTest(false);"
+            "  if(!ctx.window.glBusy()) process.exit(21);"
+            "  return started.then(()=>{"
+            "    if(!ctx.window.glBusy()) process.exit(22);"
+            "    ctx.window.closeGuidelinesModal();"
+            "    if(ctx.window.glBusy()) process.exit(23);"
+            "    return ctx.window.openGuidelinesModal();"
+            "  }).then(()=>{"
+            "    ctx.window.glSetViewMode('edit');ctx.window.glOnEdit('unsaved');ctx.window.glSetViewMode('view');"
+            "    if(modal.innerHTML.includes('<textarea id=\"glTextarea\"')||!ctx.window.glBusy()) process.exit(18);"
+            "  });"
             "}).catch((e)=>{console.error(e);process.exit(8);});"
         )
         cp2 = subprocess.run([node, "-e", smoke, str(js_path)], capture_output=True, text=True, check=False)
         self.assertEqual(cp2.returncode, 0, f"XSS smoke failed: rc={cp2.returncode} {cp2.stderr}")
 
+    def test_lookout_busy_sees_unsaved_input_anywhere(self) -> None:
+        # 앱이 화면 프로세스를 갈아 끼우기 전에 묻는 페이지 판정 — 저장 안 한 입력을 하나라도 놓치면 교체 때 날아간다
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        html = dashboard.HTML
+        start = html.index("window.lookoutBusy=")
+        end_mark = "window.glBusy());};"
+        line = html[start:html.index(end_mark, start) + len(end_mark)]
+        harness = (
+            "let FIELDS,FORMS,RLX,SAVE,RD,RCS,SET,DIAG;const window={};"
+            # 검토 결정·보류 해제 폼의 select·체크박스 질의는 FORMS, 나머지 글자 칸 질의는 FIELDS
+            "const document={querySelectorAll:s=>s.startsWith('select')?RLX:s.startsWith('[id^=')?FORMS:FIELDS,"
+            "  getElementById:id=>SAVE[id]||null};"
+            "const rdDirty=()=>RD,rcsDirty=()=>RCS,settingsDirty=()=>SET;"
+            "const f=(tagName,type,value,defaultValue,id='')=>({tagName,type,value,defaultValue,id});"
+            # shown=false 는 닫힌 모달 안(display:none)이라 그려진 상자가 없는 요소
+            "const el=shown=>({getClientRects:()=>({length:shown?1:0})});"
+            # touched 는 사용자 change 이벤트가 남기는 data-lk-touched — 코드가 바꾼 값에는 없다
+            "const sel=(touched,idx,defIdx)=>({tagName:'SELECT',dataset:touched?{lkTouched:'1'}:{},selectedIndex:idx,"
+            "  options:[0,1,2].map(i=>({defaultSelected:i===defIdx}))});"
+            "const cb=(touched,checked,defaultChecked)=>({tagName:'INPUT',type:'checkbox',dataset:touched?{lkTouched:'1'}:{},checked,defaultChecked});"
+            "const reset=()=>{FIELDS=[];FORMS=[];RLX=[];SAVE={};RD=RCS=SET=false;DIAG=null;delete window.glBusy;};"
+            + line +
+            "\nconst cases=["
+            "  ['빈 페이지',()=>{},false],"
+            "  ['그린 값 그대로인 입력칸',()=>{FIELDS=[f('INPUT','text','gpt','gpt')];},false],"
+            "  ['고친 입력칸',()=>{FIELDS=[f('INPUT','text','gpt-x','gpt')];},true],"
+            "  ['고친 숫자 칸',()=>{FIELDS=[f('INPUT','number','30','14')];},true],"
+            "  ['value 속성 없는 체크박스·라디오',()=>{FIELDS=[f('INPUT','checkbox','on',''),f('INPUT','radio','on','')];},false],"
+            "  ['내용이 그려진 채 손대지 않은 textarea',()=>{FIELDS=[f('TEXTAREA','textarea','{}','{}')];},false],"
+            "  ['고친 textarea(접힌 패널에 숨어 있어도)',()=>{FIELDS=[f('TEXTAREA','textarea','{\"x\":1}','{}')];},true],"
+            # 검색어는 보기 상태라 앱이 되살린다 — 교체를 미루면 메모리만 쌓인다
+            "  ['검색칸은 무시',()=>{FIELDS=[f('INPUT','text','zig','','searchInput')];},false],"
+            # 진단 초안 칸은 코드가 서버 초안을 채워 넣어 손대지 않아도 value!==defaultValue 다
+            "  ['코드가 채운 진단 초안 칸은 무시',()=>{FIELDS=[f('TEXTAREA','textarea','서버 초안','','diagDraft')];},false],"
+            "  ['열린 진단 창에서 고친 초안',()=>{DIAG={edits:new Map([[7,'고침']])};},true],"
+            "  ['고친 것 없는 진단 창',()=>{DIAG={edits:new Map()};},false],"
+            "  ['닫힌 설정 창들의 dirty 는 무시',()=>{SAVE={rdSave:el(false),rcsSave:el(false),setSave:el(false)};RD=RCS=SET=true;},false],"
+            "  ['열린 리뷰 엔진 창 dirty',()=>{SAVE={rdSave:el(true)};RD=true;},true],"
+            "  ['열린 요약 설정 창 dirty',()=>{SAVE={rcsSave:el(true)};RCS=true;},true],"
+            "  ['열린 일반 설정 창 dirty',()=>{SAVE={setSave:el(true)};SET=true;},true],"
+            "  ['열린 설정 창이라도 고친 게 없으면',()=>{SAVE={rdSave:el(true),rcsSave:el(true),setSave:el(true)};},false],"
+            "  ['지침 편집기 초안',()=>{window.glBusy=()=>true;},true],"
+            "  ['검토 결정 폼에서 직접 바꾼 select',()=>{FORMS=[sel(true,2,0)];},true],"
+            "  ['코드가 바꾼 select 는 무시',()=>{FORMS=[sel(false,2,0)];},false],"
+            "  ['selected 속성 없는 select 는 첫 옵션이 기본값',()=>{FORMS=[sel(true,0,-1)];},false],"
+            "  ['직접 바꾼 체크박스',()=>{FORMS=[cb(true,true,false)];},true],"
+            "  ['바꿨다가 되돌린 체크박스',()=>{FORMS=[cb(true,false,false)];},false],"
+            "  ['코드가 켠 체크박스는 무시',()=>{FORMS=[cb(false,true,false)];},false],"
+            "  ['완화 요청 대상 지적을 골라 둠',()=>{RLX=[{value:'42'}];},true],"
+            "  ['완화 요청 대상 지적 미선택',()=>{RLX=[{value:''}];},false],"
+            "];"
+            "for(const [name,setup,want] of cases){reset();setup();const got=window.lookoutBusy();"
+            "  if(got!==want){console.error(name,'want',want,'got',got);process.exit(1);}}"
+        )
+        cp = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=False)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+
+
+    def test_auto_filled_release_question_is_not_unsaved_input(self) -> None:
+        # 보류 해제 폼은 코드 검증 결과의 질문·확인 방법을 입력칸에 자동으로 채운다.
+        # defaultValue 를 같이 맞추지 않으면 lookoutBusy 가 손대지 않은 칸을 '고친 입력'으로 보고 교체를 4시간 미룬다.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        html = dashboard.HTML
+        start = html.index("function syncForeignReleaseReviewOption(fid){")
+        fn = html[start:html.index("\nfunction _syncForeignReleaseChrome", start)]
+        harness = (
+            "const els={};const el=id=>els[id]||(els[id]={id,dataset:{},value:'',defaultValue:'',textContent:'',"
+            "  innerHTML:'',hidden:false,disabled:false,checked:false,defaultChecked:false});"
+            # 보류 해제 모드: HTML 은 release_non_blocking 에 selected 가 붙어 있다
+            "Object.assign(el('frelMode_1'),{value:'release_non_blocking',"
+            "  options:[{value:'hold_question',defaultSelected:false},{value:'release_non_blocking',defaultSelected:true}]});"
+            "const document={getElementById:el};"
+            "const _readyFindingReviewFor=()=>({id:9,result:{decision_question:'Q?',verification_method:'run test'}});"
+            "const _foreignReviewVerdict=()=>'needs_check';const pill=()=>'';"
+            "const _syncForeignReleaseChrome=()=>{},updateForeignReleasePreview=()=>{};"
+            + fn +
+            "\nsyncForeignReleaseReviewOption(1);const q=el('frelQ_1'),v=el('frelVer_1');"
+            "if(q.value!=='Q?'||v.value!=='run test')process.exit(2);"
+            "if(q.value!==q.defaultValue||v.value!==v.defaultValue)process.exit(3);"
+            # needs_check 라 hold_question 이 자동 선택되고, 그 모드에선 댓글 게시가 켜진 채 잠기며 요약 포함도 켜진다
+            "const m=el('frelMode_1'),p=el('frelPost_1'),r=el('frelRevSum_1');"
+            "if(m.value!=='hold_question'||!p.checked||!r.checked)process.exit(4);"
+            "if(!m.options[0].defaultSelected||m.options[1].defaultSelected)process.exit(5);"
+            "if(!p.defaultChecked||!r.defaultChecked)process.exit(6);"
+        )
+        cp = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=False)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+
+    def test_auto_checked_disposition_summary_sets_default(self) -> None:
+        # 검토 결정 폼은 댓글 게시를 켜면 '재검증 결과 요약 포함'을 자동으로 켠다. 기본값도 같이 맞춰야
+        # 사용자가 그걸 끈 것을 lookoutBusy 가 '바뀐 선택'으로 본다(HTML 기본값은 꺼짐이라 그대로면 못 본다).
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        html = dashboard.HTML
+        start = html.index("function syncDispReviewOption(fid){")
+        fn = html[start:html.index("\nfunction onDispPostChange", start)]
+        harness = (
+            "const els={};const el=id=>els[id]||(els[id]={id,dataset:{},textContent:'',hidden:false,disabled:false,"
+            "  checked:false,defaultChecked:false});const document={getElementById:el};"
+            "let RV={id:9};const _readyFindingReviewFor=()=>RV;const updateDispPreview=()=>{};"
+            + fn +
+            "\nel('dispPost_1').checked=true;syncDispReviewOption(1);const r=el('dispRevSum_1');"
+            "if(!r.checked||!r.defaultChecked)process.exit(2);"
+            "RV=null;syncDispReviewOption(1);if(r.checked||r.defaultChecked)process.exit(3);"
+        )
+        cp = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=False)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
 
 if __name__ == "__main__":
     unittest.main()

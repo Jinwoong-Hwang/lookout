@@ -292,6 +292,7 @@ function pill(c){return isLight()
 function stripe(c){return isLight()?darken(c,.72):c;}  // 카드/finding 좌측 컬러 스트라이프
 applyTheme();
 let DATA=[];let FEEDBACK=[];let DEFERRED={summary:{},items:[]};let ISSUES=[];let AUTHORS=[];let VIEW='lane';let REPO='all';
+let RESTORE_REPO=null; // 앱이 화면 프로세스를 갈아 끼울 때 넘긴 저장소 필터 — 데이터가 온 뒤 load() 가 되돌린다
 let DEF_FILTER='all';
 let LANE_SCROLL={};
 // 엔진 가용성 — 초기엔 낙관적(true)으로 두고 /api/engines 응답으로 갱신
@@ -480,6 +481,7 @@ async function load(){
   try{RECAP=await rs.json();}catch(e){RECAP={days:[]};}
   try{ENGINES=await re.json();}catch(e){}
   try{RD=await rr.json();}catch(e){}
+  if(RESTORE_REPO){REPO=RESTORE_REPO;RESTORE_REPO=null;}
   try{
     const st=await rst.json();
     if(st&&st.poller_interval_minutes){
@@ -4712,11 +4714,11 @@ function syncDispReviewOption(fid){
   wrapEl.hidden=false;
   if(rv){
     sumEl.disabled=false;
-    if(!sumEl.dataset.userTouched)sumEl.checked=true;
+    if(!sumEl.dataset.userTouched)sumEl.checked=sumEl.defaultChecked=true;
     if(hintEl)hintEl.textContent=rv.stale?'(이전 커밋 검증 결과)':'';
   }else{
     sumEl.disabled=true;
-    sumEl.checked=false;
+    sumEl.checked=sumEl.defaultChecked=false;
     if(hintEl)hintEl.textContent='(먼저 위 작성자 맥락 코드 검증을 실행하면 포함할 수 있습니다)';
   }
   updateDispPreview(fid);
@@ -4922,16 +4924,20 @@ function syncForeignReleaseReviewOption(fid){
       :'🔓 보류 해제 · 비차단 의견 (또는 로컬만 해제)';
   }
   if(modeEl&&!modeEl.dataset.userTouched){
-    modeEl.value=(bv==='needs_check')?'hold_question':'release_non_blocking';
+    const autoMode=(bv==='needs_check')?'hold_question':'release_non_blocking';
+    // 기본값도 자동 선택에 맞춘다 — 페이지의 lookoutBusy 가 사용자가 바꾼 선택을 이 값과 비교한다
+    [...modeEl.options].forEach(o=>{o.defaultSelected=o.value===autoMode;});
+    modeEl.value=autoMode;
   }
   if(rv&&rv.result){
     const rvId=String(rv.id||'');
     if(qEl&&(!qEl.dataset.userTouched||(qEl.dataset.rvId&&qEl.dataset.rvId!==rvId&&!qEl.value.trim()))){
-      qEl.value=String(rv.result.decision_question||'').trim();
+      // defaultValue 도 맞춘다 — 페이지의 lookoutBusy 가 '사용자가 고쳤나'를 이 값과 비교한다
+      qEl.value=qEl.defaultValue=String(rv.result.decision_question||'').trim();
       qEl.dataset.rvId=rvId;
     }
     if(verEl&&(!verEl.dataset.userTouched||(verEl.dataset.rvId&&verEl.dataset.rvId!==rvId&&!verEl.value.trim()))){
-      verEl.value=String(rv.result.verification_method||'').trim();
+      verEl.value=verEl.defaultValue=String(rv.result.verification_method||'').trim();
       verEl.dataset.rvId=rvId;
     }
   }
@@ -4939,12 +4945,12 @@ function syncForeignReleaseReviewOption(fid){
   const acked=Boolean(form&&form.dataset&&form.dataset.acked==='1');
   if(postEl){
     if(mode==='hold_question'){
-      postEl.checked=true;
+      postEl.checked=postEl.defaultChecked=true;
       postEl.disabled=true;
     }else{
       postEl.disabled=false;
       if(!postEl.dataset.userTouched){
-        postEl.checked=(acked||mode==='release_needs_check');
+        postEl.checked=postEl.defaultChecked=(acked||mode==='release_needs_check');
       }
     }
   }
@@ -4955,11 +4961,11 @@ function syncForeignReleaseReviewOption(fid){
     wrapEl.hidden=false;
     if(rv){
       sumEl.disabled=false;
-      if(!sumEl.dataset.userTouched)sumEl.checked=true;
+      if(!sumEl.dataset.userTouched)sumEl.checked=sumEl.defaultChecked=true;
       if(hintEl)hintEl.textContent=rv.stale?'(이전 커밋 재검토 결과)':'';
     }else{
       sumEl.disabled=true;
-      sumEl.checked=false;
+      sumEl.checked=sumEl.defaultChecked=false;
       if(hintEl)hintEl.textContent='(먼저 아래 코드 흐름 재검토를 실행하면 포함할 수 있습니다)';
     }
   }
@@ -6048,3 +6054,19 @@ async function refresh(){
 // 알림을 누르면 #recap(/YYYY-MM-DD) 으로 열린다 — 날짜가 있으면 그날을 연다.
 // Lookout.app 창이 이미 떠 있으면 페이지를 다시 읽지 않고 hash 만 바뀌므로 hashchange 도 본다.
 function openFromHash(){const m=location.hash.match(/^#recap(?:\/(\d{4}-\d{2}-\d{2}))?$/);if(m){if(m[1])RC_WANT=m[1];setView('recap');}}
+// 앱(macapp)이 화면 프로세스를 갈아 끼우기 전에 묻는다 — 저장 안 한 입력이 페이지 어디에든 있으면 미룬다.
+// 글자 칸은 그려진 값(defaultValue)에서 바뀌었는지로 본다 — 접힌 패널에 숨은 칸도 다시 펼치면 그대로라 센다.
+// 검색칸은 보기 상태라 빼고(앱이 검색어째 되살린다), 진단 초안은 코드가 서버 초안을 채워 넣는 칸이라 DIAG.edits 로 본다.
+// 체크박스·라디오와 화면에 없는 초안은 각 기능의 dirty 판정으로 본다. 설정 창은 열려 있을 때만 — 닫으면 버린 것이다.
+// 검토 결정·보류 해제 폼의 select·체크박스는 사용자가 직접 바꾼 것만 센다 — 코드가 자동으로 고른 값은 기본값도 같이 맞춘다.
+// 완화 요청의 대상 지적 선택(rlxCand_)은 폴링이 다시 그린 뒤 코드가 값을 되살리므로, 골라 둔 값이 있으면 센다.
+document.addEventListener('change',e=>{const t=e.target;if(t&&t.dataset)t.dataset.lkTouched='1';},true); // 코드가 바꾼 값에는 change 가 안 난다
+window.lookoutBusy=()=>{
+  const shown=id=>{const e=document.getElementById(id);return !!e&&e.getClientRects().length>0;};
+  return [...document.querySelectorAll('textarea,input')].some(e=>e.id!=='searchInput'&&e.id!=='diagDraft'
+      &&(e.tagName==='TEXTAREA'||/^(text|search|url|email|number|tel)$/.test(e.type))&&e.value!==e.defaultValue)
+    ||(shown('rdSave')&&rdDirty())||(shown('rcsSave')&&rcsDirty())||(shown('setSave')&&settingsDirty())
+    ||[...document.querySelectorAll('[id^="dispForm_"] select,[id^="dispForm_"] input[type=checkbox],[id^="frelForm_"] select,[id^="frelForm_"] input[type=checkbox]')]
+      .some(e=>e.dataset.lkTouched&&(e.tagName==='SELECT'?e.selectedIndex!==Math.max(0,[...e.options].findIndex(o=>o.defaultSelected)):e.checked!==e.defaultChecked))
+    ||[...document.querySelectorAll('select[id^="rlxCand_"]')].some(e=>e.value!=='')
+    ||!!(DIAG&&DIAG.edits&&DIAG.edits.size)||!!(window.glBusy&&window.glBusy());};

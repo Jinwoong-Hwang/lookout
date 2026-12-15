@@ -379,5 +379,12 @@ applyTheme();
 
 // Exact boot delimiter preserved for DOM smoke test harness
 openFromHash();addEventListener('hashchange',openFromHash);
+// 앱(macapp)이 화면 프로세스를 갈아 끼울 때 넘겨준 보기 상태(VIEW/REPO/검색어)를 되살린다.
+// JS 의 location.reload() 는 같은 WebContent 프로세스를 다시 써서 쌓인 그래픽 메모리가 안 풀렸다(2026-11-25 측정).
+try{const s=JSON.parse(sessionStorage.getItem('lookout_restore')||'null');
+  sessionStorage.removeItem('lookout_restore');
+  // REPO 는 데이터가 온 뒤에 되돌린다 — 지금 setView 하면 빈 목록 기준 normalizeRepo 가 'all' 로 덮는다
+  if(s){RESTORE_REPO=s.REPO||null;setView(s.VIEW||'lane');
+    const inp=document.getElementById('searchInput');if(s.Q&&inp){inp.value=s.Q;onSearchInput(s.Q);}}}catch(e){}
 restartLoadTimer(CURRENT_UI_SEC);
 load();setInterval(tickProgressUI,1000);
