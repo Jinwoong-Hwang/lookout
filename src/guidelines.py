@@ -4,7 +4,7 @@ Single source of truth for hybrid review contracts:
   - guidelines/policy.json (closed vocabulary for types, risk_signals, tiers, stages, budgets)
   - guidelines/00-core/ (scope & blocking_level, dedupe & ledger, single output schema)
   - guidelines/10-domains/ (domain-specific checklists ordered by domain_priority)
-  - guidelines/20-engines/ (engine calibration without overriding output schema)
+  - guidelines/20-engines/ (engine-specific tool usage notes)
   - guidelines/30-stages/ (multi-slot merge prompt)
 """
 from __future__ import annotations
@@ -725,7 +725,7 @@ def assemble_review_prompt(
 ) -> dict:
     """Deterministically assemble a layered review prompt within total char budget.
 
-    Always preserves core contract, engine calibration, and the single output schema.
+    Always preserves core contract, tool usage notes, and the single output schema.
     In converge_deep mode, substitutes the single converge output schema (`blocking_verdicts`)
     and injects `{OPEN_BLOCKING}` so the 1-schema-per-stage invariant holds.
     Drops lowest-priority optional domain guidelines first if total budget is tight.
@@ -1117,10 +1117,9 @@ def export_agent_bundle(
         "10-domains/test-verification.md": "테스트 추가·수정·mock/단언 변경 시",
         "10-domains/text-and-docs.md": "단순 문구·번역·JSON·문서만 변경 시",
         "10-domains/large-pr.md": "대형 PR(파일 20+ 또는 부분 검토) 시",
-        "20-engines/claude.md": "Claude 실행 보정 — 구체 값 트레이스·자가 반박",
-        "20-engines/codex.md": "Codex 실행 보정 — diff 바깥 구현 대조·4대 경계",
-        "20-engines/agy.md": "Antigravity/Gemini 실행 보정 — 확인 사실 압축 보고",
     }
+    if target != "generic":
+        ref_triggers[policy["engine_guidelines"][target]] = "도구 사용법을 확인할 때만 참조"
 
     ref_lines: list[str] = []
     ref_files: dict[str, str] = {}
@@ -1145,13 +1144,6 @@ def export_agent_bundle(
             "2. 도달 불가·미확인 전제 지적은 코드를 고치지 않고 **Proof-Back** 또는 **판단 보류**로 답하며, 같은 파일 차단 수정이 2회 이상이면 호출자·제외 범위·종료 조건을 먼저 합의한다.\n"
             "3. **완료 기준**: 모든 지적에 5분기 중 하나의 명시 판정·코드 근거·직접 검증/미검증 한계·원 리뷰어 `@멘션`(봇·본인 제외)이 포함되었다."
         )
-    if target != "generic":
-        eng_fname = _flat_ref_name(policy["engine_guidelines"][target])
-        usage_sections.append(
-            f"## 엔진 보정 ({target})\n"
-            f"- `references/{eng_fname}`를 함께 적용한다."
-        )
-
     skill_md = (
         f"---\n"
         f"name: {eff_skill_name}\n"
