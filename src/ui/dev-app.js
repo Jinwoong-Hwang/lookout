@@ -6058,12 +6058,14 @@ function openFromHash(){const m=location.hash.match(/^#recap(?:\/(\d{4}-\d{2}-\d
 // 글자 칸은 그려진 값(defaultValue)에서 바뀌었는지로 본다 — 접힌 패널에 숨은 칸도 다시 펼치면 그대로라 센다.
 // 검색칸은 보기 상태라 빼고(앱이 검색어째 되살린다), 진단 초안은 코드가 서버 초안을 채워 넣는 칸이라 DIAG.edits 로 본다.
 // 체크박스·라디오와 화면에 없는 초안은 각 기능의 dirty 판정으로 본다. 설정 창은 열려 있을 때만 — 닫으면 버린 것이다.
+// 닫힌 모달(#ov) 안에 남은 글자 칸도 같은 이유로 뺀다(접힌 패널과 달리 다시 열면 새로 그린다).
 // 검토 결정·보류 해제 폼의 select·체크박스는 사용자가 직접 바꾼 것만 센다 — 코드가 자동으로 고른 값은 기본값도 같이 맞춘다.
 // 완화 요청의 대상 지적 선택(rlxCand_)은 폴링이 다시 그린 뒤 코드가 값을 되살리므로, 골라 둔 값이 있으면 센다.
 document.addEventListener('change',e=>{const t=e.target;if(t&&t.dataset)t.dataset.lkTouched='1';},true); // 코드가 바꾼 값에는 change 가 안 난다
 window.lookoutBusy=()=>{
   const shown=id=>{const e=document.getElementById(id);return !!e&&e.getClientRects().length>0;};
   return [...document.querySelectorAll('textarea,input')].some(e=>e.id!=='searchInput'&&e.id!=='diagDraft'
+      &&!e.closest('#ov:not(.show)') // closeM 은 #ov 만 숨기고 #modal 내용은 남긴다 — 닫은 창의 칸은 버린 것이다
       &&(e.tagName==='TEXTAREA'||/^(text|search|url|email|number|tel)$/.test(e.type))&&e.value!==e.defaultValue)
     ||(shown('rdSave')&&rdDirty())||(shown('rcsSave')&&rcsDirty())||(shown('setSave')&&settingsDirty())
     ||[...document.querySelectorAll('[id^="dispForm_"] select,[id^="dispForm_"] input[type=checkbox],[id^="frelForm_"] select,[id^="frelForm_"] input[type=checkbox]')]

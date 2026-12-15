@@ -476,7 +476,9 @@ class GuidelinesDashboardTest(unittest.TestCase):
             "const document={querySelectorAll:s=>s.startsWith('select')?RLX:s.startsWith('[id^=')?FORMS:FIELDS,"
             "  getElementById:id=>SAVE[id]||null};"
             "const rdDirty=()=>RD,rcsDirty=()=>RCS,settingsDirty=()=>SET;"
-            "const f=(tagName,type,value,defaultValue,id='')=>({tagName,type,value,defaultValue,id});"
+            # inClosedOv 는 closeM 으로 닫힌 모달(#ov:not(.show)) 안에 남은 칸
+            "const f=(tagName,type,value,defaultValue,id='',inClosedOv=false)=>({tagName,type,value,defaultValue,id,"
+            "  closest:s=>s==='#ov:not(.show)'&&inClosedOv?{}:null});"
             # shown=false 는 닫힌 모달 안(display:none)이라 그려진 상자가 없는 요소
             "const el=shown=>({getClientRects:()=>({length:shown?1:0})});"
             # touched 는 사용자 change 이벤트가 남기는 data-lk-touched — 코드가 바꾼 값에는 없다
@@ -490,6 +492,9 @@ class GuidelinesDashboardTest(unittest.TestCase):
             "  ['그린 값 그대로인 입력칸',()=>{FIELDS=[f('INPUT','text','gpt','gpt')];},false],"
             "  ['고친 입력칸',()=>{FIELDS=[f('INPUT','text','gpt-x','gpt')];},true],"
             "  ['고친 숫자 칸',()=>{FIELDS=[f('INPUT','number','30','14')];},true],"
+            # 리뷰 엔진 설정은 저장해도 다시 그리지 않고 닫기만 해서 고친 값이 닫힌 모달에 남는다
+            "  ['닫힌 모달에 남은 고친 숫자 칸은 무시',()=>{FIELDS=[f('INPUT','number','30','14','',true)];},false],"
+            "  ['닫힌 모달에 남은 고친 textarea 는 무시',()=>{FIELDS=[f('TEXTAREA','textarea','x','','',true)];},false],"
             "  ['value 속성 없는 체크박스·라디오',()=>{FIELDS=[f('INPUT','checkbox','on',''),f('INPUT','radio','on','')];},false],"
             "  ['내용이 그려진 채 손대지 않은 textarea',()=>{FIELDS=[f('TEXTAREA','textarea','{}','{}')];},false],"
             "  ['고친 textarea(접힌 패널에 숨어 있어도)',()=>{FIELDS=[f('TEXTAREA','textarea','{\"x\":1}','{}')];},true],"
