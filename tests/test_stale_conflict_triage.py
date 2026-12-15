@@ -220,8 +220,8 @@ class StaleConflictTriageTest(unittest.TestCase):
         self.assertTrue(card["triage_hold"]["is_conflict"])
         self.assertEqual(card["triage_hold"]["age_tier"], "dormant")
 
-        if not shutil.which("node") or "triage-hold-bucket" not in dashboard.HTML:
-            return
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
         html = dashboard.HTML
         self.assertIn("triage-hold-bucket", html)
         self.assertIn("새 커밋을 push하면 자동으로 다시 나타납니다", html)

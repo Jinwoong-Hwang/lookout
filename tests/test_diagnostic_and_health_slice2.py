@@ -883,8 +883,6 @@ def dashboard_test_risks():
 class DiagnosticDashboardDOMTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "Node.js required for the dashboard DOM smoke test")
     def test_inline_js_and_modal_lifecycle(self):
-        if "diag-btn" not in dashboard.HTML:
-            self.skipTest("diagnostic modal UI lands in PR 5/5")
         scripts = re.findall(r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", dashboard.HTML)
         self.assertTrue(scripts)
         with tempfile.TemporaryDirectory() as directory:

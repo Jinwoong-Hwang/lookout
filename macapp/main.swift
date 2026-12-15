@@ -194,7 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         // 저장 안 한 입력이나 돌고 있는 지침 실행이 있으면 4시간까지는 기다린다(판정은 페이지의 lookoutBusy,
         // textarea 검사는 lookoutBusy 가 없는 옛 대시보드용). 페이지가 굳어 답이 없으면 5초 뒤 그냥 바꾼다.
-        let probe = "JSON.stringify({busy:window.lookoutBusy?!!lookoutBusy():[...document.querySelectorAll('textarea')].some(t=>t.value.trim()),s:{VIEW,REPO}})"
+        let probe = "JSON.stringify({busy:window.lookoutBusy?!!lookoutBusy():[...document.querySelectorAll('textarea')].some(t=>t.value.trim()),s:{VIEW,REPO,Q:typeof SEARCH_QUERY==='string'?SEARCH_QUERY:''}})"
         wv.evaluateJavaScript(probe) { res, _ in
             guard !done else { return }
             guard let str = res as? String, let d = str.data(using: .utf8),

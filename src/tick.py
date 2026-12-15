@@ -19,8 +19,8 @@ import traceback
 import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (approver, commenter, config, db, engines, feedback, ghclient, guideline_store, guidelines,
-               handler, health, model_catalog, monitor, notify, poller, reviewer, router, verifier, worktree)
+from . import (approver, commenter, config, db, engines, feedback, ghclient, guideline_store, guidelines, health,
+               handler, model_catalog, monitor, notify, poller, reviewer, router, verifier, worktree)
 
 CFG = config.CFG
 LOG = logging.getLogger(__name__)
@@ -401,14 +401,10 @@ def run_fast_once(*, include_poll: bool = True, include_monitor: bool = True,
     # 설계 v2 M8: 추정 완화 요청 추론은 fast.lock 밖에서 별도 프로세스로만 띄운다(이 루프 LLM 0회).
     try:
         from . import relax_infer
-    except ImportError:
-        relax_infer = None
-    if relax_infer is not None:
-        try:
-            with db.connect() as c:
-                relax_infer.dispatch_queued(c)
-        except Exception:
-            LOG.exception("relax_infer dispatch failed")
+        with db.connect() as c:
+            relax_infer.dispatch_queued(c)
+    except Exception:
+        LOG.exception("relax_infer dispatch failed")
 
     if include_health:
         try:

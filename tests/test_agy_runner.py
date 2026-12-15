@@ -455,7 +455,7 @@ class AgyEngineIntegrationTest(unittest.TestCase):
             cid2 = db.upsert_card(conn, "review:2", "review", "owner/r", 2, "triage", "bbb")
             with (mock.patch.object(db, "connect", fake_connect),
                   mock.patch.object(db, "init"),
-                  mock.patch.object(dashboard.engines, "is_ready", return_value=True),
+                  mock.patch.object(engines, "availability", return_value={"agy": {"ready": True}}),
                   mock.patch.object(dashboard, "kick_tick")):
                 self.assertTrue(dashboard.do_action("start", cid1, "agy"))
                 cli.cmd_start(cid2, "agy")

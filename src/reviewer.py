@@ -124,28 +124,24 @@ def _is_withdrawal(pf, reply: dict, verdict: dict, c=None) -> bool:
     if rev and c is not None:
         # F11: 추정 완화 수락의 근거는 원문 revision·본문 해시·인용으로 보존된다(finding 에는 URL 라벨만 있다).
         # 같은 본문이거나 수락한 인용이 그대로 남아 있으면 철회가 아니다.
-        try:
-            from . import relax_infer  # lazy: optional (introduced in relax PR)
-        except ImportError:
-            relax_infer = None
-        if relax_infer is not None:
-            kind, _c, cid = stored_id.partition(":")
-            acc = c.execute(
-                """SELECT body_sha256, quote FROM pr_relax_requests WHERE finding_id=? AND origin='inferred'
-                     AND origin_kind=? AND origin_comment_id=? AND status='accepted' ORDER BY id DESC LIMIT 1""",
-                (int(pf["id"]), kind, cid),
-            ).fetchone()
-            if acc is not None:
-                body = str(reply.get("body") or "")
-                if hashlib.sha256(body.encode("utf-8")).hexdigest() == (acc["body_sha256"] or ""):
-                    return False
-                quote = relax_infer._norm_quote(acc["quote"] or "")
-                if quote and quote in relax_infer._norm_quote(body):
-                    return False
-                fresh_n = relax_infer._norm_quote(fresh)
-                if not fresh_n or (quote and (fresh_n in quote or quote in fresh_n)):
-                    return False
-                return True
+        from . import relax_infer  # lazy: relax_infer → relax → commenter/approver
+        kind, _c, cid = stored_id.partition(":")
+        acc = c.execute(
+            """SELECT body_sha256, quote FROM pr_relax_requests WHERE finding_id=? AND origin='inferred'
+                 AND origin_kind=? AND origin_comment_id=? AND status='accepted' ORDER BY id DESC LIMIT 1""",
+            (int(pf["id"]), kind, cid),
+        ).fetchone()
+        if acc is not None:
+            body = str(reply.get("body") or "")
+            if hashlib.sha256(body.encode("utf-8")).hexdigest() == (acc["body_sha256"] or ""):
+                return False
+            quote = relax_infer._norm_quote(acc["quote"] or "")
+            if quote and quote in relax_infer._norm_quote(body):
+                return False
+            fresh_n = relax_infer._norm_quote(fresh)
+            if not fresh_n or (quote and (fresh_n in quote or quote in fresh_n)):
+                return False
+            return True
     stored = (pf["decision_evidence"] or "").strip()
     if not fresh or not stored:
         return False  # 비교할 근거가 없으면 열지 않는다
@@ -477,10 +473,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
 
     closure_jobs: list[tuple[dict, list[dict], str, dict, str]] = []
     closure_snap: dict[int, object] = {}
-    try:
-        from . import relax_infer  # lazy: optional (introduced in relax PR)
-    except ImportError:
-        relax_infer = None
+    from . import relax_infer  # lazy: relax_infer → relax → commenter/approver
     for pf in priors:
         if is_doc and not (db.is_my_post(pf["comment_id"]) or pf["comment_id"] == "exists"):
             # M12: unpublished DRYRUN/SILENT rows are never closure targets in doc profile.
@@ -632,8 +625,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
             if pending_raise is not None:
                 break
     finally:
-        if relax_infer is not None:
-            relax_infer.settle_sources_for_requests(c, closure_superseded)
+        relax_infer.settle_sources_for_requests(c, closure_superseded)
     if pending_raise is not None:
         raise pending_raise
     return judged
@@ -642,10 +634,7 @@ def _run_closure(c, card, priors, diff, engine, wt, policy,
 def _apply_closure_verdict(c, card, job, result, *, closure_snap, head, hybrid, is_doc, engine, file_hashes,
                            newest_reply, judged, superseded) -> BaseException | None:
     """One finding's closure result, inside the caller's `immediate_tx`. Returns an exception to raise after commit."""
-    try:
-        from . import relax_infer  # lazy: optional (introduced in relax PR)
-    except ImportError:
-        relax_infer = None
+    from . import relax_infer  # lazy: relax_infer → relax → commenter/approver
     pf, replies = job[0], job[1]
     verdict, err = result[0], result[1]
     fallback_mode = str(result[2]) if len(result) > 2 and result[2] else ""
@@ -711,23 +700,22 @@ def _apply_closure_verdict(c, card, job, result, *, closure_snap, head, hybrid, 
     # 설계 v2 M6 단일 처리 주체: 같은 답글에서 추정 완화 요청이 대기·거절 중이면 closure 는 그 답글로
     # 철회·이관을 결정하지 않는다(코드 수정 resolved 만 허용, 그때 대기 요청은 superseded).
     if status == "resolved":
-        if relax_infer is not None and not evidence and relax_infer.has_pending_inferred(c, int(pf["id"])):
+        if not evidence and relax_infer.has_pending_inferred(c, int(pf["id"])):
             # F10: 코드 수정 근거가 없는 resolved 는 진행 중인 운영자 결정을 덮지 않는다.
             db.log_event(c, "finding_closure_resolved_without_evidence", card["key"],
                          {"fp": pf["fp"], "status": pf["status"]})
             db.mark_finding_judged(c, pf["id"], head, newest_reply)
             judged.add(pf["fp"])
             return None
-        if relax_infer is not None:
-            superseded += relax_infer.supersede_pending_for_finding(c, int(pf["id"]), "closure_resolved")
-    elif relax_infer is not None and verified_reply and status in {"dismissed", "deferred"} and relax_infer.closure_blocked_by_inferred(
+        superseded += relax_infer.supersede_pending_for_finding(c, int(pf["id"]), "closure_resolved")
+    elif verified_reply and status in {"dismissed", "deferred"} and relax_infer.closure_blocked_by_inferred(
             c, int(pf["id"]), str(verified_reply.get("id") or "")):
         db.log_event(c, "finding_closure_deferred_to_inferred", card["key"],
                      {"fp": pf["fp"], "status": status, "reply_comment_id": verified_reply.get("id")})
         db.mark_finding_judged(c, pf["id"], head, newest_reply)
         judged.add(pf["fp"])
         return None
-    elif relax_infer is not None and verified_reply and status in {"dismissed", "deferred"}:
+    elif verified_reply and status in {"dismissed", "deferred"}:
         superseded += relax_infer.supersede_pending_for_finding(c, int(pf["id"]), "closure_decided")
     if (hybrid or is_doc) and _finding_blocking_level(pf) != "blocking":
         # F2 + F8: hybrid·doc 비차단·권장 보완은 검증된 작성자 회신 시 운영자 대기 없이 즉시 dismissed/deferred.

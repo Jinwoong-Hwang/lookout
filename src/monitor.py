@@ -6,11 +6,7 @@ closed/merged PRs are archived, stale commented cards are superseded.
 """
 import json
 
-from . import commenter, db, feedback, ghclient, health, profiles, router, worktree
-try:
-    from . import relax
-except ImportError:
-    relax = None
+from . import commenter, db, feedback, ghclient, health, profiles, relax, router, worktree
 
 
 def _sync_card_live_meta(c, card, info: dict | None):
@@ -83,8 +79,7 @@ def process_root(c, card, info=None):
     db.upsert_card(c, card["key"], "root", card["repo"], card["pr_number"],
                    status="monitoring", head_sha=info["headRefOid"])
     # M12: detect relax protocol issue comments from root monitor cursor
-    if relax is not None:
-        relax.maybe_sync_from_root(c, card["repo"], card["pr_number"], info)
+    relax.maybe_sync_from_root(c, card["repo"], card["pr_number"], info)
 
 
 def process_commented(c, card, info=None):

@@ -8,6 +8,7 @@
   python -m src.cli ignore <card>     dismiss a triaged PR from the list
   python -m src.cli unblock <card>    approve a blocked approve-gate card
   python -m src.cli override-partial-review <card>  clear partial_review LGTM blocker for card head
+  python -m src.cli override-sync-check <card>      clear sync_human_check LGTM blocker for card head
   python -m src.cli export-guidelines [--format skill|rules] [--role both|reviewer|author] [--target generic|claude|codex|agy] [--domains all|core-only|<types>] [--out <path>]
   python -m src.cli models list|validate [--json]
   python -m src.cli guidelines status|init-custom|validate|reset|preview|test ...
@@ -170,6 +171,24 @@ def cmd_override_partial_review(card_id):
         print(f"overrode partial_review for #{card_id}")
     else:
         print(f"cannot override partial_review for #{card_id} (must be a commented review card)")
+
+
+def cmd_drain_coverage(card_id):
+    from . import dashboard
+    db.init()
+    if dashboard.do_action("drain_coverage", int(card_id)):
+        print(f"queued coverage drain for #{card_id}")
+    else:
+        print(f"cannot drain coverage for #{card_id} (must be a commented partial_review card)")
+
+
+def cmd_override_sync_check(card_id):
+    from . import dashboard
+    db.init()
+    if dashboard.do_action("override_sync_human_check", int(card_id)):
+        print(f"overrode sync_human_check for #{card_id}")
+    else:
+        print(f"cannot override sync_human_check for #{card_id} (must be a commented review card)")
 
 
 def cmd_export_guidelines(rest):
@@ -569,6 +588,10 @@ def main(argv):
         cmd_publish_dryrun(rest[0])
     elif cmd == "override-partial-review":
         cmd_override_partial_review(rest[0])
+    elif cmd == "drain-coverage":
+        cmd_drain_coverage(rest[0])
+    elif cmd == "override-sync-check":
+        cmd_override_sync_check(rest[0])
     elif cmd == "export-guidelines":
         cmd_export_guidelines(rest)
     elif cmd == "models":

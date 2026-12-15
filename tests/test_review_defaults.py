@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from src import (config, dashboard, db, engines, ghclient, ledger, prdiff, profiles, prompt_tpl,
+from src import (config, dashboard, db, engines, ghclient, guidelines, ledger, prdiff, profiles, prompt_tpl,
                  reviewer, verifier, worktree)
 
 MODELS = {"models": [
@@ -190,6 +190,38 @@ class AgyListTest(unittest.TestCase):
 
     def test_models_are_grouped_into_families_with_their_efforts(self):
         self.assertEqual(engines.parse_agy_models(AGY_MODELS_OUT), [HYDROGEN])
+
+    def test_single_agy_slot_verifies_family_effort_against_cli_ids(self):
+        ids = [line.split()[0] for line in AGY_MODELS_OUT.splitlines()]
+        for model_id in ids:
+            with self.subTest(model_id=model_id):
+                opts = self._agy(model_id)
+                slot = dict(engine="agy", require_verified_model=True, **opts)
+                result = guidelines.resolve_slot_model(
+                    slot, explicit_engine="agy", availability_fn=lambda: {"agy": {"ready": True}},
+                    agy_models_fn=lambda: ids,
+                )
+                self.assertFalse(result["fallback_used"])
+                self.assertEqual(result["resolved"], dict(engine="agy", **opts))
+                self.assertEqual(engines.runner_opts(**result["resolved"]), opts)
+
+    def test_single_agy_slot_cannot_substitute_effort_or_bypass_restrictions(self):
+        family = HYDROGEN["slug"]
+        for model, effort, ids, policy, reason in (
+            (family, "high", [family + "-xhigh"], None, "model_not_found"),
+            (family, "", [family + "-high"], None, "model_not_found"),
+            (family, "high", [], None, "model_list_unverified"),
+            (family, "high", [family + "-high"], {"allowed_models": {"agy": ["other"]}}, "repo_policy_disallowed_model"),
+            ("gemini-4-neon", "low", ["gemini-4-neon-low"], None, "effort_forbidden_for_model"),
+        ):
+            with self.subTest(model=model, effort=effort, ids=ids, policy=policy):
+                with self.assertRaises(guidelines.ModelUnavailableError) as err:
+                    guidelines.resolve_slot_model(
+                        dict(engine="agy", model=model, effort=effort, require_verified_model=True),
+                        repo_policy=policy, availability_fn=lambda: {"agy": {"ready": True}},
+                        agy_models_fn=lambda: ids,
+                    )
+                self.assertTrue(err.exception.reason.startswith(reason + ":"), err.exception.reason)
 
     def test_odd_lines_are_kept_whole_or_skipped(self):
         out = engines.parse_agy_models(
