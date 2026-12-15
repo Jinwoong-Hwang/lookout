@@ -1,0 +1,28 @@
+README.md
+  h_f2387f3fa00215 126,129-133
+config.example.json
+  h_f2387f3fa00215 107
+guidelines/00-core/dedupe-and-ledger.md
+  h_f2387f3fa00215 7
+guidelines/00-core/verification-and-closure.md
+  h_f2387f3fa00215 20
+guidelines/30-stages/verify.md
+  h_f2387f3fa00215 12
+src/handler.py
+  h_f2387f3fa00215 1587-1588
+src/verifier.py
+  h_f2387f3fa00215 98,100,104-107,117-121,127-128,133-138,141,144-145,307-327,334,336-338,343,345-361,365-366,369-373,378-380,382-406
+tests/test_high_signal_gate.py
+  h_f2387f3fa00215 126,128-132,135-139,141-142,144-163,167-170,175-178,182-185,189,192-195,199-202,206-209,216-217,221-228,230-234,237-241,247,250,264-267,269-271,282-342,379,421-431,445,489,493,617-618,630,640-673,675-688,690-692
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "1a176a2f93b6875f2fa13f91f1382e8ea39c5e34",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
