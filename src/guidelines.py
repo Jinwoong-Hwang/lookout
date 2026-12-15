@@ -50,7 +50,7 @@ STAGE_TOKENS = {
         "allowed": frozenset(
             ("REPO PR PR_TITLE HEAD MERGE_BASE FILE LINE BLOCKING_LEVEL EVIDENCE_LEVEL "
              "UNVERIFIED_ASSUMPTIONS EXIT_CRITERIA REGRESSION_RISK TITLE PROBLEM FIX DIFF "
-             "FILES PRIOR_FINDINGS AUTHOR_NOTES").split()
+             "FILES PRIOR_FINDINGS AUTHOR_NOTES SIGNAL_GATE_POLICY").split()
         ),
     },
     "closure": {
@@ -914,6 +914,37 @@ def signal_gate_config(policy: dict | None) -> dict:
     }
 
 
+def _format_signal_gate_policy(policy: dict | None) -> str:
+    """Render effective signal_gate thresholds for the verifier stage prompt."""
+    sg = signal_gate_config(policy)
+    if not sg["enabled"]:
+        return (
+            "비활성 (`signal_gate.enabled: false`) — 코드가 `signal_score` 기반 저실익 기각·점수 강등을 "
+            "적용하지 않는다. 코드로 확인된 실제 결함은 점수와 무관하게 `confirmed: true`로 반환하고, "
+            "`signal_score`는 참고 지표로만 채점한다."
+        )
+    rb = sg["reject_below"]
+    bm = sg["blocking_min"]
+    bands: list[str] = []
+    if rb > 0:
+        bands.append(f"`0–{rb - 1}`점 저실익 기각 대상")
+    else:
+        bands.append("저실익 점수 기각 없음(`reject_below: 0`)")
+    if rb < bm:
+        bands.append(f"`{rb}–{bm - 1}`점 경계선 참고(`allow_verifier_demote: true`일 때 비-치명 영역 비차단 전환)")
+    if bm < 100:
+        bands.append(f"`{bm}–100`점 차단 확정 유지")
+    else:
+        bands.append("`100`점 차단 확정 유지")
+    return (
+        f"활성 (`reject_below: {rb}`, `blocking_min: {bm}`) — "
+        + " / ".join(bands)
+        + ". 저실익 기각과 고위험(`security_privacy`·`data_loss_or_duplicate`·`unrecoverable_state`)·"
+        "`harm_class` 누락·기게시 스레드 보호는 코드가 결정하므로, 코드로 확인된 실제 결함은 "
+        "점수가 낮아도 `confirmed: true`와 독립 채점한 `signal_score`를 함께 반환한다."
+    )
+
+
 def assemble_verify_prompt(
     policy: dict,
     *,
@@ -925,7 +956,11 @@ def assemble_verify_prompt(
     shared_rel = policy["portable_bundles"]["shared_verify_closure"]
     rel = policy["stage_guidelines"]["verify"]
     shared_body = _read_guideline(base_dir, shared_rel)
-    render_tokens = {"PR_TITLE": "(미기재)", **tokens}
+    render_tokens = {
+        "PR_TITLE": "(미기재)",
+        "SIGNAL_GATE_POLICY": _format_signal_gate_policy(policy),
+        **tokens,
+    }
     stage_body = _render_stage("verify", _read_guideline(base_dir, rel), render_tokens)
     prompt = f"{shared_body}\n\n---\n\n{stage_body}"
     return {

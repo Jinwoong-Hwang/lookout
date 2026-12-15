@@ -123,20 +123,27 @@ class HighSignalGateTest(unittest.TestCase):
     def test_evaluate_signal_gate_3_bands_high_harm_veto_and_fail_closed(self):
         sg = {"enabled": True, "reject_below": 70, "blocking_min": 85}
 
-        # Contradictory confirmed=True with score < reject_below fails closed (never silently rejected)
+        # Low-signal confirmed=True with valid non-HIGH_HARM class is rejected by code gate (< reject_below)
         self.assertEqual(
             verifier._evaluate_signal_gate(
                 {"confirmed": True, "signal_score": 55, "harm_class": "functional"},
-                cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+                cur_bl="blocking", sg_cfg=sg, allow_demote=False,
             ),
-            ("veto", 55, "signal_gate_contradiction_kept"),
+            ("reject", 55, "signal_gate_rejected_low_signal"),
         )
         self.assertEqual(
             verifier._evaluate_signal_gate(
                 {"confirmed": True, "signal_score": 69, "harm_class": "ux"},
                 cur_bl="non_blocking", sg_cfg=sg, allow_demote=True,
             ),
-            ("veto", 69, "signal_gate_contradiction_kept"),
+            ("reject", 69, "signal_gate_rejected_low_signal"),
+        )
+        self.assertEqual(
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 35, "harm_class": "functional"},
+                cur_bl="blocking", sg_cfg=sg, allow_demote=False,
+            ),
+            ("reject", 35, "signal_gate_rejected_low_signal"),
         )
 
         # Default allow_demote=False forbids verifier solo blocking->non_blocking demotion
@@ -222,9 +229,16 @@ class HighSignalGateTest(unittest.TestCase):
         self.assertEqual(
             verifier._evaluate_signal_gate(
                 {"confirmed": True, "signal_score": 55},
-                cur_bl="blocking", sg_cfg=sg, allow_demote=True,
+                cur_bl="blocking", sg_cfg=sg, allow_demote=False,
             ),
-            ("veto", 55, "signal_gate_contradiction_kept"),
+            ("veto", 55, "signal_gate_missing_harm_class"),
+        )
+        self.assertEqual(
+            verifier._evaluate_signal_gate(
+                {"confirmed": True, "signal_score": 60, "harm_class": ""},
+                cur_bl="non_blocking", sg_cfg=sg, allow_demote=True,
+            ),
+            ("veto", 60, "signal_gate_missing_harm_class"),
         )
         self.assertEqual(
             verifier._evaluate_signal_gate(
@@ -279,7 +293,49 @@ class HighSignalGateTest(unittest.TestCase):
                          dict(signal_score=69), dict(signal_score=85)):
             self.assertNotEqual(action({**verdict, **override}), "demote")
 
-    def test_default_allow_verifier_demote_false_and_contradiction_fail_closed(self):
+    def test_signal_gate_settings_control_prompt_and_low_signal_rejection(self):
+        base_tokens = {
+            "REPO": "team/app", "PR": 37, "HEAD": "abc123", "MERGE_BASE": "base123",
+            "FILE": "a.py", "LINE": "10", "BLOCKING_LEVEL": "blocking",
+            "EVIDENCE_LEVEL": "code_verified", "UNVERIFIED_ASSUMPTIONS": "[]",
+            "EXIT_CRITERIA": "fix it", "REGRESSION_RISK": "",
+            "TITLE": "설정 반영", "PROBLEM": "p", "FIX": "f", "DIFF": "+x",
+            "FILES": "- a.py", "PRIOR_FINDINGS": "(없음)", "AUTHOR_NOTES": "(없음)",
+        }
+
+        pol_disabled = copy.deepcopy(self.policy)
+        pol_disabled["signal_gate"] = {"enabled": False, "reject_below": 70, "blocking_min": 85}
+        pol_rb60 = copy.deepcopy(self.policy)
+        pol_rb60["signal_gate"] = {"enabled": True, "reject_below": 60, "blocking_min": 80}
+        pol_rb0 = copy.deepcopy(self.policy)
+        pol_rb0["signal_gate"] = {"enabled": True, "reject_below": 0, "blocking_min": 85}
+        pol_eq = copy.deepcopy(self.policy)
+        pol_eq["signal_gate"] = {"enabled": True, "reject_below": 70, "blocking_min": 70}
+        pol_max = copy.deepcopy(self.policy)
+        pol_max["signal_gate"] = {"enabled": True, "reject_below": 100, "blocking_min": 100}
+
+        p_disabled = guidelines.assemble_verify_prompt(pol_disabled, tokens=base_tokens)["prompt"]
+        p_rb60 = guidelines.assemble_verify_prompt(pol_rb60, tokens=base_tokens)["prompt"]
+        p_rb0 = guidelines.assemble_verify_prompt(pol_rb0, tokens=base_tokens)["prompt"]
+        p_eq = guidelines.assemble_verify_prompt(pol_eq, tokens=base_tokens)["prompt"]
+        p_max = guidelines.assemble_verify_prompt(pol_max, tokens=base_tokens)["prompt"]
+
+        for rendered in (p_disabled, p_rb60, p_rb0, p_eq, p_max):
+            self.assertNotIn("이 구간은 `confirmed: false`로 기각한다", rendered)
+            self.assertEqual(guidelines._PLACEHOLDER_RE.findall(rendered), [])
+
+        self.assertIn("비활성 (`signal_gate.enabled: false`)", p_disabled)
+        self.assertIn("활성 (`reject_below: 60`, `blocking_min: 80`)", p_rb60)
+        self.assertIn("`0–59`점 저실익 기각 대상", p_rb60)
+        self.assertIn("`60–79`점 경계선 참고", p_rb60)
+        self.assertIn("`80–100`점 차단 확정 유지", p_rb60)
+        self.assertIn("저실익 점수 기각 없음(`reject_below: 0`)", p_rb0)
+        self.assertNotIn("0–-1", p_rb0)
+        self.assertIn("`0–69`점 저실익 기각 대상", p_eq)
+        self.assertIn("`70–100`점 차단 확정 유지", p_eq)
+        self.assertNotIn("70–69", p_eq)
+        self.assertIn("`100`점 차단 확정 유지", p_max)
+
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
             config.CFG, {"db_path": os.path.join(tmp, "test.sqlite"), "allow_verifier_demote": False}
         ):
@@ -288,11 +344,115 @@ class HighSignalGateTest(unittest.TestCase):
                 cid = db.upsert_card(c, "o/r#37", "review", "o/r", 37, "verifying", "abc", "main", payload={})
                 card = {"id": cid, "key": "o/r#37"}
 
-                # All 4 reviewer-reproduced cases stay confirmed + blocking under default allow_verifier_demote=False
+                def run_one(fp, verdict, gp):
+                    db.upsert_finding(c, cid, "o/r", 37, "abc", fp, fp, "{}", "app.py", 10,
+                                      "high", "high", "pending_verify", blocking_level="blocking")
+                    f = c.execute("SELECT * FROM findings WHERE fp=?", (fp,)).fetchone()
+                    item = dict(finding=f, detail={}, engine="claude", opts={}, blocking_level="blocking")
+                    verifier._apply_verify_result(c, card, item, verdict, 0.2, hybrid=True,
+                                                  done_count=1, total=1, item_durs=[], gpolicy=gp)
+                    return c.execute("SELECT status, blocking_level, body FROM findings WHERE fp=?", (fp,)).fetchone()
+
+                # enabled=False keeps confirmed+blocking even at score=65
+                r_off = run_one("off-65", dict(confirmed=True, harm_class="functional", signal_score=65), pol_disabled)
+                self.assertEqual((r_off["status"], r_off["blocking_level"]), ("confirmed", "blocking"))
+
+                # reject_below=60 keeps score=65 (blocking under allow_verifier_demote=False) and rejects score=55/35
+                r_65 = run_one("rb60-65", dict(confirmed=True, harm_class="functional", signal_score=65), pol_rb60)
+                self.assertEqual((r_65["status"], r_65["blocking_level"]), ("confirmed", "blocking"))
+
+                for fp, sc in (("rb60-55", 55), ("rb60-35", 35)):
+                    r_low = run_one(fp, dict(confirmed=True, harm_class="functional", signal_score=sc), pol_rb60)
+                    self.assertEqual(r_low["status"], "rejected", fp)
+                    self.assertEqual(json.loads(r_low["body"]).get("rejected_reason"), "signal_gate_rejected_low_signal", fp)
+
+                # reject_below=0 never low-signal-rejects even at score=0
+                r_zero = run_one("rb0-0", dict(confirmed=True, harm_class="functional", signal_score=0), pol_rb0)
+                self.assertEqual((r_zero["status"], r_zero["blocking_level"]), ("confirmed", "blocking"))
+
+    def test_low_signal_rejection_preserves_protected_and_posted_lgtm_blockers(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            config.CFG,
+            {"db_path": os.path.join(tmp, "test.sqlite"), "reviews_dir": os.path.join(tmp, "reviews"),
+             "allow_verifier_demote": False},
+        ):
+            db.init()
+            repo, pr, head = "o/r", 37, "f" * 40
+            pr_info = {"headRefOid": head}
+            repo_policy = {"no_finding_terminal": "lgtm"}
+            cases = [
+                ("high-harm-60", "", dict(confirmed=True, harm_class="data_loss_or_duplicate", signal_score=60),
+                 "confirmed", ["open_blocking"], "commented", None),
+                ("missing-harm-60", "", dict(confirmed=True, signal_score=60),
+                 "confirmed", ["open_blocking"], "commented", None),
+                ("my-posted-60", "https://github.com/o/r/pull/37#issuecomment-1",
+                 dict(confirmed=True, harm_class="functional", signal_score=60),
+                 "confirmed", ["open_blocking"], "commented", None),
+                ("foreign-exists-60", "exists",
+                 dict(confirmed=True, harm_class="functional", signal_score=60),
+                 "confirmed", ["foreign_blocking_open"], "commented", None),
+                ("dryrun-low-60", "DRYRUN",
+                 dict(confirmed=True, harm_class="functional", signal_score=60),
+                 "rejected", [], "lgtm", "signal_gate_rejected_low_signal"),
+                ("silent-low-60", "SILENT",
+                 dict(confirmed=True, harm_class="functional", signal_score=60),
+                 "rejected", [], "lgtm", "signal_gate_rejected_low_signal"),
+                ("normal-low-60", "", dict(confirmed=True, harm_class="functional", signal_score=60),
+                 "rejected", [], "lgtm", "signal_gate_rejected_low_signal"),
+                ("true-fp-high-harm", "", dict(confirmed=False, harm_class="data_loss_or_duplicate", signal_score=20),
+                 "rejected", [], "lgtm", None),
+                ("true-fp-score-60", "", dict(confirmed=False, harm_class="functional", signal_score=60),
+                 "rejected", [], "lgtm", None),
+            ]
+            for fp, cid_val, verdict, exp_status, exp_blockers, exp_terminal, exp_reason in cases:
+                with self.subTest(case=fp), db.connect() as c:
+                    c.execute("DELETE FROM findings")
+                    c.execute("DELETE FROM cards")
+                    c.execute("DELETE FROM events")
+                    key = keys.review_key(repo, pr, f"{head[:8]}-{fp}")
+                    card_id = db.upsert_card(
+                        c, key, "review", repo, pr, "verifying", head, "main",
+                        payload={"review_pipeline": "hybrid"},
+                    )
+                    db.upsert_finding(c, card_id, repo, pr, head, fp, fp, "{}", "app.py", 10,
+                                      "high", "high", "pending_verify", blocking_level="blocking")
+                    if cid_val:
+                        c.execute("UPDATE findings SET comment_id=? WHERE fp=?", (cid_val, fp))
+                    card = c.execute("SELECT * FROM cards WHERE id=?", (card_id,)).fetchone()
+                    f = c.execute("SELECT * FROM findings WHERE fp=?", (fp,)).fetchone()
+                    verifier._apply_verify_result(
+                        c, card, dict(finding=f, detail={}, engine="claude", opts={}, blocking_level="blocking"),
+                        verdict, 0.2, hybrid=True, done_count=1, total=1, item_durs=[], gpolicy=self.policy,
+                    )
+                    row = c.execute("SELECT status, blocking_level, body FROM findings WHERE fp=?", (fp,)).fetchone()
+                    self.assertEqual(row["status"], exp_status)
+                    self.assertEqual(row["blocking_level"], "blocking")
+                    self.assertEqual(json.loads(row["body"]).get("rejected_reason"), exp_reason)
+                    self.assertEqual(db.lgtm_blockers(c, card), exp_blockers)
+
+                    commenter._hybrid_terminal(c, card, repo_policy, blocking_posted=False, pr_info=pr_info)
+                    final_card = c.execute("SELECT status FROM cards WHERE id=?", (card_id,)).fetchone()
+                    self.assertEqual(final_card["status"], exp_terminal)
+
+                    ver_ev = json.loads(c.execute(
+                        "SELECT detail FROM events WHERE key=? AND type='finding_verified'", (key,),
+                    ).fetchone()["detail"])
+                    self.assertEqual(ver_ev["confirmed"], exp_status == "confirmed")
+                    self.assertEqual(ver_ev["raw_confirmed"], verdict["confirmed"])
+
+    def test_default_allow_verifier_demote_false_and_low_signal_gate(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            config.CFG, {"db_path": os.path.join(tmp, "test.sqlite"), "allow_verifier_demote": False}
+        ):
+            db.init()
+            with db.connect() as c:
+                cid = db.upsert_card(c, "o/r#37", "review", "o/r", 37, "verifying", "abc", "main", payload={})
+                card = {"id": cid, "key": "o/r#37"}
+
+                # Borderline / unlabelled blocking findings stay confirmed + blocking under default allow_verifier_demote=False
                 cases = [
                     ("func-80", dict(confirmed=True, harm_class="functional", signal_score=80)),
                     ("no-harm-84", dict(confirmed=True, signal_score=84)),
-                    ("func-60", dict(confirmed=True, harm_class="functional", signal_score=60)),
                     ("ux-75", dict(confirmed=True, harm_class="ux", signal_score=75)),
                 ]
                 for fp, verdict in cases:
@@ -305,9 +465,9 @@ class HighSignalGateTest(unittest.TestCase):
                     row = c.execute("SELECT status, blocking_level FROM findings WHERE fp=?", (fp,)).fetchone()
                     self.assertEqual(tuple(row), ("confirmed", "blocking"), fp)
 
-                # Prompt-compliant confirmed=False distinguishes low-signal Effective FP (50..69) vs FP (0..49)
+                # Separate low-signal gate rejection (confirmed=True, score<70) vs real FP (confirmed=False)
                 for fp, verdict, expect_reason in (
-                    ("reject-low-55", dict(confirmed=False, harm_class="functional", signal_score=55), "signal_gate_rejected_low_signal"),
+                    ("reject-low-55", dict(confirmed=True, harm_class="functional", signal_score=55), "signal_gate_rejected_low_signal"),
                     ("reject-fp-30", dict(confirmed=False, harm_class="functional", signal_score=30), None),
                     ("reject-sec-30", dict(confirmed=False, harm_class="security_privacy", signal_score=30), None),
                 ):
@@ -321,11 +481,11 @@ class HighSignalGateTest(unittest.TestCase):
                     self.assertEqual(row["status"], "rejected", fp)
                     self.assertEqual(json.loads(row["body"]).get("rejected_reason"), expect_reason, fp)
 
-            # Even with allow_verifier_demote=True, contradictory confirmed=True + score<70 is neither rejected nor R6b-demoted
+            # Even with allow_verifier_demote=True, low-signal (<70) valid non-HIGH_HARM is rejected, not R6b-demoted
             with mock.patch.dict(config.CFG, {"allow_verifier_demote": True}), db.connect() as c:
                 cid = c.execute("SELECT id FROM cards WHERE key='o/r#37'").fetchone()["id"]
                 card = {"id": cid, "key": "o/r#37"}
-                fp = "contradict-r6b"
+                fp = "low-signal-skips-r6b"
                 db.upsert_finding(c, cid, "o/r", 37, "abc", fp, fp, "{}", "app.py", 15,
                                   "high", "high", "pending_verify", blocking_level="blocking")
                 f = c.execute("SELECT * FROM findings WHERE fp=?", (fp,)).fetchone()
@@ -333,12 +493,14 @@ class HighSignalGateTest(unittest.TestCase):
                 verdict = dict(
                     confirmed=True, harm_class="functional", signal_score=60,
                     demote_to="non_blocking", demote_category="base_unexpanded",
-                    demote_evidence="app.py:15", reason="모순 응답",
+                    demote_evidence="app.py:15", reason="저실익",
                 )
                 verifier._apply_verify_result(c, card, item, verdict, 0.2, hybrid=True,
                                               done_count=1, total=1, item_durs=[], gpolicy=self.policy)
-                row = c.execute("SELECT status, blocking_level FROM findings WHERE fp=?", (fp,)).fetchone()
-                self.assertEqual(tuple(row), ("confirmed", "blocking"))
+                row = c.execute("SELECT status, blocking_level, body FROM findings WHERE fp=?", (fp,)).fetchone()
+                self.assertEqual(row["status"], "rejected")
+                self.assertEqual(row["blocking_level"], "blocking")
+                self.assertEqual(json.loads(row["body"]).get("rejected_reason"), "signal_gate_rejected_low_signal")
 
     def test_non_blocking_cap_only_suppresses_unposted_rows(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -382,18 +544,19 @@ class HighSignalGateTest(unittest.TestCase):
             with db.connect() as c:
                 cid = db.upsert_card(c, "o/r#1", "review", "o/r", 1, "verifying", "abc", "main", payload={})
                 card = {"id": cid, "key": "o/r#1"}
-                for score in (55, 78):
-                    fp = f"posted-{score}"
-                    db.upsert_finding(c, cid, "o/r", 1, "abc", fp, fp, "{}", "test.py", 2,
-                                      "high", "high", "pending_verify", blocking_level="blocking")
-                    c.execute("UPDATE findings SET comment_id='posted' WHERE fp=?", (fp,))
-                    f = db.findings_for_card(c, cid, status="pending_verify")[0]
-                    item = dict(finding=f, detail={}, engine="claude", opts={}, blocking_level="blocking")
-                    verdict = dict(confirmed=True, harm_class="functional", signal_score=score)
-                    verifier._apply_verify_result(c, card, item, verdict, 0.2, hybrid=True,
-                                                  done_count=1, total=1, item_durs=[], gpolicy=self.policy)
-                    row = c.execute("SELECT status, blocking_level FROM findings WHERE fp=?", (fp,)).fetchone()
-                    self.assertEqual(tuple(row), ("confirmed", "blocking"))
+                for cid_val in ("posted", "exists"):
+                    for score in (55, 78):
+                        fp = f"{cid_val}-{score}"
+                        db.upsert_finding(c, cid, "o/r", 1, "abc", fp, fp, "{}", "test.py", 2,
+                                          "high", "high", "pending_verify", blocking_level="blocking")
+                        c.execute("UPDATE findings SET comment_id=? WHERE fp=?", (cid_val, fp))
+                        f = db.findings_for_card(c, cid, status="pending_verify")[0]
+                        item = dict(finding=f, detail={}, engine="claude", opts={}, blocking_level="blocking")
+                        verdict = dict(confirmed=True, harm_class="functional", signal_score=score)
+                        verifier._apply_verify_result(c, card, item, verdict, 0.2, hybrid=True,
+                                                      done_count=1, total=1, item_durs=[], gpolicy=self.policy)
+                        row = c.execute("SELECT status, blocking_level FROM findings WHERE fp=?", (fp,)).fetchone()
+                        self.assertEqual(tuple(row), ("confirmed", "blocking"), fp)
 
     def test_opt_in_demotions_keep_verifier_text_private(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -486,7 +649,7 @@ class HighSignalGateTest(unittest.TestCase):
                     if "PAT 권한 확대" in target_sec:
                         return {"confirmed": True, "signal_score": 65, "harm_class": "security_privacy", "reason": "보안 경로"}
                     if "3중 조건 현미경 엣지" in target_sec:
-                        return {"confirmed": False, "signal_score": 55, "harm_class": "functional", "reason": "현미경 엣지"}
+                        return {"confirmed": True, "signal_score": 55, "harm_class": "functional", "reason": "현미경 엣지"}
                     if "오류 제보 중복" in target_sec:
                         return {
                             "confirmed": True, "signal_score": 78, "harm_class": "ux",
@@ -539,9 +702,18 @@ class HighSignalGateTest(unittest.TestCase):
                     self.assertEqual(rows[fp_sec]["blocking_level"], "blocking")
                     self.assertEqual(json.loads(rows[fp_sec]["body"])["signal_score"], 65)
 
-                    # 2) score=55 (<70) -> rejected by signal_gate
+                    # 2) score=55 (<70) -> rejected by signal_gate (raw_confirmed=True, confirmed=False)
                     self.assertEqual(rows[fp_low]["status"], "rejected")
                     self.assertEqual(json.loads(rows[fp_low]["body"])["rejected_reason"], "signal_gate_rejected_low_signal")
+                    low_ver = next(
+                        json.loads(e["detail"]) for e in c.execute(
+                            "SELECT detail FROM events WHERE key=? AND type='finding_verified'", (key,),
+                        ).fetchall()
+                        if json.loads(e["detail"]).get("fp") == fp_low
+                    )
+                    self.assertFalse(low_ver["confirmed"])
+                    self.assertTrue(low_ver["raw_confirmed"])
+                    self.assertEqual(low_ver["signal_gate_action"], "reject")
 
                     # 3) score=78 (70..84) -> demoted to non_blocking & kept as top-1 non_blocking
                     # M1: fixed Korean demote_reason prevents score leak; raw reason kept in verify_reason

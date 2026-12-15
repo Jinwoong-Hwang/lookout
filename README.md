@@ -128,7 +128,7 @@ Lookout.app(메뉴바+창) ─────────────────�
 
 > **하이브리드 점수 게이트(`signal_gate`) · 게시 상한 (`guidelines/policy.json`)**
 > - 기본값은 `signal_gate: {"enabled": true, "reject_below": 70, "blocking_min": 85}`, `budgets.max_findings: 4`(`blocking` 후보는 검증 전 상한에서 제외), `budgets.max_non_blocking_findings: 1`입니다.
-> - `confirmed: true`와 70점 미만이 충돌하는 모순 응답은 기각하지 않고 확정 상태를 유지하며, `70–84`점 `blocking → non_blocking` 강등은 `allow_verifier_demote: true`일 때만 동작합니다. 고위험 피해 유형(`security_privacy`·`data_loss_or_duplicate`·`unrecoverable_state` — 단, `security_privacy`의 검증된 `rare_recoverable_edge` 예외), `harm_class` 누락 지적, 이미 게시된 지적은 보호됩니다.
+> - 검증기는 실재성(`confirmed`)과 실무 영향 점수(`signal_score`)를 독립 반환합니다. 코드로 반증된 오탐(`confirmed: false`)은 기각하고, 실제 결함(`confirmed: true`)의 저실익 기각(`score < reject_below`)과 경계선 `blocking → non_blocking` 강등(`reject_below <= score < blocking_min`, `allow_verifier_demote: true`일 때만)은 유효 `signal_gate` 설정과 보호 조건으로 코드가 결정합니다. 고위험 피해 유형(`security_privacy`·`data_loss_or_duplicate`·`unrecoverable_state` — 단, `security_privacy`의 검증된 `rare_recoverable_edge` 예외), `harm_class` 누락 지적, 이미 게시된(내 댓글·타 리뷰어 중복 `exists`) 지적은 저실익 기각·강등에서 보호됩니다.
 > - `signal_gate`를 끄거나 임계값을 바꾸려면 대시보드 지침 편집기 또는 `custom/guidelines/policy.override.json`에 `{"signal_gate": {"enabled": false}}`를 저장합니다.
 
 **에픽별 뷰** (`issue_repos`가 비면 꺼짐)
