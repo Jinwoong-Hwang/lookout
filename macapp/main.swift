@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var timer: Timer?
     var webViewBorn = Date()     // 지금 WKWebView(=WebContent 프로세스)를 만든 시각
     var recycling = false
+    var busySince: Date?         // 저장 안 한 입력을 처음 본 때 — 4시간 상한은 화면 나이가 아니라 여기서부터 센다
 
     // 태그 뒤 커밋까지 붙은 LookoutBuild(v1.2.0-3-gabc1234)를 먼저 쓴다 — 메뉴에서
     // "내가 최신인가"를 보려면 태그 이름만으로는 부족하다.
@@ -173,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         wv.load(URLRequest(url: url))
         webView = wv
         webViewBorn = Date()
+        busySince = nil
     }
 
     /// shortcut: WebContent 프로세스가 그래픽 메모리를 시간당 수백 MB씩 쌓고 놓지 않는다(macOS 26.5,
@@ -199,7 +201,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             guard !done else { return }
             guard let str = res as? String, let d = str.data(using: .utf8),
                   let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { swap(nil, "probe-fail"); return }
-            if (o["busy"] as? Bool) == true && age < 4 * 3600 { done = true; self.recycling = false; return }
+            // 창을 앞에 두고 몇 시간 쓰다 떠나면 화면 나이는 이미 4시간을 넘는다 — 처음 busy 를 본 때부터 센다
+            if (o["busy"] as? Bool) == true {
+                let since = self.busySince ?? Date(); self.busySince = since
+                if Date().timeIntervalSince(since) < 4 * 3600 { done = true; self.recycling = false; return }
+            }
             let st = (o["s"]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
             swap(st, "ok")
         }
