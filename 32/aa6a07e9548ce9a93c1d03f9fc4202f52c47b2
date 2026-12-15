@@ -1,0 +1,32 @@
+guidelines/30-stages/comment-digest-pass-gap.md
+  h_f2387f3fa00215 18-28,42,51,71-77
+src/comment_digest.py
+  h_f2387f3fa00215 33,59,78,84,563-569,835,864-866,957,973,1414-1433,1435,1563-1567,1606,1608,1610-1618,1837-1848,1868-1877,1879-1880,1884-1885,2014,2024-2042,2045-2053,2055
+src/gap_context.py
+  h_f2387f3fa00215 1-323
+src/handler.py
+  h_f2387f3fa00215 458-459
+src/health.py
+  h_f2387f3fa00215 870-871,885-886,888-890,903-905,934-949,972,1008-1009,1136
+src/router.py
+  h_f2387f3fa00215 248-249,251-257,259-260,262,264-267,269,285-286,325-326,345-346
+src/ui/dev-app.js
+  h_f2387f3fa00215 5909
+tests/test_gap_context.py
+  h_f2387f3fa00215 1-188
+tests/test_gap_lens_rereview.py
+  h_f2387f3fa00215 23,192-209,333,362-380
+tests/test_pass_gap.py
+  h_f2387f3fa00215 151-156,177-199
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "32aa6a07e9548ce9a93c1d03f9fc4202f52c47b2",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
