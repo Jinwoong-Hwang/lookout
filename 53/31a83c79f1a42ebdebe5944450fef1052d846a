@@ -1,0 +1,18 @@
+src/comment_digest.py
+  h_f2387f3fa00215 1517-1523,1570,1574,1612-1613
+src/gap_context.py
+  h_f2387f3fa00215 208-227,238-241,244,249,252-254,262-269,271-274,276
+tests/test_gap_context.py
+  h_f2387f3fa00215 3,9,162-252
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "5331a83c79f1a42ebdebe5944450fef1052d846a",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
