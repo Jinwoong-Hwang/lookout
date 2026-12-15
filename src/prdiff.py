@@ -335,11 +335,41 @@ def hunk_line_ranges(diff: str) -> dict[str, list[tuple[int, int]]]:
     return ranges
 
 
+def _trim_doc_context(chunk: str) -> str:
+    """Trim only outer context of complete unified hunks, preserving changed line numbers."""
+    parts = re.split(r"(?m)(?=^@@ -)", chunk)
+    result = [parts[0]]
+    for hunk in parts[1:]:
+        header, _, body = hunk.partition("\n")
+        m = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@.*", header)
+        lines = body.splitlines(keepends=True)
+        if not m or not lines or any(line[0] not in " +-" for line in lines):
+            return chunk
+        first = next((i for i, line in enumerate(lines) if line[0] != " "), len(lines))
+        if first == len(lines):
+            return chunk
+        last = len(lines)
+        while lines[last - 1].startswith(" "):
+            last -= 1
+        ranges = []
+        for sign, pos in (("-", 1), ("+", 3)):
+            count = int(m[pos + 1] or 1)
+            if count != sum(line[0] in (" ", sign) for line in lines):
+                return chunk
+            size = count - first - (len(lines) - last)
+            start = int(m[pos]) + first - int(size == 0 and count > 0)
+            ranges.append(f"{sign}{start},{size}")
+        result.append(f"@@ {' '.join(ranges)} @@\n")
+        result.extend(lines[first:last])
+    return "".join(result)
+
+
 def pack_ordered(
     diff: str,
     budget: int = MAX_DIFF_CHARS,
     *,
     ordered_files: list[str] | None = None,
+    compact_docs: set[str] | None = None,
     prefer=(),
 ) -> tuple[str, str, list[str], list[str]]:
     """Pack diff chunks in explicit priority order.
@@ -373,6 +403,12 @@ def pack_ordered(
     for i in order:
         chunk = files[i][1]
         forced = files[i][0] in prefer_set
+        if not forced and used + len(chunk) > budget and compact_docs and files[i][0] in compact_docs:
+            compact = _trim_doc_context(chunk)
+            if len(compact) < len(chunk):
+                path, _, adds, dels = files[i]
+                files[i] = (path, compact, adds, dels)
+                chunk = compact
         if not forced and used + len(chunk) > budget:
             continue
         kept.add(i)
@@ -382,6 +418,8 @@ def pack_ordered(
     text = "".join(files[i][1] for i in range(len(files)) if i in kept)
     included = [files[i][0] for i in range(len(files)) if i in kept and files[i][0]]
     omitted = [files[i][0] for i in range(len(files)) if i not in kept and files[i][0]]
+    if not omitted:
+        return text, f"{len(files)} files changed, +{total_a} / -{total_d} — 문서 주변 문맥만 축소.", included, []
     lines = [
         f"{len(files)} files changed, +{total_a} / -{total_d}. "
         f"**위 diff에는 {len(included)}개 파일만 포함**됐다 (프롬프트 예산 초과). "

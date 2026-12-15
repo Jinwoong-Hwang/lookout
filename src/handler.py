@@ -104,27 +104,7 @@ def _count_non_excluded(paths: list[str], exclude_globs: list[str]) -> list[str]
     return [p for p in paths if not any(pr_classifier.match_glob(p, g) for g in exclude_globs)]
 
 
-def _match_coverage_glob(path: str, pattern: str) -> bool:
-    """Match coverage-exempt globs strictly: root-only `*.md` never matches nested `prompts/system.md`."""
-    norm = (path or "").lstrip("./")
-    pat = (pattern or "").lstrip("./")
-    if not norm or not pat:
-        return False
-    if "/" not in pat:
-        import fnmatch
-        return "/" not in norm and fnmatch.fnmatch(norm, pat)
-    return pr_classifier.match_glob(norm, pat)
-
-
-def _is_coverage_exempt(path: str, policy: dict) -> bool:
-    """S-1: Narrow coverage exemption (tests, docs/**, root *.md) — never exempts requirements.txt or prompt .md."""
-    exempt_globs = policy.get("coverage_exempt_globs")
-    if exempt_globs is None:
-        # Backward-compat fallback for synthetic test policies without coverage_exempt_globs
-        types_cfg = policy.get("types") or {}
-        test_globs = (types_cfg.get("test_only") or {}).get("path_globs") or []
-        exempt_globs = list(test_globs) + ["docs/**", "*.md", "*.mdx"]
-    return any(_match_coverage_glob(path, g) for g in exempt_globs)
+_is_coverage_exempt = pr_classifier.is_coverage_exempt
 
 
 def _build_coverage_manifest(
@@ -713,10 +693,19 @@ def plan_review(
             scoped_diff = raw_diff
             incremental_label = "(초기 전체 PR 변경 파일)"
 
+    # Preserve incremental order within each group. Optional tests must not
+    # displace a required file still waiting for its first review.
+    risks = set(meta.get("risk_files") or [])
+    pending_set = set(pending_before)
+    pack_order = sorted(
+        pack_order, key=lambda p: (p not in risks, p not in pending_set, p not in coverage_target_set),
+    )
     packed_diff, _raw_manifest, included_files, omitted_files = prdiff.pack_ordered(
         scoped_diff,
         budget=effective_diff_budget,
         ordered_files=pack_order,
+        compact_docs={p for p in pack_order if p.lower().endswith((".md", ".mdx"))
+                      and _is_coverage_exempt(p, policy)},
     )
     included_set = set(included_files)
     # Coverage invariant (M-1 Stage 0): any coverage target not reviewed/waived and not packed this turn stays omitted

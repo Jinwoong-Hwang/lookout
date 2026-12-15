@@ -46,6 +46,21 @@ class PrClassifierTest(unittest.TestCase):
         self.assertEqual(meta["tier"], "light")
         self.assertFalse(meta["uncertain"])
 
+    def test_text_and_fixture_tokens_do_not_raise_tier(self):
+        meta = self._classify(_make_diff([("guides/auth.md", ["Send the Bearer header."])]), title="docs: auth")
+        self.assertEqual((meta["tier"], meta["risk_files"]), ("light", []))
+        meta = self._classify(_make_diff([
+            ("src/app.py", ["value = 1"]),
+            ("fixtures/login.json", ['{"accessToken": "mock"}']),
+        ]))
+        self.assertEqual((meta["tier"], meta["risk_files"]), ("standard", []))
+        self.assertEqual(meta["priority_ordered_files"], ["src/app.py", "fixtures/login.json"])
+
+    def test_documentation_runtime_code_counts_as_production(self):
+        meta = self._classify(_make_diff([("docs/scripts/deploy.sh", ["echo $API_KEY"])]))
+        self.assertEqual(meta["prod_changed_files_count"], 1)
+        self.assertEqual(meta["risk_files"], ["docs/scripts/deploy.sh"])
+
     def test_locale_plus_code_mix_is_not_light(self):
         diff = _make_diff([
             ("packages/company/locale/ko/common.json", ['"email": "cs@zigbang.com"']),

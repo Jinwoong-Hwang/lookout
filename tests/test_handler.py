@@ -37,6 +37,10 @@ def _codex_models():
     return [{"slug": "gpt-6.2-sol", "efforts": ["low", "medium", "high"]}]
 
 
+def _diff_chunk(path, text):
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+{text}\n"
+
+
 class HandlerTest(unittest.TestCase):
     def setUp(self):
         self.policy = guidelines.load_policy()
@@ -66,6 +70,71 @@ class HandlerTest(unittest.TestCase):
         )
         defaults.update(kw)
         return handler.plan_review(self.policy, **defaults)
+
+    def test_omitted_documentation_and_runtime_files_gate_approval(self):
+        code = _diff_chunk("src/core.py", "value = 1")
+        self.policy["budgets"]["max_diff_chars"] = len(code)
+        for path, required in (
+            ("docs/runtime.ts", True),
+            ("docs/scripts/deploy.sh", True),
+            ("packages/core/docs/runtime.ts", True),
+            ("guidelines/readme.ko.md", True),
+            ("plugins/review/readme.md", False),
+            ("plugins/review/README.ko.md", False),
+            ("packages/core/docs/guide/intro.md", False),
+            ("packages/core/docs/intro.md", False),
+        ):
+            with self.subTest(path=path):
+                plan, _ = self._plan(code + _diff_chunk(path, "x" * 900), title="update core")
+                self.assertEqual(plan["included_files"], ["src/core.py"])
+                self.assertEqual(plan["partial_review"], required)
+                self.assertEqual(plan["pending_after"], [path] if required else [])
+                self.assertEqual(plan["omitted_test_doc_files"], [] if required else [path])
+
+    def test_docs_only_pr_still_requires_omitted_localized_readme(self):
+        first = _diff_chunk("README.md", "intro")
+        path = "plugins/review/readme.ko.md"
+        self.policy["budgets"]["max_diff_chars"] = len(first)
+        plan, _ = self._plan(first + _diff_chunk(path, "x" * 900), title="update docs")
+        self.assertTrue(plan["partial_review"])
+        self.assertIn(path, plan["pending_after"])
+        self.assertEqual(plan["omitted_test_doc_files"], [])
+
+    def test_required_files_precede_tests_and_optional_readme_does_not_hold_approval(self):
+        code = _diff_chunk("src/core.py", "value = 1")
+        instruction = _diff_chunk("AGENTS.md", "Review changed files")
+        linked = _diff_chunk("tests/test_core.py", "assert value == 1")
+        other = _diff_chunk("tests/test_other.py", "assert ok")
+        readme = _diff_chunk("plugins/review/README.md", "x" * 900)
+        self.policy["budgets"]["max_diff_chars"] = len(code + instruction + linked)
+        plan, _ = self._plan(readme + other + linked + instruction + code, title="update core")
+        self.assertCountEqual(plan["included_files"], ["src/core.py", "AGENTS.md", "tests/test_core.py"])
+        self.assertCountEqual(plan["omitted_test_doc_files"], ["plugins/review/README.md", "tests/test_other.py"])
+        self.assertFalse(plan["partial_review"])
+        self.assertEqual(plan["pending_after"], [])
+        plan, _ = self._plan(code + _diff_chunk("AGENTS.md", "x" * 900), title="update core")
+        self.assertTrue(plan["partial_review"])
+        self.assertEqual(plan["pending_after"], ["AGENTS.md"])
+
+    def test_code_precedes_larger_locale_when_budget_fits_one(self):
+        code = _diff_chunk("src/core.py", "value = 1")
+        path = "locales/ko/strings.json"
+        rows = [f'"k{i}": "{"v" * 80}",' for i in range(8)]
+        locale = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{len(rows)} @@\n"
+                  + "".join(f"+{row}\n" for row in rows))
+        self.policy["budgets"]["max_diff_chars"] = len(locale)
+        plan, _ = self._plan(locale + code, title="update core")
+        self.assertEqual(plan["included_files"], ["src/core.py"])
+        self.assertEqual(plan["pending_after"], [path])
+
+    def test_oversize_documentation_svg_does_not_hold_approval(self):
+        code = _diff_chunk("src/core.py", "value = 1")
+        self.policy["budgets"]["max_diff_chars"] = len(code)
+        plan, _ = self._plan(code + _diff_chunk("docs/architecture.svg", "<svg>" + "x" * 900), title="update core")
+        self.assertEqual(plan["included_files"], ["src/core.py"])
+        self.assertFalse(plan["partial_review"])
+        self.assertEqual(plan["pending_after"], [])
+        self.assertEqual(plan["omitted_test_doc_files"], ["docs/architecture.svg"])
 
     def test_light_pr_has_zero_handler_llm_calls_and_single_sonnet_slot(self):
         plan, prompts = self._plan(LOCALE_DIFF, title="copy: update email")
