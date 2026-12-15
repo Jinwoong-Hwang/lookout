@@ -400,7 +400,9 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                     "state": "OPEN",
                     "isDraft": False,
                     "headRefOid": active_head["sha"] or info.get("headRefOid") or "",
+                    # Cold-start replay has no historical approval snapshot.
                     "reviews": [],
+                    "reviewDecision": "",
                     "mergeable": "MERGEABLE",
                 }
             return info
@@ -474,7 +476,7 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                 payload["replay_engine"] = args.engine
                 payload["review_mode"] = "single"
             if hasattr(ghclient, "approval_state_from_pr_view") and isinstance(pr_info, dict):
-                payload["approval_state"] = ghclient.approval_state_from_pr_view(pr_info)
+                payload["approval_state"] = ghclient.approval_state_from_pr_view(_pinned_pr_view(repo, pr))
 
             with db.connect() as c:
                 last_card_id = db.upsert_card(
@@ -633,6 +635,12 @@ def _run_case_worker(cmd: list[str], *, timeout: int, capture: bool) -> int | No
             _kill_group(proc)
 
 
+def _require_single_pass(cases: list[dict], repeats: int) -> None:
+    # Blind slots and audit keys identify a case, not an individual pass.
+    if repeats != 1 or len({str(case["case_id"]) for case in cases}) != len(cases):
+        raise SystemExit("--blind와 --audits는 반복 없이 각 case_id를 한 번만 실행한 결과에 사용할 수 있습니다.")
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     ds_path = _resolve_dataset_path(args.suite)
     dataset = _read_json(ds_path)
@@ -649,6 +657,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise SystemExit("--model은 --engine과 함께 지정해야 적용됩니다.")
     if not 1 <= args.repeats <= MAX_REPEATS:
         raise SystemExit(f"--repeats는 1~{MAX_REPEATS} 사이여야 합니다.")
+    if args.blind:
+        _require_single_pass(cases, args.repeats)
     if args.case_timeout <= 0:
         raise SystemExit("--case-timeout은 1초 이상이어야 합니다.")
 
@@ -849,6 +859,9 @@ def _audits_for_run(audits: dict, run: dict) -> dict | None:
 def cmd_score(args: argparse.Namespace) -> int:
     dataset = _read_json(_resolve_dataset_path(args.suite))
     runs = [_read_json(Path(os.path.expanduser(p))) for p in args.runs]
+    if args.blind or args.audits:
+        for run in runs:
+            _require_single_pass(run.get("cases") or [], run.get("repeats", 1))
     if args.blind:
         if len(runs) != 2 or args.out or args.audits:
             raise SystemExit("--blind는 두 실행에만 사용하며 --out, --audits와 함께 사용할 수 없습니다.")
@@ -960,7 +973,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--case-timeout", type=int, default=DEFAULT_CASE_TIMEOUT_SEC,
                        help=f"케이스당 실행 제한 시간(초, 기본: {DEFAULT_CASE_TIMEOUT_SEC})")
     p_run.add_argument("--share-repo-cache", action="store_true", help="평가 전용 클론 캐시(.eval/cache/repos)를 실행 간 공유")
-    p_run.add_argument("--blind", action="store_true", help="두 대상의 실명 성적표 대신 블라인드 검수 시트 생성")
+    p_run.add_argument("--blind", action="store_true", help="두 대상의 블라인드 검수 시트 생성 (--repeats 1만 지원)")
     p_run.add_argument("--out-dir", default="", help="원시 실행 결과 저장 디렉토리")
     p_run.add_argument("--dry-plan", action="store_true", help="LLM 호출 없이 실행 계획만 출력")
     p_run.set_defaults(func=cmd_run)

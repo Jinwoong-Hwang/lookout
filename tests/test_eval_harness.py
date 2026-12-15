@@ -974,7 +974,14 @@ class EvalHarnessTest(unittest.TestCase):
                 args = parse(*opts)
                 args.func(args)
 
-        args = parse("--target", "A=main", "--target", "B=HEAD", "--dry-plan")
+        for extra in ([], ["--dry-plan"]):
+            args = parse("--target", "A=main", "--target", "B=HEAD", "--blind", "--repeats", "2", *extra)
+            with self.subTest(extra=extra), patch.object(subprocess, "run", side_effect=AssertionError(
+                "reject before resolving refs or starting workers"
+            )), self.assertRaisesRegex(SystemExit, "--blind"):
+                args.func(args)
+
+        args = parse("--target", "A=main", "--target", "B=HEAD", "--repeats", "2", "--dry-plan")
         buf = io.StringIO()
         with patch.dict(env, _git_rev_parse=lambda ref: "abc"), patch.object(
             subprocess, "run", side_effect=AssertionError("dry-plan must not run subprocesses")
@@ -1084,6 +1091,38 @@ class EvalHarnessTest(unittest.TestCase):
         # A PR changed by people or the live bot is reported, not treated as our write.
         self.assertIn("external_change", res)
 
+    def test_replay_ignores_later_approval_on_same_head(self) -> None:
+        for approved in (False, True):
+            with self.subTest(approved=approved):
+                wt = self._make_fake_worktree(
+                    f"approval-{approved}",
+                    reviewer_src="""import json
+from . import ghclient
+def process(c, card):
+    view = ghclient.pr_view(card['repo'], card['pr_number'])
+    state = json.loads(card['payload'])['approval_state']
+    assert not view['reviews'] and not view.get('reviewDecision')
+    assert state == ghclient.approval_state_from_pr_view(view)
+    level = 'non_blocking' if state['other_approved'] else 'blocking'
+    c.execute("INSERT INTO findings(repo,pr_number,status,blocking_level) VALUES('org/app',1,'posted',?)", (level,))
+    c.execute("UPDATE cards SET status='done'")
+""",
+                    commenter_src="def process(c, card): pass",
+                )
+                info = {"headRefOid": "abc1234567", "baseRefName": "main", "reviews": []}
+                if approved:
+                    info.update(reviewDecision="APPROVED", reviews=[{
+                        "state": "APPROVED", "author": {"login": "other"}, "commit": {"oid": info["headRefOid"]},
+                    }])
+                with (wt / "src/ghclient.py").open("a") as f:
+                    f.write(f"def pr_view(r, p): return {info!r}\n"
+                            "def approval_state_from_pr_view(info):\n"
+                            "    return {'other_approved': bool(info['reviews'] or info.get('reviewDecision'))}\n")
+                result, proc = self._run_fake_worker(wt, "--pipeline", "hybrid")
+                self.assertEqual(proc.returncode, 0, result)
+                self.assertEqual(result["findings"][0]["blocking_level"], "blocking")
+                self.assertEqual(result["actual_gate"], "block")
+
     def test_worker_write_violation_guard_blocks_github_writes(self) -> None:
         for method in ("pr_comment", "pr_approve", "pr_review_comment"):
             with self.subTest(method=method):
@@ -1120,7 +1159,7 @@ class EvalHarnessTest(unittest.TestCase):
             encoding="utf-8",
         )
         (fake_wt / "src" / "db.py").write_text(
-            "import sqlite3\n"
+            "import json, sqlite3\n"
             "from . import config\n"
             "def connect():\n"
             "    c = sqlite3.connect(config.CFG['db_path'])\n"
@@ -1132,7 +1171,7 @@ class EvalHarnessTest(unittest.TestCase):
             "        c.execute('CREATE TABLE IF NOT EXISTS findings(id INTEGER PRIMARY KEY, repo TEXT, pr_number INTEGER, fp TEXT, title TEXT, body TEXT, file TEXT, line TEXT, severity TEXT, confidence TEXT, status TEXT, blocking_level TEXT)')\n"
             "        c.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, type TEXT, detail TEXT)')\n"
             "def upsert_card(c, key, kind, repo, pr, status, head, base, payload=None):\n"
-            "    c.execute('INSERT INTO cards(key,kind,repo,pr_number,status,head_sha,base_sha,payload) VALUES(?,?,?,?,?,?,?,?)', (key,kind,repo,pr,status,head,base,'{}'))\n"
+            "    c.execute('INSERT INTO cards(key,kind,repo,pr_number,status,head_sha,base_sha,payload) VALUES(?,?,?,?,?,?,?,?)', (key,kind,repo,pr,status,head,base,json.dumps(payload)))\n"
             "    return c.execute('SELECT last_insert_rowid()').fetchone()[0]\n",
             encoding="utf-8",
         )
@@ -1253,6 +1292,33 @@ class EvalHarnessTest(unittest.TestCase):
             self.assertEqual([row["run_id"] for row in rows], names)
             for row in rows:
                 self.assertEqual(row["tier2_rubric"]["judged_fp_or_overblock"], int(row["run_id"] == "Alpha"))
+
+    def test_saved_repeats_reject_blind_and_audits_but_allow_scoring(self) -> None:
+        import contextlib
+        import io
+        import runpy
+
+        cli = runpy.run_path(str(ROOT / "eval-run.py"))
+        cli["cmd_score"].__globals__["HOME"] = str(self.tmp)
+        suite, single, repeated, audits = (self.tmp / x for x in ("suite", "single", "repeated", "audits"))
+        case = {"case_id": "c", "status": "ok"}
+        suite.write_text(json.dumps({"cases": [case]}))
+        single.write_text(json.dumps({"cases": [case]}))
+        audits.write_text("{}")
+        for run in ({"repeats": 2, "cases": [case]}, {"cases": [case, case]}):
+            repeated.write_text(json.dumps(run))
+            for command in ("score", "rescore"):
+                for opts in (["--blind", str(self.tmp / "sheet")], ["--audits", str(audits)]):
+                    args = cli["build_parser"]().parse_args([
+                        command, "--suite", str(suite), str(single), str(repeated), *opts])
+                    with self.subTest(run=run, command=command, option=opts[0]), contextlib.redirect_stdout(
+                        io.StringIO()
+                    ), self.assertRaisesRegex(SystemExit, "반복"):
+                        args.func(args)
+                args = cli["build_parser"]().parse_args([command, "--suite", str(suite), str(repeated)])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(args.func(args), 0)
+        self.assertFalse((self.tmp / "sheet.json").exists())
 
     def test_failed_case_never_passes_gate_or_guardrails(self) -> None:
         ds = eval_metrics.build_dataset_draft(str(self.db_path), suite_name="unit-v1", per_category=2)

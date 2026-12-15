@@ -16,6 +16,7 @@
 2. **트랙 B — 격리 오프라인 A/B 벤치마크 (오프라인, 동일 모델 통제)**
    - `python3 eval-run.py run --suite <name> --target A=<ref>:<pipeline> --target B=<ref>:<pipeline> --engine <eng> --model <model> --share-repo-cache --blind`
    - 빈 스크래치 DB(콜드스타트) + 과거 커밋 시점 격리(`state=OPEN`, 미래 댓글 차단) + 3중 GitHub 쓰기 차단(`WriteViolation`)으로 공정 비교합니다.
+   - 평가 시점의 승인 기록이 없으므로 재생할 때마다 PR 조회 결과와 리뷰 카드에서 승인을 초기화합니다. 같은 커밋에 나중에 달린 승인도 평가에 반영하지 않습니다.
    - 대상은 커밋 ref만 받습니다. 작업 트리(`.`)는 운영 `config.json`·사용자 지침을 그대로 쓰므로 거부합니다. `--model`은 `--engine`과 함께 지정해야 합니다.
    - 실행은 `.eval/run.lock`으로 한 번에 하나만 허용하고, `--repeats`는 최대 5회입니다. 케이스가 `--case-timeout`(기본 1800초)을 넘거나 실행 중 종료 신호(SIGINT·SIGTERM·SIGHUP)를 받으면 worker 프로세스 그룹을 종료하고 임시 worktree를 정리합니다.
    - `--share-repo-cache`는 평가 전용 캐시(`.eval/cache/repos`)만 실행 간 공유하며 운영 `repos/`는 쓰지 않습니다.
@@ -43,6 +44,7 @@
 | **필수 결함 누락률 (`must_catch_miss_rate`)** | `<= 20.0%` | `1 - must_catch_recall` |
 | **P90 소요 시간 (`p90_duration_sec`)** | `<= 900s` (15분) | 지연·비용 폭주 방지 |
 
+- **v1 재채점 호환성** — #39에서 저장한 결과를 같은 `v1`으로 다시 채점해도 코드 근거 실존율의 하한(85%)을 적용하지 않습니다. 이 기준만 미달했던 결과는 실패에서 통과로 바뀔 수 있습니다.
 - 코드 근거 실존율은 리뷰 지적에 코드 인용이 저장되지 않아 실행 채점에서 측정하지 않습니다(성적표 `미측정`). 라이브 텔레메트리의 `citation_grounding_rate`로만 확인합니다.
 
 ### 2.3 Tier 1 (0-LLM 결정론 지표)
@@ -55,6 +57,7 @@
 ### 2.4 Tier 3 (블라인드 사람 검수 & 루브릭 역반영)
 - 두 타겟의 판정이 갈린 케이스만 무작위 `안 X` / `안 Y`로 셔플해 검수 시트(`.md`/`.json`)와 분리된 비밀 키맵(`.keymap.json`) 생성
 - 각 차단 지적 판정 라벨: `TP-Block` / `TP-Note` / `Over-block` / `FP`
+- 블라인드 검수와 검수 라벨은 회차를 구분하지 않습니다. `run --blind`는 `--repeats 1`만 허용하며 `--dry-plan`에서도 같은 제한을 적용합니다. `score`와 `rescore`는 반복 실행 결과나 `case_id`가 중복된 결과에 `--blind` 또는 `--audits`를 지정하면 중단합니다. 두 옵션 없이 반복 결과를 채점할 수 있습니다.
 - `run --blind`와 `score/rescore --blind <prefix>`는 실명 성적표를 출력하지 않습니다. 검수자에게 시트 두 파일만 전달하고 `.eval/keys/`의 키맵과 `.eval/runs/`의 원시 결과는 별도 보관합니다.
 - 검수 후 `unblind --out <결과.json>`을 실행하고 `rescore --audits <결과.json>`으로 실행 ID별 라벨을 적용합니다. 부분 실행은 전체 데이터셋의 가드레일을 통과할 수 없습니다.
 - `eval-run.py unblind ... --merge-rubric <suite>` 실행 시 확정된 `TP-Block`은 `must_catch`에, `Over-block`/`FP`는 `must_not_block`에 자동 누적
