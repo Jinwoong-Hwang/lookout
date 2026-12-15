@@ -17,12 +17,31 @@ class CoverageTest(unittest.TestCase):
     def test_document_variants_follow_policy_and_protect_code(self):
         for policy in (self.policy, {}):
             for path in ("a/ReadMe.en.MD", "a/CHANGELOG.zh-Hant.md", "b/contributing.pt_BR.md",
-                         "docs/guide.mdx", "docs/intro.md", "README.ko.md"):
+                         "docs/intro.md", "README.ko.md", "website/docs/guides/advanced/setup.md",
+                         "docs/architecture.svg"):
                 self.assertTrue(handler._is_coverage_exempt(path, policy), path)
             for path in ("docs/build.py", "docs/scripts/run", "docs/runtime.ts", "a/README.build.md",
-                         "a/readme.en.md.sh", "docs/prompts/readme.en.md", "docs/AGENTS.override.md"):
+                         "a/readme.en.md.sh", "docs/prompts/readme.en.md", "docs/AGENTS.override.md",
+                         "docs/guide.mdx", "website/docs/guides/advanced/setup.mdx",
+                         "src/app/docs/[slug]/page.mdx", ".claude/commands/README.md",
+                         ".claude/agents/README.md", ".github/agents/CHANGELOG.md"):
                 self.assertFalse(handler._is_coverage_exempt(path, policy), path)
         self.assertFalse(handler._is_coverage_exempt("a/readme.ko.md", {"coverage_exempt_globs": []}))
+
+    def test_override_must_name_protected_directory(self):
+        globs = self.policy["coverage_exempt_globs"]
+        for path in ("docs/rules/naming.md", "docs/guidelines/style.md"):
+            self.assertFalse(handler._is_coverage_exempt(path, self.policy), path)
+        for extra, path, exempt in (
+            ("docs/rules/**", "docs/rules/naming.md", True),
+            ("docs/guidelines/*.md", "docs/guidelines/style.md", True),
+            ("docs/rules/**", "docs/rules/prompts/system.md", False),
+            ("**/*.md", "docs/rules/naming.md", False),
+            ("docs/**", "docs/AGENTS.md", False),
+        ):
+            with self.subTest(extra=extra, path=path):
+                policy = {**self.policy, "coverage_exempt_globs": [*globs, extra]}
+                self.assertEqual(handler._is_coverage_exempt(path, policy), exempt)
 
     def test_compact_doc_hunks_preserve_changes_and_locations(self):
         path = "plugins/review/README.md"
