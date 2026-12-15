@@ -1,0 +1,22 @@
+docs/my-turn-design.md
+  h_03b13cada2edad 87,405,407,411-419,423-424,441-451,457,472
+src/agent_hooks.py
+  h_03b13cada2edad 10,828-859,864-865,868-871,1019-1032,1034,1036-1039,1047,1049-1050,1052-1059,1204-1207,1229-1232,1261-1269,1285,1300-1303,1308,1314,1318
+src/ui/my-turn.css
+  h_03b13cada2edad 51-60
+src/ui/my-turn.js
+  h_03b13cada2edad 103-107,109-126,129,132-138,166
+tests/test_agent_hooks.py
+  h_03b13cada2edad 832,838,882-892,895,897,907-917,944,963-964,970,973-1012,1023-1024
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "bd3b0593c19bc3b2dc190b9de51f2cc3797a2cb5",
+  "prompts": {},
+  "humans": {
+    "h_03b13cada2edad": {
+      "author": "woong@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
