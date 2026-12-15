@@ -185,7 +185,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let age = Date().timeIntervalSince(webViewBorn)
         // 창을 하루 종일 앞에 띄워 두면 '안 볼 때'가 오지 않는다 → 키보드·마우스 입력이 10분 없으면 안 보는 것으로 친다
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
-        guard age > 3600, !NSApp.isActive || !w.occlusionState.contains(.visible) || idle > 600 else { return }
+        let watching = NSApp.isActive && w.occlusionState.contains(.visible) && idle <= 600
+        // 사용자가 돌아와 보고 있으면 미룬 기록을 지운다 — 남겨 두면 나중에 다른 입력 중 떠날 때 4시간이 이미 지난 것으로 보고 바로 바꾼다
+        if watching { busySince = nil }
+        guard age > 3600, !watching else { return }
         recycling = true
         var done = false
         func swap(_ state: String?, _ why: String) {
