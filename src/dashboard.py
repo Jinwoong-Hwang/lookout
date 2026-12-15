@@ -17,6 +17,7 @@ import io
 import ipaddress
 import threading
 import time
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -67,6 +68,50 @@ LANES = [
     ("done", "🏁 머지 대기", ["done"], False),
     ("failed", "⚠️ 실패", ["failed"], False),
 ]
+
+
+@lru_cache(maxsize=64)
+def _coverage_scope(root, repo, pr, digest, filenames):
+    """Cache immutable classifications across board polls, never the review or waiver state."""
+    policy = review_store.load_guidelines_snapshot(repo, pr, digest, root=root)
+    if not policy:
+        raise LookupError("Missing review policy snapshot")
+    # The planner ignores exclusions that would remove the entire diff.
+    paths = handler.non_excluded_paths(list(filenames), policy.get("exclude_globs") or []) or list(filenames)
+    required, _ = handler.coverage_targets_for(paths, policy)
+    return paths, required
+
+
+def _coverage_summary(c, card, meta, state):
+    """Only report verified coverage of this completed attempt at its original policy."""
+    attempt = meta.get("review_attempt_id") if card["kind"] == "approve" else card["key"]
+    current = state.get("last_file_diff_hashes")
+    if (not current or not attempt or attempt != state.get("last_completed_attempt_id")
+            or not card["head_sha"] or card["head_sha"] != state.get("last_completed_head")):
+        return None
+    row = c.execute("SELECT guidelines_hash FROM review_attempts WHERE attempt_id=? AND status='completed'",
+                    (attempt,)).fetchone()
+    if not row or not row["guidelines_hash"]:
+        return None
+    try:
+        paths, required = _coverage_scope(review_store.reviews_root(), card["repo"], card["pr_number"],
+                                          row["guidelines_hash"], tuple(current))
+    except LookupError:
+        return None
+    reviewed = state.get("reviewed_file_hashes") or {}
+    waived = state.get("waived_file_hashes") or {}
+    seen = {p for p in paths if current[p] and reviewed.get(p) == current[p]}
+    missing = [p for p in required if p not in seen]
+    skipped = [p for p in missing if current[p] and waived.get(p) == current[p]]
+    optional = sorted(set(paths).difference(required, seen))
+    excluded = sorted(set(current).difference(paths))
+    return {
+        "required_total": len(required), "required_reviewed": len(required) - len(missing),
+        "waived": skipped, "optional_omitted": optional, "excluded": excluded,
+        "required_pending": sorted(set(missing).difference(skipped)),
+        "optional_reviewed": len(paths) - len(required) - len(optional),
+    }
+
 
 def build_board():
     with db.connect() as c:
@@ -502,10 +547,11 @@ def build_board():
                 sync_human_check=bool(meta.get("sync_human_check")),
                 risk_signals=ap_risks,
             )
+            pipeline = profiles.pipeline_of(card)
             out.append({
                 "pathway_audit_invalid": bool(meta.get("pathway_audit_invalid")),
                 "progress": card_progress,
-                "pipeline": profiles.pipeline_of(card),
+                "pipeline": pipeline,
                 "hybrid_tier": meta.get("hybrid_tier") or "",
                 "hybrid_tier_reason": meta.get("hybrid_tier_reason") or (auto_preview.get("tier_reason") if isinstance(auto_preview, dict) else "") or "",
                 "auto_preview": auto_preview,
@@ -541,6 +587,8 @@ def build_board():
                 "oversize_files": list(meta.get("oversize_files") or []),
                 "circuit_breaker_files": list(meta.get("circuit_breaker_files") or []),
                 "roundtrip_count": int(pr_st.get("roundtrip_count") or 0),
+                "coverage": (_coverage_summary(c, card, meta, pr_st)
+                             if pipeline == "hybrid" else None),
                 "reviewed_files_count": len(pr_st.get("reviewed_file_hashes") or {}),
                 "waived_files_count": len(pr_st.get("waived_file_hashes") or {}),
                 "id": card["id"], "kind": card["kind"], "status": card["status"],
