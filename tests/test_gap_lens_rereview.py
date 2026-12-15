@@ -442,7 +442,7 @@ class GapLensRereviewTest(unittest.TestCase):
             "gap_lens_rereview",
             "startGapLensRereview(",
             "대상 쟁점만 집중 재리뷰",
-            "집중 렌즈 재검토 완료",
+            "집중 재리뷰 통과",
             "집중 렌즈",
             "apNoteChk_",
             "buildApprovePerspectiveDraft(",

@@ -468,7 +468,7 @@ a.cd-src:hover{border-color:var(--accent);color:var(--accent)}
 .fgap-banner.fgap-alert{border-color:rgba(251,113,133,.48);background:rgba(251,113,133,.09)}
 .fgap-banner.fgap-clean{border-color:rgba(74,222,128,.40);background:rgba(74,222,128,.07)}
 .fgap-banner.fgap-muted{border-color:var(--line);background:var(--panel2);color:var(--muted)}
-.fgap-banner-act{margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
+.fgap-banner-act{margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;max-width:100%}
 .fgap-outcomes{flex-basis:100%;margin-top:6px;padding-top:7px;border-top:1px solid rgba(74,222,128,.24);display:flex;flex-direction:column;gap:6px}
 .fgap-out-item{padding:6px 9px;border-radius:7px;background:var(--panel);border:1px solid var(--line);font-size:11.5px;line-height:1.5;color:var(--ink)}
 .fgap-out-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px}
