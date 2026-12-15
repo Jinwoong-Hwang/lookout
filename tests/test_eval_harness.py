@@ -891,6 +891,332 @@ class EvalHarnessTest(unittest.TestCase):
         _, added_again = eval_metrics.merge_rubric_additions(enriched_ds, decoded["rubric_additions"])
         self.assertEqual(added_again, 0)
 
+    def test_run_blind_separates_keys_and_suppresses_named_results(self) -> None:
+        import contextlib
+        import io
+        import runpy
+        from unittest.mock import patch
+
+        cli = runpy.run_path(str(ROOT / "eval-run.py"))
+        env = cli["cmd_run"].__globals__
+        env["HOME"] = str(self.tmp)
+        (self.tmp / "config.json").write_text(json.dumps(
+            {"gh_bin": "/opt/gh", "codex_model": "live", "repo_profiles": {"org/app": {}}}))
+        suite = self.tmp / "suite.json"
+        suite.write_text(json.dumps({"cases": [{"case_id": "case1"}]}))
+        git, git_calls, worktrees = self._fake_git()
+
+        def worker(cmd, *, timeout, capture):
+            self.assertEqual(capture, blind)
+            cfg = json.loads((Path(cmd[cmd.index("--target-dir") + 1]) / "config.json").read_text())
+            # Target defaults plus binaries only: no live model, repo profiles or comment posting.
+            self.assertEqual((cfg["codex_model"], cfg["gh_bin"], cfg["dry_run_comments"]), ("example", "/opt/gh", True))
+            self.assertNotIn("repo_profiles", cfg)
+            out = Path(cmd[cmd.index("--out-json") + 1])
+            out.write_text(json.dumps({"case_id": "case1", "status": "ok"}))
+            return 0
+
+        for blind in (True, False):
+            args = cli["build_parser"]().parse_args([
+                "run", "--suite", str(suite), "--target", "Alpha=main", "--target", "Beta=HEAD",
+                *(["--blind"] if blind else [])])
+            buf = io.StringIO()
+            with patch.dict(env, _git_rev_parse=lambda ref: "abc", _run_case_worker=worker), patch.object(
+                subprocess, "run", side_effect=git
+            ), contextlib.redirect_stdout(buf):
+                args.func(args)
+            reports = self.tmp / ".eval/reports"
+            self.assertEqual(bool(list(reports.glob("*scorecard.md"))), not blind)
+            self.assertEqual("Alpha" in buf.getvalue(), not blind)
+            self.assertEqual("gate=" in buf.getvalue(), not blind)
+            self.assertTrue(list(reports.glob("*blind.json")))
+            self.assertFalse(list(reports.glob("*.keymap.json")))
+            self.assertTrue(list((self.tmp / ".eval/keys").glob("*.keymap.json")))
+        self.assertEqual(len(worktrees), 4)
+        self.assertFalse(any(wt.exists() for wt in worktrees))
+        self.assertEqual(git_calls.count(["worktree", "remove"]), 4)
+
+    def _fake_git(self):
+        calls: list[list[str]] = []
+        worktrees: list[Path] = []
+
+        def git(cmd, **_kwargs):
+            calls.append(cmd[3:5])
+            if cmd[3:5] == ["worktree", "add"]:
+                wt = Path(cmd[-2])
+                worktrees.append(wt)
+                (wt / "config.example.json").write_text(json.dumps({"codex_model": "example"}))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        return git, calls, worktrees
+
+    def test_run_rejects_unsafe_targets_and_dry_plan_has_no_side_effects(self) -> None:
+        import contextlib
+        import io
+        import runpy
+        from unittest.mock import patch
+
+        cli = runpy.run_path(str(ROOT / "eval-run.py"))
+        env = cli["cmd_run"].__globals__
+        env["HOME"] = str(self.tmp)
+        suite = self.tmp / "suite.json"
+        suite.write_text(json.dumps({"cases": [
+            {"case_id": "c1", "repo": "org/app", "pr_number": 1, "head_sha": "abcdef123456"}]}))
+
+        def parse(*opts):
+            return cli["build_parser"]().parse_args(["run", "--suite", str(suite), *opts])
+
+        for opts in (["--target", "x=."], ["--target", "x=WORKTREE"], ["--target", "../x=HEAD"],
+                     ["--target", "a/b=HEAD"], ["--target", "x=HEAD", "--model", "m"],
+                     ["--target", "x=HEAD", "--repeats", "6"], ["--target", "x=HEAD", "--repeats", "0"],
+                     ["--target", "x=HEAD", "--case-timeout", "0"]):
+            with self.subTest(opts=opts), self.assertRaises(SystemExit):
+                args = parse(*opts)
+                args.func(args)
+
+        for extra in ([], ["--dry-plan"]):
+            args = parse("--target", "A=main", "--target", "B=HEAD", "--blind", "--repeats", "2", *extra)
+            with self.subTest(extra=extra), patch.object(subprocess, "run", side_effect=AssertionError(
+                "reject before resolving refs or starting workers"
+            )), self.assertRaisesRegex(SystemExit, "--blind"):
+                args.func(args)
+
+        args = parse("--target", "A=main", "--target", "B=HEAD", "--repeats", "2", "--dry-plan")
+        buf = io.StringIO()
+        with patch.dict(env, _git_rev_parse=lambda ref: "abc"), patch.object(
+            subprocess, "run", side_effect=AssertionError("dry-plan must not run subprocesses")
+        ), contextlib.redirect_stdout(buf):
+            self.assertEqual(args.func(args), 0)
+        self.assertIn("c1", buf.getvalue())
+        self.assertFalse((self.tmp / ".eval").exists())
+
+    def test_run_is_exclusive_and_cleans_up_when_terminated(self) -> None:
+        import contextlib
+        import io
+        import runpy
+        import signal
+        from unittest.mock import patch
+
+        cli = runpy.run_path(str(ROOT / "eval-run.py"))
+        env = cli["cmd_run"].__globals__
+        env["HOME"] = str(self.tmp)
+        suite = self.tmp / "suite.json"
+        suite.write_text(json.dumps({"cases": [{"case_id": "case1"}]}))
+        git, git_calls, worktrees = self._fake_git()
+
+        with env["_exclusive_run"]():
+            with self.assertRaises(SystemExit):
+                with env["_exclusive_run"]():
+                    pass
+
+        def worker(cmd, *, timeout, capture):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+            self.fail("SIGTERM was not turned into SystemExit")
+
+        before = signal.getsignal(signal.SIGTERM)
+        args = cli["build_parser"]().parse_args(["run", "--suite", str(suite), "--target", "A=main"])
+        with patch.dict(env, _git_rev_parse=lambda ref: "abc", _run_case_worker=worker), patch.object(
+            subprocess, "run", side_effect=git
+        ), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            args.func(args)
+        self.assertEqual(cm.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        self.assertEqual(len(worktrees), 1)
+        self.assertFalse(worktrees[0].exists())
+        self.assertIn(["worktree", "remove"], git_calls)
+        with env["_exclusive_run"]():
+            pass
+
+    def test_case_timeout_kills_worker_process_group(self) -> None:
+        import runpy
+
+        run_worker = runpy.run_path(str(ROOT / "eval-run.py"))["_run_case_worker"]
+        self.assertEqual(run_worker([sys.executable, "-c", "raise SystemExit(3)"], timeout=30, capture=True), 3)
+
+        pid_file = self.tmp / "child.pid"
+        script = (
+            "import subprocess, sys, time\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+            "time.sleep(60)\n"
+        )
+        started = time.time()
+        self.assertIsNone(run_worker([sys.executable, "-c", script], timeout=3, capture=True))
+        self.assertLess(time.time() - started, 20)
+        child = int(pid_file.read_text())
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("LLM-like grandchild outlived the timed-out worker")
+
+    def test_worker_records_applied_models_fix_text_and_eval_only_cache(self) -> None:
+        gh = self.tmp / "fake_gh"
+        gh.write_text(
+            "#!/bin/sh\n"
+            'n=$(cat "$0.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$0.n"\n'
+            'echo "{\\"updated_at\\": \\"$n\\"}"\n',
+            encoding="utf-8",
+        )
+        gh.chmod(0o755)
+        fake_wt = self._make_fake_worktree(
+            "applied",
+            gh_bin=str(gh),
+            reviewer_src=(
+                "import json\n"
+                "from . import config, engines\n"
+                "def process(c, card):\n"
+                "    engines.run('p', 'codex')\n"
+                "    engines.run('p', 'claude')\n"
+                "    body = json.dumps({'problem': 'p', 'fix': 'use x'})\n"
+                "    c.execute(\"INSERT INTO findings(repo, pr_number, fp, title, body, file, line, severity, confidence, status, blocking_level) "
+                "VALUES('org/app', 1, 'fp', ?, ?, 'a.py', '1', 'high', 'high', 'open', 'blocking')\", "
+                "(config.CFG['repo_cache_dir'], body))\n"
+                "    c.execute(\"UPDATE cards SET status='done' WHERE id=?\", (card['id'],))\n"
+            ),
+            commenter_src="def process(c, card): pass\n",
+        )
+        res, proc = self._run_fake_worker(fake_wt, "--engine", "claude", "--model", "m", "--share-repo-cache")
+        self.assertEqual(res["status"], "ok", f"res={res} stderr={proc.stderr}")
+        self.assertEqual(res["models_used"], ["codex", "claude/m"])
+        finding = res["findings"][0]
+        self.assertEqual(finding["suggestion"], "use x")
+        self.assertEqual(finding["title"], str(ROOT / ".eval" / "cache" / "repos"))
+        self.assertNotIn("verified_citations", finding)
+        # A PR changed by people or the live bot is reported, not treated as our write.
+        self.assertIn("external_change", res)
+
+    def test_replay_ignores_later_approval_on_same_head(self) -> None:
+        for approved in (False, True):
+            with self.subTest(approved=approved):
+                wt = self._make_fake_worktree(
+                    f"approval-{approved}",
+                    reviewer_src="""import json
+from . import ghclient
+def process(c, card):
+    view = ghclient.pr_view(card['repo'], card['pr_number'])
+    state = json.loads(card['payload'])['approval_state']
+    assert not view['reviews'] and not view.get('reviewDecision')
+    assert state == ghclient.approval_state_from_pr_view(view)
+    level = 'non_blocking' if state['other_approved'] else 'blocking'
+    c.execute("INSERT INTO findings(repo,pr_number,status,blocking_level) VALUES('org/app',1,'posted',?)", (level,))
+    c.execute("UPDATE cards SET status='done'")
+""",
+                    commenter_src="def process(c, card): pass",
+                )
+                info = {"headRefOid": "abc1234567", "baseRefName": "main", "reviews": []}
+                if approved:
+                    info.update(reviewDecision="APPROVED", reviews=[{
+                        "state": "APPROVED", "author": {"login": "other"}, "commit": {"oid": info["headRefOid"]},
+                    }])
+                with (wt / "src/ghclient.py").open("a") as f:
+                    f.write(f"def pr_view(r, p): return {info!r}\n"
+                            "def approval_state_from_pr_view(info):\n"
+                            "    return {'other_approved': bool(info['reviews'] or info.get('reviewDecision'))}\n")
+                result, proc = self._run_fake_worker(wt, "--pipeline", "hybrid")
+                self.assertEqual(proc.returncode, 0, result)
+                self.assertEqual(result["findings"][0]["blocking_level"], "blocking")
+                self.assertEqual(result["actual_gate"], "block")
+
+    def test_worker_write_violation_guard_blocks_github_writes(self) -> None:
+        for method in ("pr_comment", "pr_approve", "pr_review_comment"):
+            with self.subTest(method=method):
+                self._assert_worker_rejects(method)
+
+    def _assert_worker_rejects(self, method: str) -> None:
+        """Verify isolated `_worker` raises WriteViolation (rc=4) if any stage attempts pr_comment."""
+        fake_wt = self._make_fake_worktree(
+            method,
+            reviewer_src=(
+                "def process(c, card):\n"
+                "    c.execute(\"UPDATE cards SET status='commenting' WHERE id=?\", (card['id'],))\n"
+            ),
+            commenter_src=(
+                "from . import ghclient\n"
+                "def process(c, card):\n"
+                "    getattr(ghclient, '%s')('org/app', 1, 'illegal write')\n" % method
+            ),
+        )
+        res, proc = self._run_fake_worker(fake_wt)
+        self.assertEqual(proc.returncode, 4, f"rc={proc.returncode} res={res} stderr={proc.stderr}")
+        self.assertEqual(res["status"], "write_violation")
+        self.assertIn("GitHub write blocked", res["error"])
+
+    def _make_fake_worktree(self, name: str, *, reviewer_src: str, commenter_src: str, gh_bin: str = "true") -> Path:
+        fake_wt = self.tmp / name
+        (fake_wt / "src").mkdir(parents=True)
+        (fake_wt / "config.json").write_text(json.dumps({"gh_bin": gh_bin}), encoding="utf-8")
+        (fake_wt / "src" / "__init__.py").write_text("", encoding="utf-8")
+        (fake_wt / "src" / "config.py").write_text(
+            f"CFG = {{'gh_bin': {gh_bin!r}, 'db_path': '', 'repo_cache_dir': ''}}\n"
+            "def resolve_bin(x): return x\n"
+            "def subprocess_env(): return {}\n",
+            encoding="utf-8",
+        )
+        (fake_wt / "src" / "db.py").write_text(
+            "import json, sqlite3\n"
+            "from . import config\n"
+            "def connect():\n"
+            "    c = sqlite3.connect(config.CFG['db_path'])\n"
+            "    c.row_factory = sqlite3.Row\n"
+            "    return c\n"
+            "def init():\n"
+            "    with connect() as c:\n"
+            "        c.execute('CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, key TEXT, kind TEXT, repo TEXT, pr_number INTEGER, status TEXT, head_sha TEXT, base_sha TEXT, payload TEXT, engine TEXT)')\n"
+            "        c.execute('CREATE TABLE IF NOT EXISTS findings(id INTEGER PRIMARY KEY, repo TEXT, pr_number INTEGER, fp TEXT, title TEXT, body TEXT, file TEXT, line TEXT, severity TEXT, confidence TEXT, status TEXT, blocking_level TEXT)')\n"
+            "        c.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, type TEXT, detail TEXT)')\n"
+            "def upsert_card(c, key, kind, repo, pr, status, head, base, payload=None):\n"
+            "    c.execute('INSERT INTO cards(key,kind,repo,pr_number,status,head_sha,base_sha,payload) VALUES(?,?,?,?,?,?,?,?)', (key,kind,repo,pr,status,head,base,json.dumps(payload)))\n"
+            "    return c.execute('SELECT last_insert_rowid()').fetchone()[0]\n",
+            encoding="utf-8",
+        )
+        (fake_wt / "src" / "ghclient.py").write_text(
+            "def pr_view(r, p): return {'title': 't', 'headRefOid': 'abc', 'baseRefName': 'main'}\n"
+            "def pr_comment(*a, **k): raise RuntimeError('should be monkeypatched')\n"
+            "def pr_approve(*a, **k): raise RuntimeError('should be monkeypatched')\n",
+            encoding="utf-8",
+        )
+        (fake_wt / "src" / "notify.py").write_text("def send(*a, **k): pass\n", encoding="utf-8")
+        (fake_wt / "src" / "engines.py").write_text("def run(*a, **k): return '{}'\n", encoding="utf-8")
+        (fake_wt / "src" / "prompt_tpl.py").write_text("def render(name, **k): return ''\n", encoding="utf-8")
+        (fake_wt / "src" / "prdiff.py").write_text("def fetch(c, card): return ''\n", encoding="utf-8")
+        (fake_wt / "src" / "worktree.py").write_text("def local_diff(*a, **k): return ''\n", encoding="utf-8")
+        (fake_wt / "src" / "reviewer.py").write_text(reviewer_src, encoding="utf-8")
+        (fake_wt / "src" / "verifier.py").write_text("def process(c, card): pass\n", encoding="utf-8")
+        (fake_wt / "src" / "commenter.py").write_text(commenter_src, encoding="utf-8")
+        return fake_wt
+
+    def _run_fake_worker(self, fake_wt: Path, *opts: str):
+        case_file = self.tmp / "case.json"
+        out_file = self.tmp / (fake_wt.name + ".json")
+        case_file.write_text(json.dumps({
+            "case_id": "test:app-1",
+            "repo": "org/app",
+            "pr_number": 1,
+            "head_sha": "abc1234567",
+            "base_sha": "main",
+            "replay_heads": ["abc1234567"],
+        }), encoding="utf-8")
+
+        proc = subprocess.run(
+            [
+                sys.executable, str(ROOT / "eval-run.py"), "_worker",
+                "--target-dir", str(fake_wt),
+                "--case-json", str(case_file),
+                "--out-json", str(out_file),
+                "--scratch-dir", str(self.tmp / "scratch"),
+                "--pipeline", "legacy",
+                *opts,
+            ],
+            capture_output=True, text=True,
+        )
+        return json.loads(out_file.read_text(encoding="utf-8")), proc
+
     def test_match_requires_description_and_full_path(self) -> None:
         ds = eval_metrics.build_dataset_draft(str(self.db_path))
         item = next(c for c in ds["cases"] if c["category"] == "recall_bug")["rubric"]["must_catch"][0]
@@ -966,6 +1292,71 @@ class EvalHarnessTest(unittest.TestCase):
             self.assertEqual([row["run_id"] for row in rows], names)
             for row in rows:
                 self.assertEqual(row["tier2_rubric"]["judged_fp_or_overblock"], int(row["run_id"] == "Alpha"))
+
+    def test_saved_repeats_reject_blind_and_audits_but_allow_scoring(self) -> None:
+        import contextlib
+        import io
+        import runpy
+
+        cli = runpy.run_path(str(ROOT / "eval-run.py"))
+        cli["cmd_score"].__globals__["HOME"] = str(self.tmp)
+        suite, single, repeated, audits = (self.tmp / x for x in ("suite", "single", "repeated", "audits"))
+        case = {"case_id": "c", "status": "ok"}
+        suite.write_text(json.dumps({"cases": [case]}))
+        single.write_text(json.dumps({"cases": [case]}))
+        audits.write_text("{}")
+        for run in ({"repeats": 2, "cases": [case]}, {"cases": [case, case]}):
+            repeated.write_text(json.dumps(run))
+            for command in ("score", "rescore"):
+                for opts in (["--blind", str(self.tmp / "sheet")], ["--audits", str(audits)]):
+                    args = cli["build_parser"]().parse_args([
+                        command, "--suite", str(suite), str(single), str(repeated), *opts])
+                    with self.subTest(run=run, command=command, option=opts[0]), contextlib.redirect_stdout(
+                        io.StringIO()
+                    ), self.assertRaisesRegex(SystemExit, "반복"):
+                        args.func(args)
+                args = cli["build_parser"]().parse_args([command, "--suite", str(suite), str(repeated)])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(args.func(args), 0)
+        self.assertFalse((self.tmp / "sheet.json").exists())
+
+    def test_blind_failures_are_visible_without_exposing_errors(self) -> None:
+        passed = {"status": "ok", "actual_gate": "pass_or_note"}
+        blocked = {"status": "ok", "actual_gate": "block", "findings": [{"fp": "real"}]}
+        timeout = {"status": "timeout", "error": "private detail"}
+        failed = {"status": "stage_failed", "actual_gate": "pass_or_note",
+                  "findings": [{"title": "private detail"}]}
+        for left, right, gates in [
+            (passed, timeout, ("pass_or_note", "error")),
+            (failed, passed, ("error", "pass_or_note")),
+            (blocked, failed, ("block", "error")),
+            (timeout, failed, ("error", "error")),
+            ({"status": "error"}, {}, ("error", "pass_or_note")),
+        ]:
+            for diff_only in (True, False):
+                with self.subTest(gates=gates, diff_only=diff_only):
+                    runs = [{"cases": [dict(row, case_id="c")]} for row in (left, right)]
+                    packet, key, md = eval_metrics.build_blind_comparison(*runs, {}, diff_only=diff_only)
+                    self.assertEqual(len(packet["cases"]), 1)
+                    case = packet["cases"][0]
+                    self.assertEqual(case["disagrees"], gates[0] != gates[1])
+                    for slot, target in key["case_slots"]["c"].items():
+                        result = case["slot_" + slot]
+                        self.assertEqual(result["actual_gate"], gates[0 if target == "run_a" else 1])
+                        self.assertEqual(len(result["blocking_findings"]), int(result["actual_gate"] == "block"))
+                    self.assertIn("검수 불가", md)
+                    self.assertNotIn("private detail", json.dumps(packet) + md)
+                    self.assertIn("`error`", md)
+
+    def test_blind_failure_preserves_later_slot_mapping(self) -> None:
+        passed = {"case_id": "first", "status": "ok"}
+        a = {"cases": [passed, {"case_id": "second", "actual_gate": "block"}]}
+        b = {"cases": [dict(passed), {"case_id": "second"}]}
+        _, baseline, _ = eval_metrics.build_blind_comparison(a, b, {}, seed="fixed")
+        b["cases"][0]["status"] = "timeout"
+        packet, key, _ = eval_metrics.build_blind_comparison(a, b, {}, seed="fixed")
+        self.assertEqual([c["case_id"] for c in packet["cases"]], ["first", "second"])
+        self.assertEqual(key["case_slots"]["second"], baseline["case_slots"]["second"])
 
     def test_failed_case_never_passes_gate_or_guardrails(self) -> None:
         ds = eval_metrics.build_dataset_draft(str(self.db_path), suite_name="unit-v1", per_category=2)
