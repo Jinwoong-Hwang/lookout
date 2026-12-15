@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from src import (approver, commenter, config, dashboard, db, engines, ghclient,
-                 guidelines, prdiff, review_store, reviewer, tick, verifier, worktree)
+                 guidelines, keys, prdiff, review_store, reviewer, tick, verifier, worktree)
 
 
 LOCALE_DIFF = (
@@ -166,6 +166,71 @@ class HybridIntegrationTest(unittest.TestCase):
                 card2 = c.execute("SELECT * FROM cards WHERE id=?", (card2["id"],)).fetchone()
                 self.assertEqual(card2["status"], "lgtm")
                 m_llm.assert_not_called()  # unchanged diff + nit skipped closure = 0 LLM calls!
+
+    def test_first_marker_signal_gate(self):
+        repo, head = "team/app", "a" * 40
+        config.CFG["allow_verifier_demote"] = True
+        cases = [
+            ("foreign", 60), ("foreign", 75), ("mine", 60), ("mine", 75),
+            ("diagnostic", 60), ("relax", 60), ("reopened", 60), ("silent", 60), ("refuted", 60),
+        ]
+        for pr, (case, score) in enumerate(cases, 701):
+            with self.subTest(case=case, score=score), db.connect() as c:
+                policy = {"comment_policy": "silent"} if case == "silent" else {}
+                card = self._create_hybrid_card(c, repo, pr, head, extra_payload={"review_policy": policy})
+                db.set_status(c, card["id"], "verifying")
+                fp = keys.finding_fp(repo, pr, "src/hooks/useCart.ts", "11", "cart")
+                detail = {"rule": "cart", "problem": "stale cart", "blocking_level": "blocking"}
+                if case == "reopened":
+                    detail["reopened_from_resolved"] = head
+                db.upsert_finding(c, card["id"], repo, pr, head, fp, "stale cart", json.dumps(detail),
+                                  "src/hooks/useCart.ts", "11", "high", "high", "pending_verify",
+                                  blocking_level="blocking")
+                self.assertIsNone(db.findings_for_card(c, card["id"])[0]["comment_id"])
+                login = "lookout-test" if case == "mine" else "other"
+                body = f"<!-- hermes:fp={fp} -->"
+                if case == "diagnostic":
+                    body += "\n<!-- hermes:diagnostic test -->"
+                if case == "relax":
+                    body += "\n<!-- hermes:relax-post=abcdefgh -->"
+                remote = {"id": 99001, "login": login, "body": body}
+                verdict = {"confirmed": case != "refuted", "signal_score": score, "harm_class": "functional"}
+                with (
+                    mock.patch.object(ghclient, "pr_view", return_value={
+                        "state": "OPEN", "isDraft": False, "headRefOid": head, "author": {"login": "teammate"}}),
+                    mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "teammate"}),
+                    mock.patch.object(ghclient, "collect_author_replies", return_value=[]),
+                    mock.patch.object(ghclient, "list_review_comments", return_value=[remote]) as comments,
+                    mock.patch.object(prdiff, "fetch", return_value=CODE_DIFF_H1),
+                    mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt),
+                    mock.patch.object(worktree, "remove_worktree"),
+                    mock.patch.object(engines, "run_json", return_value=verdict),
+                    mock.patch.object(reviewer, "refresh_author_decisions"),
+                ):
+                    verifier.process(c, db.get_card(c, card["key"]))
+                    if case in ("silent", "reopened", "refuted"):
+                        comments.assert_not_called()
+                    else:
+                        comments.assert_called_once_with(repo, pr)
+                    row = db.findings_for_card(c, card["id"])[0]
+                    if case not in ("foreign", "mine"):
+                        self.assertEqual(row["status"], "rejected")
+                        continue
+                    self.assertEqual((row["status"], row["blocking_level"]), ("confirmed", "blocking"))
+                    commenter.process(c, db.get_card(c, card["key"]))
+                result = db.get_card(c, card["key"])
+                self.assertEqual(result["status"], "commented")
+                finding = db.findings_for_card(c, card["id"])[0]
+                url = f"https://github.com/{repo}/pull/{pr}#issuecomment-99001"
+                if login == "other":
+                    self.assertEqual(finding["comment_id"], "exists")
+                    self.assertEqual(db.lgtm_blockers(c, result), ["foreign_blocking_open"])
+                    ack = c.execute("SELECT detail FROM events WHERE key=? AND type='comment_dryrun'",
+                                    (card["key"],)).fetchone()
+                    self.assertIn(url, json.loads(ack["detail"])["body"])
+                else:
+                    self.assertEqual(finding["comment_id"], url)
+                    self.assertEqual(db.lgtm_blockers(c, result), ["open_blocking"])
 
     def test_foreign_duplicate_blocking_holds_lgtm_until_local_accept_then_gate_opens(self):
         """Slice A (F128 형): 내 차단 지적이 남의 마커와 겹치면 게시하지 않고(exists) LGTM·승인을 막는다.

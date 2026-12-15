@@ -3,12 +3,13 @@
 Only verifier-confirmed findings advance to commenting.
 """
 import concurrent.futures
+import functools
 import json
 import re
 import threading
 import time
 
-from . import (config, db, doc_planner, engines, ghclient, guidelines, handler, ledger, prdiff, profiles,
+from . import (config, db, doc_planner, engines, feedback, ghclient, guidelines, handler, ledger, prdiff, profiles,
                progress, prompt_tpl, review_store, worktree)
 
 # finding 하나만 재검증하므로 리뷰보다 적은 예산으로 충분
@@ -279,7 +280,7 @@ def _finish_legacy_card(c, card, policy: dict, meta: dict, audit_invalid) -> Non
 def _apply_verify_result(
     c, card, item: dict, verdict: dict, item_elapsed: float,
     *, hybrid: bool, done_count: int, total: int, item_durs: list[float],
-    gpolicy: dict | None = None,
+    gpolicy: dict | None = None, has_remote_thread=None,
 ) -> None:
     """Persist one verifier verdict atomically on the main thread (SQLite-safe)."""
     f = item["finding"]
@@ -308,8 +309,12 @@ def _apply_verify_result(
             sg_cfg = guidelines.signal_gate_config(gpolicy)
             posted = _has_existing_thread(f)
             sg_action, _, sg_rule = _evaluate_signal_gate(verdict, cur_bl=cur_bl, sg_cfg=sg_cfg)
-            if posted and sg_action in ("reject", "demote"):
-                sg_action, sg_rule = "veto", "signal_gate_veto_posted"
+            if sg_action in ("reject", "demote"):
+                # First encounter: commenter has not yet restored the URL or recorded 'exists'.
+                if not posted and has_remote_thread is not None:
+                    posted = has_remote_thread(f["fp"], detail)
+                if posted:
+                    sg_action, sg_rule = "veto", "signal_gate_veto_posted"
             if sg_action == "reject":
                 status = "rejected"
                 updated_detail["rejected_reason"] = sg_rule
@@ -681,6 +686,23 @@ def process(c, card):
                 "prompt": prompt, "engine": item_engine, "opts": item_opts,
             })
 
+        # Both verifier paths apply results on the main thread. Fetch at most once per pass.
+        @functools.cache
+        def remote_marker_bodies():
+            if policy.get("comment_policy") == "silent":
+                return []
+            return [
+                com["body"] for com in ghclient.list_review_comments(repo, pr)
+                if com.get("body") and not ghclient.is_diagnostic_comment(com["body"])
+                and not ghclient.is_relax_comment(com["body"])
+            ]
+
+        def has_remote_thread(fp, detail):
+            # Match commenter's F10 rule: ignore old markers on a reopened finding.
+            if head and detail.get("reopened_from_resolved") == head:
+                return False
+            return any(feedback.marker_matches(fp, body) for body in remote_marker_bodies())
+
         max_workers = _verify_concurrency(len(work_items)) if hybrid else 1
         if not hybrid or max_workers <= 1:
             for idx, item in enumerate(work_items):
@@ -716,7 +738,7 @@ def process(c, card):
                 _apply_verify_result(
                     c, card, item, verdict, max(0.1, time.time() - t_item),
                     hybrid=hybrid, done_count=idx + 1, total=len(work_items), item_durs=item_durs,
-                    gpolicy=gpolicy if hybrid else None,
+                    gpolicy=gpolicy if hybrid else None, has_remote_thread=has_remote_thread,
                 )
         else:
             cancel_ev = threading.Event()
@@ -769,7 +791,7 @@ def process(c, card):
                     _apply_verify_result(
                         c, card, item, verdict, elapsed,
                         hybrid=True, done_count=done_count, total=len(work_items), item_durs=item_durs,
-                        gpolicy=gpolicy,
+                        gpolicy=gpolicy, has_remote_thread=has_remote_thread,
                     )
             if first_error is not None:
                 raise first_error

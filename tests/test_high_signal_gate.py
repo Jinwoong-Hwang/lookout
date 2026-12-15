@@ -677,12 +677,14 @@ class HighSignalGateTest(unittest.TestCase):
                     mock.patch.object(verifier.engines, "single_engine_spec", return_value=("claude", {"model": "claude-opus-5-5", "effort": "high"})),
                     mock.patch.object(verifier.engines, "availability", return_value={"claude": {"installed": True, "logged_in": True, "ready": True}}),
                     mock.patch.object(verifier.engines, "run_json", side_effect=fake_run_json),
+                    mock.patch.object(verifier.ghclient, "list_review_comments", return_value=[]) as comments,
                     mock.patch.object(review_store, "attempt_guidelines", return_value=self.policy),
                 ):
                     with db.connect() as c:
                         card = c.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
                         verifier.process(c, card)
 
+                comments.assert_called_once_with(repo, pr)
                 # PR_TITLE was injected into every verifier prompt
                 self.assertEqual(len(seen_prompts), 4)
                 for p in seen_prompts:
