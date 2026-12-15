@@ -684,12 +684,40 @@ def my_approved(repo: str, pr: int, head_sha: str = None) -> bool:
         except json.JSONDecodeError:
             return False
     mine = [r for r in reviews if ((r.get("user") or {}).get("login") == me)]
+    # A later COMMENT does not revoke an earlier approval.
+    mine = [r for r in mine if r.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}]
     if not mine:
         return False
     latest = mine[-1]
     if latest.get("state") != "APPROVED":
         return False
     return not head_sha or latest.get("commit_id") == head_sha
+
+
+def pr_review_comment(repo: str, pr: int, body: str, commit_id: str) -> dict:
+    """Submit only a COMMENT review, pinned to the head reviewed by the operator."""
+    if not commit_id or not body.strip():
+        raise ValueError("missing review target or body")
+    payload = json.dumps({"event": "COMMENT", "commit_id": commit_id, "body": body}, ensure_ascii=False)
+    proc = _run(["api", "--method", "POST", f"repos/{repo}/pulls/{int(pr)}/reviews", "--input", "-"],
+                input_text=payload, timeout=30)
+    return json.loads(proc.stdout)
+
+
+def find_review_comment(repo: str, pr: int, head: str, marker: str) -> dict | None:
+    """Strict recovery read. Never infer success from a different user or review event."""
+    me = my_login()
+    if not me:
+        raise GhError("missing review author")
+    proc = _run(["api", f"repos/{repo}/pulls/{int(pr)}/reviews", "--paginate", "-q", ".[] | @json"],
+                timeout=30)
+    for line in proc.stdout.splitlines():
+        review = json.loads(line)
+        if (review.get("state") == "COMMENTED" and review.get("commit_id") == head
+                and (review.get("user") or {}).get("login") == me
+                and marker in (review.get("body") or "")):
+            return review
+    return None
 
 
 def pr_approve(repo: str, pr: int, body: str, commit_id: str | None = None) -> str:

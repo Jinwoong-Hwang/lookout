@@ -319,7 +319,7 @@ const STATUS_META={
   reviewing:{c:'#fbbf24',ko:'리뷰 중'}, verifying:{c:'#fbbf24',ko:'검증 중'},
   commenting:{c:'#fbbf24',ko:'마무리 중'}, commented:{c:'#4ade80',ko:'피드백 완료'},
   lgtm:{c:'#4ade80',ko:'승인 준비 중'}, approve_blocked:{c:'#a78bfa',ko:'승인 대기'},
-  approving:{c:'#a78bfa',ko:'승인 중'}, done:{c:'#6b7688',ko:'머지 대기'},
+  review_posting:{c:'#fbbf24',ko:'코멘트 게시 확인 중'}, approving:{c:'#a78bfa',ko:'승인 중'}, done:{c:'#6b7688',ko:'머지 대기'},
   failed:{c:'#fb7185',ko:'실패'}};
 function smeta(s){return STATUS_META[s]||{c:'#6b7688',ko:s};}
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
@@ -877,6 +877,9 @@ function toggleSplit(e,id){
       <span class="sm-name">${ENG_NAME[eng]} · 심층</span><span class="sm-sub">${esc(dp)}</span></button>`:'')
       +(a?`<button class="sm-item" title="고급 모델 1개로만 리뷰·검증·closure 를 수행합니다" onclick="pickSplit(event,${id},'${eng}','advanced')">
       <span class="sm-name">${ENG_NAME[eng]} · 고급</span><span class="sm-sub">${esc(a)}</span></button>`:'');}).join('');
+  showSplitMenu(e,id,m);
+}
+function showSplitMenu(e,id,m){
   m.classList.add('show');
   const rect=e.currentTarget.closest('.splitbtn').getBoundingClientRect();
   const mw=m.offsetWidth||230,mh=m.offsetHeight||160;
@@ -888,7 +891,7 @@ function toggleSplit(e,id){
   SPLIT_OPEN_ID=id;
 }
 document.addEventListener('click',()=>closeSplitMenu());
-document.addEventListener('keydown',ev=>{if(ev.key==='Escape'){closeSplitMenu();if(document.getElementById('ov').classList.contains('show'))closeM();}});
+document.addEventListener('keydown',ev=>{if(ev.key==='Escape'){if(SPLIT_OPEN_ID!==null){closeSplitMenu();return;}if(document.getElementById('ov').classList.contains('show'))closeM();}});
 function reviewButtons(id,ap,isHeld){
   const ready=['claude','codex','agy'].filter(x=>engRegistered(x)&&engReady(x));
   if(!ready.length)
@@ -935,9 +938,9 @@ function typingInBoard(){
 function render(){
   if(typingInBoard())return;
   if(SPLIT_OPEN_ID!==null){
-    // L9: 드롭다운 대상 카드가 더 이상 triage가 아니면 자동 닫고 보드 갱신 재개
+    // 메뉴가 열린 동안 대상 카드가 유효할 때만 보드 갱신 보류
     const cur=DATA.find(x=>x.id===SPLIT_OPEN_ID);
-    if(cur&&cur.status==='triage')return;
+    if(cur&&(cur.status==='triage'||cur.status==='approve_blocked'))return;
     closeSplitMenu();
   }
   return render_();
@@ -1660,7 +1663,7 @@ function tile(c){
   el.style.borderLeftColor=stripe(sm.c);
   const rc=repoColor(c.repo);
   const repoPill=`<span class="repopill" style="${pill(rc)}"><span class="rdot" style="background:${rc}"></span>${esc(repoShort(c.repo))}</span>`;
-  const multiLaneSt=['reviewing','verifying','commenting','lgtm','approving','approve_blocked'].includes(c.status);
+  const multiLaneSt=['reviewing','verifying','commenting','lgtm','approving','review_posting','approve_blocked'].includes(c.status);
   const showStatus=(VIEW!=='lane')||multiLaneSt;
   const statusPill=showStatus?`<span class="statuspill" style="${pill(sm.c)}">${sm.ko}</span>`:'';
   const xbtn=(c.status==='triage'||c.status==='failed')
@@ -1827,7 +1830,11 @@ function tile(c){
         sigs.push(`<span class="stag" style="${pill(col)}" title="${escA(msTip)}">${lb}</span>`);
       });
     }
-    if(c.done_mode==='own_pr')
+    if(c.done_mode==='comment_only')
+      sigs.push(`<span class="stag" style="${pill('#66cfef')}">💬 코멘트 게시 · ${c.review_receipt?.already_approved?'기존 승인 있음':'신규 승인 없음'}</span>`);
+    else if(c.kind==='approve'&&c.done_mode==='approved')
+      sigs.push(`<span class="stag" style="${pill('#4ade80')}">✓ 승인 완료</span>`);
+    else if(c.done_mode==='own_pr')
       sigs.push(`<span class="stag" style="${pill('#38bdf8')}" title="본인 PR은 self-approve 불가로 리뷰 통과 후 머지 대기">👤 본인 PR</span>`);
     else if(c.done_mode==='dryrun')
       sigs.push(`<span class="stag" style="${pill('#fbbf24')}" title="dry-run 승인 — 실제 GitHub PR에는 아직 Approve가 전송되지 않았습니다">🧪 dry-run 승인</span>`);
@@ -1896,8 +1903,8 @@ function tile(c){
     if(diagnosable)actBtns.push(`<button class="csec" title="커밋·리뷰 이력으로 회귀·피드백 충돌·범위 확장 등 리뷰 흐름을 진단합니다" onclick="openDiagnostic(event,${c.id})">🔎 리뷰 흐름 진단</button>`);
     if(c.status==='failed')
       actBtns.push(`<button class="go" onclick="act(event,'retry',${c.id})">↻ 재시도</button>`);
+    if(c.kind==='approve')actBtns.push(reviewActionButton(c));
     if(c.status==='approve_blocked'){
-      actBtns.push(`<button class="go" onclick="act(event,'unblock',${c.id})">✅ 승인 (Approve)</button>`);
       const dw=dryrunApproveWarn(c);
       if(dw)actBtns.push(`<span class="stag dryrun-warn" style="${pill('#fbbf24')}" title="리뷰 댓글은 GitHub에 게시되지 않았습니다. 승인 버튼은 설정에 따라 실제로 전송됩니다.">🧪 ${esc(dw)}</span>`);
     }
@@ -2582,7 +2589,7 @@ function openModal(c,focus){
   }
 
   // Merge readiness summary bar for done (머지 대기) cards
-  if(c.status==='done'&&(c.merge_status||c.approved_at)){
+  if(c.status==='done'&&(c.merge_status||c.approved_at||c.done_mode==='comment_only')){
     const ms=c.merge_status||{};
     const rlist=(Array.isArray(ms.reasons)&&ms.reasons.length)?ms.reasons:(ms.readiness?[ms.readiness]:[]);
     const rChips=rlist.length
@@ -2594,7 +2601,8 @@ function openModal(c,focus){
     if(ms.checks_state)mParts.push(`<span class="tf-size">${ciMap[ms.checks_state]||ms.checks_state}</span>`);
     const wa=fmtWaitAge(c.approved_at);
     if(wa)mParts.push(`<span class="tf-size"${wa.stale?' style="color:var(--warn);font-weight:650"':''} title="${escA(wa.tip)}">${esc(wa.label)}</span>`);
-    if(c.done_mode==='own_pr')mParts.push(`<span class="stag" style="${pill('#38bdf8')}">👤 본인 PR</span>`);
+    if(c.done_mode==='comment_only')mParts.push(`<span class="stag" style="${pill('#66cfef')}">💬 코멘트 게시 · 신규 승인 없음</span>`);
+    else if(c.done_mode==='own_pr')mParts.push(`<span class="stag" style="${pill('#38bdf8')}">👤 본인 PR</span>`);
     else if(c.done_mode==='dryrun')mParts.push(`<span class="stag" style="${pill('#fbbf24')}">🧪 dry-run 승인</span>`);
     bodyHtml+=`<div class="msec"><div class="lbl">머지 준비 상태</div>
       <div class="tforecast">
@@ -2616,10 +2624,12 @@ function openModal(c,focus){
     bodyHtml+=`<div class="msec msec-plain" id="foreignGapBannerSlot"${fgHtml?'':' hidden'}>${fgHtml}</div>`;
   }
   // Approval comment preview (approve_blocked/approving) or posted approval comment (done) — above 이전 리뷰
-  if(c.kind==='approve'&&c.approve_comment){
+  if(c.status==='review_posting'){
+    bodyHtml+=`<div class="msec"><div class="lbl">코멘트 게시 확인 중 ${reviewActionButton(c)}</div>전송 결과가 불확실하면 GitHub 기록을 먼저 확인합니다. 자동 승인하거나 다시 전송하지 않습니다.</div>`;
+  }else if(c.kind==='approve'&&c.approve_comment){
     const cleanAp=stripHtmlComments(c.approve_comment);
     if(cleanAp){
-      const apLbl=c.status==='done'?'게시된 승인 댓글':'승인 예정 댓글';
+      const apLbl=c.done_mode==='comment_only'?'게시한 코멘트 · 신규 승인 없음':c.status==='done'?'승인 리뷰':'승인 선택 시 게시할 내용';
       const isLong=cleanAp.length>480||cleanAp.split('\n').length>9;
       const canOptNote=Boolean(c.status==='approve_blocked'&&c.foreign_gap&&c.foreign_gap.has_signal);
       const draftNote=canOptNote?buildApprovePerspectiveDraft(c):'';
@@ -2634,7 +2644,7 @@ function openModal(c,focus){
           <textarea id="apNoteTxt_${Number(c.id)}" rows="5" oninput="updateApprovePreview(${Number(c.id)})" style="width:100%;font-size:12px;line-height:1.45;padding:7px 9px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-family:inherit;resize:vertical">${esc(draftNote)}</textarea>
         </div>
       </div>`:'';
-      bodyHtml+=`<div class="msec"><div class="lbl">${apLbl}</div>
+      bodyHtml+=`<div class="msec"><div class="lbl">${apLbl} ${reviewActionButton(c)}</div>
         ${optNoteHtml}
         <div class="cmtbox${isLong?'':' open'}" id="apPreviewWrap_${Number(c.id)}">
           <div class="tbody cmt-clip" id="apPreviewBody_${Number(c.id)}">${renderMiniMd(cleanAp)}</div>
@@ -2921,6 +2931,32 @@ function openModal(c,focus){
   if(document.getElementById('relaxPanelHost'))loadRelaxPanel(c,false);
   if(document.getElementById('digestPanelHost'))loadDigestPanel(c);
   pendingCommentFetches.forEach(([elId,repo,url])=>loadCommentBody(elId,repo,url));
+}
+function reviewActionButton(c){
+  const plan=c.review_submission;
+  if(c.kind!=='approve')return '';
+  if(c.status==='review_posting')return `<button class="csec" onclick="checkReviewPost(event,${Number(c.id)})">게시 결과 확인</button>`;
+  if(!plan)return '';
+  const id=Number(c.id);
+  if(plan.after_comment)return `<button class="csec" onclick="submitGate(event,${id},'approve')" ${plan.can_approve?'':'disabled'}>추가로 승인하기</button>`;
+  return `<div class="splitbtn approve-split">
+    <button class="split-main" onclick="submitGate(event,${id},'approve')" ${plan.can_approve?'':'disabled'}>Approve</button>
+    <button class="split-toggle" aria-label="게시 방식 선택" title="코멘트만 게시" onclick="toggleGateMenu(event,${id})">▾</button>
+  </div>`;
+}
+function toggleGateMenu(e,id){
+  e.stopPropagation();
+  if(SPLIT_OPEN_ID===id){closeSplitMenu();return;}
+  const plan=reviewTarget(id)?.review_submission;
+  if(!plan||plan.after_comment)return;
+  const m=ensureSplitMenu();
+  m.innerHTML=`<button class="sm-item" onclick="submitGate(event,${id},'approve')" ${plan.can_approve?'':'disabled'}>
+    <span class="sm-name">Approve</span><span class="sm-sub">GitHub 승인</span></button>
+    <div class="sm-sep"></div>
+    <button class="sm-item" onclick="submitGate(event,${id},'comment')" ${plan.comment_disabled?'disabled':''}>
+    <span class="sm-name">코멘트만 게시</span><span class="sm-sub">승인 없음</span></button>`;
+  showSplitMenu(e,id,m);
+  m.querySelector('button:enabled')?.focus();
 }
 function renderProvenanceBadge(prov){
   if(!prov||typeof prov!=='object'||!prov.level)return '';
@@ -5759,6 +5795,64 @@ function buildApprovePerspectiveDraft(c){
   lines.push('  - 제 기준에서는 위 관점으로 승인했으며, 실제 이슈 여부와 최종 반영 판단은 작성자·원 리뷰어 확인에 맡깁니다.');
   return lines.join('\n');
 }
+function reviewTarget(id){
+  return window._OPEN_MODAL_CARD?.id===id&&document.getElementById('ov')?.classList.contains('show')
+    ?window._OPEN_MODAL_CARD:DATA.find(c=>c.id===id);
+}
+async function postReviewAction(c,action,extra={}){
+  const response=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Lookout-Action':'1'},
+    body:JSON.stringify({action,card_id:c.id,head_sha:c.review_head,...extra})});
+  return response.json();
+}
+async function checkReviewPost(e,id){
+  e.stopPropagation();
+  const c=reviewTarget(id);
+  if(!c)return;
+  try{
+    let result=await postReviewAction(c,'review_check');
+    if(result.not_found&&confirm('GitHub에서 게시 결과를 찾지 못했습니다. PR에서 미게시 상태를 직접 확인한 경우에만 대기로 되돌리세요. 다시 전송하거나 승인하지 않습니다.')){
+      result=await postReviewAction(c,'review_reset');
+    }
+    showToast(result.ok?(result.mode==='reset'?'승인 대기로 돌아갔습니다.':'코멘트 게시를 확인했습니다.'):esc(result.reason),false);
+  }catch{showToast('게시 결과를 조회하지 못했습니다.',false)}
+  closeM();load();
+}
+const submittingGates=new Set();
+async function submitGate(e,id,mode){
+  e.stopPropagation();
+  closeSplitMenu();
+  const c=reviewTarget(id),plan=c?.review_submission;
+  if(!plan||submittingGates.has(id))return;
+  const approve=mode==='approve';
+  let note='';
+  if(approve){
+    if(!plan.can_approve)return;
+    const warning=buildApproveConfirmMsg(c);
+    if(!confirm(plan.approval_dry_run?'승인 시뮬레이션을 진행할까요?':(warning||'GitHub 승인을 제출할까요? 내 승인으로 머지 조건이 충족될 수 있습니다.')))return;
+    if(document.getElementById('apNoteChk_'+id)?.checked)note=document.getElementById('apNoteTxt_'+id)?.value||'';
+  }else if(mode!=='comment'||plan.after_comment||plan.comment_disabled)return;
+  submittingGates.add(id);
+  try{
+    const result=await postReviewAction(c,approve?'review_approve':'review_comment',{
+      revision:plan.revision,note,confirm_approval:approve});
+    if(!result.ok){
+      if(approve&&result.held){
+        closeM();
+        showToast(result.reason?'승인 보류 — '+esc(result.reason)+(result.review_restored?' · 리뷰 카드로 돌아갔습니다':' · 승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다'):'승인할 수 없습니다 — 게이트 상태를 확인하세요',false);
+        return;
+      }
+      throw new Error(result.reason||'게시 상태를 확인하세요.');
+    }
+    closeM();
+    showToast(approve?'승인 요청을 접수했습니다.':'코멘트만 게시했습니다.',false);
+  }catch(err){
+    showToast(esc(err.message)+' 카드 상태를 확인하세요.',false);
+  }finally{
+    submittingGates.delete(id);
+    load();
+  }
+}
+
 function mergeApproveBodyWithNote(baseBody,note){
   const clean=String(note||'').trim().replace(/(?<![\w`])@([A-Za-z0-9](?:[A-Za-z0-9_-]{0,38}))/g,'`$1`');
   if(!clean)return baseBody||'';

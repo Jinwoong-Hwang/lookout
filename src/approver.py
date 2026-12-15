@@ -850,6 +850,8 @@ def _process_gate_locked(c, card):
     card = card_now
 
     if already_mine:
+        if card_meta.get("review_comment_receipt"):
+            db.merge_payload(c, card["id"], {"approved_after_comment": True})
         if deferred_nb or deferred_large_notice:
             _flush_deferred_as_comment(
                 c, card, policy, deferred_nb, reason="approve_already_by_me",
@@ -898,6 +900,8 @@ def _process_gate_locked(c, card):
                 "reason": "approve_done", "fps": skipped, "comment_id": "APPROVED",
                 "review_id": approved_review_id, "review_url": approved_review_url,
             })
+        if card_meta.get("review_comment_receipt"):
+            db.merge_payload(c, card["id"], {"approved_after_comment": True})
         db.log_event(c, "approve_done", card["key"], {
             "body": body, "commit_id": head, "approved_commit_id": approved_commit,
             "review_id": approved_review_id, "review_url": approved_review_url,

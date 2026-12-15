@@ -398,6 +398,7 @@ def _run_sandbox_arm(
 
     orig_pr_comment = ghclient.pr_comment
     orig_pr_approve = ghclient.pr_approve
+    orig_pr_review_comment = ghclient.pr_review_comment
     orig_notify_send = notify.send
     orig_prdiff_fetch = prdiff.fetch
     orig_pr_view = ghclient.pr_view
@@ -418,6 +419,7 @@ def _run_sandbox_arm(
 
     ghclient.pr_comment = _blocked_write
     ghclient.pr_approve = _blocked_write
+    ghclient.pr_review_comment = _blocked_write
     notify.send = lambda *_a, **_k: None
 
     repo = spec["repo"]
@@ -628,6 +630,7 @@ def _run_sandbox_arm(
         guideline_store.default_store = orig_default_store
         ghclient.pr_comment = orig_pr_comment
         ghclient.pr_approve = orig_pr_approve
+        ghclient.pr_review_comment = orig_pr_review_comment
         ghclient.pr_view = orig_pr_view
         ghclient.pr_author_identity = orig_pr_author_identity
         ghclient.collect_author_replies = orig_collect_author_replies

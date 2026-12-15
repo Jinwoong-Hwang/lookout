@@ -6,7 +6,7 @@ closed/merged PRs are archived, stale commented cards are superseded.
 """
 import json
 
-from . import commenter, db, feedback, ghclient, health, profiles, relax, router, worktree
+from . import approver, commenter, db, feedback, ghclient, health, profiles, relax, router, worktree
 
 
 def _sync_card_live_meta(c, card, info: dict | None):
@@ -151,10 +151,20 @@ def process_active_stale(c, card, info=None):
 
 
 def process_approve_stale(c, card, info=None):
-    """승인대기(approve_blocked) 카드가 옛 head면 정리 — 그 사이 새 head로 재리뷰
+    """승인대기(approve_blocked·review_posting) 카드가 옛 head면 정리 — 그 사이 새 head로 재리뷰
     중인 카드가 따로 있으므로 유령 게이트를 archive. (현재 head 게이트는 그대로 둠)"""
     info = info or ghclient.pr_view(card["repo"], card["pr_number"])
     if info.get("state") != "OPEN" or info["headRefOid"] != card["head_sha"]:
+        if card["status"] == "review_posting":
+            with approver._approve_lock():
+                cur = c.execute("SELECT status FROM cards WHERE id=?", (card["id"],)).fetchone()
+                if not cur or cur["status"] != "review_posting":
+                    return
+                db.set_status(c, card["id"], "archived")
+                db.log_event(c, "approve_superseded", card["key"],
+                             {"old": card["head_sha"], "new": info.get("headRefOid"),
+                              "state": info.get("state")})
+            return
         db.set_status(c, card["id"], "archived")
         db.log_event(c, "approve_superseded", card["key"],
                      {"old": card["head_sha"], "new": info.get("headRefOid"),

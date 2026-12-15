@@ -4,7 +4,7 @@ On a repo's first sight, existing open PR heads are seeded as 'seen' and NOT
 reviewed (avoids onboarding noise). Thereafter, any unseen head (new PR or new
 push) is routed into review.
 """
-from . import db, feedback, ghclient, keys, router
+from . import approver, db, feedback, ghclient, keys, router
 from .config import CFG
 
 
@@ -141,9 +141,9 @@ def poll(c):
         # 머지/닫힘된 PR의 대기 카드 정리 — open 목록에 없으면 목록에서 제외 (archive).
         # (reviewing/verifying 진행 중인 건 건드리지 않음)
         stale = c.execute(
-            """SELECT id, pr_number, key FROM cards
+            """SELECT id, pr_number, key, status FROM cards
                WHERE repo=? AND kind IN ('root','review','approve')
-                 AND status IN ('triage','approve_blocked','done','failed')""",
+                 AND status IN ('triage','approve_blocked','review_posting','done','failed')""",
             (repo,),
         ).fetchall()
         for s in stale:
@@ -152,6 +152,14 @@ def poll(c):
                     feedback.snapshot_pr(c, repo, s["pr_number"], "pr_closed")
                 except ghclient.GhError as e:
                     db.log_event(c, "feedback_close_error", s["key"], {"error": str(e)})
+                    continue
+                if s["status"] == "review_posting":
+                    with approver._approve_lock():
+                        cur = c.execute("SELECT status FROM cards WHERE id=?", (s["id"],)).fetchone()
+                        if not cur or cur["status"] != "review_posting":
+                            continue
+                        db.set_status(c, s["id"], "archived")
+                        db.log_event(c, "card_pr_closed", s["key"], {"pr": s["pr_number"]})
                     continue
                 db.set_status(c, s["id"], "archived")
                 db.log_event(c, "card_pr_closed", s["key"], {"pr": s["pr_number"]})

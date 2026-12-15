@@ -171,6 +171,11 @@ button.rdbtn{font-size:12px;font-weight:600;padding:0 11px;color:var(--muted);mi
   overflow:hidden;text-overflow:ellipsis;max-width:260px}
 button.rdbtn b{color:var(--ink);font-weight:700}
 button.rdbtn .warn{color:var(--warn)}
+.splitbtn.approve-split{width:auto;flex:1 1 auto}
+.lbl .approve-split{display:inline-flex;flex:0 0 auto}
+.card .btns.cacts .approve-split button.split-main{border-radius:8px 0 0 8px;border-right:0}
+.card .btns.cacts .approve-split button.split-toggle{flex:0 0 34px;padding:0;border-radius:0 8px 8px 0;border-left:1px solid color-mix(in srgb,var(--btn-accent-fg) 24%,transparent)}
+.approve-split button:disabled,.splitmenu .sm-item:disabled{opacity:.5;cursor:not-allowed}
 .modal.rdmodal{max-width:660px}
 .rdlead{color:var(--muted);font-size:12px;line-height:1.5;margin:0 0 10px}
 .rdquote{margin:0 0 14px;padding:8px 12px;border-left:3px solid var(--accent);background:var(--panel2);border-radius:0 8px 8px 0;font-size:12px;line-height:1.55;color:var(--muted)}

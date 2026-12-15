@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (approver, comment_digest, commenter, config, db, diagnostic, engines, feedback, finding_review, ghclient, health,
                guideline_api, guideline_store, guidelines, handler, keys, model_catalog, poller, pr_classifier, profiles,
-               progress, recap, relax, relax_infer, relax_review, review_store, router, settings, tick, ui, worktree)
+               progress, recap, relax, relax_infer, relax_review, review_store, review_submission, router, settings, tick, ui, worktree)
 from .config import CFG
 
 LOG = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ LANES = [
     ("intake", "⏳ 대기열", ["intake"], False),
     ("reviewing", "🔍 리뷰 진행", ["reviewing", "verifying", "commenting", "lgtm"], False),
     ("commented", "💬 피드백 완료", ["commented"], False),
-    ("approve_blocked", "🔒 승인 대기", ["approve_blocked", "approving"], False),
+    ("approve_blocked", "🔒 승인 대기", ["approve_blocked", "approving", "review_posting"], False),
     ("done", "🏁 머지 대기", ["done"], False),
     ("failed", "⚠️ 실패", ["failed"], False),
 ]
@@ -376,7 +376,16 @@ def build_board():
                     url_idx[u] = len(comments)
                 comments.append(item)
             approve_comment = ""
+            submission = None
+            receipt = meta.get("review_comment_receipt") if card["kind"] == "approve" else None
+            comment_done = bool(receipt and not meta.get("approved_after_comment"))
             if card["kind"] == "approve":
+                if card["status"] == "approve_blocked" or (card["status"] == "done" and comment_done):
+                    try:
+                        submission = review_submission.preview(c, card)
+                    except Exception as exc:  # noqa: BLE001 - tolerate minimal test schemas
+                        LOG.warning("review_submission.preview failed (%s)", type(exc).__name__)
+                        submission = None
                 if card["status"] == "done":
                     aev = c.execute(
                         "SELECT detail FROM events WHERE key=? AND type IN ('approve_done','approve_dryrun') ORDER BY id DESC LIMIT 1",
@@ -387,6 +396,8 @@ def build_board():
                             approve_comment = (json.loads(aev["detail"]).get("body") or "").strip()
                         except ValueError:
                             approve_comment = ""
+                if card["status"] == "done" and comment_done:
+                    approve_comment = receipt["body"]
                 if not approve_comment:
                     try:
                         approve_comment = approver.preview_approve_body(c, card)
@@ -509,7 +520,9 @@ def build_board():
             approved_at = 0
             if card["status"] == "done":
                 ev_type, ev_ts = done_event_by_key.get(card["key"], ("", 0.0))
-                if ev_type == "lgtm_own_pr":
+                if comment_done:
+                    done_mode = "comment_only"
+                elif ev_type == "lgtm_own_pr":
                     done_mode = "own_pr"
                 elif ev_type == "approve_dryrun":
                     done_mode = "dryrun"
@@ -517,7 +530,7 @@ def build_board():
                     done_mode = "policy_skip"
                 else:
                     done_mode = "approved"
-                approved_at = int(ev_ts or card["updated_at"] or 0)
+                approved_at = 0 if comment_done else int(ev_ts or card["updated_at"] or 0)
             h_row_cur = health_by_pr.get(pr_key)
             h_meta_cur = (
                 health._object(h_row_cur["metrics_json"])
@@ -600,6 +613,9 @@ def build_board():
                 "author": meta.get("author", ""),
                 "findings": findings, "comments": comments,
                 "approve_comment": approve_comment,
+                "review_submission": submission,
+                "review_receipt": receipt,
+                "review_head": card["head_sha"] if card["kind"] == "approve" else None,
                 "done_mode": done_mode,
                 "approved_at": approved_at,
                 "merge_status": merge_status,
@@ -648,6 +664,20 @@ def kick_approve_async(card_id: int):
 
 # 마지막 거부 사유(unblock 즉시 피드백용, N2). 대시보드 프로세스 메모리에만 둔다.
 _LAST_ACTION_REASON: dict[int, tuple[str, bool]] = {}
+
+
+def submit_review(data):
+    """Comment requests can never fall through to the legacy unblock action."""
+    try:
+        card_id = int(data.get("card_id") or 0)
+        with db.connect() as c:
+            result = review_submission.submit(c, card_id, data)
+        if result.get("ok") and result.get("mode") == "approve":
+            kick_approve_async(card_id)
+        return result
+    except Exception as exc:
+        LOG.warning("review submission failed (%s)", type(exc).__name__)
+        return {"ok": False, "reason": "처리 결과를 확인할 수 없습니다. 보드를 새로고침하고 게시 기록을 확인하세요."}
 
 
 def do_action_detail(action, card_id, engine=None, model_tier=None, *, digest_id=None, approve_note=None) -> dict:
@@ -3686,6 +3716,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(refresh_poll(data.get("scope", "review"))))
             return
         if self.path == "/api/action":
+            if data.get("action") in ("review_comment", "review_approve", "review_check", "review_reset"):
+                self._send(200, json.dumps(submit_review(data), ensure_ascii=False))
+                return
             self._send(200, json.dumps(do_action_detail(
                 data.get("action"), int(data.get("card_id", 0)), data.get("engine"),
                 model_tier=data.get("model_tier"), digest_id=data.get("digest_id"),
