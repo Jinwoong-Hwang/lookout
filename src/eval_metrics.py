@@ -472,7 +472,7 @@ def _finding_rubric_entry(f: Any, *, source: str) -> dict[str, Any]:
         "line": str(f["line"] or "").strip(),
         "title": str(f["title"] or "").strip(),
         "fp": str(f["fp"] or "").strip(),
-        "keywords": sorted(_tokenize(f"{f['title'] or ''} {problem} {f['fp'] or ''}"))[:12],
+        "keywords": sorted(_tokenize(f"{f['title'] or ''} {problem}"))[:12],
         "notes": problem[:240],
     }
 
@@ -733,3 +733,630 @@ def _tokenize(text: str) -> set[str]:
         return set()
     toks = {t.lower() for t in _TOKEN_RE.findall(text)}
     return {t for t in toks if t not in _STOP_TOKENS and not t.isdigit()}
+
+
+def _norm_path(path: str) -> str:
+    p = str(path or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _finding_matches_rubric_item(finding: dict[str, Any], item: dict[str, Any]) -> bool:
+    """Deterministic file + token overlap match between an emitted finding and a rubric entry."""
+    f_file = _norm_path(finding.get("file") or "")
+    r_file = _norm_path(item.get("file") or "")
+    if f_file and r_file and f_file != r_file:
+        return False
+
+    # Older mined rubrics included fingerprint metadata in their keyword list.
+    # Keep words independently supported by the description, even if also in fp.
+    f_toks = _tokenize(f"{finding.get('title') or ''} {finding.get('problem') or ''}")
+    r_toks = _tokenize(f"{item.get('title') or ''} {item.get('notes') or ''} {item.get('problem') or ''}")
+    keywords = _tokenize(" ".join(map(str, item.get("keywords") or [])))
+    r_toks |= keywords - _tokenize(f"{item.get('fp') or ''} {r_file}")
+    if not f_toks or not r_toks:
+        return False
+    overlap = len(f_toks & r_toks)
+    if f_file and r_file:
+        return overlap >= 2 or f_toks == r_toks
+    return overlap >= 3 and overlap / min(len(f_toks), len(r_toks)) >= 0.40
+
+
+def _finding_audit_key(case_id: str, finding: dict[str, Any], idx: int) -> str:
+    fp = str(finding.get("fp") or "").strip()
+    if fp:
+        return f"{case_id}::fp::{fp}"
+    sig = f"{_norm_path(finding.get('file') or '')}:{finding.get('line') or ''}:{str(finding.get('title') or '').strip()}"
+    h = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
+    return f"{case_id}::sig::{h}::{idx}"
+
+
+def _active_blocking_findings(case_run: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for f in (case_run.get("findings") or []):
+        bl = str(f.get("blocking_level") or "blocking")
+        st = str(f.get("status") or "")
+        if bl == "blocking" and st not in ("rejected", "resolved", "dismissed", "superseded"):
+            out.append(f)
+    return out
+
+
+def score_run(
+    run: dict[str, Any],
+    dataset: dict[str, Any],
+    *,
+    metric_version: str = METRIC_SCHEMA_VERSION,
+    guardrails: dict[str, float] | None = None,
+    human_audits: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Score a saved NormalizedReviewRun against a dataset rubric at zero LLM cost."""
+    if metric_version not in SUPPORTED_METRIC_VERSIONS:
+        raise ValueError(f"Unsupported metric_version: {metric_version!r}")
+
+    gr_cfg = dict(DEFAULT_GUARDRAILS)
+    if guardrails:
+        gr_cfg.update(guardrails)
+    audits = dict(human_audits or {})
+
+    ds_by_id = {str(c["case_id"]): c for c in (dataset.get("cases") or [])}
+    case_runs = list(run.get("cases") or [])
+
+    expected = Counter({cid: run.get("repeats", 1) for cid in ds_by_id})
+    observed = Counter(str(c.get("case_id") or "") for c in case_runs)
+    coverage = {
+        "missing": dict(expected - observed),
+        "unexpected": dict(observed - expected),
+    }
+    ok_cases = 0
+    durations: list[float] = []
+    llm_calls_list: list[int] = []
+    gate_hits = 0
+    gate_total = 0
+    prompt_checked = 0
+    prompt_missing = 0
+    cit_verified = 0
+    cit_rejected = 0
+
+    must_catch_total = 0
+    must_catch_hits = 0
+    must_not_block_total = 0
+    must_not_block_violations = 0
+
+    total_blocking_posted = 0
+    total_non_blocking_posted = 0
+    verifier_rejected_total = 0
+
+    # Blocking precision accounting (honestly distinguishes judged vs unjudged)
+    judged_tp_block = 0
+    judged_fp_or_overblock = 0
+    unjudged_blocking = 0
+
+    per_case_scores: list[dict[str, Any]] = []
+
+    for cr in case_runs:
+        cid = str(cr.get("case_id") or "")
+        ds_case = ds_by_id.get(cid) or {}
+        rubric = ds_case.get("rubric") or {}
+        status = str(cr.get("status") or "error")
+        if status == "ok":
+            ok_cases += 1
+
+        dur = cr.get("duration_sec")
+        if isinstance(dur, (int, float)) and dur >= 0:
+            durations.append(float(dur))
+        calls = cr.get("llm_calls")
+        if isinstance(calls, int) and calls >= 0:
+            llm_calls_list.append(calls)
+
+        pcov = cr.get("prompt_file_coverage") or {}
+        prompt_checked += int(pcov.get("checked") or 0)
+        prompt_missing += int(pcov.get("missing") or 0)
+
+        active_blk = _active_blocking_findings(cr)
+        total_blocking_posted += int(cr.get("posted_blocking_count") if cr.get("posted_blocking_count") is not None else len(active_blk))
+        total_non_blocking_posted += int(cr.get("posted_non_blocking_count") or 0)
+        verifier_rejected_total += int(cr.get("verifier_rejected_count") or 0)
+
+        for f in (cr.get("findings") or []):
+            cit_verified += int(f.get("verified_citations") or 0)
+            cit_rejected += int(f.get("rejected_citations") or 0)
+
+        expected_gate = str(rubric.get("expected_gate") or "")
+        actual_gate = str(cr.get("actual_gate") or ("block" if active_blk else "pass_or_note")) if status == "ok" else "error"
+        gate_match = None
+        if expected_gate:
+            gate_total += 1
+            gate_match = (status == "ok" and actual_gate == expected_gate)
+            if gate_match:
+                gate_hits += 1
+
+        # Rubric matching
+        mc_items = list(rubric.get("must_catch") or [])
+        mnb_items = list(rubric.get("must_not_block") or [])
+        must_catch_total += len(mc_items)
+        must_not_block_total += len(mnb_items)
+
+        case_mc_hits = 0
+        matched_blk_indices: set[int] = set()
+        for item in mc_items:
+            hit = False
+            for idx, f in enumerate(active_blk):
+                if _finding_matches_rubric_item(f, item):
+                    hit = True
+                    matched_blk_indices.add(idx)
+            if hit:
+                case_mc_hits += 1
+        must_catch_hits += case_mc_hits
+
+        case_mnb_viol = 0
+        violated_blk_indices: set[int] = set()
+        for item in mnb_items:
+            viol = False
+            for idx, f in enumerate(active_blk):
+                if _finding_matches_rubric_item(f, item):
+                    viol = True
+                    violated_blk_indices.add(idx)
+            if viol:
+                case_mnb_viol += 1
+        must_not_block_violations += case_mnb_viol
+
+        # Precision accounting per active blocking finding
+        case_tp = 0
+        case_fp = 0
+        case_unjudged = 0
+        for idx, f in enumerate(active_blk):
+            akey = _finding_audit_key(cid, f, idx)
+            h_label = audits.get(akey)
+            if h_label in AUDIT_LABELS:
+                if h_label == "TP-Block":
+                    case_tp += 1
+                else:
+                    # TP-Note / Over-block / FP emitted as blocking counts against blocking precision
+                    case_fp += 1
+            elif idx in violated_blk_indices:
+                case_fp += 1
+            elif idx in matched_blk_indices:
+                case_tp += 1
+            elif expected_gate == "pass_or_note" and not mc_items:
+                # Any blocking finding on a verified clean LGTM case is an over-block/FP
+                case_fp += 1
+            else:
+                case_unjudged += 1
+
+        judged_tp_block += case_tp
+        judged_fp_or_overblock += case_fp
+        unjudged_blocking += case_unjudged
+
+        per_case_scores.append({
+            "case_id": cid,
+            "category": cr.get("category") or ds_case.get("category") or "unknown",
+            "status": status,
+            "duration_sec": dur,
+            "expected_gate": expected_gate or None,
+            "actual_gate": actual_gate,
+            "gate_match": gate_match,
+            "active_blocking_count": len(active_blk),
+            "must_catch_hits": case_mc_hits,
+            "must_catch_total": len(mc_items),
+            "must_not_block_violations": case_mnb_viol,
+            "must_not_block_total": len(mnb_items),
+            "judged_tp_block": case_tp,
+            "judged_fp_or_overblock": case_fp,
+            "unjudged_blocking": case_unjudged,
+        })
+
+    durations.sort()
+    p50_dur = _percentile(durations, 0.50)
+    p90_dur = _percentile(durations, 0.90)
+    avg_calls = round(sum(llm_calls_list) / float(len(llm_calls_list)), 2) if llm_calls_list else None
+
+    judged_total = judged_tp_block + judged_fp_or_overblock
+    blocking_precision = _ratio(judged_tp_block, judged_total)
+    must_catch_recall = _ratio(must_catch_hits, must_catch_total)
+    must_catch_miss_rate = (
+        round(1.0 - must_catch_recall, 4) if must_catch_recall is not None else None
+    )
+    fp_overblock_rate = _ratio(judged_fp_or_overblock, judged_total)
+    citation_grounding_rate = _ratio(cit_verified, cit_verified + cit_rejected)
+    prompt_cov_rate = _ratio(prompt_checked - prompt_missing, prompt_checked)
+
+    f05 = _f_beta(blocking_precision, must_catch_recall, 0.5)
+    f1 = _f_beta(blocking_precision, must_catch_recall, 1.0)
+
+    def _check_max(val: float | None, limit: float) -> str:
+        if val is None:
+            return "na"
+        return "pass" if val <= limit else "fail"
+
+    def _check_min(val: float | None, limit: float) -> str:
+        if val is None:
+            return "na"
+        return "pass" if val >= limit else "fail"
+
+    guardrail_results = {
+        "fp_overblock_rate": {
+            "value": fp_overblock_rate,
+            "threshold": gr_cfg["max_fp_overblock_rate"],
+            "op": "<=",
+            "status": _check_max(fp_overblock_rate, gr_cfg["max_fp_overblock_rate"]),
+        },
+        "must_catch_miss_rate": {
+            "value": must_catch_miss_rate,
+            "threshold": gr_cfg["max_must_catch_miss_rate"],
+            "op": "<=",
+            "status": _check_max(must_catch_miss_rate, gr_cfg["max_must_catch_miss_rate"]),
+        },
+        "citation_grounding_rate": {
+            "value": citation_grounding_rate,
+            "threshold": gr_cfg["min_citation_grounding_rate"],
+            "op": ">=",
+            "status": _check_min(citation_grounding_rate, gr_cfg["min_citation_grounding_rate"]),
+        },
+        "p90_duration_sec": {
+            "value": p90_dur,
+            "threshold": gr_cfg["max_p90_duration_sec"],
+            "op": "<=",
+            "status": _check_max(p90_dur, gr_cfg["max_p90_duration_sec"]),
+        },
+    }
+    guardrails_all_pass = (
+        observed == expected
+        and ok_cases == len(case_runs)
+        and ok_cases > 0
+        and all(g["status"] in ("pass", "na") for g in guardrail_results.values())
+    )
+
+    return {
+        "metric_schema_version": metric_version,
+        "scored_at": _utc_now_iso(),
+        "run_id": run.get("run_id"),
+        "target_name": run.get("target_name"),
+        "git_ref": run.get("git_ref"),
+        "git_sha": run.get("git_sha"),
+        "pipeline": run.get("pipeline"),
+        "engine": run.get("engine"),
+        "model": run.get("model"),
+        "suite_name": run.get("suite_name") or dataset.get("suite_name"),
+        "north_star": {
+            "blocking_f05": f05,
+            "blocking_f1": f1,
+            "blocking_precision": blocking_precision,
+            "must_catch_recall": must_catch_recall,
+        },
+        "tier1_deterministic": {
+            "case_coverage": coverage,
+            "cases_total": len(case_runs),
+            "cases_ok": ok_cases,
+            "success_rate": _ratio(ok_cases, len(case_runs)),
+            "gate_hits": gate_hits,
+            "gate_total": gate_total,
+            "gate_accuracy": _ratio(gate_hits, gate_total),
+            "p50_duration_sec": p50_dur,
+            "p90_duration_sec": p90_dur,
+            "avg_llm_calls": avg_calls,
+            "total_blocking_posted": total_blocking_posted,
+            "total_non_blocking_posted": total_non_blocking_posted,
+            "verifier_rejected_total": verifier_rejected_total,
+            "citation_verified": cit_verified,
+            "citation_rejected": cit_rejected,
+            "citation_grounding_rate": citation_grounding_rate,
+            "prompt_file_coverage_rate": prompt_cov_rate,
+        },
+        "tier2_rubric": {
+            "must_catch_hits": must_catch_hits,
+            "must_catch_total": must_catch_total,
+            "must_catch_recall": must_catch_recall,
+            "must_catch_miss_rate": must_catch_miss_rate,
+            "must_not_block_violations": must_not_block_violations,
+            "must_not_block_total": must_not_block_total,
+            "judged_tp_block": judged_tp_block,
+            "judged_fp_or_overblock": judged_fp_or_overblock,
+            "unjudged_blocking_count": unjudged_blocking,
+            "audited_ratio": _ratio(judged_total, judged_total + unjudged_blocking),
+            "fp_overblock_rate": fp_overblock_rate,
+        },
+        "guardrails": guardrail_results,
+        "guardrails_all_pass": guardrails_all_pass,
+        "cases": per_case_scores,
+    }
+
+
+def format_score_comparison_markdown(
+    score_a: dict[str, Any],
+    score_b: dict[str, Any],
+) -> str:
+    """Render a side-by-side scorecard comparing Target A (baseline) vs Target B (candidate)."""
+    na = score_a.get("target_name") or "Target A"
+    nb = score_b.get("target_name") or "Target B"
+
+    def _delta(va: float | None, vb: float | None, *, is_pct: bool = True, lower_better: bool = False) -> str:
+        if va is None or vb is None:
+            return "-"
+        diff = vb - va
+        if abs(diff) < 1e-6:
+            return "0.0"
+        sign = "+" if diff > 0 else ""
+        mark = ""
+        if lower_better:
+            mark = " ✅" if diff < 0 else " ⚠️"
+        else:
+            mark = " ✅" if diff > 0 else " ⚠️"
+        if is_pct:
+            return f"{sign}{diff * 100:.1f}pp{mark}"
+        return f"{sign}{diff:.1f}{mark}"
+
+    nsa, nsb = score_a["north_star"], score_b["north_star"]
+    t1a, t1b = score_a["tier1_deterministic"], score_b["tier1_deterministic"]
+    t2a, t2b = score_a["tier2_rubric"], score_b["tier2_rubric"]
+
+    lines = [
+        f"# Lookout A/B 평가 성적표: `{na}` vs `{nb}`",
+        f"- 지표 버전: `{score_a['metric_schema_version']}` · 스위트: `{score_a.get('suite_name')}`",
+        f"- **{na}**: ref=`{score_a.get('git_ref')}` (`{str(score_a.get('git_sha') or '')[:10]}`) · pipeline=`{score_a.get('pipeline')}` · model=`{score_a.get('engine')}/{score_a.get('model')}`",
+        f"- **{nb}**: ref=`{score_b.get('git_ref')}` (`{str(score_b.get('git_sha') or '')[:10]}`) · pipeline=`{score_b.get('pipeline')}` · model=`{score_b.get('engine')}/{score_b.get('model')}`",
+        "",
+        "## 핵심 지표 & 가드레일 비교",
+        f"| 지표 | {na} | {nb} | 변화 ({nb} - {na}) |",
+        "|---|---|---|---|",
+        f"| **North Star: Blocking F0.5** | **{_fmt_pct(nsa['blocking_f05'])}** | **{_fmt_pct(nsb['blocking_f05'])}** | {_delta(nsa['blocking_f05'], nsb['blocking_f05'])} |",
+        f"| Blocking F1 | {_fmt_pct(nsa['blocking_f1'])} | {_fmt_pct(nsb['blocking_f1'])} | {_delta(nsa['blocking_f1'], nsb['blocking_f1'])} |",
+        f"| Blocking Precision (판정 완료 기준) | {_fmt_pct(nsa['blocking_precision'])} | {_fmt_pct(nsb['blocking_precision'])} | {_delta(nsa['blocking_precision'], nsb['blocking_precision'])} |",
+        f"| Must-Catch Recall | {_fmt_pct(nsa['must_catch_recall'])} ({t2a['must_catch_hits']}/{t2a['must_catch_total']}) | {_fmt_pct(nsb['must_catch_recall'])} ({t2b['must_catch_hits']}/{t2b['must_catch_total']}) | {_delta(nsa['must_catch_recall'], nsb['must_catch_recall'])} |",
+        f"| 과잉차단·오탐률 (낮을수록 좋음) | {_fmt_pct(t2a['fp_overblock_rate'])} | {_fmt_pct(t2b['fp_overblock_rate'])} | {_delta(t2a['fp_overblock_rate'], t2b['fp_overblock_rate'], lower_better=True)} |",
+        f"| 게이트 일치율 (`block` vs `pass`) | {_fmt_pct(t1a['gate_accuracy'])} | {_fmt_pct(t1b['gate_accuracy'])} | {_delta(t1a['gate_accuracy'], t1b['gate_accuracy'])} |",
+        f"| 실행 성공률 | {_fmt_pct(t1a['success_rate'])} | {_fmt_pct(t1b['success_rate'])} | {_delta(t1a['success_rate'], t1b['success_rate'])} |",
+        f"| 코드 근거 실존율 | {_fmt_pct(t1a['citation_grounding_rate'])} | {_fmt_pct(t1b['citation_grounding_rate'])} | {_delta(t1a['citation_grounding_rate'], t1b['citation_grounding_rate'])} |",
+        f"| 소요 시간 P50 / P90 (초) | {_fmt_dur(t1a['p50_duration_sec'])} / {_fmt_dur(t1a['p90_duration_sec'])} | {_fmt_dur(t1b['p50_duration_sec'])} / {_fmt_dur(t1b['p90_duration_sec'])} | {_delta(t1a['p90_duration_sec'], t1b['p90_duration_sec'], is_pct=False, lower_better=True)} (P90s) |",
+        f"| 게시 차단 수 / 비차단 수 / Verifier 기각 | {t1a['total_blocking_posted']} / {t1a['total_non_blocking_posted']} / {t1a['verifier_rejected_total']} | {t1b['total_blocking_posted']} / {t1b['total_non_blocking_posted']} / {t1b['verifier_rejected_total']} | - |",
+        f"| 미판정 신규 차단 수 (블라인드 검수 대상) | {t2a['unjudged_blocking_count']}건 | {t2b['unjudged_blocking_count']}건 | - |",
+        f"| 가드레일 4종 전체 통과 | {'✅ PASS' if score_a['guardrails_all_pass'] else '❌ FAIL'} | {'✅ PASS' if score_b['guardrails_all_pass'] else '❌ FAIL'} | - |",
+    ]
+
+    # Per-case diff summary
+    ca_map = {c["case_id"]: c for c in score_a["cases"]}
+    cb_map = {c["case_id"]: c for c in score_b["cases"]}
+    all_cids = list(dict.fromkeys([c["case_id"] for c in score_a["cases"]] + [c["case_id"] for c in score_b["cases"]]))
+    if all_cids:
+        lines.extend([
+            "",
+            "## 케이스별 비교",
+            f"| Case ID | 유형 | 기대 게이트 | {na} (게이트/차단/적중) | {nb} (게이트/차단/적중) |",
+            "|---|---|---|---|---|",
+        ])
+        for cid in all_cids:
+            ca = ca_map.get(cid) or {}
+            cb = cb_map.get(cid) or {}
+            cat = ca.get("category") or cb.get("category") or "-"
+            exp = ca.get("expected_gate") or cb.get("expected_gate") or "-"
+            sa = f"{ca.get('actual_gate', '-')} / {ca.get('active_blocking_count', 0)}건 / {ca.get('must_catch_hits', 0)}/{ca.get('must_catch_total', 0)}"
+            sb = f"{cb.get('actual_gate', '-')} / {cb.get('active_blocking_count', 0)}건 / {cb.get('must_catch_hits', 0)}/{cb.get('must_catch_total', 0)}"
+            lines.append(f"| `{cid}` | `{cat}` | `{exp}` | {sa} | {sb} |")
+
+    return "\n".join(lines)
+
+
+# ── Track B (Tier 3): Blind Diff-Only Human Audit & Rubric Enrichment ─────────
+
+
+def _case_disagrees(ca: dict[str, Any], cb: dict[str, Any]) -> bool:
+    ga = ca.get("actual_gate") or ("block" if _active_blocking_findings(ca) else "pass_or_note")
+    gb = cb.get("actual_gate") or ("block" if _active_blocking_findings(cb) else "pass_or_note")
+    if ga != gb:
+        return True
+    ba = _active_blocking_findings(ca)
+    bb = _active_blocking_findings(cb)
+    if len(ba) != len(bb):
+        return True
+    if not ba and not bb:
+        return False
+    # Check if every finding in A matches some finding in B
+    for fa in ba:
+        if not any(_finding_matches_rubric_item(fa, fb) for fb in bb):
+            return True
+    return False
+
+
+def build_blind_comparison(
+    run_a: dict[str, Any],
+    run_b: dict[str, Any],
+    dataset: dict[str, Any],
+    *,
+    seed: str | None = None,
+    diff_only: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Generate a blind A/B audit packet (sources hidden), a separate secret key_map, and Markdown sheet."""
+    seed_val = seed or f"{run_a.get('run_id', 'a')}:{run_b.get('run_id', 'b')}"
+    rng = random.Random(hashlib.sha256(seed_val.encode("utf-8")).hexdigest())
+
+    ca_map = {str(c["case_id"]): c for c in (run_a.get("cases") or [])}
+    cb_map = {str(c["case_id"]): c for c in (run_b.get("cases") or [])}
+    ds_map = {str(c["case_id"]): c for c in (dataset.get("cases") or [])}
+    all_cids = list(dict.fromkeys(list(ca_map.keys()) + list(cb_map.keys())))
+
+    blind_cases: list[dict[str, Any]] = []
+    key_map: dict[str, Any] = {
+        "seed": seed_val,
+        "created_at": _utc_now_iso(),
+        "run_a": {"run_id": run_a.get("run_id"), "target_name": run_a.get("target_name") or "target_a"},
+        "run_b": {"run_id": run_b.get("run_id"), "target_name": run_b.get("target_name") or "target_b"},
+        "case_slots": {},
+    }
+
+    for cid in all_cids:
+        ca = ca_map.get(cid)
+        cb = cb_map.get(cid)
+        if not ca or not cb:
+            continue
+        disagrees = _case_disagrees(ca, cb)
+        if diff_only and not disagrees:
+            continue
+        flip = bool(rng.getrandbits(1))
+        slot_x, slot_y = (cb, ca) if flip else (ca, cb)
+        key_map["case_slots"][cid] = {
+            "X": "run_b" if flip else "run_a",
+            "Y": "run_a" if flip else "run_b",
+        }
+
+        def _strip_slot(slot: str, cr: dict[str, Any]) -> dict[str, Any]:
+            blk = _active_blocking_findings(cr)
+            return {
+                "actual_gate": cr.get("actual_gate") or ("block" if blk else "pass_or_note"),
+                "blocking_findings": [
+                    {
+                        "audit_key": f"{slot}::{_finding_audit_key(cid, f, idx)}",
+                        "file": f.get("file") or "",
+                        "line": f.get("line") or "",
+                        "title": f.get("title") or "",
+                        "severity": f.get("severity") or "",
+                        "problem": (f.get("problem") or "")[:500],
+                        "suggestion": (f.get("suggestion") or "")[:300],
+                    }
+                    for idx, f in enumerate(blk)
+                ],
+            }
+
+        ds_case = ds_map.get(cid) or {}
+        blind_cases.append({
+            "case_id": cid,
+            "repo": ca.get("repo") or ds_case.get("repo"),
+            "pr_number": ca.get("pr_number") or ds_case.get("pr_number"),
+            "head_sha": ca.get("head_sha") or ds_case.get("head_sha"),
+            "category": ca.get("category") or ds_case.get("category"),
+            "disagrees": disagrees,
+            "expected_gate": (ds_case.get("rubric") or {}).get("expected_gate"),
+            "slot_X": _strip_slot("X", slot_x),
+            "slot_Y": _strip_slot("Y", slot_y),
+            "human_verdict": {
+                "winner": "",  # "X" | "Y" | "tie"
+                "finding_labels": {},  # audit_key -> "TP-Block" | "TP-Note" | "Over-block" | "FP"
+                "notes": "",
+            },
+        })
+
+    blind_packet = {
+        "schema_version": "1.0",
+        "created_at": _utc_now_iso(),
+        "suite_name": dataset.get("suite_name") or run_a.get("suite_name"),
+        "diff_only": diff_only,
+        "cases": blind_cases,
+    }
+
+    md_lines = [
+        f"# 블라인드 A/B 검수 시트 (`{blind_packet['suite_name']}`)",
+        f"- 출처(Origin/Fork 등)는 케이스마다 무작위로 `안 X` / `안 Y`에 배치되었습니다.",
+        f"- 검수 대상: **{len(blind_cases)}건** ({'판정이 엇갈린 케이스만 추출' if diff_only else '전체 케이스'})",
+        "- 각 차단 지적에 대해 `TP-Block` / `TP-Note` / `Over-block` / `FP` 중 하나를 선택하고, 케이스별 승자(`X` / `Y` / `tie`)를 기록하세요.",
+        "",
+    ]
+    for bc in blind_cases:
+        md_lines.append(f"## `{bc['case_id']}` — {bc['repo']}#{bc['pr_number']} (`{str(bc['head_sha'] or '')[:10]}`)")
+        md_lines.append(f"- 유형: `{bc['category']}` · 기대 게이트: `{bc['expected_gate'] or '-'}`")
+        for slot_label, slot_key in (("안 X", "slot_X"), ("안 Y", "slot_Y")):
+            sl = bc[slot_key]
+            md_lines.append(f"### {slot_label} — 게이트: `{sl['actual_gate']}` (차단 {len(sl['blocking_findings'])}건)")
+            if not sl["blocking_findings"]:
+                md_lines.append("- *(차단 지적 없음)*")
+            for f in sl["blocking_findings"]:
+                loc = f"{f['file']}:{f['line']}" if f["file"] else "(위치 없음)"
+                md_lines.append(f"- **[{f['severity'] or 'blocking'}] {f['title']}** (`{loc}`) · key=`{f['audit_key']}`")
+                if f["problem"]:
+                    md_lines.append(f"  - 문제: {f['problem']}")
+        md_lines.append("")
+
+    return blind_packet, key_map, "\n".join(md_lines)
+
+
+def unblind_audit_results(
+    blind_packet: dict[str, Any],
+    key_map: dict[str, Any],
+) -> dict[str, Any]:
+    """Decode filled human verdicts from a blind packet back to real Target A / Target B names."""
+    name_a = str((key_map.get("run_a") or {}).get("target_name") or "run_a")
+    name_b = str((key_map.get("run_b") or {}).get("target_name") or "run_b")
+    slot_map = key_map.get("case_slots") or {}
+
+    wins = Counter()
+    audits_a: dict[str, str] = {}
+    audits_b: dict[str, str] = {}
+    rubric_additions: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: {"must_catch": [], "must_not_block": []})
+
+    for bc in (blind_packet.get("cases") or []):
+        cid = str(bc.get("case_id") or "")
+        mapping = slot_map.get(cid)
+        if not mapping:
+            continue
+        hv = bc.get("human_verdict") or {}
+        winner = str(hv.get("winner") or "").strip().upper()
+        if winner in ("X", "Y"):
+            real_ref = mapping[winner]
+            wins[name_a if real_ref == "run_a" else name_b] += 1
+        elif winner == "TIE":
+            wins["tie"] += 1
+
+        labels = hv.get("finding_labels") or {}
+        # Reject ambiguous legacy packets instead of assigning one verdict twice.
+        keys = [f.get("audit_key") for slot in ("slot_X", "slot_Y")
+                for f in bc[slot]["blocking_findings"]]
+        if any(count > 1 and key in labels for key, count in Counter(keys).items()):
+            raise ValueError(f"Ambiguous audit key in {cid}. Regenerate the blind packet.")
+        for slot_letter, slot_key in (("X", "slot_X"), ("Y", "slot_Y")):
+            real_ref = mapping[slot_letter]
+            target_audits = audits_a if real_ref == "run_a" else audits_b
+            for f in (bc.get(slot_key) or {}).get("blocking_findings") or []:
+                akey = str(f.get("audit_key") or "")
+                lbl = str(labels.get(akey) or "").strip()
+                if lbl not in AUDIT_LABELS:
+                    continue
+                akey = akey.removeprefix(f"{slot_letter}::")
+                target_audits[akey] = lbl
+                entry = {
+                    "id": f"audit-{hashlib.sha256(akey.encode('utf-8')).hexdigest()[:8]}",
+                    "source": f"human_audit:{lbl}",
+                    "file": str(f.get("file") or ""),
+                    "line": str(f.get("line") or ""),
+                    "title": str(f.get("title") or ""),
+                    "fp": "",
+                    "keywords": sorted(_tokenize(f"{f.get('title') or ''} {f.get('problem') or ''}"))[:12],
+                    "notes": str(f.get("problem") or "")[:240],
+                }
+                if lbl == "TP-Block":
+                    rubric_additions[cid]["must_catch"].append(entry)
+                elif lbl in ("Over-block", "FP"):
+                    rubric_additions[cid]["must_not_block"].append(entry)
+
+    return {
+        "unblinded_at": _utc_now_iso(),
+        "run_id_a": key_map["run_a"].get("run_id"),
+        "run_id_b": key_map["run_b"].get("run_id"),
+        "target_a": name_a,
+        "target_b": name_b,
+        "wins": {
+            name_a: wins.get(name_a, 0),
+            name_b: wins.get(name_b, 0),
+            "tie": wins.get("tie", 0),
+        },
+        "human_audits_a": audits_a,
+        "human_audits_b": audits_b,
+        "rubric_additions": dict(rubric_additions),
+    }
+
+
+def merge_rubric_additions(dataset: dict[str, Any], rubric_additions: dict[str, dict[str, list[dict[str, Any]]]]) -> tuple[dict[str, Any], int]:
+    """Return a new dataset copy enriched with human-audited rubric items (deduplicated)."""
+    updated = json.loads(json.dumps(dataset))
+    added = 0
+    by_id = {str(c["case_id"]): c for c in (updated.get("cases") or [])}
+    for cid, patch in (rubric_additions or {}).items():
+        case = by_id.get(cid)
+        if not case:
+            continue
+        rubric = case.setdefault("rubric", {"expected_gate": "block", "must_catch": [], "must_not_block": []})
+        for bucket in ("must_catch", "must_not_block"):
+            existing = rubric.setdefault(bucket, [])
+            for entry in (patch.get(bucket) or []):
+                if any(_finding_matches_rubric_item(entry, ex) for ex in existing):
+                    continue
+                existing.append(entry)
+                added += 1
+    return updated, added
