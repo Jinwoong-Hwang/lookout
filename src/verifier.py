@@ -689,10 +689,11 @@ def process(c, card):
         # Both verifier paths apply results on the main thread. Fetch at most once per pass.
         @functools.cache
         def remote_marker_bodies():
+            # Let lookup errors reach the stage retry before persisting a rejection or demotion.
             if policy.get("comment_policy") == "silent":
                 return []
             return [
-                com["body"] for com in ghclient.list_review_comments(repo, pr)
+                com["body"] for com in ghclient.list_review_comments_strict(repo, pr)
                 if com.get("body") and not ghclient.is_diagnostic_comment(com["body"])
                 and not ghclient.is_relax_comment(com["body"])
             ]

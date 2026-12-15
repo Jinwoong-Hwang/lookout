@@ -677,7 +677,7 @@ class HighSignalGateTest(unittest.TestCase):
                     mock.patch.object(verifier.engines, "single_engine_spec", return_value=("claude", {"model": "claude-opus-5-5", "effort": "high"})),
                     mock.patch.object(verifier.engines, "availability", return_value={"claude": {"installed": True, "logged_in": True, "ready": True}}),
                     mock.patch.object(verifier.engines, "run_json", side_effect=fake_run_json),
-                    mock.patch.object(verifier.ghclient, "list_review_comments", return_value=[]) as comments,
+                    mock.patch.object(verifier.ghclient, "list_review_comments_strict", return_value=[]) as comments,
                     mock.patch.object(review_store, "attempt_guidelines", return_value=self.policy),
                 ):
                     with db.connect() as c:
