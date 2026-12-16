@@ -1,0 +1,32 @@
+guidelines/10-domains/skill-and-instruction-docs.md
+  h_d82ccb34241a0d 1-7
+guidelines/policy.json
+  h_d82ccb34241a0d 166-185,215
+prompts/doc_review.md
+  h_d82ccb34241a0d 33-37,39-44,65-72
+prompts/doc_verify.md
+  h_d82ccb34241a0d 39
+src/doc_planner.py
+  h_d82ccb34241a0d 10,37,148-155,164-166
+src/pr_classifier.py
+  h_d82ccb34241a0d 175-181,220,223,233,247-248
+src/reviewer.py
+  h_d82ccb34241a0d 1673,1723-1727,1735
+src/ui/dev-app.js
+  h_d82ccb34241a0d 1564
+src/web/guidelines.js
+  h_d82ccb34241a0d 209
+tests/test_doc_profile_and_dryrun_rereview.py
+  h_d82ccb34241a0d 2185
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "58a90e0a50236bda8ae254c02898ae75787f0494",
+  "prompts": {},
+  "humans": {
+    "h_d82ccb34241a0d": {
+      "author": "ethan@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
