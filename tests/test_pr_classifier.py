@@ -271,6 +271,32 @@ class PrClassifierTest(unittest.TestCase):
         self.assertEqual(preview["tier"], "light")
         self.assertTrue(preview["tier_reason"].startswith("light("))
 
+    def test_skill_and_instruction_docs_route_to_skill_domain_without_risk_false_positives(self):
+        skill_only = _make_diff([
+            ("plugins/my-skill/SKILL.md", [
+                "# Skill",
+                "Send Authorization: Bearer API_KEY when calling the endpoint.",
+            ]),
+        ])
+        meta_skill = self._classify(skill_only, title="docs: update skill")
+        self.assertIn("skill_instruction_docs", meta_skill["types"])
+        self.assertNotIn("text_only", meta_skill["types"])
+        self.assertEqual(meta_skill["risk_signals"], [])
+        self.assertEqual(meta_skill["tier"], "standard")
+
+        skill_plus_script = _make_diff([
+            ("plugins/my-skill/SKILL.md", ["Run scripts/verdict.mjs"]),
+            ("plugins/my-skill/scripts/verdict.mjs", ["export const ok = true;"]),
+        ])
+        meta_mixed = self._classify(skill_plus_script, title="feat: add verdict script")
+        self.assertIn("skill_instruction_docs", meta_mixed["types"])
+        self.assertNotIn("text_only", meta_mixed["types"])
+
+        prompts_only = _make_diff([("prompts/doc_review.md", ["Check boundary operators."])])
+        meta_prompt = self._classify(prompts_only, title="docs: update prompt")
+        self.assertIn("skill_instruction_docs", meta_prompt["types"])
+        self.assertEqual(meta_prompt["tier"], "standard")
+
 
 if __name__ == "__main__":
     unittest.main()

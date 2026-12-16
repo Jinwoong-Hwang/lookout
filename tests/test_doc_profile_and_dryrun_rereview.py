@@ -2133,6 +2133,101 @@ with db.connect() as c, \\
             self.assertEqual(len(posted), 1)
             self.assertEqual(c.execute("SELECT comment_id FROM findings WHERE id=?", (fid,)).fetchone()["comment_id"], new_url)
 
+    def test_doc_planner_recognizes_formal_artifacts_and_excludes_mutation_from_same_epic(self):
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/refund.lean"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/gate.tla"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/MC_v1.cfg"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/oracle.json"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/findings.md"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/mutation/bad.lean"), "formal")
+        self.assertTrue(doc_planner._is_text("epics/PH-1234/formal/refund.lean"))
+        self.assertTrue(doc_planner._is_text("epics/PH-1234/formal/gate.tla"))
+        self.assertTrue(doc_planner._is_text("epics/PH-1234/formal/MC_v1.cfg"))
+
+        wt_dir = Path(self.tmp.name, "wt-formal")
+        (wt_dir / "epics/PH-1234/docs/prd").mkdir(parents=True)
+        (wt_dir / "epics/PH-1234/formal/mutation").mkdir(parents=True)
+        (wt_dir / "epics/PH-1234/docs/prd/prd.md").write_text("# PRD\nrule >= 50\n", encoding="utf-8")
+        (wt_dir / "epics/PH-1234/formal/findings.md").write_text("# 정형 검증\n어긋남 없음\n", encoding="utf-8")
+        (wt_dir / "epics/PH-1234/formal/oracle.json").write_text('[{"input": {"x": 50}, "expect": true}]\n', encoding="utf-8")
+        (wt_dir / "epics/PH-1234/formal/refund.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+        (wt_dir / "epics/PH-1234/formal/mutation/bad.lean").write_text("theorem bad : False := by decide\n", encoding="utf-8")
+
+        changed = ["epics/PH-1234/docs/prd/prd.md"]
+        plan = doc_planner.build_plan(REPO, 7001, str(wt_dir), "+rule >= 50", changed, profiles.DOC_POLICY)
+        ctx = doc_planner.build_context(str(wt_dir), "+rule >= 50", changed, plan)
+        self.assertIn("Same-epic artifact: epics/PH-1234/formal/findings.md", ctx)
+        self.assertIn("Same-epic artifact: epics/PH-1234/formal/oracle.json", ctx)
+        self.assertIn("Same-epic artifact: epics/PH-1234/formal/refund.lean", ctx)
+        self.assertNotIn("formal/mutation/bad.lean", ctx)
+
+    def test_doc_rereview_injects_rereview_metadata_into_plan_json(self):
+        pr_num = 7002
+        head_old = "1" * 40
+        head_new = "2" * 40
+        captured_prompts = []
+        with db.connect() as c:
+            old_card = db.upsert_card(
+                c, f"pr-auto-review:{REPO}#{pr_num}:review:{head_old}", "review",
+                REPO, pr_num, "commented", head_old,
+                payload={"author": "writer", "review_policy": profiles.policy_for_repo(REPO)},
+            )
+            db.upsert_finding(
+                c, old_card, REPO, pr_num, head_old, f"{REPO}#{pr_num}:epics/PH-1/docs/prd/prd.md:old-1",
+                "기존 지적", json.dumps({"problem": "p", "fix": "f"}),
+                "epics/PH-1/docs/prd/prd.md", "10", "blocking", "high", "posted",
+                blocking_level="blocking",
+            )
+            c.execute(
+                "UPDATE findings SET comment_id=? WHERE card_id=?",
+                (f"https://github.com/{REPO}/pull/{pr_num}#issuecomment-7002", old_card),
+            )
+            new_card_id = db.upsert_card(
+                c, f"pr-auto-review:{REPO}#{pr_num}:review:{head_new}", "review",
+                REPO, pr_num, "reviewing", head_new,
+                payload={"author": "writer", "title": "docs: update", "review_policy": profiles.policy_for_repo(REPO)},
+            )
+            new_card = c.execute("SELECT * FROM cards WHERE id=?", (new_card_id,)).fetchone()
+            wt_dir = Path(self.tmp.name, "wt-rereview")
+            (wt_dir / "epics/PH-1/docs/prd").mkdir(parents=True)
+            (wt_dir / "epics/PH-1/docs/prd/prd.md").write_text("# PRD\nupdated\n", encoding="utf-8")
+
+            def _fake_run(prompt, wt, *args, **kwargs):
+                captured_prompts.append(prompt)
+                if "judging the current state" in prompt:
+                    return json.dumps({"status": "resolved", "evidence": "", "reply_comment_id": "", "reply_evidence": "", "follow_up": ""})
+                return json.dumps({"lgtm": True, "summary": "ok", "intro": "", "needs_human_review": False, "human_review_reason": "", "findings": []})
+
+            with (
+                patch.object(worktree, "make_worktree", return_value=str(wt_dir)),
+                patch.object(worktree, "remove_worktree"),
+                patch.object(worktree, "changed_files_between", return_value={"epics/PH-1/docs/prd/prd.md"}),
+                patch.object(ghclient, "pr_diff", return_value="diff --git a/epics/PH-1/docs/prd/prd.md b/epics/PH-1/docs/prd/prd.md\n+updated\n"),
+                patch.object(ghclient, "pr_changed_files", return_value=["epics/PH-1/docs/prd/prd.md"]),
+                patch.object(ghclient, "pr_conversation", return_value=""),
+                patch.object(ghclient, "pr_author_identity", return_value={"author": "writer", "assignees": []}),
+                patch.object(ghclient, "pr_author_replies", return_value=[]),
+                patch.object(reviewer, "refresh_author_decisions"),
+                patch.object(reviewer, "_run_engine", side_effect=_fake_run),
+            ):
+                reviewer.process(c, new_card)
+
+        review_prompts = [p for p in captured_prompts if "review mode:" in p]
+        self.assertEqual(len(review_prompts), 1)
+        self.assertIn('"is_rereview": true', review_prompts[0])
+        self.assertIn('"changed_since_last_review"', review_prompts[0])
+        self.assertIn("epics/PH-1/docs/prd/prd.md", review_prompts[0])
+
+    def test_doc_prompts_include_formal_boundary_domain_and_rereview_convergence_rules(self):
+        doc_review = Path(config.path("prompts/doc_review.md")).read_text(encoding="utf-8")
+        doc_verify = Path(config.path("prompts/doc_verify.md")).read_text(encoding="utf-8")
+        self.assertIn("formal/mutation", doc_review)
+        self.assertIn("oracle.json", doc_review)
+        self.assertIn("is_rereview", doc_review)
+        self.assertIn("cross-doc-drift", doc_review)
+        self.assertIn(">=", doc_review)
+        self.assertIn("formal/mutation", doc_verify)
+
 
 if __name__ == "__main__":
     unittest.main()
