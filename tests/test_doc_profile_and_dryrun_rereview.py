@@ -2184,31 +2184,34 @@ with db.connect() as c, \\
             )
             new_card_id = db.upsert_card(
                 c, f"pr-auto-review:{REPO}#{pr_num}:review:{head_new}", "review",
-                REPO, pr_num, "reviewing", head_new,
+                REPO, pr_num, "intake", head_new,
                 payload={"author": "writer", "title": "docs: update", "review_policy": profiles.policy_for_repo(REPO)},
             )
+            db.set_engine(c, new_card_id, "codex")
             new_card = c.execute("SELECT * FROM cards WHERE id=?", (new_card_id,)).fetchone()
             wt_dir = Path(self.tmp.name, "wt-rereview")
             (wt_dir / "epics/PH-1/docs/prd").mkdir(parents=True)
             (wt_dir / "epics/PH-1/docs/prd/prd.md").write_text("# PRD\nupdated\n", encoding="utf-8")
 
-            def _fake_run(prompt, wt, *args, **kwargs):
+            def _fake_run_json(engine, prompt, *args, **kwargs):
                 captured_prompts.append(prompt)
                 if "judging the current state" in prompt:
-                    return json.dumps({"status": "resolved", "evidence": "", "reply_comment_id": "", "reply_evidence": "", "follow_up": ""})
-                return json.dumps({"lgtm": True, "summary": "ok", "intro": "", "needs_human_review": False, "human_review_reason": "", "findings": []})
+                    return {"status": "resolved", "evidence": "", "reply_comment_id": "", "reply_evidence": "", "follow_up": ""}
+                return {"lgtm": True, "summary": "ok", "intro": "", "needs_human_review": False, "human_review_reason": "", "findings": []}
 
+            pr_info_new = {"state": "OPEN", "isDraft": False, "headRefOid": head_new, "author": {"login": "writer"}, "assignees": []}
             with (
-                patch.object(worktree, "make_worktree", return_value=str(wt_dir)),
-                patch.object(worktree, "remove_worktree"),
-                patch.object(worktree, "changed_files_between", return_value={"epics/PH-1/docs/prd/prd.md"}),
-                patch.object(ghclient, "pr_diff", return_value="diff --git a/epics/PH-1/docs/prd/prd.md b/epics/PH-1/docs/prd/prd.md\n+updated\n"),
-                patch.object(ghclient, "pr_changed_files", return_value=["epics/PH-1/docs/prd/prd.md"]),
+                patch.object(ghclient, "pr_view", return_value=pr_info_new),
+                patch.object(ghclient, "pr_author_identity", return_value={"login": "writer", "assignees": []}),
+                patch.object(ghclient, "collect_author_replies", return_value=[]),
                 patch.object(ghclient, "pr_conversation", return_value=""),
-                patch.object(ghclient, "pr_author_identity", return_value={"author": "writer", "assignees": []}),
-                patch.object(ghclient, "pr_author_replies", return_value=[]),
-                patch.object(reviewer, "refresh_author_decisions"),
-                patch.object(reviewer, "_run_engine", side_effect=_fake_run),
+                patch.object(ghclient, "pr_changed_files", return_value=["epics/PH-1/docs/prd/prd.md"]),
+                patch.object(prdiff, "fetch", return_value="diff --git a/epics/PH-1/docs/prd/prd.md b/epics/PH-1/docs/prd/prd.md\n+updated\n"),
+                patch.object(worktree, "make_worktree", return_value=str(wt_dir)),
+                patch.object(worktree, "remove_worktree", return_value=None),
+                patch.object(worktree, "changed_files_between", return_value={"epics/PH-1/docs/prd/prd.md"}),
+                patch.object(engines, "stamp", return_value={"model": "gpt-6.2-sol", "effort": ""}),
+                patch.object(engines, "run_json", side_effect=_fake_run_json),
             ):
                 reviewer.process(c, new_card)
 
