@@ -306,6 +306,40 @@ class PrClassifierTest(unittest.TestCase):
             self.assertEqual(selected, ["10-domains/skill-and-instruction-docs.md"])
             self.assertEqual(meta["tier"], "standard")
 
+    def test_nested_instruction_folder_files_match_skill_instruction_docs(self):
+        for path in (
+            ".claude/commands/release.md",
+            "plugins/zax/agents/reviewer.md",
+            "plugins/zax/agents/sub/nested.md",
+            "apps/web/prompts/system.md",
+            "packages/core/instructions/guide.md",
+            "packages/core/rules/lint.md",
+        ):
+            meta = self._classify(_make_diff([(path, ["# Instruction"])]), title="docs: update instruction")
+            self.assertEqual(meta["types"], ["skill_instruction_docs"], f"failed for {path}")
+            self.assertNotIn("text_only", meta["types"], f"failed for {path}")
+            self.assertEqual(meta["tier"], "standard", f"failed for {path}")
+
+    def test_skill_instruction_docs_priority_and_pure_skill_title_prefix_guard(self):
+        mixed = _make_diff([
+            ("src/contracts/order.ts", ["export type Order = { id: string };"]),
+            ("src/hooks/useOrder.ts", ["useEffect(() => {}, []);"]),
+            ("src/components/OrderCard.tsx", ["return <div role='region' />;"]),
+            ("AGENTS.md", ["# Agent notes"]),
+        ])
+        meta_mixed = self._classify(mixed, title="feat: order card")
+        selected, _ = guidelines.select_domain_guidelines(self.policy, meta_mixed["types"])
+        self.assertIn("10-domains/ui-a11y-compat.md", selected)
+
+        skill_only = _make_diff([("plugins/my-skill/SKILL.md", ["# Skill rules"])])
+        meta_feat = self._classify(skill_only, title="feat: update skill")
+        self.assertEqual(meta_feat["types"], ["skill_instruction_docs"])
+        self.assertEqual(meta_feat["tier"], "standard")
+
+        meta_policy = self._classify(skill_only, title="policy: tighten skill")
+        self.assertEqual(meta_policy["types"], ["skill_instruction_docs"])
+        self.assertEqual(meta_policy["tier"], "standard")
+
 
 if __name__ == "__main__":
     unittest.main()
