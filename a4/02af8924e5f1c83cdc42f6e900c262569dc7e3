@@ -1,0 +1,24 @@
+src/ui/dev-app.js
+  h_f2387f3fa00215 2599,2625,2660,3014-3081,3094-3095,3097,3108-3110,3148-3149,3151,3157,3169,3171-3173,3203,3218,3241-3252,3257,3263-3269,3274-3275,3277-3281,3292,3305,3329-3330,3333,3338-3342,3347-3354,3361-3363,3365,3368,3370,3372,3374-3375,3380,3391,3394-3396,3411-3412,3415,3459-3461,3469,3473-3474,3486,3523,5885
+src/ui/legacy-dev.css
+  h_f2387f3fa00215 471
+src/ui/shell.css
+  h_f2387f3fa00215 831-842
+tests/test_gap_lens_rereview.py
+  h_f2387f3fa00215 445
+tests/test_non_blocking_delete.py
+  h_f2387f3fa00215 847-848
+tests/test_pass_gap.py
+  h_f2387f3fa00215 519,526,539-540,553,584-628
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "a402af8924e5f1c83cdc42f6e900c262569dc7e3",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

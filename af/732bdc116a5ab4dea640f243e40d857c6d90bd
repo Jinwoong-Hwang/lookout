@@ -1,0 +1,24 @@
+README.md
+  h_f2387f3fa00215 131
+guidelines/00-core/verification-and-closure.md
+  h_f2387f3fa00215 4,10-12,18,20,32
+guidelines/30-stages/verify.md
+  h_f2387f3fa00215 9,11-15,17-19,50-51
+src/guidelines.py
+  h_f2387f3fa00215 53,917-947,959-963
+src/verifier.py
+  h_f2387f3fa00215 103-107,109,138,141-142,307-314,323-370,374-376,379-386,391-397
+tests/test_high_signal_gate.py
+  h_f2387f3fa00215 126,130,132,139-146,232-239,241,296-338,347-452,468,470,484,488,496,500-503,547-559,652,705,708-716
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "af732bdc116a5ab4dea640f243e40d857c6d90bd",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

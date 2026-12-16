@@ -1,0 +1,14 @@
+CHANGELOG.md
+  h_03b13cada2edad 9-27
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "f4d2cede15f59bf281dc05135060b613fa098263",
+  "prompts": {},
+  "humans": {
+    "h_03b13cada2edad": {
+      "author": "woong@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

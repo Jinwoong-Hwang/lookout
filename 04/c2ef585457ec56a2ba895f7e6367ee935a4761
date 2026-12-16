@@ -1,0 +1,22 @@
+src/dashboard.py
+  h_f2387f3fa00215 20,72-115,562,566,602-603
+src/handler.py
+  h_f2387f3fa00215 103,110-115,516,545,717
+src/ui/dev-app.js
+  h_f2387f3fa00215 2516-2518,2535-2541,2544,2546-2547,2549-2561,2566,2571-2573
+src/ui/legacy-dev.css
+  h_f2387f3fa00215 633-634
+tests/test_dashboard_ui_version.py
+  h_f2387f3fa00215 113-140,224-232,235-245
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "04c2ef585457ec56a2ba895f7e6367ee935a4761",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

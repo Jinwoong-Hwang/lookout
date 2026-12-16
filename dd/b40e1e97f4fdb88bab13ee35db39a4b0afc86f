@@ -1,0 +1,19 @@
+config.example.json
+  h_03b13cada2edad 57,60-72
+src/dashboard.py
+  h_03b13cada2edad 689
+src/db.py
+  h_03b13cada2edad 121
+src/tick.py
+  h_03b13cada2edad 167
+---
+{
+  "schema_version": "zax-attestation/1.1.0",
+  "base_commit_sha": "ddb40e1e97f4fdb88bab13ee35db39a4b0afc86f",
+  "prompts": {},
+  "humans": {
+    "h_03b13cada2edad": {
+      "author": "woong@zigbang.com"
+    }
+  }
+}

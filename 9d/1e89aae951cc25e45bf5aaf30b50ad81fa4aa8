@@ -1,0 +1,16 @@
+guidelines/20-engines/agy.md
+  h_f2387f3fa00215 1-5
+tests/test_guidelines.py
+  h_f2387f3fa00215 182-194,196-199,201-211
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "9d1e89aae951cc25e45bf5aaf30b50ad81fa4aa8",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

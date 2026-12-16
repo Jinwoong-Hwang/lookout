@@ -1,0 +1,18 @@
+src/comment_digest.py
+  h_f2387f3fa00215 441-444,518-519,571
+src/ui/dev-app.js
+  h_f2387f3fa00215 3031,3095,3326-3330,3384,3473,3526
+tests/test_pass_gap.py
+  h_f2387f3fa00215 445-462,566,571,604,609,628,633,647-657
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "b97463ff001e1e0e2e668090fb45fd4f6499f859",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

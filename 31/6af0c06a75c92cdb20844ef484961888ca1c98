@@ -1,0 +1,20 @@
+docs/eval-metrics-spec.md
+  h_f2387f3fa00215 19-21,46-47
+eval-run.py
+  h_f2387f3fa00215 22,24,27,29,45-50,120-122,130-132,264-265,310,354,356,381,385,505-506,536,584-635,648-653,675-686,695-714,745-746,756-760,959-962
+src/eval_metrics.py
+  h_f2387f3fa00215 1087-1088
+tests/test_eval_harness.py
+  h_f2387f3fa00215 903-904,907,909-914,917,921,924-925,935-1085,1094-1112,1114,1117,1150,1152-1153,1155,1157,1175,1179
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "316af0c06a75c92cdb20844ef484961888ca1c98",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

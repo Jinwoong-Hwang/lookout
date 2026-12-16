@@ -1,0 +1,48 @@
+guidelines/30-stages/verify.md
+  h_f2387f3fa00215 1-2,4,9-17,47-48,50,52,55-58,63,71
+guidelines/policy.json
+  h_f2387f3fa00215 9-10,13-17
+src/commenter.py
+  h_f2387f3fa00215 16,256,1266-1267,2459-2466
+src/dashboard.py
+  h_f2387f3fa00215 281-283
+src/db.py
+  h_f2387f3fa00215 2040-2041
+src/guideline_api.py
+  h_f2387f3fa00215 168
+src/guideline_store.py
+  h_f2387f3fa00215 25,221-229
+src/guidelines.py
+  h_f2387f3fa00215 45-46,51,252-267,903-921,933-934
+src/handler.py
+  h_f2387f3fa00215 1296,1553,1557,1562,1594
+src/ledger.py
+  h_f2387f3fa00215 16-17,50-59,64
+src/reviewer.py
+  h_f2387f3fa00215 1340
+src/ui/dev-app.js
+  h_f2387f3fa00215 2416-2420,2718
+src/verifier.py
+  h_f2387f3fa00215 31-37,51-53,57-208,270,272,278-279,282-315,317-394,396-399,401,605,703,756
+tests/test_guideline_store.py
+  h_f2387f3fa00215 305,347
+tests/test_handler.py
+  h_f2387f3fa00215 198,378-383,387-388,391-400
+tests/test_high_signal_gate.py
+  h_f2387f3fa00215 1-538
+tests/test_hybrid_regressions.py
+  h_f2387f3fa00215 992,2034-2035,3755-3774
+tests/test_pr2_hybrid_fixes.py
+  h_f2387f3fa00215 206
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "94a0f9cbef21c1633cc0419be94afb80bddadeab",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
