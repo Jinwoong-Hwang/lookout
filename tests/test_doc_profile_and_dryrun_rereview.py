@@ -2193,7 +2193,7 @@ with db.connect() as c, \\
             (wt_dir / "epics/PH-1/docs/prd").mkdir(parents=True)
             (wt_dir / "epics/PH-1/docs/prd/prd.md").write_text("# PRD\nupdated\n", encoding="utf-8")
 
-            def _fake_run_json(engine, prompt, *args, **kwargs):
+            def _fake_run_json(prompt, *args, **kwargs):
                 captured_prompts.append(prompt)
                 if "judging the current state" in prompt:
                     return {"status": "resolved", "evidence": "", "reply_comment_id": "", "reply_evidence": "", "follow_up": ""}
