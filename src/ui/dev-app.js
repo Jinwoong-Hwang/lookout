@@ -1561,7 +1561,7 @@ function escA(s){return esc(s).replace(/"/g,'&quot;');}
 const TIER_AXIS_LABEL={light:'경량',standard:'표준',deep_single:'심화',large:'심화',multi_agent:'표준+고급',large_security:'표준+고급',sync:'사람확인'};
 const TIER_LABEL_KO={light:'경량',standard:'표준',deep_single:'심화',large:'대형',multi_agent:'복수 검증',large_security:'대형·보안',sync:'동기화'};
 const RISK_SIGNAL_KO={auth_token_boundary:'인증·토큰·세션 경계',env_secret_ci:'환경변수·시크릿·CI',unsafe_html_redirect:'HTML 삽입·리다이렉트 보안',payment_permission:'결제·권한 분기'};
-const DOMAIN_TYPE_KO={text_only:'문서·문구 전용',test_only:'테스트 전용',security_auth:'보안·인증',logic_state_async:'로직·상태·비동기',ui_a11y_compat:'UI·접근성',structure_refactor:'구조·리팩토링',domain_spec:'도메인·정책'};
+const DOMAIN_TYPE_KO={text_only:'문서·문구 전용',test_only:'테스트 전용',security_auth:'보안·인증',logic_state_async:'로직·상태·비동기',ui_a11y_compat:'UI·접근성',structure_refactor:'구조·리팩토링',domain_spec:'도메인·정책',skill_instruction_docs:'스킬·지침 문서'};
 function formatTierLabelJS(tier,withAxis){
   const k=String(tier||'').trim();
   if(!k)return '';

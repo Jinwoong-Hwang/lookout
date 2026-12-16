@@ -2182,6 +2182,7 @@ with db.connect() as c, \\
                 "UPDATE findings SET comment_id=? WHERE card_id=?",
                 (f"https://github.com/{REPO}/pull/{pr_num}#issuecomment-7002", old_card),
             )
+            db.set_last_published_head(c, REPO, pr_num, head_old)
             new_card_id = db.upsert_card(
                 c, f"pr-auto-review:{REPO}#{pr_num}:review:{head_new}", "review",
                 REPO, pr_num, "intake", head_new,

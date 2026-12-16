@@ -163,6 +163,26 @@
       ],
       "title_prefix": ["spec:", "policy:"],
       "added_line_regex": []
+    },
+    "skill_instruction_docs": {
+      "guideline": "10-domains/skill-and-instruction-docs.md",
+      "trigger_summary": "SKILL.md·AGENTS.md·prompts/·instructions/ 등 실행 지침 문서 변경 시",
+      "path_globs": [
+        "**/SKILL.md",
+        "**/AGENTS.md",
+        "**/AGENTS.override.md",
+        "**/CLAUDE.md",
+        "**/GEMINI.md",
+        "**/prompts/**/*.md",
+        "**/prompt/**/*.md",
+        "**/instructions/**/*.md",
+        "**/guidelines/**/*.md",
+        "**/rules/**/*.md",
+        "**/commands/**/*.md",
+        "**/agents/**/*.md"
+      ],
+      "title_prefix": [],
+      "added_line_regex": []
     }
   },
   "risk_signals": [
@@ -192,6 +212,7 @@
     "structure_refactor",
     "logic_state_async",
     "domain_spec",
+    "skill_instruction_docs",
     "ui_a11y_compat",
     "test_only",
     "text_only"

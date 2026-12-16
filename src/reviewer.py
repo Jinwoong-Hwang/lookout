@@ -1670,7 +1670,7 @@ def process(c, card):
                 should_fix_budget = min(max_should_fix, remaining)
                 doc_changed_since_pub = (
                     worktree.changed_files_between(repo, last_pub_head, head)
-                    if can_exc else None
+                    if is_new_commit else None
                 )
                 if legacy_relax_skip_all:
                     remaining = 0
@@ -1720,6 +1720,11 @@ def process(c, card):
                               else (6 if policy.get("max_findings") is None else max(0, int(policy["max_findings"]))))
                 prompt_sf = (doc_slot_ctx["should_fix_budget"] if doc_slot_ctx
                              else (2 if policy.get("max_should_fix") is None else max(0, int(policy["max_should_fix"]))))
+                prompt_plan = dict(plan)
+                if doc_slot_ctx is not None:
+                    prompt_plan["is_rereview"] = bool(doc_slot_ctx.get("is_new_commit"))
+                    if doc_changed_since_pub is not None:
+                        prompt_plan["changed_since_last_review"] = sorted(doc_changed_since_pub)
                 prompt = prompt_tpl.render(
                     profiles.prompt_name(policy, "review", engine),
                     REPO=repo, PR=pr, TITLE=meta.get("title", ""),
@@ -1727,7 +1732,7 @@ def process(c, card):
                     CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
                     AUTHOR_NOTES=author_notes, MAX_FINDINGS=prompt_max,
                     MAX_SHOULD_FIX=prompt_sf,
-                    REVIEW_MODE=plan["review_mode"], PLAN_JSON=doc_planner.dumps(plan),
+                    REVIEW_MODE=plan["review_mode"], PLAN_JSON=doc_planner.dumps(prompt_plan),
                     DOC_CONTEXT=context,
                 )
         else:
