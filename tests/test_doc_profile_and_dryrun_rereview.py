@@ -2133,6 +2133,220 @@ with db.connect() as c, \\
             self.assertEqual(len(posted), 1)
             self.assertEqual(c.execute("SELECT comment_id FROM findings WHERE id=?", (fid,)).fetchone()["comment_id"], new_url)
 
+    def test_doc_planner_recognizes_formal_artifacts_and_excludes_mutation_from_same_epic(self):
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/refund.lean"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/gate.tla"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/MC_v1.cfg"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/oracle.json"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/findings.md"), "formal")
+        self.assertEqual(doc_planner.artifact_type("epics/PH-1234/formal/mutation/bad.lean"), "formal")
+        self.assertTrue(doc_planner._is_text("epics/PH-1234/formal/refund.lean"))
+        self.assertTrue(doc_planner._is_text("epics/PH-1234/formal/gate.tla"))
+        self.assertTrue(doc_planner._is_text("epics/PH-1234/formal/MC_v1.cfg"))
+
+        wt_dir = Path(self.tmp.name, "wt-formal")
+        (wt_dir / "epics/PH-1234/docs/prd").mkdir(parents=True)
+        (wt_dir / "epics/PH-1234/formal/mutation").mkdir(parents=True)
+        (wt_dir / "epics/PH-1234/docs/prd/prd.md").write_text("# PRD\nrule >= 50\n", encoding="utf-8")
+        (wt_dir / "epics/PH-1234/formal/findings.md").write_text("# 정형 검증\n어긋남 없음\n", encoding="utf-8")
+        (wt_dir / "epics/PH-1234/formal/oracle.json").write_text('[{"input": {"x": 50}, "expect": true}]\n', encoding="utf-8")
+        (wt_dir / "epics/PH-1234/formal/refund.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+        (wt_dir / "epics/PH-1234/formal/mutation/bad.lean").write_text("theorem bad : False := by decide\n", encoding="utf-8")
+
+        changed = ["epics/PH-1234/docs/prd/prd.md"]
+        plan = doc_planner.build_plan(REPO, 7001, str(wt_dir), "+rule >= 50", changed, profiles.DOC_POLICY)
+        ctx = doc_planner.build_context(str(wt_dir), "+rule >= 50", changed, plan)
+        self.assertIn("Same-epic artifact: epics/PH-1234/formal/findings.md", ctx)
+        self.assertIn("Same-epic artifact: epics/PH-1234/formal/oracle.json", ctx)
+        self.assertIn("Same-epic artifact: epics/PH-1234/formal/refund.lean", ctx)
+        self.assertNotIn("formal/mutation/bad.lean", ctx)
+
+    def test_doc_rereview_injects_rereview_metadata_into_plan_json(self):
+        pr_num = 7002
+        head_old = "1" * 40
+        head_new = "2" * 40
+        captured_prompts = []
+        with db.connect() as c:
+            old_card = db.upsert_card(
+                c, f"pr-auto-review:{REPO}#{pr_num}:review:{head_old}", "review",
+                REPO, pr_num, "commented", head_old,
+                payload={"author": "writer", "review_policy": profiles.policy_for_repo(REPO)},
+            )
+            db.upsert_finding(
+                c, old_card, REPO, pr_num, head_old, f"{REPO}#{pr_num}:epics/PH-1/docs/prd/prd.md:old-1",
+                "기존 지적", json.dumps({"problem": "p", "fix": "f"}),
+                "epics/PH-1/docs/prd/prd.md", "10", "blocking", "high", "posted",
+                blocking_level="blocking",
+            )
+            c.execute(
+                "UPDATE findings SET comment_id=? WHERE card_id=?",
+                (f"https://github.com/{REPO}/pull/{pr_num}#issuecomment-7002", old_card),
+            )
+            db.set_last_published_head(c, REPO, pr_num, head_old)
+            new_card_id = db.upsert_card(
+                c, f"pr-auto-review:{REPO}#{pr_num}:review:{head_new}", "review",
+                REPO, pr_num, "intake", head_new,
+                payload={"author": "writer", "title": "docs: update", "review_policy": profiles.policy_for_repo(REPO)},
+            )
+            db.set_engine(c, new_card_id, "codex")
+            new_card = c.execute("SELECT * FROM cards WHERE id=?", (new_card_id,)).fetchone()
+            wt_dir = Path(self.tmp.name, "wt-rereview")
+            (wt_dir / "epics/PH-1/docs/prd").mkdir(parents=True)
+            (wt_dir / "epics/PH-1/docs/prd/prd.md").write_text("# PRD\nupdated\n", encoding="utf-8")
+
+            def _fake_run_json(prompt, *args, **kwargs):
+                captured_prompts.append(prompt)
+                if "judging the current state" in prompt:
+                    return {"status": "resolved", "evidence": "", "reply_comment_id": "", "reply_evidence": "", "follow_up": ""}
+                return {"lgtm": True, "summary": "ok", "intro": "", "needs_human_review": False, "human_review_reason": "", "findings": []}
+
+            pr_info_new = {"state": "OPEN", "isDraft": False, "headRefOid": head_new, "author": {"login": "writer"}, "assignees": []}
+            with (
+                patch.object(ghclient, "pr_view", return_value=pr_info_new),
+                patch.object(ghclient, "pr_author_identity", return_value={"login": "writer", "assignees": []}),
+                patch.object(ghclient, "collect_author_replies", return_value=[]),
+                patch.object(ghclient, "pr_conversation", return_value=""),
+                patch.object(ghclient, "pr_changed_files", return_value=["epics/PH-1/docs/prd/prd.md"]),
+                patch.object(prdiff, "fetch", return_value="diff --git a/epics/PH-1/docs/prd/prd.md b/epics/PH-1/docs/prd/prd.md\n+updated\n"),
+                patch.object(worktree, "make_worktree", return_value=str(wt_dir)),
+                patch.object(worktree, "remove_worktree", return_value=None),
+                patch.object(worktree, "changed_files_between", return_value={"epics/PH-1/docs/prd/prd.md"}),
+                patch.object(worktree, "changed_hunks_between", return_value={"epics/PH-1/docs/prd/prd.md": [(1, 2)]}),
+                patch.object(engines, "stamp", return_value={"model": "gpt-6.2-sol", "effort": ""}),
+                patch.object(engines, "run_json", side_effect=_fake_run_json),
+            ):
+                reviewer.process(c, new_card)
+
+        review_prompts = [p for p in captured_prompts if "review mode:" in p]
+        self.assertEqual(len(review_prompts), 1)
+        self.assertIn('"is_rereview": true', review_prompts[0])
+        self.assertIn('"changed_since_last_review"', review_prompts[0])
+        self.assertIn('"rereview_convergence_exempt": false', review_prompts[0])
+        self.assertIn("epics/PH-1/docs/prd/prd.md", review_prompts[0])
+
+    def test_doc_prompts_include_formal_boundary_domain_and_rereview_convergence_rules(self):
+        doc_review = Path(config.path("prompts/doc_review.md")).read_text(encoding="utf-8")
+        doc_verify = Path(config.path("prompts/doc_verify.md")).read_text(encoding="utf-8")
+        self.assertIn("formal/mutation", doc_review)
+        self.assertIn("oracle.json", doc_review)
+        self.assertIn("is_rereview", doc_review)
+        self.assertIn("cross-doc-drift", doc_review)
+        self.assertIn(">=", doc_review)
+        self.assertIn("formal/mutation", doc_verify)
+
+    def test_doc_verify_preserves_open_po_contradiction_exception(self):
+        doc_verify = Path(config.path("prompts/doc_verify.md")).read_text(encoding="utf-8")
+        clause = doc_verify.split("or flags open PO decision items", 1)[1].splitlines()[0]
+        self.assertIn("contradict", clause)
+
+    def test_doc_planner_preserves_review_mode_when_formal_accompanies_primary_artifact(self):
+        wt_dir = Path(self.tmp.name, "wt-formal-modes")
+        (wt_dir / "epics/PH-6546/docs/prd").mkdir(parents=True)
+        (wt_dir / "epics/PH-6546/spec").mkdir(parents=True)
+        (wt_dir / "epics/PH-6546/AC").mkdir(parents=True)
+        (wt_dir / "epics/PH-6546/formal").mkdir(parents=True)
+        (wt_dir / "epics/PH-6546/docs/prd/prd.md").write_text("# PRD\n", encoding="utf-8")
+        (wt_dir / "epics/PH-6546/spec/api.md").write_text("# Spec\n", encoding="utf-8")
+        (wt_dir / "epics/PH-6546/AC/feature.feature").write_text("Feature: test\n", encoding="utf-8")
+        (wt_dir / "epics/PH-6546/formal/findings.md").write_text("# Formal\n", encoding="utf-8")
+
+        prd_plan = doc_planner.build_plan(
+            REPO, 6546, str(wt_dir), "+prd",
+            ["epics/PH-6546/docs/prd/prd.md", "epics/PH-6546/formal/findings.md"],
+            profiles.DOC_POLICY,
+        )
+        self.assertEqual(prd_plan["shape"], "prd_only")
+        self.assertEqual(prd_plan["review_mode"], "prd_quality")
+
+        spec_plan = doc_planner.build_plan(
+            REPO, 6547, str(wt_dir), "+spec",
+            ["epics/PH-6546/spec/api.md", "epics/PH-6546/formal/findings.md"],
+            profiles.DOC_POLICY,
+        )
+        self.assertEqual(spec_plan["review_mode"], "implementation_readiness")
+
+        ac_plan = doc_planner.build_plan(
+            REPO, 6548, str(wt_dir), "+ac",
+            ["epics/PH-6546/AC/feature.feature", "epics/PH-6546/formal/findings.md"],
+            profiles.DOC_POLICY,
+        )
+        self.assertEqual(ac_plan["review_mode"], "testability")
+
+    def test_doc_rereview_intersects_changed_files_includes_hunks_and_flags_convergence_exempt(self):
+        pr_num = 7003
+        head_old = "3" * 40
+        head_new = "4" * 40
+        captured_prompts = []
+        pol_cap1 = {**profiles.policy_for_repo(REPO), "max_findings": 1}
+        with db.connect() as c:
+            old_card = db.upsert_card(
+                c, f"pr-auto-review:{REPO}#{pr_num}:review:{head_old}", "review",
+                REPO, pr_num, "commented", head_old,
+                payload={"author": "writer", "review_policy": pol_cap1},
+            )
+            db.upsert_finding(
+                c, old_card, REPO, pr_num, head_old, f"{REPO}#{pr_num}:epics/PH-1/docs/prd/prd.md:cap-1",
+                "기존 지적", json.dumps({"problem": "p", "fix": "f"}),
+                "epics/PH-1/docs/prd/prd.md", "10", "blocking", "high", "posted",
+                blocking_level="blocking",
+            )
+            c.execute(
+                "UPDATE findings SET comment_id=? WHERE card_id=?",
+                (f"https://github.com/{REPO}/pull/{pr_num}#issuecomment-7003", old_card),
+            )
+            db.set_last_published_head(c, REPO, pr_num, head_old)
+            new_card_id = db.upsert_card(
+                c, f"pr-auto-review:{REPO}#{pr_num}:review:{head_new}", "review",
+                REPO, pr_num, "intake", head_new,
+                payload={"author": "writer", "title": "docs: update", "review_policy": pol_cap1},
+            )
+            db.set_engine(c, new_card_id, "codex")
+            new_card = c.execute("SELECT * FROM cards WHERE id=?", (new_card_id,)).fetchone()
+            wt_dir = Path(self.tmp.name, "wt-rereview-2")
+            (wt_dir / "epics/PH-1/docs/prd").mkdir(parents=True)
+            (wt_dir / "epics/PH-1/docs/prd/prd.md").write_text("# PRD\nupdated\n", encoding="utf-8")
+
+            def _fake_run_json(prompt, *args, **kwargs):
+                captured_prompts.append(prompt)
+                if "judging the current state" in prompt:
+                    return {"status": "resolved", "evidence": "", "reply_comment_id": "", "reply_evidence": "", "follow_up": ""}
+                return {"lgtm": True, "summary": "ok", "intro": "", "needs_human_review": False, "human_review_reason": "", "findings": []}
+
+            pr_info_new = {"state": "OPEN", "isDraft": False, "headRefOid": head_new, "author": {"login": "writer"}, "assignees": []}
+            with (
+                patch.object(ghclient, "pr_view", return_value=pr_info_new),
+                patch.object(ghclient, "pr_author_identity", return_value={"login": "writer", "assignees": []}),
+                patch.object(ghclient, "collect_author_replies", return_value=[]),
+                patch.object(ghclient, "pr_conversation", return_value=""),
+                patch.object(ghclient, "pr_changed_files", return_value=["epics/PH-1/docs/prd/prd.md"]),
+                patch.object(prdiff, "fetch", return_value="diff --git a/epics/PH-1/docs/prd/prd.md b/epics/PH-1/docs/prd/prd.md\n+updated\n"),
+                patch.object(worktree, "make_worktree", return_value=str(wt_dir)),
+                patch.object(worktree, "remove_worktree", return_value=None),
+                patch.object(worktree, "changed_files_between", return_value={"epics/PH-1/docs/prd/prd.md", "epics/OTHER/unrelated.md"}),
+                patch.object(
+                    worktree,
+                    "changed_hunks_between",
+                    return_value={
+                        "epics/PH-1/docs/prd/prd.md": [(10, 14)],
+                        "epics/OTHER/unrelated.md": [(1, 5)],
+                    },
+                ),
+                patch.object(engines, "stamp", return_value={"model": "gpt-6.2-sol", "effort": ""}),
+                patch.object(engines, "run_json", side_effect=_fake_run_json),
+            ):
+                reviewer.process(c, new_card)
+
+        review_prompts = [p for p in captured_prompts if "review mode:" in p]
+        self.assertEqual(len(review_prompts), 1)
+        plan_block = review_prompts[0].split("```json\n", 1)[1].split("\n```", 1)[0]
+        plan_json = json.loads(plan_block)
+        self.assertEqual(plan_json.get("changed_since_last_review"), ["epics/PH-1/docs/prd/prd.md"])
+        self.assertEqual(plan_json.get("changed_hunks_since_last_review"), {"epics/PH-1/docs/prd/prd.md": [[10, 14]]})
+        self.assertTrue(plan_json.get("rereview_convergence_exempt"))
+        doc_review = Path(config.path("prompts/doc_review.md")).read_text(encoding="utf-8")
+        self.assertIn("changed_hunks_since_last_review", doc_review)
+        self.assertIn("rereview_convergence_exempt", doc_review)
+
 
 if __name__ == "__main__":
     unittest.main()

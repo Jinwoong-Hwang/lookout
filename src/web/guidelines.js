@@ -206,6 +206,7 @@
     security_auth: '보안 · 인증 · 환경설정',
     logic_state_async: '기능 · 상태 · 비동기 핵심 결함',
     domain_spec: '도메인 정책 · 스펙 대조',
+    skill_instruction_docs: '스킬 · 지침 문서',
     ui_a11y_compat: 'UI · 플랫폼 핵심 사용성 결함',
     structure_refactor: '아키텍처 · 계약 경계 · 복잡도',
     test_only: '테스트 보강 · 단언 검증',

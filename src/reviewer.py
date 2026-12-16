@@ -1619,6 +1619,7 @@ def process(c, card):
     doc_slot_ctx: dict | None = None
     doc_open_blocking_rows: list = []
     doc_changed_since_pub: set[str] | None = None
+    doc_changed_hunks_since_pub: dict[str, list[list[int]]] | None = None
     doc_skipped_llm = False
     doc_recoverable_rows: list = []
 
@@ -1668,10 +1669,46 @@ def process(c, card):
                 extra_blk = min(hard_room - remaining, max(0, min_new_blocking - remaining)) if can_exc else 0
                 total_budget = remaining + extra_blk
                 should_fix_budget = min(max_should_fix, remaining)
-                doc_changed_since_pub = (
+                pr_changed_set = set(changed_files or [])
+                raw_changed_since_pub = (
                     worktree.changed_files_between(repo, last_pub_head, head)
-                    if can_exc else None
+                    if is_new_commit else None
                 )
+                doc_changed_since_pub = (
+                    raw_changed_since_pub & pr_changed_set
+                    if raw_changed_since_pub is not None else None
+                )
+                raw_hunks_since_pub = (
+                    worktree.changed_hunks_between(repo, last_pub_head, head)
+                    if (is_new_commit and doc_changed_since_pub) else (
+                        {} if (is_new_commit and doc_changed_since_pub is not None) else None
+                    )
+                )
+                doc_changed_hunks_since_pub = (
+                    {
+                        p: [[s, e] for s, e in ranges]
+                        for p, ranges in sorted(raw_hunks_since_pub.items())
+                        if p in pr_changed_set and ranges
+                    }
+                    if raw_hunks_since_pub is not None else None
+                )
+                prior_round_capped = False
+                has_unpublished_drafts = bool(sup_stale or doc_recoverable_rows)
+                if is_new_commit:
+                    prev_pub_count = int(c.execute(
+                        """SELECT COUNT(*) n FROM findings
+                           WHERE repo=? AND pr_number=? AND head_sha=?
+                             AND status NOT IN ('rejected')""",
+                        (repo, pr, last_pub_head),
+                    ).fetchone()["n"])
+                    prior_round_capped = (prev_pub_count >= cap) or (u_open >= cap)
+                    if not has_unpublished_drafts:
+                        sup_cnt = int(c.execute(
+                            """SELECT COUNT(*) n FROM findings
+                               WHERE repo=? AND pr_number=? AND status='superseded'""",
+                            (repo, pr),
+                        ).fetchone()["n"])
+                        has_unpublished_drafts = sup_cnt > 0
                 if legacy_relax_skip_all:
                     remaining = 0
                     extra_blk = 0
@@ -1687,6 +1724,8 @@ def process(c, card):
                     "should_fix_budget": should_fix_budget,
                     "is_new_commit": is_new_commit,
                     "last_published_head": last_pub_head,
+                    "prior_round_capped": prior_round_capped,
+                    "has_unpublished_drafts": has_unpublished_drafts,
                     "hard_ceiling": hard_ceiling,
                     "hard_ceiling_hit": hard_hit,
                     "skipped_llm": total_budget == 0,
@@ -1720,6 +1759,18 @@ def process(c, card):
                               else (6 if policy.get("max_findings") is None else max(0, int(policy["max_findings"]))))
                 prompt_sf = (doc_slot_ctx["should_fix_budget"] if doc_slot_ctx
                              else (2 if policy.get("max_should_fix") is None else max(0, int(policy["max_should_fix"]))))
+                prompt_plan = dict(plan)
+                if doc_slot_ctx is not None:
+                    prompt_plan["is_rereview"] = bool(doc_slot_ctx.get("is_new_commit"))
+                    if doc_changed_since_pub is not None:
+                        prompt_plan["changed_since_last_review"] = sorted(doc_changed_since_pub)
+                    if doc_changed_hunks_since_pub is not None:
+                        prompt_plan["changed_hunks_since_last_review"] = doc_changed_hunks_since_pub
+                    if doc_slot_ctx.get("is_new_commit"):
+                        prompt_plan["rereview_convergence_exempt"] = bool(
+                            doc_slot_ctx.get("prior_round_capped")
+                            or doc_slot_ctx.get("has_unpublished_drafts")
+                        )
                 prompt = prompt_tpl.render(
                     profiles.prompt_name(policy, "review", engine),
                     REPO=repo, PR=pr, TITLE=meta.get("title", ""),
@@ -1727,7 +1778,7 @@ def process(c, card):
                     CONVERSATION=conversation, PRIOR_FINDINGS=prior_findings,
                     AUTHOR_NOTES=author_notes, MAX_FINDINGS=prompt_max,
                     MAX_SHOULD_FIX=prompt_sf,
-                    REVIEW_MODE=plan["review_mode"], PLAN_JSON=doc_planner.dumps(plan),
+                    REVIEW_MODE=plan["review_mode"], PLAN_JSON=doc_planner.dumps(prompt_plan),
                     DOC_CONTEXT=context,
                 )
         else:

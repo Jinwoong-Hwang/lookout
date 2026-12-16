@@ -533,6 +533,24 @@ class GuidelinesTest(unittest.TestCase):
         )["content"]
         self.assertNotIn("이중 요청·이중 제출", author_rules)
 
+    def test_skill_instruction_docs_domain_is_portable_and_exported(self):
+        self.assertIn("skill_instruction_docs", self.policy["types"])
+        self.assertIn("skill_instruction_docs", self.policy["domain_priority"])
+        selected, _ = guidelines.select_domain_guidelines(self.policy, ["skill_instruction_docs"])
+        self.assertEqual(selected, ["10-domains/skill-and-instruction-docs.md"])
+        assembled = guidelines.assemble_review_prompt(
+            self.policy,
+            engine="codex",
+            pr_types=["skill_instruction_docs"],
+            context_tokens=_sample_context(TITLE="docs: update SKILL.md"),
+        )
+        self.assertIn("스킬 · 지침 문서", assembled["prompt"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(assembled["prompt"]), [])
+        exported = guidelines.export_agent_bundle(
+            self.policy, fmt="skill", role="reviewer", target="generic", domains="skill_instruction_docs"
+        )
+        self.assertIn("10-skill-and-instruction-docs.md", exported["references"])
+
 
 if __name__ == "__main__":
     unittest.main()

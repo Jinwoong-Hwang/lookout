@@ -438,6 +438,30 @@ class CliModelsAndGuidelinesTest(unittest.TestCase):
         self.assertEqual(code_t, 0)
         self.assertEqual(json.loads(out_t)["status"], "done")
 
+    def test_trace_matched_rules_excludes_skill_docs_from_text_and_test_only(self):
+        policy = guidelines.load_policy()
+        skill_diff = (
+            "diff --git a/plugins/my-skill/SKILL.md b/plugins/my-skill/SKILL.md\n"
+            "--- a/plugins/my-skill/SKILL.md\n"
+            "+++ b/plugins/my-skill/SKILL.md\n"
+            "@@ -1,0 +1,1 @@\n"
+            "+# Skill rules\n"
+        )
+        matched = guideline_test_worker._trace_matched_rules(policy, title="feat: update skill", raw_diff=skill_diff)
+        type_ids = [m["id"] for m in matched if m["kind"] == "type"]
+        self.assertEqual(type_ids, ["skill_instruction_docs"])
+
+        test_agents_diff = (
+            "diff --git a/tests/AGENTS.md b/tests/AGENTS.md\n"
+            "--- a/tests/AGENTS.md\n"
+            "+++ b/tests/AGENTS.md\n"
+            "@@ -1,0 +1,1 @@\n"
+            "+# Test agents\n"
+        )
+        matched_ta = guideline_test_worker._trace_matched_rules(policy, title="docs: test agents", raw_diff=test_agents_diff)
+        type_ids_ta = [m["id"] for m in matched_ta if m["kind"] == "type"]
+        self.assertEqual(type_ids_ta, ["skill_instruction_docs"])
+
 
 if __name__ == "__main__":
     unittest.main()

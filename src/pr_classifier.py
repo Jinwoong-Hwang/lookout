@@ -172,6 +172,16 @@ def classify_pr(
     types_cfg = policy["types"]
     text_globs = (types_cfg.get("text_only") or {}).get("path_globs") or []
     test_globs = (types_cfg.get("test_only") or {}).get("path_globs") or []
+    skill_doc_globs = (types_cfg.get("skill_instruction_docs") or {}).get("path_globs") or []
+
+    def _is_skill_doc(path: str) -> bool:
+        return bool(skill_doc_globs) and _matches_any_glob(path, skill_doc_globs)
+
+    def _is_pure_text(path: str) -> bool:
+        return _matches_any_glob(path, text_globs) and not _is_skill_doc(path)
+
+    def _is_pure_test(path: str) -> bool:
+        return _matches_any_glob(path, test_globs) and not _is_skill_doc(path)
 
     # Tiering keeps text and test files out of production even when approval still requires them.
     def _is_non_prod(path: str) -> bool:
@@ -210,10 +220,10 @@ def classify_pr(
     matched_types: list[str] = []
     # Pure text_only / test_only require ALL non-excluded files to stay within those globs;
     # when all files are trivial (text/test), skip code-domain matching so tests don't collide with ui/logic/spec.
-    all_text = bool(included_entries) and all(_matches_any_glob(p, text_globs) for p, *_ in included_entries)
-    all_test = bool(included_entries) and all(_matches_any_glob(p, test_globs) for p, *_ in included_entries)
+    all_text = bool(included_entries) and all(_is_pure_text(p) for p, *_ in included_entries)
+    all_test = bool(included_entries) and all(_is_pure_test(p) for p, *_ in included_entries)
     all_trivial = bool(included_entries) and all(
-        _matches_any_glob(p, text_globs) or _matches_any_glob(p, test_globs)
+        _is_pure_text(p) or _is_pure_test(p)
         for p, *_ in included_entries
     )
     if all_text:
@@ -221,9 +231,9 @@ def classify_pr(
     if all_test:
         matched_types.append("test_only")
     if all_trivial and not (all_text or all_test):
-        if any(_matches_any_glob(p, test_globs) for p, *_ in included_entries):
+        if any(_is_pure_test(p) for p, *_ in included_entries):
             matched_types.append("test_only")
-        if any(_matches_any_glob(p, text_globs) for p, *_ in included_entries):
+        if any(_is_pure_text(p) for p, *_ in included_entries):
             matched_types.append("text_only")
 
     lower_title = (title or "").strip().lower()
@@ -235,9 +245,12 @@ def classify_pr(
             t_prefixes = [p.lower() for p in (tcfg.get("title_prefix") or [])]
             t_regex = tcfg.get("added_line_regex") or []
 
+            scan_entries = included_entries if tname == "skill_instruction_docs" else prod_entries
+            if not scan_entries:
+                continue
             hit = any(lower_title.startswith(pref) for pref in t_prefixes)
             if not hit:
-                for path, _chunk, _a, _d, added_lines in prod_entries:
+                for path, _chunk, _a, _d, added_lines in scan_entries:
                     if _matches_any_glob(path, t_globs) or _matches_any_regex(added_lines, t_regex):
                         hit = True
                         break

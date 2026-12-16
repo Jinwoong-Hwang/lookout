@@ -271,6 +271,75 @@ class PrClassifierTest(unittest.TestCase):
         self.assertEqual(preview["tier"], "light")
         self.assertTrue(preview["tier_reason"].startswith("light("))
 
+    def test_skill_and_instruction_docs_route_to_skill_domain_without_risk_false_positives(self):
+        skill_only = _make_diff([
+            ("plugins/my-skill/SKILL.md", [
+                "# Skill",
+                "Send Authorization: Bearer API_KEY when calling the endpoint.",
+            ]),
+        ])
+        meta_skill = self._classify(skill_only, title="docs: update skill")
+        self.assertIn("skill_instruction_docs", meta_skill["types"])
+        self.assertNotIn("text_only", meta_skill["types"])
+        self.assertEqual(meta_skill["risk_signals"], [])
+        self.assertEqual(meta_skill["tier"], "standard")
+
+        skill_plus_script = _make_diff([
+            ("plugins/my-skill/SKILL.md", ["Run scripts/verdict.mjs"]),
+            ("plugins/my-skill/scripts/verdict.mjs", ["export const ok = true;"]),
+        ])
+        meta_mixed = self._classify(skill_plus_script, title="feat: add verdict script")
+        self.assertIn("skill_instruction_docs", meta_mixed["types"])
+        self.assertNotIn("text_only", meta_mixed["types"])
+
+        prompts_only = _make_diff([("prompts/doc_review.md", ["Check boundary operators."])])
+        meta_prompt = self._classify(prompts_only, title="docs: update prompt")
+        self.assertIn("skill_instruction_docs", meta_prompt["types"])
+        self.assertEqual(meta_prompt["tier"], "standard")
+
+    def test_instruction_docs_under_test_directories_keep_skill_domain(self):
+        for path in ("tests/AGENTS.md", "src/__tests__/AGENTS.md"):
+            meta = self._classify(_make_diff([(path, ["# Test agent rules"])]), title="docs: update test instructions")
+            self.assertIn("skill_instruction_docs", meta["types"])
+            self.assertNotIn("test_only", meta["types"])
+            selected, _ = guidelines.select_domain_guidelines(self.policy, meta["types"])
+            self.assertEqual(selected, ["10-domains/skill-and-instruction-docs.md"])
+            self.assertEqual(meta["tier"], "standard")
+
+    def test_nested_instruction_folder_files_match_skill_instruction_docs(self):
+        for path in (
+            ".claude/commands/release.md",
+            "plugins/zax/agents/reviewer.md",
+            "plugins/zax/agents/sub/nested.md",
+            "apps/web/prompts/system.md",
+            "packages/core/instructions/guide.md",
+            "packages/core/rules/lint.md",
+        ):
+            meta = self._classify(_make_diff([(path, ["# Instruction"])]), title="docs: update instruction")
+            self.assertEqual(meta["types"], ["skill_instruction_docs"], f"failed for {path}")
+            self.assertNotIn("text_only", meta["types"], f"failed for {path}")
+            self.assertEqual(meta["tier"], "standard", f"failed for {path}")
+
+    def test_skill_instruction_docs_priority_and_pure_skill_title_prefix_guard(self):
+        mixed = _make_diff([
+            ("src/contracts/order.ts", ["export type Order = { id: string };"]),
+            ("src/hooks/useOrder.ts", ["useEffect(() => {}, []);"]),
+            ("src/components/OrderCard.tsx", ["return <div role='region' />;"]),
+            ("AGENTS.md", ["# Agent notes"]),
+        ])
+        meta_mixed = self._classify(mixed, title="feat: order card")
+        selected, _ = guidelines.select_domain_guidelines(self.policy, meta_mixed["types"])
+        self.assertIn("10-domains/ui-a11y-compat.md", selected)
+
+        skill_only = _make_diff([("plugins/my-skill/SKILL.md", ["# Skill rules"])])
+        meta_feat = self._classify(skill_only, title="feat: update skill")
+        self.assertEqual(meta_feat["types"], ["skill_instruction_docs"])
+        self.assertEqual(meta_feat["tier"], "standard")
+
+        meta_policy = self._classify(skill_only, title="policy: tighten skill")
+        self.assertEqual(meta_policy["types"], ["skill_instruction_docs"])
+        self.assertEqual(meta_policy["tier"], "standard")
+
 
 if __name__ == "__main__":
     unittest.main()

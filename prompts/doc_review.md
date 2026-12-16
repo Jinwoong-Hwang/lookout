@@ -30,9 +30,18 @@ form an implementable, testable contract.
 
 Mode rules:
 - `prd_quality`: review PRD/2-Pager ambiguity only. Do not require downstream
-  artifacts unless the PR claims they are present.
+  artifacts unless the PR claims they are present. In round 1, proactively check
+  in one pass: (1) boundary operators (`>` vs `>=`, `<` vs `<=`, intervals,
+  rounding, numeric/call caps) between rule prose and example tables/Feature/AC,
+  and (2) domain matrix completeness across stated dimensions (e.g. platform ×
+  metric, state × transition, partial/early-exit states).
 - `artifact_consistency`: prioritize drift between PRD, Architecture, Spec,
-  Test Case, Feature, AC, and Screen reports.
+  Test Case, Feature, AC, Formal (`formal/`), and Screen reports. In round 1,
+  proactively check boundary operators/numeric caps and domain matrix
+  completeness across artifacts in one pass. When reporting `cross-doc-drift`
+  for the same root change, bundle all missing propagation targets (PRD,
+  Architecture, Spec, Feature, AC) into one finding and list every target
+  doc/section to update in `fix`.
 - `implementation_readiness`: review implementation contract gaps in Spec or
   Architecture: target repo/path, API contract, data model, state machine,
   error/loading/empty, migration/backward compatibility, analytics, privacy, and
@@ -53,6 +62,15 @@ Finding rules:
   - Do not elevate hypothetical assumptions ("if X happens…") to `blocking`; omit any finding without direct textual contradiction or contract gap.
   - `{MAX_FINDINGS}` is a ceiling, not a quota. When there are no clear text-grounded issues, return `lgtm: true` with `"findings": []`.
 - Do not repeat any open finding or active author decision already listed in Prior findings or Previous PR conversation. Unpublished/superseded drafts and previously resolved items may be reported again if the issue still exists in the current docs.
+- Formal artifacts (`formal/`):
+  - `formal/` files (`*.lean`, `*.tla`, `*.cfg`, `oracle.json`, `findings.md`) are `zax:formal` machine-verified artifacts.
+  - Do not re-flag rules already verified in `formal/findings.md` or `oracle.json` unless another document in this PR directly contradicts them.
+  - Never flag `formal/mutation/**` files as broken proofs or failing specs; they are intentionally failing negative controls.
+  - Do not flag open PO decision items listed in `formal/findings.md` (`## 결정 필요`) or inside `<!-- zax:formal:start --> ... <!-- zax:formal:end -->` as missing contracts unless another doc in this PR contradicts them.
+- Re-review convergence (`Plan.is_rereview`):
+  - When `Plan.is_rereview` is `true`, use `Plan.changed_since_last_review` and `Plan.changed_hunks_since_last_review` (line ranges edited since the last published review) when present to distinguish new edits from pre-existing text.
+  - Only new regressions, contradictions, or broken contracts directly introduced by the latest edit may be marked `blocking`.
+  - Late-discovered issues that already existed unchanged from round 1 must not be raised as `blocking`; classify them at most as `should-fix` (or omit if minor), except for: (1) data-loss, security, or privacy risks, or (2) when `Plan.rereview_convergence_exempt` is `true` (prior round hit the finding cap or unpublished drafts remain), in which case unposted pre-existing blocking issues may still be reported as `blocking`.
 - Avoid checklist findings. Report only issues that can change implementation or
   test outcomes.
 - `blocking` means different implementers are likely to build incompatible

@@ -7,7 +7,7 @@ from pathlib import Path
 
 TEXT_EXTS = {
     ".md", ".mdx", ".txt", ".csv", ".tsv", ".yaml", ".yml", ".json",
-    ".feature", ".html",
+    ".feature", ".html", ".lean", ".tla", ".cfg",
 }
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
 BINARY_EXTS = {".pdf", ".docx", ".xlsx", ".pptx", ".zip"}
@@ -34,6 +34,7 @@ ARTIFACT_PATTERNS = {
         "docs/Screen/**", "screenshots/**", "gallery.html", "REPORT.md",
         "docs/Screen/REPORT.md",
     ],
+    "formal": ["formal/**", "artifacts/formal/**"],
     "ref": ["ref/**", "docs/references/**"],
 }
 
@@ -93,7 +94,7 @@ def _structure_for(root: str, files: list[str]) -> str:
 def _shape(types: set[str], roots: list[str], summary_only: bool) -> str:
     if summary_only:
         return "large_summary_only"
-    doc_types = types - {"audit", "image", "binary", "ref", "other"}
+    doc_types = types - {"audit", "image", "binary", "ref", "other", "formal"}
     if types & {"screen", "image"} and len(doc_types) <= 1:
         return "screen_report_heavy"
     if doc_types == {"prd"}:
@@ -144,6 +145,14 @@ def _safe_path(wt: str, rel: str) -> str | None:
     return str(target)
 
 
+def _is_formal_mutation(rel: str) -> bool:
+    parts = [p.lower() for p in Path(rel).parts]
+    for i in range(len(parts) - 1):
+        if parts[i] == "formal" and parts[i + 1] == "mutation":
+            return True
+    return False
+
+
 def _candidate_artifacts(wt: str, root: str) -> list[str]:
     base = os.path.join(wt, root)
     if not os.path.isdir(base):
@@ -152,7 +161,9 @@ def _candidate_artifacts(wt: str, root: str) -> list[str]:
     for dirpath, _, names in os.walk(base):
         for name in names:
             rel = os.path.relpath(os.path.join(dirpath, name), wt)
-            if artifact_type(rel) in {"prd", "architecture", "spec", "test", "screen"} and _is_text(rel):
+            if _is_formal_mutation(rel):
+                continue
+            if artifact_type(rel) in {"prd", "architecture", "spec", "test", "screen", "formal"} and _is_text(rel):
                 out.append(rel)
     return sorted(out)
 
