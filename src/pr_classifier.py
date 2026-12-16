@@ -180,6 +180,9 @@ def classify_pr(
     def _is_pure_text(path: str) -> bool:
         return _matches_any_glob(path, text_globs) and not _is_skill_doc(path)
 
+    def _is_pure_test(path: str) -> bool:
+        return _matches_any_glob(path, test_globs) and not _is_skill_doc(path)
+
     # Tiering keeps text and test files out of production even when approval still requires them.
     def _is_non_prod(path: str) -> bool:
         return (
@@ -218,9 +221,9 @@ def classify_pr(
     # Pure text_only / test_only require ALL non-excluded files to stay within those globs;
     # when all files are trivial (text/test), skip code-domain matching so tests don't collide with ui/logic/spec.
     all_text = bool(included_entries) and all(_is_pure_text(p) for p, *_ in included_entries)
-    all_test = bool(included_entries) and all(_matches_any_glob(p, test_globs) for p, *_ in included_entries)
+    all_test = bool(included_entries) and all(_is_pure_test(p) for p, *_ in included_entries)
     all_trivial = bool(included_entries) and all(
-        _is_pure_text(p) or _matches_any_glob(p, test_globs)
+        _is_pure_text(p) or _is_pure_test(p)
         for p, *_ in included_entries
     )
     if all_text:
@@ -228,7 +231,7 @@ def classify_pr(
     if all_test:
         matched_types.append("test_only")
     if all_trivial and not (all_text or all_test):
-        if any(_matches_any_glob(p, test_globs) for p, *_ in included_entries):
+        if any(_is_pure_test(p) for p, *_ in included_entries):
             matched_types.append("test_only")
         if any(_is_pure_text(p) for p, *_ in included_entries):
             matched_types.append("text_only")
