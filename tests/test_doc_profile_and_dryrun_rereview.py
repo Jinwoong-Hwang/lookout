@@ -2232,6 +2232,11 @@ with db.connect() as c, \\
         self.assertIn(">=", doc_review)
         self.assertIn("formal/mutation", doc_verify)
 
+    def test_doc_verify_preserves_open_po_contradiction_exception(self):
+        doc_verify = Path(config.path("prompts/doc_verify.md")).read_text(encoding="utf-8")
+        clause = doc_verify.split("or flags open PO decision items", 1)[1].splitlines()[0]
+        self.assertIn("contradict", clause)
+
 
 if __name__ == "__main__":
     unittest.main()

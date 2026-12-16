@@ -297,6 +297,15 @@ class PrClassifierTest(unittest.TestCase):
         self.assertIn("skill_instruction_docs", meta_prompt["types"])
         self.assertEqual(meta_prompt["tier"], "standard")
 
+    def test_instruction_docs_under_test_directories_keep_skill_domain(self):
+        for path in ("tests/AGENTS.md", "src/__tests__/AGENTS.md"):
+            meta = self._classify(_make_diff([(path, ["# Test agent rules"])]), title="docs: update test instructions")
+            self.assertIn("skill_instruction_docs", meta["types"])
+            self.assertNotIn("test_only", meta["types"])
+            selected, _ = guidelines.select_domain_guidelines(self.policy, meta["types"])
+            self.assertEqual(selected, ["10-domains/skill-and-instruction-docs.md"])
+            self.assertEqual(meta["tier"], "standard")
+
 
 if __name__ == "__main__":
     unittest.main()
