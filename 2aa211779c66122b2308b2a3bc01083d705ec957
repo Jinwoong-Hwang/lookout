@@ -1,0 +1,18 @@
+tests/test_doc_profile_and_dryrun_rereview.py
+  h_d82ccb34241a0d 2136-2230
+tests/test_guidelines.py
+  h_d82ccb34241a0d 536-553
+tests/test_pr_classifier.py
+  h_d82ccb34241a0d 274-299
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "2aa211779c66122b2308b2a3bc01083d705ec957",
+  "prompts": {},
+  "humans": {
+    "h_d82ccb34241a0d": {
+      "author": "ethan@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
