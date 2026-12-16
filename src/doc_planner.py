@@ -94,7 +94,7 @@ def _structure_for(root: str, files: list[str]) -> str:
 def _shape(types: set[str], roots: list[str], summary_only: bool) -> str:
     if summary_only:
         return "large_summary_only"
-    doc_types = types - {"audit", "image", "binary", "ref", "other"}
+    doc_types = types - {"audit", "image", "binary", "ref", "other", "formal"}
     if types & {"screen", "image"} and len(doc_types) <= 1:
         return "screen_report_heavy"
     if doc_types == {"prd"}:

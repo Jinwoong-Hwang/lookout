@@ -68,8 +68,9 @@ Finding rules:
   - Never flag `formal/mutation/**` files as broken proofs or failing specs; they are intentionally failing negative controls.
   - Do not flag open PO decision items listed in `formal/findings.md` (`## 결정 필요`) or inside `<!-- zax:formal:start --> ... <!-- zax:formal:end -->` as missing contracts unless another doc in this PR contradicts them.
 - Re-review convergence (`Plan.is_rereview`):
-  - When `Plan.is_rereview` is `true`, only new regressions, contradictions, or broken contracts directly introduced by the latest edit (focusing on `Plan.changed_since_last_review` when present) may be marked `blocking`.
-  - Late-discovered issues that already existed unchanged from round 1 must not be raised as `blocking`; classify them at most as `should-fix` (or omit if minor), except for data-loss, security, or privacy risks.
+  - When `Plan.is_rereview` is `true`, use `Plan.changed_since_last_review` and `Plan.changed_hunks_since_last_review` (line ranges edited since the last published review) when present to distinguish new edits from pre-existing text.
+  - Only new regressions, contradictions, or broken contracts directly introduced by the latest edit may be marked `blocking`.
+  - Late-discovered issues that already existed unchanged from round 1 must not be raised as `blocking`; classify them at most as `should-fix` (or omit if minor), except for: (1) data-loss, security, or privacy risks, or (2) when `Plan.rereview_convergence_exempt` is `true` (prior round hit the finding cap or unpublished drafts remain), in which case unposted pre-existing blocking issues may still be reported as `blocking`.
 - Avoid checklist findings. Report only issues that can change implementation or
   test outcomes.
 - `blocking` means different implementers are likely to build incompatible

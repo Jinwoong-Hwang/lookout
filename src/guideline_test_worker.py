@@ -64,6 +64,22 @@ def _trace_matched_rules(policy: dict, *, title: str, raw_diff: str) -> list[dic
     matched: list[dict] = []
     lower_title = (title or "").strip().lower()
     types_cfg = policy.get("types") or {}
+    text_globs = (types_cfg.get("text_only") or {}).get("path_globs") or []
+    test_globs = (types_cfg.get("test_only") or {}).get("path_globs") or []
+    skill_doc_globs = (types_cfg.get("skill_instruction_docs") or {}).get("path_globs") or []
+
+    def _is_skill_doc(path: str) -> bool:
+        return bool(skill_doc_globs) and pr_classifier._matches_any_glob(path, skill_doc_globs)
+
+    def _is_non_prod(path: str) -> bool:
+        return (
+            pr_classifier.is_coverage_exempt(path, policy)
+            or pr_classifier._matches_any_glob(path, test_globs)
+            or pr_classifier._matches_any_glob(path, text_globs)
+        )
+
+    prod_entries = [e for e in entries if not _is_non_prod(e[0])]
+
     for tname in policy.get("domain_priority") or list(types_cfg):
         tcfg = types_cfg.get(tname)
         if not isinstance(tcfg, dict):
@@ -75,15 +91,21 @@ def _trace_matched_rules(policy: dict, *, title: str, raw_diff: str) -> list[dic
         regexes = tcfg.get("added_line_regex") or []
 
         if tname in ("text_only", "test_only"):
-            if entries and all(pr_classifier._matches_any_glob(p, globs) for p, _ in entries):
+            if entries and all(
+                pr_classifier._matches_any_glob(p, globs) and not _is_skill_doc(p)
+                for p, _ in entries
+            ):
                 reasons.append("all_files_path_glob")
                 samples.extend(p for p, _ in entries[:3])
         else:
+            scan_entries = entries if tname == "skill_instruction_docs" else prod_entries
+            if not scan_entries:
+                continue
             for pref in prefixes:
                 if lower_title.startswith(pref):
                     reasons.append(f"title_prefix:{pref}")
                     break
-            for path, added_lines in entries:
+            for path, added_lines in scan_entries:
                 if pr_classifier._matches_any_glob(path, globs):
                     if "path_glob" not in reasons:
                         reasons.append("path_glob")

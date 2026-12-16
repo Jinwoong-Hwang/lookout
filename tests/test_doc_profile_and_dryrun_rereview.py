@@ -2211,6 +2211,7 @@ with db.connect() as c, \\
                 patch.object(worktree, "make_worktree", return_value=str(wt_dir)),
                 patch.object(worktree, "remove_worktree", return_value=None),
                 patch.object(worktree, "changed_files_between", return_value={"epics/PH-1/docs/prd/prd.md"}),
+                patch.object(worktree, "changed_hunks_between", return_value={"epics/PH-1/docs/prd/prd.md": [(1, 2)]}),
                 patch.object(engines, "stamp", return_value={"model": "gpt-6.2-sol", "effort": ""}),
                 patch.object(engines, "run_json", side_effect=_fake_run_json),
             ):
@@ -2220,6 +2221,7 @@ with db.connect() as c, \\
         self.assertEqual(len(review_prompts), 1)
         self.assertIn('"is_rereview": true', review_prompts[0])
         self.assertIn('"changed_since_last_review"', review_prompts[0])
+        self.assertIn('"rereview_convergence_exempt": false', review_prompts[0])
         self.assertIn("epics/PH-1/docs/prd/prd.md", review_prompts[0])
 
     def test_doc_prompts_include_formal_boundary_domain_and_rereview_convergence_rules(self):

@@ -245,9 +245,11 @@ def classify_pr(
             t_prefixes = [p.lower() for p in (tcfg.get("title_prefix") or [])]
             t_regex = tcfg.get("added_line_regex") or []
 
+            scan_entries = included_entries if tname == "skill_instruction_docs" else prod_entries
+            if not scan_entries:
+                continue
             hit = any(lower_title.startswith(pref) for pref in t_prefixes)
             if not hit:
-                scan_entries = included_entries if tname == "skill_instruction_docs" else prod_entries
                 for path, _chunk, _a, _d, added_lines in scan_entries:
                     if _matches_any_glob(path, t_globs) or _matches_any_regex(added_lines, t_regex):
                         hit = True

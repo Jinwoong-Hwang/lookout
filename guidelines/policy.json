@@ -173,13 +173,13 @@
         "**/AGENTS.override.md",
         "**/CLAUDE.md",
         "**/GEMINI.md",
-        "**/prompts/**/*.md",
-        "**/prompt/**/*.md",
-        "**/instructions/**/*.md",
-        "**/guidelines/**/*.md",
-        "**/rules/**/*.md",
-        "**/commands/**/*.md",
-        "**/agents/**/*.md"
+        "**/prompts/*.md",
+        "**/prompt/*.md",
+        "**/instructions/*.md",
+        "**/guidelines/*.md",
+        "**/rules/*.md",
+        "**/commands/*.md",
+        "**/agents/*.md"
       ],
       "title_prefix": [],
       "added_line_regex": []
@@ -212,8 +212,8 @@
     "structure_refactor",
     "logic_state_async",
     "domain_spec",
-    "skill_instruction_docs",
     "ui_a11y_compat",
+    "skill_instruction_docs",
     "test_only",
     "text_only"
   ],
