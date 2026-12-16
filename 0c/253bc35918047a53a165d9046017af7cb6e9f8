@@ -1,0 +1,26 @@
+guidelines/policy.json
+  h_d82ccb34241a0d 176-182,216
+prompts/doc_review.md
+  h_d82ccb34241a0d 71-73
+src/doc_planner.py
+  h_d82ccb34241a0d 97
+src/guideline_test_worker.py
+  h_d82ccb34241a0d 67-82,94-97,101-103,108
+src/pr_classifier.py
+  h_d82ccb34241a0d 248-250
+src/reviewer.py
+  h_d82ccb34241a0d 1622,1672-1673,1677-1711,1727-1728,1767-1773
+tests/test_doc_profile_and_dryrun_rereview.py
+  h_d82ccb34241a0d 2214,2224
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "0c253bc35918047a53a165d9046017af7cb6e9f8",
+  "prompts": {},
+  "humans": {
+    "h_d82ccb34241a0d": {
+      "author": "ethan@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
