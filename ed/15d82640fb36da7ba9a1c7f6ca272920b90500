@@ -1,0 +1,18 @@
+src/verifier.py
+  h_f2387f3fa00215 6,12,283,312-317,689-705,741,794
+tests/test_high_signal_gate.py
+  h_f2387f3fa00215 680,687
+tests/test_hybrid_integration.py
+  h_f2387f3fa00215 8,170-234
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "ed15d82640fb36da7ba9a1c7f6ca272920b90500",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

@@ -1,0 +1,22 @@
+guidelines/10-domains/logic-state-async.md
+  h_f2387f3fa00215 3
+src/guidelines.py
+  h_f2387f3fa00215 1108-1109,1111
+src/web/guidelines.js
+  h_f2387f3fa00215 206,208-209,225
+tests/test_guidelines.py
+  h_f2387f3fa00215 457-517
+tests/test_guidelines_dashboard.py
+  h_f2387f3fa00215 412-418,420,438-443
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "5d667d3dfa171f374e964334735a4928369fd8c1",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

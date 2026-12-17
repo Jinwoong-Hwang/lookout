@@ -1,0 +1,16 @@
+prompts/doc_verify.md
+  h_d82ccb34241a0d 39
+src/pr_classifier.py
+  h_d82ccb34241a0d 183-185,224,226,234
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "bfddfbe1269a6cdbab7523ba5c3f9642f77dfd78",
+  "prompts": {},
+  "humans": {
+    "h_d82ccb34241a0d": {
+      "author": "ethan@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

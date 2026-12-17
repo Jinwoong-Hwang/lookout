@@ -1,0 +1,42 @@
+guidelines/00-core/scope-and-blocking.md
+  h_f2387f3fa00215 1,3-9,11-18,20-25,27-35,37-51,53-69
+guidelines/00-core/verification-and-closure.md
+  h_f2387f3fa00215 1,4,6,8,10-33
+guidelines/10-domains/logic-state-async.md
+  h_f2387f3fa00215 1,3-6
+guidelines/10-domains/security-auth-env.md
+  h_f2387f3fa00215 1,3-7
+guidelines/10-domains/structure-refactor.md
+  h_f2387f3fa00215 1,3,5
+guidelines/10-domains/ui-a11y-compat.md
+  h_f2387f3fa00215 1,3-4
+guidelines/20-engines/agy.md
+  h_f2387f3fa00215 1
+guidelines/20-engines/claude.md
+  h_f2387f3fa00215 1
+guidelines/20-engines/codex.md
+  h_f2387f3fa00215 1
+guidelines/30-stages/review-lens.md
+  h_f2387f3fa00215 1-2,17-19,25-27
+guidelines/policy.json
+  h_f2387f3fa00215 189,192
+src/guidelines.py
+  h_f2387f3fa00215 7,728,1121-1122
+src/web/guidelines.js
+  h_f2387f3fa00215 222-224,523-524
+tests/test_guidelines.py
+  h_f2387f3fa00215 122,127,180-194,333,341-348
+tests/test_guidelines_dashboard.py
+  h_f2387f3fa00215 413-414,432-433
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "7017a9d18f45206b3d21850fff94511b5dc7f52d",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

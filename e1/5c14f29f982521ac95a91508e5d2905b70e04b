@@ -1,0 +1,22 @@
+src/dashboard.py
+  h_f2387f3fa00215 358,370-371,3493-3496,3723
+src/review_submission.py
+  h_f2387f3fa00215 4,7,15,31-88,100,102,105,129-138,166,178-188,195-196,206-207,212-215,226,228-230
+src/ui/dev-app.js
+  h_f2387f3fa00215 2624,2649,2898,2937-3007,3013,3307-3317,3479-3480,3486,3655-3656,5947-5954,5956,5960,5963-5964,5966-5969,5971
+src/ui/legacy-dev.css
+  h_f2387f3fa00215 936-1191
+tests/test_non_blocking_delete.py
+  h_f2387f3fa00215 97-193
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "e15c14f29f982521ac95a91508e5d2905b70e04b",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

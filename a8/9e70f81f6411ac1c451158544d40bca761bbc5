@@ -1,0 +1,32 @@
+replay-review.py
+  h_f2387f3fa00215 194,216,401
+src/approver.py
+  h_f2387f3fa00215 853-854,903-904
+src/dashboard.py
+  h_f2387f3fa00215 25,66,337-339,341-342,353-354,477-479,487,567-569,620-633,3670-3672
+src/ghclient.py
+  h_f2387f3fa00215 687-688,697-722
+src/guideline_test_worker.py
+  h_f2387f3fa00215 401,422,633
+src/review_submission.py
+  h_f2387f3fa00215 1-155
+src/ui/dev-app.js
+  h_f2387f3fa00215 321,878-880,892,939,941,1664,1831-1835,1904,2572,2584-2585,2607-2609,2612,2627,2915-2940,5774-5824
+src/ui/legacy-dev.css
+  h_f2387f3fa00215 174-178
+src/ui/shell.css
+  h_f2387f3fa00215 787-790,824-825,915-916,919,922-923,928-981
+tests/test_non_blocking_delete.py
+  h_f2387f3fa00215 78-172
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "a89e70f81f6411ac1c451158544d40bca761bbc5",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}

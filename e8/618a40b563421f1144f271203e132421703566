@@ -1,0 +1,18 @@
+run-demo.py
+  h_f2387f3fa00215 13,17
+src/dashboard.py
+  h_f2387f3fa00215 4059-4060,4076,4078-4085
+tests/test_upstream_pr13_fixes.py
+  h_f2387f3fa00215 481-507
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "e8618a40b563421f1144f271203e132421703566",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
