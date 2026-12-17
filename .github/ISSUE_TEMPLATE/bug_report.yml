@@ -1,0 +1,65 @@
+name: "🐛 버그 리포트"
+description: "오작동, 오류, 예상과 다른 동작을 제보합니다."
+title: "[Bug] "
+labels:
+  - "bug"
+  - "needs-triage"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        버그를 제보해 주셔서 감사합니다. 중복 이슈가 없는지 먼저 확인해 주세요.
+        명백하고 소규모인 수정이라면 이슈 생성과 동시에 수정 PR(`Closes #번호`)을 올리셔도 됩니다. (자세한 내용은 `CONTRIBUTING.md` 참고)
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: "증상 요약"
+      description: "무엇이 잘못 동작하는지 한두 문장으로 적어주세요."
+      placeholder: "예: 대시보드에서 특정 PR 카드의 재시도 버튼을 눌러도 상태가 갱신되지 않습니다."
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: "재현 방법"
+      description: "문제를 재현하기 위한 단계를 순서대로 적어주세요."
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: "기대 동작 vs 실제 동작"
+      description: "원래 기대한 결과와 실제로 발생한 결과를 비교해 적어주세요."
+      placeholder: |
+        - 기대 동작: ...
+        - 실제 동작: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: "환경 및 로그 (선택)"
+      description: "커밋/버전(`./update.sh --check`), macOS 버전, 사용 엔진, 관련 에러 로그 등이 있으면 붙여주세요."
+      placeholder: |
+        - 버전/커밋:
+        - 사용 엔진: claude / codex / agy
+        - 관련 로그:
+
+  - type: dropdown
+    id: pr_plan
+    attributes:
+      label: "수정 PR 진행 의사"
+      options:
+        - "직접 수정 PR을 올릴 예정입니다"
+        - "원인 확인·논의 후 결정하겠습니다"
+        - "이슈 제보만 합니다"
+    validations:
+      required: false
