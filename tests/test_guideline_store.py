@@ -302,7 +302,7 @@ class GuidelineStoreTest(unittest.TestCase):
         diagnostic = self.builtin / "30-stages/diagnostic.md"
         diagnostic.write_bytes(diagnostic.read_bytes() + b"\n")
         source, warning, budget = fresh_process()
-        self.assertEqual((source, budget), ("builtin_fallback", 8))
+        self.assertEqual((source, budget), ("builtin_fallback", 4))
         self.assertTrue(warning)
 
     def test_unreferenced_file_reports_warning_and_remains_a_custom_file(self):
@@ -344,7 +344,7 @@ class GuidelineStoreTest(unittest.TestCase):
         guideline_store._default_store.cache_clear()
         policy = guidelines.load_policy()
         self.assertEqual(policy.guidelines_source, "builtin_fallback")
-        self.assertEqual(policy["budgets"]["max_findings"], 8)
+        self.assertEqual(policy["budgets"]["max_findings"], 4)
 
     def test_tick_logs_once_and_status_exposes_guideline_warning(self):
         self.patch_policy({"version": 1})

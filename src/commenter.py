@@ -13,7 +13,7 @@ import threading
 import uuid
 from urllib.parse import quote
 
-from . import db, feedback, ghclient, guidelines, profiles, review_store, reviewer, settings
+from . import db, feedback, ghclient, guidelines, profiles, review_store, reviewer, settings, verifier
 from .config import CFG
 
 BOT_PREFIX = "🤖 "
@@ -251,10 +251,9 @@ def _block(idx: int, f, numbered: bool) -> str:
         parts += ["", "> 🔁 **완화 수락 후 재발**: 이전 완화 수용 이후 변경된 코드(hunk)에서 동일 문제가 다시 확인되었습니다."]
     # S-3: expose R6b demote provenance so authors distinguish verified defects from open questions
     if detail.get("demoted_from") == "blocking" and detail.get("demote_reason"):
-        dcat = detail.get("demote_category") or "verified"
         dev = detail.get("demote_evidence") or ""
         ev_s = f" (`{dev}`)" if dev else ""
-        parts += ["", f"> 비차단 전환 사유 (`{dcat}`{ev_s}): {str(detail['demote_reason']).strip()}"]
+        parts += ["", f"> 비차단 전환 사유{ev_s}: {str(detail['demote_reason']).strip()}"]
     impact = (detail.get("impact") or "").strip()
     if impact:
         parts += ["", "**영향**", impact]
@@ -1263,10 +1262,9 @@ def _hybrid_non_blocking_item(f, repo: str, head_sha: str) -> str:
     summary = _first_paragraph_summary(detail.get("problem") or detail.get("fix") or "", limit=260)
     demote_note = ""
     if detail.get("demoted_from") == "blocking" and detail.get("demote_reason"):
-        dcat = detail.get("demote_category") or "verified"
         dev = detail.get("demote_evidence") or ""
-        ev_s = f", `{dev}`" if dev else ""
-        demote_note = f" *(비차단 전환 사유: `{dcat}`{ev_s} — {_one_line(str(detail['demote_reason']), limit=140)})*"
+        ev_s = f" `{dev}` —" if dev else ""
+        demote_note = f" *(비차단 전환 사유:{ev_s} {_one_line(str(detail['demote_reason']), limit=140)})*"
     reopen_note = " *(🔁 완화 수락 후 재발 — 변경된 hunk 근거)*" if detail.get("reopened_after_relax") else ""
     body = f": {summary}" if summary else ""
     return f"- **{label} {title}** ({loc_link}){body}{reopen_note}{demote_note}\n{_marker(f['fp'])}"
@@ -2457,6 +2455,14 @@ def process(c, card):
     # M5-4: 허용된 경로에서만 중복(exists) 반영(관측 행 버전 CAS) → 게시 → 성공 뒤 force 소진.
     _mark_rows(c, card, new_dups, comment_id="exists")
     _record_foreign_origin(c, new_dups, foreign_meta_by_id)
+
+    if hybrid and fresh:
+        # Only fresh findings compete for the publication budget. Existing
+        # markers and owner recovery must be resolved before choosing winners.
+        dropped = verifier._enforce_post_verify_non_blocking_cap(
+            c, card, gpolicy or guidelines.load_policy(), candidates=fresh,
+        )
+        fresh = [f for f in fresh if f["fp"] not in dropped]
 
     open_foreign_blk = db.open_foreign_blocking_findings(c, repo, pr) if (hybrid or is_doc) else []
     unacked_foreign_blk = _unacked_foreign_blocking_findings(open_foreign_blk, existing, my_login)

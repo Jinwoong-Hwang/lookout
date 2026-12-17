@@ -245,7 +245,7 @@ class HandlerTest(unittest.TestCase):
             {**valid_base, "rule": "r4-med-conf", "blocking_level": "blocking", "confidence": "medium"},  # R4
             {**valid_base, "rule": "r5-approved", "blocking_level": "blocking"},  # R5 after approval
         ]
-        policy_r5 = {**self.policy, "budgets": {**self.policy["budgets"], "max_non_blocking_findings": 5}}
+        policy_r5 = {**self.policy, "budgets": {**self.policy["budgets"], "max_findings": 8, "max_non_blocking_findings": 5}}
         syn = handler.synthesize_review(
             policy_r5, plan, {"primary": {"findings": findings}, "adversarial": {"findings": []}},
             raw_diff=AUTH_DIFF,
@@ -425,11 +425,28 @@ class HandlerTest(unittest.TestCase):
             raw_diff=AUTH_DIFF,
         )
         kept_rules = [f["rule"] for f in syn["findings"]]
-        self.assertEqual(kept_rules, ["nb-hi-hi", "nb-hi-med", "nb-med-hi-1"])
+        self.assertEqual(kept_rules, ["nb-hi-hi"])
+        deferred = handler.synthesize_review(
+            self.policy, plan, {"primary": {"findings": cands}, "adversarial": {"findings": []}},
+            raw_diff=AUTH_DIFF, defer_non_blocking_cap=True,
+        )
+        self.assertEqual(len(deferred["findings"]), 4)
         rej_by_rule = {r["fp"].split(":")[-1]: r["reason"] for r in syn["rejected"]}
         self.assertEqual(rej_by_rule["nb-low-hi"], "non_blocking_low_severity_dropped")
         self.assertEqual(rej_by_rule["nb-med-med"], "non_blocking_low_confidence_dropped")
+        self.assertEqual(rej_by_rule["nb-hi-med"], "max_non_blocking_cap")
+        self.assertEqual(rej_by_rule["nb-med-hi-1"], "max_non_blocking_cap")
         self.assertEqual(rej_by_rule["nb-med-hi-2"], "max_non_blocking_cap")
+
+        # Custom max_non_blocking_findings=3 still caps cleanly at 3
+        policy_nb3 = {**self.policy, "budgets": {**self.policy["budgets"], "max_findings": 8, "max_non_blocking_findings": 3}}
+        syn3 = handler.synthesize_review(
+            policy_nb3, plan, {"primary": {"findings": cands}, "adversarial": {"findings": []}},
+            raw_diff=AUTH_DIFF,
+        )
+        self.assertEqual([f["rule"] for f in syn3["findings"]], ["nb-hi-hi", "nb-hi-med", "nb-med-hi-1"])
+        rej3 = {r["fp"].split(":")[-1]: r["reason"] for r in syn3["rejected"]}
+        self.assertEqual(rej3["nb-med-hi-2"], "max_non_blocking_cap")
 
     def test_converge_deep_scope_guard_and_dual_slot_verdicts(self):
         plan, _ = self._plan(

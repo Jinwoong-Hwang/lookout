@@ -989,7 +989,7 @@ class HybridRegressionsTest(unittest.TestCase):
             {**base, "rule": "has-assump", "unverified_assumptions": ["iOS NSE IPC 지연 가정"]},
             {**base, "rule": "verified-ok"},
         ]
-        policy_nb4 = {**policy, "budgets": {**policy["budgets"], "max_non_blocking_findings": 4}}
+        policy_nb4 = {**policy, "budgets": {**policy["budgets"], "max_findings": 8, "max_non_blocking_findings": 4}}
         syn = handler.synthesize_review(
             policy_nb4, plan, {"primary": {"findings": cands}, "adversarial": {"findings": []}},
             raw_diff=CODE_DIFF_A,
@@ -2031,7 +2031,8 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertIn("**종료 조건**:", mixed)
         self.assertIn("아래는 비차단 참고 사항입니다.", mixed)
         self.assertIn("[비차단 · 검증된 결함]", mixed)
-        self.assertIn("base_unexpanded", mixed)
+        self.assertNotIn("base_unexpanded", mixed)
+        self.assertIn("base 기존 경로와 동일", mixed)
         self.assertIn("정적 코드 검토 기준이며 테스트·실기기 실행은 미검증입니다.", mixed)
         self.assertIn(f"<!-- hermes:fp={f_blk['fp']} -->", mixed)
         self.assertIn(f"<!-- hermes:fp={f_nb['fp']} -->", mixed)
@@ -3752,9 +3753,29 @@ class HybridRegressionsTest(unittest.TestCase):
             self.assertTrue(db.is_my_post("posted"))
             self.assertTrue(db.is_my_post("APPROVED"))
 
+    def test_duplicate_does_not_consume_non_blocking_budget(self):
+        repo, pr, h = "team/app", 802, "b" * 40
+        pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}}
+        with db.connect() as c:
+            card = self._commenting_card(c, repo, pr, h)
+            items = [self._add_finding(c, card, f"candidate-{score}", level="non_blocking",
+                                       body={"problem": "p", "signal_score": score}) for score in (76, 75, 74)]
+            existing = [{"body": f"<!-- hermes:fp={items[0]['fp']} -->", "login": "other", "id": 11}]
+            with (
+                mock.patch.dict(config.CFG, {"dry_run_comments": True}),
+                mock.patch.object(ghclient, "pr_view", return_value=pr_open),
+                mock.patch.object(ghclient, "my_login", return_value="lookout"),
+                mock.patch.object(reviewer, "refresh_author_decisions"),
+                mock.patch.object(ghclient, "list_review_comments", return_value=existing),
+                mock.patch.object(ghclient, "pr_comment", side_effect=AssertionError("unexpected post")),
+            ):
+                commenter.process(c, card)
+            self.assertEqual(self._events(c, "comment_dryrun")[-1]["fps"], [items[1]["fp"]])
+            self.assertEqual(self._events(c, "finding_cap_suppressed")[-1]["fp"], items[2]["fp"])
+
     def test_slice_a_m1_commenter_never_posts_existing_foreign_and_dup_only_stays_commented(self):
         config.CFG["dry_run_comments"] = False
-        repo, pr, h = "zigbang/ceo-client", 802, "b" * 40
+        repo, pr, h = "team/app", 802, "b" * 40
         posted = []
         pr_open = {"state": "OPEN", "isDraft": False, "headRefOid": h, "author": {"login": "dev"}}
         with db.connect() as c:

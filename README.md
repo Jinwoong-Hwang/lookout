@@ -123,8 +123,13 @@ Lookout.app(메뉴바+창) ─────────────────�
 | `diff_source` | diff 수집 경로 (`local_first` 기본: 로컬 캐시 클론 merge-base diff 우선, 실패 시 GitHub API 자동 폴백 / `api_first`: 기존 API 우선) |
 | `reviews_dir` | hybrid 파이프라인 PR별 로컬 맥락·턴 산출물 폴더 (기본 `reviews`, `.gitignore` 제외) |
 | `partial_review_blocks_lgtm` | diff 예산 초과로 미검토 파일이 남았을 때 자동 LGTM 보류 여부 (기본 `true`) |
-| `allow_verifier_demote` | verifier 단독 `blocking → non_blocking` 강등 허용 여부 (기본 `false`: 확정/오탐 기각만 수행) |
+| `allow_verifier_demote` | verifier 단독 `blocking → non_blocking` 강등 허용 여부 (기본 `false`: 확정·기각만 수행하며 `signal_gate` 점수 강등도 차단 유지. `true`면 비-고위험군 강등 허용, `harm_class` 누락은 강등 안 함) |
 | `claude_timeout` / `codex_timeout` / `agy_timeout` | 엔진별 리뷰 상한(초, 기본 1800 / 1200 / 1800). 큰 PR에서 잘리면 올립니다 |
+
+> **하이브리드 점수 게이트(`signal_gate`) · 게시 상한 (`guidelines/policy.json`)**
+> - 기본값은 `signal_gate: {"enabled": true, "reject_below": 70, "blocking_min": 85}`, `budgets.max_findings: 4`(`blocking` 후보는 검증 전 상한에서 제외), `budgets.max_non_blocking_findings: 1`입니다.
+> - 검증기는 실재성(`confirmed`)과 실무 영향 점수(`signal_score`)를 독립 반환합니다. 코드로 반증된 오탐(`confirmed: false`)은 기각하고, 실제 결함(`confirmed: true`)의 저실익 기각(`score < reject_below`)과 경계선 `blocking → non_blocking` 강등(`reject_below <= score < blocking_min`, `allow_verifier_demote: true`일 때만)은 유효 `signal_gate` 설정과 보호 조건으로 코드가 결정합니다. 고위험 피해 유형(`security_privacy`·`data_loss_or_duplicate`·`unrecoverable_state` — 단, `security_privacy`의 검증된 `rare_recoverable_edge` 예외), `harm_class` 누락 지적, 이미 게시된(내 댓글·타 리뷰어 중복 `exists`) 지적은 저실익 기각·강등에서 보호됩니다.
+> - `signal_gate`를 끄거나 임계값을 바꾸려면 대시보드 지침 편집기 또는 `custom/guidelines/policy.override.json`에 `{"signal_gate": {"enabled": false}}`를 저장합니다.
 
 **에픽별 뷰** (`issue_repos`가 비면 꺼짐)
 

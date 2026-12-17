@@ -2422,7 +2422,11 @@ function findingOutcomeBadge(f){
   }
   if(st==='deferred')return ['추후 반영','#38bdf8'];
   if(st==='resolved')return ['해결됨','#4ade80'];
-  if(st==='rejected')return ['오탐 제외 · 미게시','#9fabbe'];
+  if(st==='rejected'){
+    if(f.suppressed_reason==='post_verify_non_blocking_cap')return ['비차단 상한 초과 · 미게시','#9fabbe'];
+    if(f.rejected_reason==='signal_gate_rejected_low_signal')return ['실무 영향 낮음 · 미게시','#9fabbe'];
+    return ['오탐 제외 · 미게시','#9fabbe'];
+  }
   if(st==='unresolved')return ['미해결','#fb7185'];
   if(st==='defer_pending')return ['추후 반영 대기','#a78bfa'];
   if(st==='dismiss_pending')return ['수용 대기','#a78bfa'];
@@ -2744,7 +2748,7 @@ function openModal(c,focus){
       const sc=SEVC[f.severity]||'#6b7688';
       const sevKo={critical:'치명',high:'높음',medium:'보통',low:'낮음',blocking:'차단','should-fix':'수정 권장',nit:'참고'}[f.severity]||f.severity||'?';
       const confKo={high:'높음',medium:'보통',low:'낮음'}[f.confidence]||f.confidence||'?';
-      const demoteCatKo={platform_runtime_assumption:'플랫폼·런타임 미확인 전제',base_unexpanded:'기존 동작 · 범위 미확대',debug_or_test_only_caller:'디버그·테스트 전용 호출자',documented_intended_tradeoff:'문서화된 의도적 트레이드오프',verified:'검증 확인'}[f.demote_category||'verified']||f.demote_category||'검증 확인';
+      const demoteCatKo={platform_runtime_assumption:'플랫폼·런타임 미확인 전제',base_unexpanded:'기존 동작 · 범위 미확대',debug_or_test_only_caller:'디버그·테스트 전용 호출자',documented_intended_tradeoff:'문서화된 의도적 트레이드오프',low_practical_impact:'실무 실익 부족 · 경계선 참고',rare_recoverable_edge:'드물고 복구 가능한 제한적 영향',verified:'검증 확인'}[f.demote_category||'verified']||f.demote_category||'검증 확인';
       const ob=findingOutcomeBadge(f);
       const origUrl=(typeof f.comment_id==='string'&&/^https:\/\/github\.com\//.test(f.comment_id))?f.comment_id:'';
       const foreignUrl=(typeof f.foreign_comment_url==='string'&&/^https:\/\/github\.com\//.test(f.foreign_comment_url))?f.foreign_comment_url:'';

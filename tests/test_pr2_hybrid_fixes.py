@@ -203,7 +203,7 @@ class PR2HybridFixesTest(unittest.TestCase):
 
     def test_non_blocking_precision_defaults_in_policy(self):
         pol = guidelines.load_policy()
-        self.assertEqual(pol["budgets"]["max_non_blocking_findings"], 3)
+        self.assertEqual(pol["budgets"]["max_non_blocking_findings"], 1)
         self.assertEqual(pol["budgets"]["max_nit_findings"], 0)
 
 

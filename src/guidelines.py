@@ -42,13 +42,15 @@ _POLICY_LIMITS = {
     },
     "large_pr": {"max_changed_lines": (50, 5_000), "max_changed_files": (5, 200)},
 }
+DEFAULT_SIGNAL_GATE = {"enabled": True, "reject_below": 70, "blocking_min": 85}
+_SIGNAL_GATE_FIELDS = frozenset({"enabled", "reject_below", "blocking_min"})
 STAGE_TOKENS = {
     "verify": {
         "required": frozenset("REPO PR HEAD FILE PROBLEM DIFF".split()),
         "allowed": frozenset(
-            ("REPO PR HEAD MERGE_BASE FILE LINE BLOCKING_LEVEL EVIDENCE_LEVEL "
+            ("REPO PR PR_TITLE HEAD MERGE_BASE FILE LINE BLOCKING_LEVEL EVIDENCE_LEVEL "
              "UNVERIFIED_ASSUMPTIONS EXIT_CRITERIA REGRESSION_RISK TITLE PROBLEM FIX DIFF "
-             "FILES PRIOR_FINDINGS AUTHOR_NOTES").split()
+             "FILES PRIOR_FINDINGS AUTHOR_NOTES SIGNAL_GATE_POLICY").split()
         ),
     },
     "closure": {
@@ -246,6 +248,22 @@ def _validate_policy(data: dict, base_dir: str | Mapping, *, issues: list | None
             value = limits.get(key)
             check(type(value) is int and low <= value <= high, f"{section}.{key}",
                   f"must be an integer in [{low}, {high}]")
+
+    if "signal_gate" in data:
+        sg = mapping(data.get("signal_gate"), "signal_gate")
+        unknown_sg = sorted(set(sg) - _SIGNAL_GATE_FIELDS)
+        if unknown_sg:
+            check(False, "signal_gate", f"unknown field(s): {unknown_sg}")
+        if "enabled" in sg:
+            check(type(sg["enabled"]) is bool, "signal_gate.enabled", "must be a boolean")
+        rb = sg.get("reject_below", DEFAULT_SIGNAL_GATE["reject_below"])
+        bm = sg.get("blocking_min", DEFAULT_SIGNAL_GATE["blocking_min"])
+        rb_ok = check(type(rb) is int and 0 <= rb <= 100, "signal_gate.reject_below",
+                      "must be an integer in [0, 100]")
+        bm_ok = check(type(bm) is int and 0 <= bm <= 100, "signal_gate.blocking_min",
+                      "must be an integer in [0, 100]")
+        if rb_ok and bm_ok:
+            check(rb <= bm, "signal_gate.reject_below", "must be <= signal_gate.blocking_min")
 
     excluded = strings(data.get("exclude_globs"), "exclude_globs")
     for pattern in excluded:
@@ -882,6 +900,56 @@ def assemble_merge_prompt(
     }
 
 
+def signal_gate_config(policy: dict | None) -> dict:
+    """Return normalized signal_gate settings from a guideline policy (disabled when absent)."""
+    sg = policy.get("signal_gate") if isinstance(policy, dict) else None
+    if not isinstance(sg, dict):
+        return {"enabled": False, "reject_below": 70, "blocking_min": 85}
+    enabled = sg.get("enabled")
+    rb = sg.get("reject_below", DEFAULT_SIGNAL_GATE["reject_below"])
+    bm = sg.get("blocking_min", DEFAULT_SIGNAL_GATE["blocking_min"])
+    rb_i = rb if (type(rb) is int and 0 <= rb <= 100) else DEFAULT_SIGNAL_GATE["reject_below"]
+    bm_i = bm if (type(bm) is int and 0 <= bm <= 100) else DEFAULT_SIGNAL_GATE["blocking_min"]
+    if rb_i > bm_i:
+        rb_i, bm_i = DEFAULT_SIGNAL_GATE["reject_below"], DEFAULT_SIGNAL_GATE["blocking_min"]
+    return {
+        "enabled": bool(enabled) if type(enabled) is bool else True,
+        "reject_below": rb_i,
+        "blocking_min": bm_i,
+    }
+
+
+def _format_signal_gate_policy(policy: dict | None) -> str:
+    """Render effective signal_gate thresholds for the verifier stage prompt."""
+    sg = signal_gate_config(policy)
+    if not sg["enabled"]:
+        return (
+            "비활성 (`signal_gate.enabled: false`) — 코드가 `signal_score` 기반 저실익 기각·점수 강등을 "
+            "적용하지 않는다. 코드로 확인된 실제 결함은 점수와 무관하게 `confirmed: true`로 반환하고, "
+            "`signal_score`는 참고 지표로만 채점한다."
+        )
+    rb = sg["reject_below"]
+    bm = sg["blocking_min"]
+    bands: list[str] = []
+    if rb > 0:
+        bands.append(f"`0–{rb - 1}`점 저실익 기각 대상")
+    else:
+        bands.append("저실익 점수 기각 없음(`reject_below: 0`)")
+    if rb < bm:
+        bands.append(f"`{rb}–{bm - 1}`점 경계선 참고(`allow_verifier_demote: true`일 때 비-치명 영역 비차단 전환)")
+    if bm < 100:
+        bands.append(f"`{bm}–100`점 차단 확정 유지")
+    else:
+        bands.append("`100`점 차단 확정 유지")
+    return (
+        f"활성 (`reject_below: {rb}`, `blocking_min: {bm}`) — "
+        + " / ".join(bands)
+        + ". 저실익 기각과 고위험(`security_privacy`·`data_loss_or_duplicate`·`unrecoverable_state`)·"
+        "`harm_class` 누락·기게시 스레드 보호는 코드가 결정하므로, 코드로 확인된 실제 결함은 "
+        "점수가 낮아도 `confirmed: true`와 독립 채점한 `signal_score`를 함께 반환한다."
+    )
+
+
 def assemble_verify_prompt(
     policy: dict,
     *,
@@ -893,7 +961,12 @@ def assemble_verify_prompt(
     shared_rel = policy["portable_bundles"]["shared_verify_closure"]
     rel = policy["stage_guidelines"]["verify"]
     shared_body = _read_guideline(base_dir, shared_rel)
-    stage_body = _render_stage("verify", _read_guideline(base_dir, rel), tokens)
+    render_tokens = {
+        "PR_TITLE": "(미기재)",
+        "SIGNAL_GATE_POLICY": _format_signal_gate_policy(policy),
+        **tokens,
+    }
+    stage_body = _render_stage("verify", _read_guideline(base_dir, rel), render_tokens)
     prompt = f"{shared_body}\n\n---\n\n{stage_body}"
     return {
         "prompt": prompt,
