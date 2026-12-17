@@ -29,7 +29,7 @@ git clone https://github.com/Jinwoong-Hwang/lookout ~/lookout && cd ~/lookout &&
 | 👤 **사람별** | 같은 카드를 작성자별로 — 머리글의 **🤖 자동 리뷰 ON/OFF** 로 사람마다 자동 리뷰를 켜고 끔 (아래 참고) |
 | 💬 **리뷰 피드백** | 게시한 댓글에 달린 반응(👍👎💬) 스냅샷 — 리뷰가 먹혔는지 확인 |
 | 🎯 **에픽별** | 나에게 할당된 product-hub 이슈를 **에픽 ▸ 태스크**로 묶어 보여줌 (읽기 전용 — 행을 누르면 GitHub 이슈) |
-| 🗂 **세션 요약** | 내 Claude Code·Codex 세션이 하루 동안 한 일을 **일 단위로 묶어** 요약 — 세션마다 한 줄 (아래 참고) |
+| 🗂 **세션 요약** | 내 Claude Code·Codex·Agy 세션이 하루 동안 한 일을 **일 단위로 묶어** 요약 — 세션마다 한 줄 (아래 참고) |
 
 > **자동 리뷰 토글**이 자동 리뷰의 유일한 설정입니다(config 에는 없음). 켜면 그 사람의 **새 PR·새 커밋**부터 Triage 없이 바로 리뷰하고, 이미 Triage 에 있는 카드는 그대로 둡니다. 누른 적 없는 사람은 OFF 이고, repo 정책 `auto_review: false`(예: product-hub)는 토글보다 우선합니다. 값은 `db/` 에 저장돼 앱·데몬을 껐다 켜거나 `./update.sh` 를 해도 유지됩니다. 예전 config 의 `auto_review_authors` 는 처음 한 번만 토글로 옮겨지고 이후엔 읽지 않습니다.
 
@@ -60,9 +60,9 @@ git clone https://github.com/Jinwoong-Hwang/lookout ~/lookout && cd ~/lookout &&
 - **하이브리드(`hybrid`) 파이프라인**(선택, `review_pipeline: "hybrid"`): **0-LLM 결정론 규칙·티어 분류·게이트**(`src/pr_classifier.py`, `src/handler.py`, `guidelines/`)와 **멀티 엔진 LLM 리뷰/독립 검증**을 결합한 파이프라인입니다. 기본값은 `legacy`로 기존 동작을 그대로 유지합니다.
 
 ## 세션 요약
-이 맥에서 내가 Claude Code·Codex 와 한 세션이 하루 동안 무슨 일을 했는지 날마다 한 장으로 정리합니다. 팀 스레드에 올릴 글이나 다음 날 이어받을 일을 떠올릴 때 봅니다.
+이 맥에서 내가 Claude Code·Codex·Agy 와 한 세션이 하루 동안 무슨 일을 했는지 날마다 한 장으로 정리합니다. 팀 스레드에 올릴 글이나 다음 날 이어받을 일을 떠올릴 때 봅니다.
 
-1. 그날 00:00 부터의 **대화형** Claude Code 세션(`~/.claude/projects`)과 Codex 세션(`~/.codex/sessions`)을 압축 — 세션 제목·요청·연결된 PR·커밋·스킬·마지막 응답 (LLM 없음)
+1. 그날 00:00 부터의 **대화형** Claude Code 세션(`~/.claude/projects`), Codex 세션(`~/.codex/sessions`), Agy 세션(`~/.gemini/antigravity-cli`)을 압축 — 세션 제목·요청·연결된 PR·커밋·스킬·마지막 응답 (LLM 없음)
 2. 고른 엔진(기본 **Codex** 모델 목록 1순위 · effort `high` — Claude · Agy 도 고를 수 있음)이 세션마다 한 줄 요약을 쓰고, 같은 일(티켓·PR·브랜치·주제)을 다룬 세션끼리 시간순으로 묶어 한 일과 멈춘 지점을 1~2문장으로 씀. 완료·진행 같은 판정은 하지 않고, 기록에 있는 사실(PR·생성·머지·커밋 수)만 붙인다 — 세션 기록만으로는 세션 밖에서 머지된 PR 을 알 수 없다
    ```
    PH-1234 짧은 제목 — repo#123
@@ -77,7 +77,7 @@ git clone https://github.com/Jinwoong-Hwang/lookout ~/lookout && cd ~/lookout &&
 
 - **언제:** 슬롯(기본 09:40 · 14:05 · 18:10) 5분 전에 오늘 것을 그때까지로 다시 만들고, 다음 날 첫 슬롯에 지난 날(월요일이면 금·토·일)을 **하루 전체로 확정**합니다. 세션 목록이 지난번과 같으면 엔진을 다시 부르지 않습니다.
 - **입력은 그날의 세션 기록뿐**입니다 — 전에 올린 글이나 전날 요약을 넘기지 않습니다.
-- 빼는 세션: Lookout 자신의 리뷰 세션, 다른 도구가 띄운 headless 하위 세션(red-team 리뷰어 등 — `entrypoint: sdk-*`, `codex exec`). 질문·조회처럼 산출물 없는 짧은 세션은 묶지 않고 **잡무**로 따로 보입니다.
+- 빼는 세션: Lookout 자신의 리뷰·요약 세션, 다른 도구가 띄운 headless 하위 세션(red-team 리뷰어 등 — `entrypoint: sdk-*`, `codex exec`, 비대화형 `agy`·서브에이전트). 질문·조회처럼 산출물 없는 짧은 세션은 묶지 않고 **잡무**로 따로 보입니다.
 - 켜기: 🗂 세션 요약 뷰 위 설정 줄의 **자동 요약** 스위치(누르면 바로 저장). **⚙ 엔진 · 모델** 에서 엔진(Codex · Claude · Agy)과 엔진마다의 모델 · effort 를 고릅니다(기본 Codex 최신 모델 · `high`). 고른 엔진을 쓸 수 없으면(설치 · 로그인 안 됨) 쓸 수 있는 엔진으로 만듭니다. 꺼져 있어도 뷰에서 날마다 **↻ 다시 만들기**(오늘 것이 아직 없으면 **✨ 지금 만들기**), `./hermes recap [YYYY-MM-DD]` 로 수동 생성은 됩니다 — 같은 엔진 · 모델로 만듭니다.
 
 ## 구조 (요약)

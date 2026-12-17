@@ -1,7 +1,9 @@
-"""내 에이전트 세션(Claude Code · Codex) 기록을 시간 구간으로 잘라 압축한다 — LLM 미관여.
+"""내 에이전트 세션(Claude Code · Codex · Agy) 기록을 시간 구간으로 잘라 압축한다 — LLM 미관여.
 
   💬 claude : ~/.claude/projects/*/*.jsonl   (대화형 세션만 — entrypoint 'sdk-*' 제외)
   💬 codex  : ~/.codex/sessions/**/rollout-*.jsonl
+  💬 agy    : ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl
+              (대화형 세션만 — history.jsonl · annotations · title 로 판별, headless · 서브에이전트 제외)
 
 세션 하나에서 구간 [since, until) 안에 든 것만 뽑는다:
   - 요청   : 사람이 에이전트에게 한 말(메타·훅 주입·도구 결과 제외, 슬래시 명령은 이름만)
@@ -11,24 +13,27 @@
   - 마지막 응답 : 구간 안 에이전트의 마지막 텍스트
 
 빼는 것:
-  - Lookout 자신이 돌린 headless 세션 (cwd 가 HERMES_HOME 아래)
+  - Lookout 자신이 돌린 headless 세션 (cwd 가 HERMES_HOME 아래 · `lookout-recap-*` · agy RULES)
   - 다른 도구가 띄운 headless 하위 세션 (claude entrypoint 'sdk-*', codex originator
-    'codex_exec') — red-team 리뷰어처럼 대화형 세션이 부른 것이라, 그 일은 부모
-    세션에 이미 잡힌다. 세면 같은 일이 열 번씩 나온다.
-  - 사이드체인(서브에이전트) 메시지
+    'codex_exec', agy 비대화형 실행) — red-team 리뷰어처럼 대화형 세션이 부른 것이라,
+    그 일은 부모 세션에 이미 잡힌다. 세면 같은 일이 열 번씩 나온다.
+  - 사이드체인(서브에이전트) 메시지 및 agy 서브에이전트 세션
 """
 import datetime
 import glob
 import json
 import os
 import re
+import sqlite3
 import subprocess
+import urllib.parse
 
 from .config import CFG, HERMES_HOME
 
 HOME = os.path.expanduser("~")
 CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
 CODEX_SESSIONS = os.path.join(HOME, ".codex", "sessions")
+AGY_HOME = os.path.join(HOME, ".gemini", "antigravity-cli")
 
 # 사람이 친 말이 아니라 하네스가 끼워 넣은 것 — 요청으로 세지 않는다.
 _INJECTED_PREFIXES = (
@@ -72,6 +77,8 @@ _BOT_DIRS = tuple(os.path.join(HERMES_HOME, d) for d in ("worktrees", "repos", "
 def _excluded_cwd(cwd: str) -> bool:
     if not cwd:
         return False
+    if os.path.basename(cwd.rstrip(os.sep)).startswith("lookout-recap-"):
+        return True
     return any(cwd == d or cwd.startswith(d + os.sep) for d in _BOT_DIRS)
 
 
@@ -317,6 +324,374 @@ def _codex_command(arguments) -> str:
     return " ".join(cmd) if isinstance(cmd, list) else str(cmd)
 
 
+# ── Agy (Antigravity CLI) ───────────────────────────────────────────────────
+# agy_runner.RULES 첫 줄 — Lookout 이 띄운 headless agy 가 실수로 포함되지 않게 걸러낸다.
+_AGY_RULES_PREFIX = "[실행 환경 — 반드시 지킬 것]"
+_AGY_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_AGY_META_CUT_RE = re.compile(r"\s*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*", re.S)
+_AGY_ANN_TITLE_RE = re.compile(r'title:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _agy_raw_request(content: str) -> str:
+    """USER_INPUT 의 <USER_REQUEST> 본문만 꺼낸다(긴 메시지가 잘려 닫는 태그가 없어도 동작)."""
+    c = content or ""
+    m = _AGY_REQ_RE.search(c)
+    if m:
+        return m.group(1).strip()
+    if "<USER_REQUEST>" in c:
+        c = c.split("<USER_REQUEST>", 1)[1]
+    return _AGY_META_CUT_RE.sub("", c).strip()
+
+
+def _agy_user_text(content: str) -> str:
+    t = _agy_raw_request(content)
+    if not t:
+        return ""
+    if t.startswith("/"):
+        head = t[1:].split(None, 1)[0]
+        # `/Users/...` 같은 절대 경로는 그대로 두고, `/clear`·`/exit` 같은 내장 명령만 버린다.
+        if "/" not in head and head.split(":")[-1] in _TRIVIAL_COMMANDS:
+            return ""
+    return clean_prompt(t)
+
+
+def _agy_arg(args: dict, key: str) -> str:
+    """transcript.jsonl 의 tool_calls[].args 값은 JSON 인코딩된 문자열이다."""
+    val = (args or {}).get(key)
+    if not isinstance(val, str):
+        return "" if val is None else str(val)
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            dec = json.loads(val)
+            if isinstance(dec, str):
+                return dec
+        except json.JSONDecodeError:
+            pass
+    return val
+
+
+def _agy_tool(tc: dict, s: dict) -> bool:
+    """tool_call 하나에서 커밋·PR·스킬 신호를 뽑는다. PR 생성/머지 명령이면 True."""
+    name = tc.get("name") or ""
+    args = tc.get("args") or {}
+    if name == "run_command":
+        cmd = _agy_arg(args, "CommandLine")
+        _shell_signals(cmd, s)
+        is_pr = bool(_PR_CREATE_RE.search(cmd) or _PR_MERGE_RE.search(cmd))
+        if is_pr:
+            for m in _PR_URL_RE.finditer(cmd):
+                _add(s["prs"], m.group(0))
+        return is_pr
+    if name == "read_file":
+        path = _agy_arg(args, "Path")
+        if path.endswith("/SKILL.md"):
+            _add(s["skills"], os.path.basename(os.path.dirname(path)))
+    return False
+
+
+def _agy_uri_to_path(uri: str) -> str:
+    if not uri:
+        return ""
+    if uri.startswith("file://"):
+        return urllib.parse.unquote(urllib.parse.urlparse(uri).path)
+    return uri
+
+
+def _pb_varint(buf: bytes, i: int):
+    v, shift, n = 0, 0, len(buf)
+    while i < n:
+        b = buf[i]
+        i += 1
+        v |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return v, i
+        shift += 7
+        if shift > 63:
+            break
+    raise ValueError("truncated varint")
+
+
+def _pb_fields(buf: bytes):
+    """Protobuf wire-format (field_number, wire_type, value) 순회 — 의존성 없이 git 메타만 읽는다."""
+    i, n = 0, len(buf)
+    while i < n:
+        tag, i = _pb_varint(buf, i)
+        field, wt = tag >> 3, tag & 7
+        if wt == 0:
+            v, i = _pb_varint(buf, i)
+            yield field, wt, v
+        elif wt == 2:
+            ln, i = _pb_varint(buf, i)
+            if i + ln > n:
+                raise ValueError("truncated length-delimited field")
+            yield field, wt, buf[i:i + ln]
+            i += ln
+        elif wt == 1:
+            if i + 8 > n:
+                raise ValueError("truncated fixed64")
+            i += 8
+        elif wt == 5:
+            if i + 4 > n:
+                raise ValueError("truncated fixed32")
+            i += 4
+        else:
+            raise ValueError(f"unsupported wire type {wt}")
+
+
+def _agy_pb_git(raw, preferred_cwd: str = "") -> tuple:
+    """conversation_summaries.raw_summary 의 field 9(Workspace)에서 (cwd, repo, branch) 추출."""
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return "", "", ""
+    entries = []
+    try:
+        for field, wt, val in _pb_fields(raw):
+            if field != 9 or wt != 2:
+                continue
+            ws_uri, repo, branch = "", "", ""
+            for wf, wwt, wv in _pb_fields(val):
+                if wwt != 2:
+                    continue
+                if wf == 1 and not ws_uri:
+                    ws_uri = wv.decode("utf-8", errors="ignore")
+                elif wf == 3 and wv:
+                    owner_repo, repo_url = "", ""
+                    for rf, rwt, rv in _pb_fields(wv):
+                        if rwt != 2:
+                            continue
+                        if rf == 1:
+                            owner_repo = rv.decode("utf-8", errors="ignore")
+                        elif rf == 2:
+                            repo_url = rv.decode("utf-8", errors="ignore")
+                    repo = _repo_from_url(repo_url) or (owner_repo.split("/")[-1] if owner_repo else "")
+                elif wf == 4:
+                    branch = wv.decode("utf-8", errors="ignore")
+            cwd = _agy_uri_to_path(ws_uri)
+            if cwd or repo or branch:
+                entries.append((cwd, repo, branch))
+    except ValueError:
+        pass
+    if not entries:
+        return "", "", ""
+    if preferred_cwd:
+        norm = preferred_cwd.rstrip(os.sep)
+        for cwd, repo, branch in entries:
+            if cwd.rstrip(os.sep) == norm:
+                return cwd, repo, branch
+        for cwd, repo, branch in entries:
+            c = cwd.rstrip(os.sep)
+            if c and (norm.startswith(c + os.sep) or c.startswith(norm + os.sep)):
+                return cwd, repo, branch
+    for cwd, repo, branch in entries:
+        if repo or branch:
+            return cwd, repo, branch
+    return entries[0]
+
+
+def _agy_history_cwds(agy_home: str) -> dict:
+    """history.jsonl 의 conversationId → workspace. 대화형 TUI 세션만 여기에 기록된다."""
+    out = {}
+    path = os.path.join(agy_home, "history.jsonl")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if '"conversationId"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                cid = d.get("conversationId")
+                if not cid:
+                    continue
+                ws = d.get("workspace") or ""
+                if ws or cid not in out:
+                    out[cid] = ws
+    except OSError:
+        pass
+    return out
+
+
+def _agy_annotation_title(agy_home: str, cid: str):
+    """annotations/<cid>.pbtxt 가 있으면 제목 문자열(비어 있어도 str), 없으면 None."""
+    path = os.path.join(agy_home, "annotations", f"{cid}.pbtxt")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read(4096)
+    except OSError:
+        return None
+    m = _AGY_ANN_TITLE_RE.search(text)
+    if not m:
+        return ""
+    try:
+        return json.loads('"' + m.group(1) + '"')
+    except json.JSONDecodeError:
+        return m.group(1)
+
+
+def _agy_db_meta(agy_home: str, cids: list) -> dict:
+    """conversation_summaries.db 에서 후보 세션들의 제목 · 서브에이전트 여부 · workspace · git 메타."""
+    if not cids:
+        return {}
+    db_path = os.path.join(agy_home, "conversation_summaries.db")
+    if not os.path.isfile(db_path):
+        return {}
+    out = {}
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{urllib.parse.quote(db_path)}?mode=ro", uri=True, timeout=1.0)
+        conn.row_factory = sqlite3.Row
+        # SQLite 변수 한도를 넘기지 않게 묶어서 조회
+        for i in range(0, len(cids), 200):
+            batch = cids[i:i + 200]
+            qs = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT conversation_id, title, workspace_uris, parent_conversation_id,"
+                f" nesting_depth, raw_summary FROM conversation_summaries WHERE conversation_id IN ({qs})",
+                batch,
+            ).fetchall()
+            for r in rows:
+                try:
+                    uris = json.loads(r["workspace_uris"] or "[]")
+                    if not isinstance(uris, list):
+                        uris = []
+                except ValueError:
+                    uris = []
+                out[r["conversation_id"]] = {
+                    "title": (r["title"] or "").strip(),
+                    "is_subagent": bool(r["parent_conversation_id"]) or int(r["nesting_depth"] or 0) > 0,
+                    "workspace_uris": uris,
+                    "raw_summary": r["raw_summary"],
+                }
+    except (sqlite3.Error, OSError):
+        return out
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    return out
+
+
+def _pick_agy_cwd(hist_cwd: str, pb_cwd: str, uris: list) -> str:
+    if hist_cwd:
+        return hist_cwd
+    if pb_cwd:
+        return pb_cwd
+    paths = [_agy_uri_to_path(u) for u in uris if isinstance(u, str) and u]
+    known = set(_known_repos())
+    for p in paths:
+        if any(part in known for part in p.rstrip(os.sep).split(os.sep)):
+            return p
+    return paths[0] if paths else ""
+
+
+def parse_agy(path: str, since: float, until: float, meta: dict = None):
+    """Agy transcript.jsonl 하나 → 구간 안 활동 dict. 서브에이전트 · Lookout headless · 구간 밖이면 None."""
+    meta = meta or {}
+    if meta.get("is_subagent"):
+        return None
+    cwd = meta.get("cwd") or ""
+    if _excluded_cwd(cwd):
+        return None
+    cid = meta.get("cid") or os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path)))) or os.path.basename(path)
+    s = _new_session("agy", cid, path)
+    s["cwd"] = cwd
+    s["repo"] = meta.get("repo") or ""
+    s["branch"] = meta.get("branch") or ""
+    fallback_title = ""
+    pr_turn_active = False
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if not pr_turn_active and '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ts = _iso_ts(d.get("created_at"))
+                if ts is None or ts >= until:
+                    continue
+                t = d.get("type")
+                if t == "USER_INPUT":
+                    pr_turn_active = False
+                    src = d.get("source")
+                    if src and src != "USER_EXPLICIT":
+                        continue
+                    raw_req = _agy_raw_request(d.get("content") or "")
+                    if raw_req.startswith(_AGY_RULES_PREFIX):
+                        return None
+                    p = _agy_user_text(d.get("content") or "")
+                    if p:
+                        if not fallback_title:
+                            fallback_title = _one_line(p, 40)
+                        _prompt(s, ts, p, since)
+                    continue
+                if ts < since:
+                    continue
+                if t == "PLANNER_RESPONSE":
+                    pr_turn_active = False
+                    reply = (d.get("content") or "").strip()
+                    if reply:
+                        s["last_reply"] = reply
+                        _touch(s, ts)
+                    for tc in d.get("tool_calls") or []:
+                        if isinstance(tc, dict):
+                            if _agy_tool(tc, s):
+                                pr_turn_active = True
+                            _touch(s, ts)
+                elif t == "GENERIC" and pr_turn_active:
+                    if d.get("exit_code") in (0, None):
+                        for m in _PR_URL_RE.finditer(d.get("content") or ""):
+                            _add(s["prs"], m.group(0))
+    except OSError:
+        return None
+    if not _worth(s):
+        return None
+    s["title"] = (meta.get("title") or "").strip() or fallback_title
+    return s
+
+
+def _collect_agy(since: float, until: float, agy_home: str = None) -> list:
+    agy_home = agy_home or AGY_HOME
+    pattern = os.path.join(agy_home, "brain", "*", ".system_generated", "logs", "transcript.jsonl")
+    candidates = []
+    for f in _recent_files(pattern, since):
+        cid = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(f))))
+        candidates.append((cid, f))
+    if not candidates:
+        return []
+    hist_cwds = _agy_history_cwds(agy_home)
+    db_meta = _agy_db_meta(agy_home, [cid for cid, _ in candidates])
+    out = []
+    for cid, f in candidates:
+        dm = db_meta.get(cid, {})
+        if dm.get("is_subagent"):
+            continue
+        ann_title = _agy_annotation_title(agy_home, cid)
+        db_title = dm.get("title") or ""
+        in_history = cid in hist_cwds
+        # 대화형 세션만 수집: history.jsonl · annotations/<cid>.pbtxt · DB title 중 하나 이상 있어야 한다.
+        # headless(`agy -p`, `--input-format stream-json`, Lookout 리뷰/요약)는 셋 다 없다.
+        if not (in_history or ann_title is not None or db_title):
+            continue
+        hist_cwd = hist_cwds.get(cid, "")
+        pb_cwd, pb_repo, pb_branch = _agy_pb_git(dm.get("raw_summary"), hist_cwd)
+        cwd = _pick_agy_cwd(hist_cwd, pb_cwd, dm.get("workspace_uris") or [])
+        meta = {
+            "cid": cid,
+            "cwd": cwd,
+            "repo": pb_repo,
+            "branch": pb_branch,
+            "title": db_title or (ann_title or ""),
+        }
+        s = parse_agy(f, since, until, meta=meta)
+        if s:
+            out.append(s)
+    return out
+
+
 # ── repo 이름 ───────────────────────────────────────────────────────────────
 def _repo_from_url(url: str) -> str:
     m = re.search(r"[:/]([\w.-]+?)(?:\.git)?/?$", url or "")
@@ -379,6 +754,7 @@ def collect(since: float, until: float) -> list:
         s = parse_codex(f, since, until)
         if s:
             out.append(s)
+    out.extend(_collect_agy(since, until))
     for s in out:
         if not s["repo"]:
             s["repo"] = _repo_of(s["cwd"], s["prs"])
@@ -387,6 +763,9 @@ def collect(since: float, until: float) -> list:
 
 
 # ── 프롬프트용 압축 ─────────────────────────────────────────────────────────
+_SOURCE_LABELS = {"claude": "Claude", "codex": "Codex", "agy": "Agy"}
+
+
 def _hm(ts) -> str:
     return datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else "?"
 
@@ -401,7 +780,7 @@ def digest(s: dict, label: str, budget: int = 3000) -> str:
 
     첫 요청은 세션의 목적을 담는 경우가 많아 길게, 나머지는 짧게 둔다. 요청이
     많으면 앞 2건 + 뒤쪽을 남긴다 — 뒤쪽이 결론(머지해줘·배포해줘)에 가깝다."""
-    src = "Claude" if s["source"] == "claude" else "Codex"
+    src = _SOURCE_LABELS.get(s["source"], s["source"])
     head = [f"### {label} · {src} · {s['repo'] or '?'}"
             + (f" · {s['branch']}" if s["branch"] else "")
             + f" · {_hm(s['start'])}~{_hm(s['end'])[-5:]}"]

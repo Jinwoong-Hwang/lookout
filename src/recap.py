@@ -1,4 +1,4 @@
-"""세션 요약 — 하루 동안 내 에이전트 세션(Claude Code · Codex)이 무슨 일을 했는지 요약한다.
+"""세션 요약 — 하루 동안 내 에이전트 세션(Claude Code · Codex · Agy)이 무슨 일을 했는지 요약한다.
 엔진(Codex · Claude · Agy)과 모델은 대시보드 ⚙ 엔진 · 모델에서 고른다.
 
 같은 일(티켓 · PR · 주제)을 다룬 세션끼리 시간순으로 묶고, 묶음마다 한 일과 멈춘 지점을,
@@ -357,7 +357,7 @@ def generate(day: str, tag: str, now: datetime.datetime = None, force: bool = Fa
         engine, model, effort = opts = engine_opts(fresh=True)
         with tempfile.TemporaryDirectory(prefix="lookout-recap-") as scratch:
             # 빈 디렉토리에서 돌린다 — 프롬프트에 다 들어 있으니 엔진이 레포를 뒤질 이유가 없다.
-            # 엔진이 남기는 세션(claude -p · codex exec)은 sessions.collect 가 빼므로 다음 요약에 섞이지 않는다.
+            # 엔진이 남기는 세션(claude -p · codex exec · headless agy)은 sessions.collect 가 빼므로 다음 요약에 섞이지 않는다.
             raw = engines.run(build_prompt(day, since, until, body), engine=engine, cwd=scratch,
                               model=model, effort=effort,
                               timeout=int(CFG.get("recap_timeout", 900)))
